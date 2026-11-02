@@ -2,8 +2,10 @@ import type {DatabaseSync, SQLInputValue} from 'node:sqlite';
 import {canonical, sha256} from '../contracts.ts';
 import {inTransaction, openOwnerDatabase} from '../owner-db.ts';
 import type {AuditEvent, LockRow, Payment, PaymentGrant, PaymentIntent, PaymentPolicy} from './contracts.ts';
+import {TERMINAL_STATES} from './contracts.ts';
 export {canonical} from '../contracts.ts';
 
+const TERMINAL=`state IN (${TERMINAL_STATES.map(state=>`'${state}'`).join(',')})`,ACTIVE=`NOT (${TERMINAL})`;
 const DDL=`
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS intents(
@@ -32,6 +34,10 @@ CREATE TABLE IF NOT EXISTS payments(
   UNIQUE(intent_id, job_id, seq)) STRICT;
 CREATE INDEX IF NOT EXISTS payments_payee ON payments(principal_id, payee_key, state, created_at_ms);
 CREATE INDEX IF NOT EXISTS payments_day ON payments(principal_id, method, state, created_at_ms);
+CREATE INDEX IF NOT EXISTS payments_history ON payments(principal_id,created_at_ms DESC,payment_id);
+CREATE INDEX IF NOT EXISTS payments_active ON payments(principal_id,created_at_ms DESC,payment_id) WHERE ${ACTIVE};
+CREATE INDEX IF NOT EXISTS payments_awaiting ON payments(principal_id,created_at_ms DESC,payment_id,expires_at_ms) WHERE state='awaiting_owner';
+CREATE INDEX IF NOT EXISTS payments_finished ON payments(principal_id,finished_at_ms) WHERE ${TERMINAL};
 CREATE TABLE IF NOT EXISTS grants(
   grant_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE REFERENCES payments(payment_id),
   amount_fen INTEGER NOT NULL, payee_key TEXT, method TEXT NOT NULL CHECK(method IN ('card','voice','auto')),
@@ -116,6 +122,23 @@ export class PaymentStore {
     const rows=before?this.db.prepare('SELECT * FROM payments WHERE principal_id=? AND (created_at_ms<? OR (created_at_ms=? AND payment_id>?)) ORDER BY created_at_ms DESC,payment_id').all(principal,before[0],before[0],before[1]):
       this.db.prepare('SELECT * FROM payments WHERE principal_id=? ORDER BY created_at_ms DESC,payment_id').all(principal);
     return rows.map(r=>decode<Payment>(r)!);
+  }
+  paymentPage(principal:string,count:number,before?:readonly [number,string]):Payment[] {
+    const rows=before?this.db.prepare('SELECT * FROM payments WHERE principal_id=? AND created_at_ms<=? AND (created_at_ms<? OR payment_id>?) ORDER BY created_at_ms DESC,payment_id LIMIT ?').all(principal,before[0],before[0],before[1],count+1):
+      this.db.prepare('SELECT * FROM payments WHERE principal_id=? ORDER BY created_at_ms DESC,payment_id LIMIT ?').all(principal,count+1);
+    return rows.map(r=>decode<Payment>(r)!);
+  }
+  activePaymentCount(principal:string):number {
+    return (this.db.prepare(`SELECT COUNT(*) AS n FROM payments WHERE principal_id=? AND ${ACTIVE}`).get(principal) as {n:number}).n;
+  }
+  activePayments(principal:string,count:number):Payment[] {
+    return this.db.prepare(`SELECT * FROM payments WHERE principal_id=? AND ${ACTIVE} ORDER BY created_at_ms DESC,payment_id LIMIT ?`).all(principal,count).map(r=>decode<Payment>(r)!);
+  }
+  latestAwaitingPayment(principal:string,now:number):Payment|undefined {
+    return decode(this.db.prepare("SELECT * FROM payments WHERE principal_id=? AND state='awaiting_owner' AND expires_at_ms>? ORDER BY created_at_ms DESC,payment_id LIMIT 1").get(principal,now));
+  }
+  recentPayments(principal:string,since:number,count:number):Payment[] {
+    return this.db.prepare(`SELECT * FROM payments WHERE principal_id=? AND ${TERMINAL} AND finished_at_ms>=? ORDER BY created_at_ms DESC,payment_id LIMIT ?`).all(principal,since,count).map(r=>decode<Payment>(r)!);
   }
   policy(principal:string):PaymentPolicy {
     return decode<PaymentPolicy>(this.db.prepare('SELECT * FROM policy WHERE principal_id=?').get(principal))??

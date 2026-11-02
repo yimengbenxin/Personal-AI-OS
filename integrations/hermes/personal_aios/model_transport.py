@@ -37,22 +37,20 @@ def retire_generation(path):
     config = yaml.safe_load(path.read_text()) or {}
     if 'model_settings' not in config:
         return False
-    for field in TRANSPORT_FIELDS | {'model_settings', 'secrets'}:
-        config.pop(field, None)
+    config = {key: value for key, value in config.items() if key not in TRANSPORT_FIELDS | {'model_settings', 'secrets'}}
     path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
     return True
 
 
 def projected_config(config, path):
-    """Replace the entire transport generation; retain product tool and runtime policy."""
+    """Install the complete managed namespaces; retain policy outside those namespaces."""
     projection = read_projection(path)
     from hermes_cli.runtime_provider import validate_agent_route_contexts
     validate_agent_route_contexts(projection['config'])
-    result = copy.deepcopy(config)
-    for field in TRANSPORT_FIELDS - {'delegation', 'auxiliary', 'cron', 'workshop'}:
-        result.pop(field, None)
-    for section in ('delegation', 'auxiliary', 'cron', 'workshop'):
-        result.pop(section, None)
+    repair = projection['config'].get('workshop', {}).get('repair', {})
+    if repair and repair.get('enabled') is not False:
+        validate_agent_route_contexts({'model': repair, 'fallback_providers': repair.get('fallback_providers', [])})
+    result = copy.deepcopy({key: value for key, value in config.items() if key not in TRANSPORT_FIELDS})
     result.update(copy.deepcopy(projection['config']))
     result['model_settings'] = {key: projection[key] for key in ('environment_id', 'profile', 'revision', 'group')}
     result['secrets'] = {'environment': 'profile', 'personal_aios': {
@@ -67,11 +65,8 @@ def credential(projection, handle):
         data=json.dumps({**{key: projection[key] for key in ('environment_id', 'profile', 'revision')},
                          'handle': handle}).encode(),
         headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
-    with urlopen(request, timeout=15) as response:
-        value = json.loads(response.read(65536))['key']
-    if not isinstance(value, str) or not value:
-        raise ValueError('Model credential unavailable')
-    return value
+    with urlopen(request) as response:
+        return json.loads(response.read(65536))['key']
 
 
 def register_source():
@@ -123,16 +118,9 @@ def initialize_credentials(home):
         values = {}
     if any(not values.get(binding['name']) for binding in projection['credentials']):
         raise ValueError('Model credentials must be configured in 模型与密钥')
-    try:
-        from .model_usage import install
-    except ImportError:
-        from model_usage import install
-    install()
-    try:
-        from .model_task_admission import install as install_admission
-    except ImportError:
-        from model_task_admission import install as install_admission
-    install_admission()
+    from importlib import import_module
+    for module in ('model_usage', 'model_task_admission'):
+        import_module(f'{__package__}.{module}' if __package__ else module).install()
 
 
 def activate(home, projections):
@@ -140,18 +128,22 @@ def activate(home, projections):
     import yaml
     from hermes_cli.env_loader import get_secret_source_values, install_profile_secret_source_values
     from agent.auxiliary_client import shutdown_cached_clients
+    layout = json.loads(Path(__file__).with_name('model-settings-projection-layout.json').read_text())
     prepared = []
     for projection in projections:
         target = Path(home) if projection['group'] == 'brain' else Path(home) / 'workshop'
         current = target / 'config.yaml'
         old = current.read_bytes()
-        revision = target / 'model-settings/revisions' / str(projection['revision']) / (projection['profile'] + '.json')
+        serialized = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n'
+        # The shared layout separates each projection version; N15's real projections omit it and use version 1.
+        immutable = layout['immutable_directories'][str(projection.get('projection_version', 1))]
+        revision = target / 'model-settings' / immutable / str(projection['revision']) / (projection['profile'] + '.json')
         revision.parent.mkdir(parents=True, exist_ok=True)
         if revision.exists():
-            if json.loads(revision.read_text()) != projection:
+            if revision.read_text() != serialized:
                 raise ValueError('Model revision is immutable')
         else:
-            revision.write_text(json.dumps(projection))
+            revision.write_text(serialized)
             revision.chmod(0o400)
         config = projected_config(yaml.safe_load(old), revision)
         values = {binding['name']: credential(projection, binding['handle']) for binding in projection['credentials']}

@@ -44,9 +44,15 @@ docker compose --env-file .env --env-file .build/production.public.env \
 
 首次启动会生成数据库密码、内部 API 凭据、LiveKit 凭据、E2EE、付款和声纹密钥，以及模型设置的 master 与 service 密钥；已有密钥保留原字节。
 
-模型设置有唯一的权威存储（下称 authority）。首次启动时，`build.sh --up` 把 `.env` 中主脑、视觉和工坊的角色配置导入 authority：提供商密钥只经标准输入导入加密存储，随后明确发布主脑和工坊的启动投影。主脑的 `PAIOS_BRAIN_CONTEXT_LIMIT` 与 `PAIOS_BRAIN_MAX_OUTPUT_TOKENS` 也随这次导入生效。master 密钥只挂载到 Gateway；Hermes 通过独立的服务凭据，读取本次投影所需的提供商密钥。
-之后的启动沿用 authority 里的当前设置，再改 `.env` 也不会覆盖。主脑、视觉和工坊的模型与密钥，此后都到客户端的“模型与密钥”页面修改。
-执行器、Realtime 和 TTS 仍使用各自的只读部署配置，按下文的角色和组件开关设置。初始 `role-*.key` 文件既供首次导入，也供这些只读角色使用，权限 600、属主 UID 10000；未配置角色的空占位文件可在首次提供密钥时填写，已有的非空密钥保留原字节。
+模型设置有唯一的权威存储（下称 authority）。首次启动时，`build.sh --up` 把 `.env` 中已配置的主脑、视觉、工坊、执行器、实时语音和 TTS 角色导入 authority：提供商密钥只经标准输入导入加密存储，随后明确发布主脑和工坊的启动投影。主脑的 `PAIOS_BRAIN_CONTEXT_LIMIT` 与 `PAIOS_BRAIN_MAX_OUTPUT_TOKENS` 也随这次导入生效。master 密钥只挂载到 Gateway；Hermes 通过独立的服务凭据，读取本次投影所需的提供商密钥。
+之后的启动沿用 authority 里的当前设置，再改 `.env` 也不会覆盖。主脑、视觉、工坊和执行器的模型与密钥，此后都到客户端的“模型与密钥”页面修改。
+Realtime 和 TTS 的模型与音色从 authority 的生效设置读取；组件开关和运行条件仍由部署配置控制。初始 `role-*.key` 文件权限为 600、属主 UID 10000；未配置角色的空占位文件可在首次提供密钥时填写，已有的非空密钥保留原字节。
+执行器每次任务读取同一生效修订中的快速档、深入档和 OCR 设置，提供商密钥来自原 vault。`executor.ocr.det`、`executor.ocr.cls`、`executor.ocr.rec` 分别选择检测、方向分类和文字识别模型。模型 ID 是锁定 RapidOCR 包的 `models` 目录内已安装的 ONNX 文件名。首次种子保留原三份权重，不下载模型。任务在取得手机租约前验证文件；正在执行的任务保留原引擎，下一任务使用新生效设置。
+
+从旧发行版升级时，`release.py` 的切换流程先采集旧版实际使用的模型设置并预览迁移，在停写前再次核对，再于停写后应用迁移并发布生效投影。实现见 [模型设置迁移协调](../deploy/cloud/release_model_settings.py) 和 [迁移工具](../deploy/cloud/model-settings-migrate.ts)；执行器 OCR 模型须已安装。
+
+使用 `openai_live` 协议的提供商可在设置中单独配置 HTTPS-origin `egress_proxy`。`base_url` 仍填写模型供应商地址；代理地址不能包含账号、业务路径、query 或 fragment。显式代理失败不会回退直连。实时语音的协议实现及其出口使用同一设置字段，但仍需相应消费者支持。
+
 不要删除 secrets 来解决启动错误。实例身份、配对记录和加密数据需要这些凭据。
 
 ## TLS
@@ -117,7 +123,7 @@ Mac 桌面模拟器的 scratch 范围、参数、PDF 前置条件和清理方法
 
 ## 模型角色
 
-`.env.example` 为每个角色分别列出 `MODEL`、`BASE_URL` 和 `API_KEY`。可让多个角色使用同一提供商。
+`.env.example` 为首次导入的每个角色分别列出 `MODEL`、`BASE_URL` 和 `API_KEY`。可让多个角色使用同一提供商；已有 authority 的日常模型切换使用设置页面。
 
 | 角色前缀 | 用途 | 默认 |
 |---|---|---|
@@ -143,7 +149,7 @@ Realtime 和 TTS 使用现有 DashScope-compatible WebSocket 协议；它们不�
 | `PAIOS_ENABLE_OWNER_MAC=1` | 按 `prepare-owner-mac.py` 和客户端流程生成中继配置、绑定 Mac；中继与 visitor 使用同一开关 |
 | `PAIOS_ENABLE_EDGE=1` | 配置 frpc 对端和令牌；直接公网部署不需要它 |
 | `PAIOS_ENABLE_COLD_STORAGE=1` | 配置 OpenList/WebDAV、初始化目录及独立访问凭据；AliyunDrive 由 OpenList 挂载 |
-| `PAIOS_ENABLE_AVATAR=1` | 在 `cloud.json` 中配置自己的 Vidu 形象、动作库和模型，并设置 `vidu.key`；公开默认配置不含其他实例的资源 ID |
+| `PAIOS_ENABLE_AVATAR=1` | 在 `cloud.json` 中配置自己的 Vidu 形象和动作库；在 authority 中启用 `owner/video.generate`，设置 `vidu_component` 提供商、模型及 vault 密钥；公开默认配置不含其他实例的资源 ID |
 | `PAIOS_ENABLE_AMAP=1` | 提供自己的 `amap.key` |
 | `PAIOS_ENABLE_MIHOME=1` | 提供米家登录资料和对应设备授权 |
 | `PAIOS_ENABLE_WECHAT=1` | 启用现有 Mac 微信技能；要求 `PAIOS_ENABLE_OWNER_MAC=1`、已登录的 Mac 微信和发送授权。关闭后 Hermes 不列出或加载该技能；通用 Mac 工具仍按自身授权工作 |

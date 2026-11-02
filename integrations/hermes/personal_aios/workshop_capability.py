@@ -6,11 +6,12 @@ from pathlib import Path
 
 
 def draft_files(name, files=None):
-    from gateway.run_scope import current_scope
     from hermes_constants import get_hermes_home
+    from hermes_cli.config import load_config
     from .tool_lifecycle import _files
     home = get_hermes_home()
-    if current_scope() != 'build' or home.name != 'workshop':
+    terminal = load_config()['terminal']
+    if terminal['backend'] != 'yimi-workshop' or terminal['owner_out'] is not False:
         raise ValueError('Package drafts belong to the isolated build profile')
     root = home / 'skills/workshop' / name
     if files is None:
@@ -34,16 +35,12 @@ def draft_files(name, files=None):
 
 
 def registry_client(provider, kwargs):
-    from gateway.session_context import get_api_run_id
-    from tools.approval_context import _approval_tool_call_id
-    session = kwargs.get('session_id', '')
-    context = {'session_id': session, 'run_id': get_api_run_id(session),
-               'tool_call_id': kwargs.get('tool_call_id') or _approval_tool_call_id.get()}
-    if not all(context.values()):
-        raise ValueError('Capability registration requires a bound admitted run')
+    from .call_context import tool_context
+    context = tool_context(provider)['context']
 
     def request(action, body):
-        return provider._request('/internal/hermes/gateway/' + action, {**body, 'context': context}, max_bytes=4 << 20)
+        from integrations.hermes.yimi_call_context import current_call
+        return provider._gateway_request(action, {**body, **current_call(), 'context': context}, max_bytes=4 << 20)
     return request
 
 

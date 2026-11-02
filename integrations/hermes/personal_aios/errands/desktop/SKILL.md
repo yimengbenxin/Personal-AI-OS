@@ -14,7 +14,7 @@ metadata:
 
 # 电脑助手
 
-操作前用 `skill_view(name="code-batch-operation")` 读取共用成批操作方法；文件、Excel 和 Office 的可用工具及授权范围仍按本技能执行。
+操作前用 `skill_view(name="personal_aios:code-batch-operation")` 读取共用成批操作方法；文件、Excel 和 Office 的可用工具及授权范围仍按本技能执行。
 
 主人要找、读、整理、改名、移动、汇总或生成电脑文件时，用 `mcp__desktop__*` 工具。主人的直接请求、他设定的定时任务和排队任务，都直接做，不逐项申请或等待确认。
 

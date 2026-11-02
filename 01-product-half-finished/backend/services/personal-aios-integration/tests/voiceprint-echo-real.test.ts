@@ -74,7 +74,7 @@ test('real models: a short owner request after a split "依米" verifies as one 
   const evidence=(d:ProcessedEvent)=>(d.content.audio_observations as {model:{native_metadata:{speaker_evidence?:string}}}[])[0]!.model.native_metadata.speaker_evidence;
   const ownerWake=owner!.d.content.wake_request as unknown as WakeRequest;
   t.diagnostic(`owner turn: ${JSON.stringify(owner!.d.speakers)} ${ownerWake.text} | owner wake + other's request: ${JSON.stringify(other!.d.speakers)}`);
-  assert.deepEqual([owner!.d.segment_basis,evidence(owner!.d),runScope(owner!.d),owner!.run_scope],['wake_turn','wake_and_request','owner',undefined]);
+  assert.deepEqual([owner!.d.segment_basis,evidence(owner!.d),runScope(owner!.d),owner!.native_binding!.scope],['wake_turn','wake_and_request','owner','owner']);
   assert.match(ownerWake.text,/关灯/u);assert.equal(ownerWake.wake_processed_event_id,entries[0]!.processed_event_id);
   assert.equal(evidence(other!.d),'wake_and_request');
   assert.notEqual(runScope(other!.d),'owner','the owner\'s wake word never lends the owner\'s voice to another person\'s request');

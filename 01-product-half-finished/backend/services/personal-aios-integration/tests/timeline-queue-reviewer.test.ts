@@ -14,7 +14,7 @@ import {EVENT_SCHEMA,ContractError,digest,principalAttribution,runScope,ownerAct
 
 const policy={max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'review'};
 async function fixture(t:test.TestContext){
-  const root=await mkdtemp(join(tmpdir(),'queue-review-')),storage=new PosixStorage(root),created:any[]=[],requests:{grant_toolsets?:string[]}[]=[],runs=new Map<string,NativeRun>(),issued=new WeakSet<RegisteredDevice>(),revoked=new Set<string>();
+  const root=await mkdtemp(join(tmpdir(),'queue-review-')),storage=new PosixStorage(root),created:any[]=[],requests:{session_id:string}[]=[],runs=new Map<string,NativeRun>(),issued=new WeakSet<RegisteredDevice>(),revoked=new Set<string>();
   const sourceAuthority={scheduled:async()=>{
     const source=sourceSnapshot({principal_id:'owner',device_id:'phone',device_type:'phone',capabilities:PHONE_CAPABILITIES,channel:'background_scheduled',consent_ref:'consent',route_version:'route-phone',output_modes:['text']});issued.add(source);return source;
   },authenticate:async(credential:unknown)=>{
@@ -22,13 +22,15 @@ async function fixture(t:test.TestContext){
     const source=sourceSnapshot({principal_id:'owner',device_id,device_type,capabilities:device_type==='mac'?MAC_CAPABILITIES:PHONE_CAPABILITIES,channel:'text',consent_ref:'consent',route_version:`route-${device_id}`,output_modes:['text']});
     issued.add(source);return source;
   },revalidate:async(source:RegisteredDevice)=>{assert.ok(issued.has(source),'SOURCE_PROVENANCE_REQUIRED');if(revoked.has(source.device_id))throw new ContractError('SOURCE_REVOKED',403);return source;}};
-  const native={create:async(body:{session_id:string;input:string;grant_toolsets?:string[]})=>{requests.push(body);created.push(JSON.parse(body.input));const run={run_id:`run-${created.length}`,conversation_session_id:body.session_id,session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return run;},status:async(id:string)=>runs.get(id)!,cancel:async(id:string)=>({...runs.get(id)!,status:'cancelled'})};
+  const native={create:async(body:{session_id:string;input:string})=>{requests.push(body);created.push(JSON.parse(body.input));const run={run_id:`run-${created.length}`,conversation_session_id:body.session_id,session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return run;},status:async(id:string)=>runs.get(id)!,cancel:async(id:string)=>({...runs.get(id)!,status:'cancelled'})};
   let admission:RunAdmission;
   const open=async()=>{const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission:admission=new RunAdmission(storage,native,policy),native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority,skill:'fixed',max_read_bytes:8192});await runtime.configureTimeline({directory:join(root,'timeline')});return runtime;};
   let runtime=await open();t.after(async()=>{await runtime.close();await rm(root,{recursive:true,force:true});});
   const reopen=async()=>{await runtime.close();runtime=await open();return runtime;};
   const raw=(source:RegisteredDevice,id:string):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:id,device_id:source.device_id,device_type:source.device_type,captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('owner request')});
-  return {root,storage,runtime,reopen,created,requests,runs,revoked,raw,get admission(){return admission;}};
+  const grants=async(index:number)=>{const d=created[index],binding=await admission.getNativeBinding('owner',requests[index]!.session_id,d.processed_event_id);
+    assert.ok(binding,'queued work must freeze its source-owned grants before native construction');return binding.grant_toolsets;};
+  return {root,storage,runtime,reopen,created,requests,runs,revoked,raw,grants,get admission(){return admission;}};
 }
 async function until(fn:()=>boolean){const deadline=Date.now()+3000;while(!fn()){assert.ok(Date.now()<deadline,'native create did not settle');await new Promise(resolve=>setTimeout(resolve,5));}}
 
@@ -63,7 +65,7 @@ for(const removeOrigin of [false,true])test(`queued recovery resolves durable ow
   if(removeOrigin)await f.storage.removeOriginals([{namespace:'processed-events',key:digest({principal_id:'owner',processed_event_id:origin})}]);
   const runtime=await f.reopen();
   await runtime.desktopReady(await runtime.authenticate('mac'));await until(()=>f.requests.length===2);
-  assert.deepEqual(f.requests[1]!.grant_toolsets,removeOrigin?['desktop']:['desktop','terminal','file']);
+  assert.deepEqual(await f.grants(1),removeOrigin?['desktop']:['desktop','terminal','file']);
   assert.equal(f.created[1].content.app_event.kind,'desktop_queue_task');
 });
 
@@ -77,7 +79,7 @@ test('R2 original duplicate tool-call probe: same ID creates one queue run and c
   for(const args of [{...call.args,task:'different task'},{...call.args,expires_in_minutes:1}])await assert.rejects(f.runtime.tool('paios_desktop_queue',{...call,args}),/DESKTOP_QUEUE_TOOL_CALL_CONFLICT/);
   await f.runtime.desktopReady(await f.runtime.authenticate('mac'));await until(()=>f.created.length===2);
   assert.equal(f.created[1].content.app_event.queue_id,first.queue_id);
-  assert.deepEqual(f.requests[1]!.grant_toolsets,['desktop','terminal','file']);
+  assert.deepEqual(await f.grants(1),['desktop','terminal','file']);
   const db=new DatabaseSync(join(f.root,'timeline/timeline.sqlite'),{readOnly:true});
   const row=db.prepare('SELECT origin_processed_event_id FROM desktop_queue WHERE queue_id=?').get(first.queue_id);db.close();
   assert.equal(row?.origin_processed_event_id,accepted.processed_event.processed_event_id);
@@ -108,14 +110,14 @@ for(const origin of ['explicit','observation','missing'])test(`scheduled grants 
   }
   const task=await f.runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'job',occurrence_id:'once',captured_at:new Date().toISOString(),prompt:'owner work',skills:[],...(processed?{origin_processed_event_id:processed}:{})});
   await until(()=>f.created.length===(origin==='missing'?1:2));
-  assert.deepEqual(f.requests.at(-1)!.grant_toolsets,origin==='explicit'?['desktop','terminal','file']:['desktop']);
+  assert.deepEqual(await f.grants(f.requests.length-1),origin==='explicit'?['desktop','terminal','file']:['desktop']);
   if(origin==='explicit'){
     await until(()=>!!f.admission.get('owner',task.admission.session_id,task.processed_event.processed_event_id)?.run_id);
     const scheduled=f.created.at(-1),run=f.runs.get(`run-${f.created.length}`)!;
     const queued=await f.runtime.tool('paios_desktop_queue',{context:{run_id:run.run_id,session_id:run.conversation_session_id!,tool_call_id:'inherited-add'},args:{action:'add',task:'inherited'}}) as {queue_id:string};
     await f.runtime.desktopReady(await f.runtime.authenticate('mac'));await until(()=>f.created.length===3);
     assert.equal(f.created[2].content.app_event.origin_processed_event_id,scheduled.processed_event_id);
-    assert.deepEqual(f.requests[2]!.grant_toolsets,['desktop','terminal','file']);
+    assert.deepEqual(await f.grants(2),['desktop','terminal','file']);
   }
 });
 

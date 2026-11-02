@@ -9,10 +9,11 @@ import pytest
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from hermes_state import SessionDB
 from tools.delegate_tool_child_run import _build_result_entry, _validate_child_output_schema
-from tools.personal_aios_task_outcome import task_outcome_schema
 
 
-ANSWER = json.dumps({'outcome': 'succeeded', 'reason': '', 'summary': '已完成一次'})
+RESULT_SCHEMA = {'type': 'object', 'properties': {'result': {'type': 'string'}},
+                 'required': ['result'], 'additionalProperties': False}
+ANSWER = json.dumps({'result': '已完成一次'})
 TOOL = {'type': 'function', 'function': {'name': 'fixture_effect', 'description': 'Synthetic effect',
         'parameters': {'type': 'object', 'properties': {}}}}
 
@@ -68,7 +69,7 @@ def child(tmp_path, monkeypatch):
 @pytest.mark.parametrize('retry', ['tool_call', 'invalid', 'exception'])
 def test_schema_repair_has_no_tools_and_normal_turn_restores_them(child, monkeypatch, retry):
     agent = child.agent
-    agent._delegate_output_schema = task_outcome_schema()
+    agent._delegate_output_schema = copy.deepcopy(RESULT_SCHEMA)
     child.replies = [None, '已执行，但不是合同 JSON']
     result = agent.run_conversation('执行一次，然后报告')
     assert result['completed'] and child.effects == ['fixture_effect'], result
@@ -99,7 +100,7 @@ def test_schema_repair_has_no_tools_and_normal_turn_restores_them(child, monkeyp
     assert child.requests[-2]['tools'] == original_tools
 
 
-@pytest.mark.parametrize('schema', [None, task_outcome_schema()])
+@pytest.mark.parametrize('schema', [None, RESULT_SCHEMA])
 def test_valid_and_schema_less_children_preserve_the_original_result(child, schema):
     agent = child.agent
     if schema is not None:

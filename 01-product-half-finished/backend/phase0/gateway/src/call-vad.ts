@@ -2,7 +2,6 @@ import type {PcmArchiveSnapshot} from './personal-aios-formal-pcm.ts';
 import type {TurnAudioReferences} from '../../../services/personal-aios-integration/src/voice/turn-collection.ts';
 import {CALL_VAD_POLICY,type SpeechVadStream} from '../../../services/personal-aios-integration/src/voiceprint/engine.ts';
 import type {KeywordStream} from '../../../services/personal-aios-integration/src/voiceprint/contracts.ts';
-import {ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
 const MAX_PENDING_SAMPLES=16384,KEEP_SAMPLES=21*16000;
 export interface CallSpeech {samples:Float32Array;asr_samples:Float32Array;speech_ms:number;reason:'verify'|'keyword'|'end';keyword?:string;references?:TurnAudioReferences}
 /** Physical detector tap only. The call decides identity and interruption; no ASR runs in this pump. */
@@ -32,8 +31,10 @@ export function callVad(open:(signal:AbortSignal)=>Promise<SpeechVadStream>,spee
   const pump=()=>{
     if(closed||busy||!stream||buffer.length<512)return;
     const samples=Float32Array.from(buffer.splice(0,Math.min(2048,Math.floor(buffer.length/512)*512)));busy=true;
+    // References follow the samples out of the pending queue, so what is queued always matches its packets.
+    consumeRefs(samples.length,true);
     pumping=Promise.all([stream.write(samples),keywords?.write(samples)]).then(([events,hits])=>{
-      if(closed)return;consumeRefs(samples.length,true);tail+=samples.length;ring.push(...samples);if(ring.length>KEEP_SAMPLES)ring.splice(0,ring.length-KEEP_SAMPLES);while(sources[0]&&sources[0].end<=tail-ring.length)sources.shift();
+      if(closed)return;tail+=samples.length;ring.push(...samples);if(ring.length>KEEP_SAMPLES)ring.splice(0,ring.length-KEEP_SAMPLES);while(sources[0]&&sources[0].end<=tail-ring.length)sources.shift();
       if(hits?.length)keyword=hits[0]!.keyword;
       for(const e of events){
         if(e.start!==undefined){start=e.start;verifiedAt=start;keyword=hits?.[0]?.keyword;latest=undefined;speech(true,false);}
@@ -47,9 +48,12 @@ export function callVad(open:(signal:AbortSignal)=>Promise<SpeechVadStream>,spee
   const ready=Promise.all([open(abort.signal),openKeywords?.(abort.signal)]).then(([value,kws])=>{stream=value;keywords=kws;if(closed){void value.close();void kws?.close();}else pump();}).catch(fail);
   return {ready,current:()=>start>=0?detail(tail-CALL_VAD_POLICY.min_silence_ms*16,'verify'):undefined,available:()=>!!stream&&!closed,push:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>)=>{
     if(closed||finishing)return;
-    if(stream&&buffer.length+pcm.length>MAX_PENDING_SAMPLES){fail(new ContractError('VOICE_CALL_VAD_BACKLOG',503));return;}
     packets.push({length:pcm.length,offset:0,...(archive?{archive}:{})});void archive?.catch(()=>{});
     for(const v of pcm)buffer.push(v/32768);
+    // A stalled event loop delivers its PCM as one burst. Past the pending limit the oldest samples go and a hole is declared in their
+    // place, as an unavailable reference on any turn that spans it; the detector keeps its stream and its state.
+    if(stream&&buffer.length>MAX_PENDING_SAMPLES){consumeRefs(buffer.length-MAX_PENDING_SAMPLES,false);buffer.splice(0,buffer.length-MAX_PENDING_SAMPLES);
+      const lost=Promise.reject(new Error('CALL_VAD_AUDIO_DROPPED'));void lost.catch(()=>{});packets.unshift({length:0,offset:0,archive:lost});}
     if(!stream&&buffer.length>2048){consumeRefs(buffer.length-2048,false);buffer.splice(0,buffer.length-2048);}pump();
   },finish:async()=>{
     finishing=true;const wasActive=start>=0;

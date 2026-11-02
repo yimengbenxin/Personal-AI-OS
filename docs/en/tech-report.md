@@ -8,7 +8,7 @@ Yimi is a first step in that direction. She is a personal AI living in an iPhone
 
 The report has four parts. Part one is the skeleton: aiming not to modify the upstream kernel (in progress), capabilities in one format, "capability packages", and a structured receipt left by every call. Part two is always-on operation: recognising who is speaking, acting while talking, correctable memory, truthful reporting, and bounded data. Part three is self-growth: building her own tools, repairing herself, and learning from experience. The last part is what comes next. Each section starts with a scene, then goes into mechanisms, formulas and measured numbers.
 
-What follows is based on the public 0.1.5 code. Historical numbers are all labelled as early measurements; code that is wired up is not the same as accepted in production.
+What follows is based on the public 0.1.6 code. Historical numbers are all labelled as early measurements; code that is wired up is not the same as accepted in production.
 
 ## 1. A day with Yimi
 
@@ -42,11 +42,11 @@ We split the structure into three layers (Figure 1).
 
 **The kernel is the kernel.** Hermes is based on the pinned upstream v0.22.5 commit `bf0203a` and still carries a temporary residual patch. Capability packages and memory connect to the platform mainly through three attachments:
 
-1. The thin plugin `yimi-gateway` (133 lines), which registers three documented tool hooks (`pre_tool_call`, `transform_tool_result` and `post_tool_call`) plus nine lifecycle hooks;
+1. The thin plugin `yimi-gateway`, which registers three documented tool hooks (`pre_tool_call`, `transform_tool_result` and `post_tool_call`) plus nine lifecycle hooks and three middleware;
 2. The memory provider `personal_aios`, an upstream `MemoryProvider`, with platform memory as the single authority;
 3. Package loading: at deploy time, each package's manifest is turned into Hermes MCP server configuration.
 
-The transitional residual patch is marked temporary, and the goal is to remove it entirely (in progress); it still contains product logic such as run scopes and the main-agent division of labour. The patch is now 11,972 lines (actual changes +6,437/−964 lines across 151 files), 1,869 lines fewer than the 13,841 in the early record. The `personal_aios` attachment also still holds some tool and middleware registrations that have not all moved into the thin plugin yet.
+The transitional residual patch is marked temporary, and the goal is to remove it entirely (in progress); conversation scope is now owned by the platform capability gateway and thin-plugin middleware. The `personal_aios` attachment also still holds some tool and middleware registrations that have not all moved into the thin plugin yet.
 
 **The platform services are the single authority.** Identity and admission, consent and payment, timeline and memory, delivery, voice and activity cards all live in the platform services. The new "capability gateway" lives there too, handling call decisions, the receipt ledger, fact sentences and report checking.
 
@@ -72,7 +72,7 @@ The most important thing in a manifest is the **effect class** each tool declare
 
 ### 2.4 Where a call goes
 
-Figure 2 is the full sequence of one capability call. When a subagent decides to call a tool, Hermes first fires `pre_tool_call`, and the thin plugin passes the call over loopback to the gateway's `decide`, with a 3-second timeout. From the admission record, the gateway finds which user and scope this run belongs to, then decides in order:
+Figure 2 is the full sequence of one capability call. When a subagent decides to call a tool, Hermes first fires `pre_tool_call`, and the thin plugin passes the call over loopback to the gateway's `decide`. From the admission record, the gateway finds which user and scope this run belongs to, then decides in order:
 
 1. Scope: if the tool's manifest does not list the current scope (user, identity unconfirmed, guest, build, care), block;
 2. Repeats and unknowns: if the same call fingerprint has already succeeded and the receipt declares `retry=forbidden`, block and say "this operation already succeeded"; if the previous result was `unknown` or `partial` and requires checking first, block until a check with the read tool named in the receipt's `check_with`;
@@ -157,7 +157,7 @@ Our answer is "fast thinking × slow thinking" (Figure 6). The front end is Qwen
 
 The main brain is Hermes's main agent. It only converses, judges, reads the memory the conversation needs and states goals; anything that requires action, even a single tool, goes to a native asynchronous subagent.
 
-This division does not rely on the model's self-discipline. In the residual patch, the `CONVERSATION_TOOLS` whitelist and `restrict_agent` narrow the tool catalogue of a root agent configured with a delegation toolset, so execution tools are invisible to it; this is done by the residual patch, not the thin plugin. Once an asynchronous delegation is accepted, the main agent ends the turn with `delegation_waiting`. If the async pool is full, or the current session does not support async callbacks, the delegation runs synchronously instead.
+This division does not rely on the model's self-discipline. The platform capability gateway decides conversation scope in `scope.ts` and `gateway.ts`. The thin plugin's `llm_request` middleware filters the model tool catalogue accordingly, and tool calls pass through the gate again; execution tools are invisible in conversation scope. Once an asynchronous delegation is accepted, the main agent ends the turn with `delegation_waiting`. If the async pool is full, or the current session does not support async callbacks, the delegation runs synchronously instead.
 
 While waiting, the user's additions are forwarded to the original subagent via `delegate_task(action="steer")` and arrive at the next tool-result boundary; if the subagent finishes first, any undelivered additions come back with the completion result, and the main agent decides what to do next. Scale is capped: at most 3 subagents at once, and spawning at most 2 levels deep.
 
@@ -325,7 +325,7 @@ $$
 
 A non-zero exit code with no parsable failure names also counts as a failure. When Yimi changes the kernel, she must also first check whether staging and production match (code commit, native code tree, service images, skill directory, package registrations, configuration structure and data snapshot time); if not, she first syncs staging to match production, then runs the regression in staging on the latest snapshot (in progress).
 
-On the production host the candidate is checked again: its base must equal the commit live right now, otherwise it is voided and the fix is redone on the current live version. Then it waits for idle: no calls, no runs or background delegations in progress, no session write leases or session compression locks, no phone tasks in progress, no fault-rule hits in the logs of the last 5 minutes, and no out-of-memory marker on the containers. Only then does it back up the database, stop writes, switch the version pointer, start the new version, and verify that every service is running the accepted image and is healthy. After going live, the user gets a system message whose content is the first line of the fix commit (at most 200 characters), saying what was fixed.
+On the production host the candidate is checked again: its base must equal the commit live right now, otherwise it is voided and the fix is redone on the current live version. Then it waits for idle: no calls, no runs or background delegations in progress, no session write leases or session compression locks, no phone tasks in progress, no fault-rule hits in the logs of the last 5 minutes, and no out-of-memory marker on the containers. Only then does it dump PostgreSQL, stop writes, back up timeline SQLite as required by the upgrade contract, switch the version pointer, start the new version, and verify that every service is running the accepted image and is healthy. After going live, the user gets a system message whose content is the first line of the fix commit (at most 200 characters), saying what was fixed.
 
 A watchdog independent of Yimi then watches the new version (Figure 13). It records the start of persistent unhealthiness $t_b$ and the restart count $R_W(t)$ within time window $W$. Let the unhealthy threshold be $U$ and the restart limit $L$:
 
@@ -333,13 +333,15 @@ $$
 \bigl(t_b\ne\varnothing \land t-t_b\ge U\bigr)\ \lor\ R_W(t)\ge L
 $$
 
-When the condition holds, it rolls back, one attempt only: before acting it writes the rollback intent to a state file, and if the process restarts and reads it, it only keeps watching and notifying, without switching versions again; if a third image appears, a newer release has taken over and the watchdog does not overwrite it. $U$, $W$ and $L$ have no built-in defaults and must come from measured switch and health-check durations; the documentation uses $U=W=180$ s and $L=3$ as an example.
+For compatible releases, when the condition holds, it rolls back, one attempt only: before acting it writes the rollback intent to a state file, and if the process restarts and reads it, it only keeps watching and notifying, without switching versions again; if a third image appears, a newer release has taken over and the watchdog does not overwrite it. $U$, $W$ and $L$ have no built-in defaults and must come from measured switch and health-check durations; the documentation uses $U=W=180$ s and $L=3$ as an example.
 
 ![Platform release and rollback](../images/flow-06-release.svg)
 
 *Figure 13 | Platform release and rollback.*
 
-Undo does not rely on a fixed phrase. The user can say it any way, as long as he means he does not want this version. Yimi calls `skills_hub(action="release_rollback")`, the user's own words are queued as the reason, and the production host undoes the latest switch at the next idle moment. It runs only if the version currently running is exactly the one brought up by the latest switch; otherwise it refuses and says why, so that saying it twice does not switch back to the version just undone. Version rollback swaps only programs and configuration; it does not restore the database or undo external actions that already happened. The cleanup command keeps only two versions, the current one and the previous one.
+Undo does not rely on a fixed phrase. The user can say it any way, as long as he means he does not want this version. Yimi calls `skills_hub(action="release_rollback")`, the user's own words are queued as the reason, and, for compatible releases, the production host undoes the latest switch at the next idle moment. It runs only if the version currently running is exactly the one brought up by the latest switch; otherwise it refuses and says why, so that saying it twice does not switch back to the version just undone. Version rollback swaps only programs and configuration; it does not restore the database or undo external actions that already happened. Cleanup preserves the current and previous releases by default; it can retire the previous release when explicitly requested.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 ### 4.3 Learning from experience
 

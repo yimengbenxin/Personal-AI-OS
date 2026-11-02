@@ -13,9 +13,9 @@ EXECUTOR = ROOT / 'integrations/connectors/phone_executor'
 spec = importlib.util.spec_from_file_location('phone_launch_cloud', ROOT / 'deploy/cloud/hermes-init.py')
 cloud = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cloud)
-CONTRACT = {'PAIOS_DEEPSEEK_KEY_FILE', 'PAIOS_ERRAND_SPOOL', 'PAIOS_INTEGRATION_PORT',
+CONTRACT = {'PAIOS_MODEL_SETTINGS_SERVICE_URL', 'PAIOS_MODEL_SETTINGS_TOKEN_FILE', 'PAIOS_ERRAND_SPOOL', 'PAIOS_INTEGRATION_PORT',
             'PAIOS_MOBILERUN_CONFIG', 'PAIOS_PAYMENT_KEY_FILE', 'PAIOS_PAYMENT_URL',
-            'PAIOS_PHONE_PROVIDER', 'PAIOS_SILICONFLOW_KEY_FILE'}
+            'PAIOS_PHONE_PROVIDER'}
 
 
 @pytest.mark.parametrize('provider', ['mac-android', 'agentbay'])
@@ -23,8 +23,8 @@ CONTRACT = {'PAIOS_DEEPSEEK_KEY_FILE', 'PAIOS_ERRAND_SPOOL', 'PAIOS_INTEGRATION_
 def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypatch, provider, single_host):
     secrets = tmp_path / 'secrets'
     secrets.mkdir()
-    for name in ['agentbay.key', 'agentbay.adbkey', 'agentbay.adbkey.pub', 'deepseek.key', 'siliconflow.key',
-                 'payment-executor.key', 'fast.key', 'thorough.key', 'unlock.pin']:
+    for name in ['agentbay.key', 'agentbay.adbkey', 'agentbay.adbkey.pub', 'model-settings-service.key',
+                 'payment-executor.key', 'unlock.pin']:
         (secrets / name).write_text('fixture-only')
     monkeypatch.setattr(cloud, 'SECRETS', secrets)
     monkeypatch.setenv('PAIOS_INTEGRATION_PORT', '19661')
@@ -32,11 +32,6 @@ def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypat
     monkeypatch.setenv('PAIOS_DEPLOYMENT', 'single-host' if single_host else 'cloud')
     monkeypatch.delenv('PAIOS_STAGE', raising=False)
     monkeypatch.setattr(cloud.os, 'chown', lambda *args: None)
-    models = tmp_path / 'executor-models.json'
-    models.write_text(json.dumps({f'executor_{role}': {'model': 'fixture-' + role,
-        'base_url': 'http://127.0.0.1:9/v1', 'key_file': str(secrets / (role + '.key'))}
-        for role in ['fast', 'thorough']}))
-    monkeypatch.setattr(cloud, 'EXECUTOR_MODELS', models)
     binding = cloud.phone_runtime(tmp_path, ROOT / 'integrations/hermes/personal_aios', provider, time_zone='UTC')
     selection = {'capability_packages': {'enabled': ['phone'], 'gateway': ['phone']}}
     environment = {'PAIOS_PHONE_UNLOCK_FILE': str(secrets / 'unlock.pin')}
@@ -54,8 +49,9 @@ def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypat
         assert Path(phone['env'][name]).is_file()
     if provider == 'agentbay':
         assert Path(phone['env']['PAIOS_AGENTBAY_ADBKEY'] + '.pub').is_file()
-    if single_host:
-        assert {'PAIOS_EXECUTOR_FAST_KEY_FILE', 'PAIOS_EXECUTOR_THOROUGH_KEY_FILE'} <= phone['env'].keys()
+    assert not {'PAIOS_EXECUTOR_FAST_KEY_FILE', 'PAIOS_EXECUTOR_THOROUGH_KEY_FILE', 'PAIOS_DEEPSEEK_KEY_FILE',
+                'PAIOS_OPENCODE_KEY_FILE', 'PAIOS_SILICONFLOW_KEY_FILE'} & phone['env'].keys()
+    assert not (tmp_path / 'mobilerun-config.yaml').exists()
     assert Path(phone['env']['PAIOS_MOBILERUN_CONFIG']).is_file()
     assert Path(phone['cwd'], 'fast_agent_system.jinja2').is_file()
     assert Path(phone['cwd'], 'app_cards').is_dir()

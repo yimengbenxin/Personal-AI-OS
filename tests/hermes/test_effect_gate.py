@@ -1,23 +1,19 @@
 """Public plugin hook/tool share the server's durable approval scope."""
-import importlib.util
 import json
 from io import BytesIO
 from http.client import IncompleteRead
 from urllib.error import HTTPError
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-SOURCE = Path(__file__).parents[2] / 'integrations/hermes/personal_aios/effects.py'
-spec = importlib.util.spec_from_file_location('effect_gate_under_test', SOURCE)
-effects = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(effects)
+from integrations.hermes.personal_aios import effects
+from test_provider_context import native_runtime
 
 
 @pytest.fixture
-def gate(monkeypatch, tmp_path):
+def gate(monkeypatch, tmp_path, native_runtime):
     import model_tools
     from gateway import session_context
     from hermes_cli import lifecycle, plugins
@@ -52,11 +48,13 @@ def gate(monkeypatch, tmp_path):
                               'decided_by': 'owner', 'decided_at': '2026-10-21T00:00:00.000Z', 'reused': False}
         return {'status': 'allowed', 'approval': state.records[key]}
 
-    state.provider = SimpleNamespace(_request=Mock(side_effect=request))
+    state.provider = SimpleNamespace(_request=Mock(side_effect=request),
+        _gateway_request=lambda operation, body: {'context': {
+            'run_id': state.run, 'session_id': body['session_id'], 'tool_call_id': body['tool_call_id']}})
     def register_tool(name, toolset, schema, handler, **kwargs):
         state.tools[name] = (schema, handler)
         return object()
-    manager = plugins.PluginManager()
+    manager = native_runtime.manager
     effects.register(SimpleNamespace(register_tool=register_tool, register_middleware=lambda event, callback:
         manager._middleware.setdefault(event, []).append(callback)), state.provider)
     monkeypatch.setattr(plugins, '_delivery_manager', lambda: manager)
@@ -64,9 +62,12 @@ def gate(monkeypatch, tmp_path):
     monkeypatch.setattr(lifecycle, 'invoke_hook', lambda *a, **k: [])
     monkeypatch.setattr(model_tools.registry, 'dispatch', lambda name, args, **kwargs: json.dumps({'args': args}))
     state.invoke = lambda name, args, session='session-one', call='call-one': json.loads(model_tools.handle_function_call(
-        name, args, session_id=session, tool_call_id=call, skip_tool_request_middleware=True))
+        name, args, session_id=session, tool_call_id=call, task_id='effect-task',
+        turn_id='effect-turn', api_request_id='effect-request', skip_tool_request_middleware=True))
     state.hook = lambda args, session='session-one', call='call-one': state.invoke('send_message', args, session, call)
-    state.explicit = lambda effect, session='session-one', call='call-one': json.loads(state.tools['paios_effect_check'][1]({'effect': effect}, session_id=session, tool_call_id=call))
+    state.explicit = lambda effect, session='session-one', call='call-one': json.loads(native_runtime.execute(
+        'paios_effect_check', {'effect': effect}, lambda args: state.tools['paios_effect_check'][1](args),
+        session_id=session, tool_call_id=call))
     yield state
     reset_hermes_home_override(token)
 
@@ -159,7 +160,8 @@ def test_native_dispatch_does_not_reach_sender_after_block(gate, monkeypatch):
     sender = Mock(return_value=json.dumps({'sent': True}))
     monkeypatch.setattr(model_tools.registry, 'dispatch', sender)
     def invoke(args):
-        return json.loads(model_tools.handle_function_call('send_message', args, session_id='session',
+        return json.loads(model_tools.handle_function_call('send_message', args, session_id='session', tool_call_id='effect-call', task_id='effect-task',
+                          turn_id='effect-turn', api_request_id='effect-request',
                           skip_tool_request_middleware=True))
     assert invoke({'target': 'email:li@example.com', 'message': 'hi', 'requested': True})['sent'] is True
     sender.assert_called_once()
@@ -174,7 +176,8 @@ def test_gated_send_result_carries_the_server_approval_record(gate, monkeypatch)
     import model_tools
     monkeypatch.setattr(model_tools.registry, 'dispatch', Mock(return_value=json.dumps({'sent': True})))
     def invoke(args, call):
-        return json.loads(model_tools.handle_function_call('send_message', args, session_id='session', tool_call_id=call,
+        return json.loads(model_tools.handle_function_call('send_message', args, session_id='session', tool_call_id=call, task_id='effect-task',
+                          turn_id='effect-turn', api_request_id='effect-request',
                           skip_tool_request_middleware=True))
     args = {'target': 'email:li@example.com', 'message': 'hi', 'requested': True}
     first = invoke(args, 'call-first')
@@ -216,13 +219,14 @@ def test_internal_effect_failure_is_not_transport_unavailable(gate):
 
 
 @pytest.mark.parametrize('error', [ConnectionResetError('private detail'), IncompleteRead(b'partial')])
-def test_unreadable_http_refusal_body_still_blocks(gate, error):
+def test_unreadable_http_refusal_body_still_blocks(gate, error, native_runtime):
     class BrokenBody(BytesIO):
         def read(self, *args):
             raise error
     gate.provider._request.side_effect = HTTPError('http://127.0.0.1', 403, 'private detail', {}, BrokenBody())
-    result = effects.check_effect(gate.provider, 'phone_task', {'effect': {
-        'kind': 'read', 'task_type': 'lookup', 'requested': True}}, 'session-one', 'call-one')
+    result = native_runtime.execute('phone_task', {'effect': {
+        'kind': 'read', 'task_type': 'lookup', 'requested': True}},
+        lambda args: effects.check_effect(gate.provider, 'phone_task', args, 'session-one', 'call-one'))
     assert result == {'action': 'block', 'error_code': 'internal_http_error',
                       'http_status': 403, 'message': 'internal_http_error'}
     assert gate.prompts == []

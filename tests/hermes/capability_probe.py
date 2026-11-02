@@ -19,7 +19,7 @@ async def main(request):
     root_task, root_turn = 'fixture-root:' + request['run'], 'fixture-turn:' + request['run']
     child, grandchild = 'fixture-child:' + request['run'], 'fixture-grandchild:' + request['run']
     gateway.lifecycle('pre_llm_call', session_id=request['session'], task_id=root_task, turn_id=root_turn, user_message=request['input'])
-    parent_session, parent_turn, parent_task = request['session'], root_turn, ''
+    parent_session, parent_turn, parent_task = request['session'], root_turn, root_task
     for task in [child, grandchild]:
         child_session, child_turn = task + ':session', task + ':turn'
         gateway.lifecycle('subagent_start', parent_session_id=parent_session, parent_turn_id=parent_turn,
@@ -29,7 +29,7 @@ async def main(request):
     try:
         if request.get("decide_only"):
             # The gate alone, through the same plugin, HTTP route and admission binding as an executed call.
-            fields = {"task_id": grandchild, "session_id": request["session"], "tool_call_id": request["call"],
+            fields = {"task_id": grandchild, "session_id": parent_session, "tool_call_id": request["call"],
                       "turn_id": parent_turn, "api_request_id": "opaque-fixture-attempt"}
             print(json.dumps({"decision": gateway.pre("mcp__mijia__" + request["tool"], request["args"], **fields)}, ensure_ascii=False))
             return
@@ -44,7 +44,7 @@ async def main(request):
                 await client.call_tool("refresh_devices", {})
             name, args = request["tool"], request["args"]
             identity = "mcp__mijia__" + name
-            fields = {"task_id": grandchild, "session_id": request["session"],
+            fields = {"task_id": grandchild, "session_id": parent_session,
                 "tool_call_id": "call-" + request["outcome"], "turn_id": parent_turn, "api_request_id": "opaque-fixture-attempt"}
             decision = gateway.pre(identity, args, **fields)
             assert decision is None or decision['action'] == 'modify', decision

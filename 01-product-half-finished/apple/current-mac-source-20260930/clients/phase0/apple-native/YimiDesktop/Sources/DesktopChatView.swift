@@ -7,6 +7,7 @@ struct DesktopChatView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.desktopRendering) private var rendering
     @State private var dropTargeted = false
+    @State private var expandedCalls: Set<String> = []
     @State private var scroll = YimiChatScrollState()
     @State private var viewportHeight: CGFloat = 0
     @State private var contentHeight: CGFloat = 0
@@ -64,6 +65,25 @@ struct DesktopChatView: View {
                                     .disabled(model.sending).id(entry.id)
                                     .onAppear { if !rendering { Task { await model.shown(item) } } }
                                     .onChange(of: item.text) { _, _ in if !rendering { Task { await model.shown(item) } } }
+                            case .call(let section):
+                                VStack(spacing: 0) {
+                                    if !section.isFooterOnly {
+                                        YimiCallSectionHeader(section: section, localDevice: "mac",
+                                            live: model.call.isActive && model.call.id == section.callID && !section.continues && section.end == nil,
+                                            start: model.timeline.first { $0.kind == .call && $0.callID == section.callID }?.date)
+                                    }
+                                    YimiCallSectionBody(section: section, expanded: Binding(
+                                        get: { expandedCalls.contains(section.id) }, set: { value in
+                                            if value { expandedCalls.insert(section.id) } else { expandedCalls.remove(section.id) }
+                                        })) { Text($0.text).font(.system(size: chatTextSize)) }
+                                }.id(entry.id)
+                                    .onAppear { if !rendering { Task { for line in section.displayedLines(expanded: expandedCalls.contains(section.id)) { await model.shown(line) } } } }
+                                    .onChange(of: section.lines) { _, _ in
+                                        if !rendering { Task { for line in section.displayedLines(expanded: expandedCalls.contains(section.id)) { await model.shown(line) } } }
+                                    }
+                                    .onChange(of: expandedCalls.contains(section.id)) { _, _ in
+                                        if !rendering { Task { for line in section.displayedLines(expanded: expandedCalls.contains(section.id)) { await model.shown(line) } } }
+                                    }
                             case .activity(let activity, let collapsed):
                                 DesktopActivityCard(activity: activity, collapsed: collapsed).id(entry.id)
                             case .file(let entry):
@@ -140,18 +160,18 @@ struct DesktopMessageRow: View {
                 }
                 HStack {
                     Text(item.date, style: .time)
-                    if let via = item.via, via != "text", via != "proactive" { Text(via == "ptt" ? "按住说话" : via) }
+                    if let note = item.sourceNote(localDevice: "mac") { Label(note.text, systemImage: note.icon) }
                     if let status = item.deliveryStatus {
                         Text(status).accessibilityIdentifier(item.isQueued ? "desktop.message.queued" : "desktop.message.delivery")
                     }
-                }.font(.caption2).opacity(0.65)
+                }.font(.caption2).foregroundStyle(item.kind == .me ? Yimi.ground : Yimi.ink2)
                 if let retry {
                     Button(item.delivery == .unconfirmed ? "重发这段文字（如已送达会重复）" : item.via == "ptt" ? "重发这段文字" : "重试发送", action: retry)
                         .buttonStyle(.bordered).font(.caption)
                         .accessibilityIdentifier("desktop.message.retry")
                 }
             }
-            .padding(12).foregroundStyle(item.kind == .me ? Color.white : Yimi.ink)
+            .padding(12).foregroundStyle(item.kind == .me ? Yimi.ground : Yimi.ink)
             .background(item.kind == .me ? Yimi.klein : Yimi.surface, in: DesktopBubbleShape(mine: item.kind == .me))
             .frame(maxWidth: 420, alignment: item.kind == .me ? .trailing : .leading)
             if item.kind != .me { Spacer(minLength: 70) }

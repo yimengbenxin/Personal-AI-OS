@@ -1,4 +1,5 @@
 import {sourceClient} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
+import {waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test, {type TestContext} from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -38,10 +39,7 @@ export function pcmBytes(frame:PcmFrame) {
   for(let n=0;n<frame.data.length;n++)bytes.writeInt16LE(frame.data[n]!,n*2);
   return bytes;
 }
-export async function eventually(predicate:()=>boolean|Promise<boolean>) {
-  for(let n=0;n<300;n++){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}
-  throw new Error('CONTROLLED_SOURCE_TEST_TIMEOUT');
-}
+export {eventually};
 function latch(){let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};}
 
 export async function fixture(t:TestContext, overrides:{budget?:Partial<FormalPcmResources['budget']>;clockMissing?:boolean;cancelWait?:Promise<void>;continuous?:boolean;span?:boolean}={}) {

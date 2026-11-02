@@ -25,6 +25,9 @@ def production(tmp_path, monkeypatch, repo):
         folder.mkdir(parents=True)
         release.release_build.write(folder / 'source.json', source)
         (folder / 'env').write_text('PAIOS_GATEWAY_IMAGE=old\n')
+        build = folder.parent / 'deploy/cloud/.build'
+        build.mkdir(parents=True)
+        (build / 'production.json').write_text('{}')  # legacy lifecycle fixture, without records activation
     candidate = root / 'releases/candidate'
     release.release_build.write(candidate / '.release/accepted.json', {'commit': repo.base, 'images': IMAGE})
     point(root, 'current', root / 'releases/old')

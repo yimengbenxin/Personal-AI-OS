@@ -35,12 +35,16 @@ export interface UsageAttempt {
   cache_read_tokens?:number|null;cache_write_tokens?:number|null;reasoning_tokens?:number|null;
   credential_version?:number;price_version?:string;account_ref?:string;
   original_usage?:Record<string,number>;source_context?:ModelUsageSource;
+  /** The admitted native run this attempt served; a run's cost is the sum of its attempts. */
+  run_id?:string;
+  /** The provider's usage report as returned: numeric leaves by path, including cache hit/miss and any provider cost. */
+  provider_usage?:Record<string,number>;
 }
 export type ModelUsageSource={kind:'capture';raw_ref:string;archive_revision:string;principal_id:string;device_id:string}
   |{kind:'call';raw_ref:string;archive_revision:string;principal_id:string;device_id:string;call_id:string;continuity:string}
   |{kind:'run';run_id:string;session_id:string;principal_id:string;processed_event_id:string}
   |{kind:'settings_probe';draft_id:string;change_sha256:string;principal_id:string;device_id:string};
-const measurementFields=new Set(['status','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens','reasoning_tokens','cost','original_usage','fallback_reason','price_version']);
+const measurementFields=new Set(['status','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens','reasoning_tokens','cost','original_usage','provider_usage','fallback_reason','price_version']);
 const attemptScope=(attempt:UsageAttempt)=>canonical(Object.fromEntries(Object.entries(attempt).filter(([field])=>!measurementFields.has(field))));
 export interface ModelPriceFact {
   environment:string;provider_id:string;model_id:string;currency:string;price_version:string;source:string;updated_at:string;
@@ -74,6 +78,7 @@ export class ModelUsage {
       environment TEXT NOT NULL,owner TEXT NOT NULL,attempt_id TEXT NOT NULL,local_date TEXT NOT NULL,
       captured_at TEXT NOT NULL,owner_chat INTEGER NOT NULL,cost_kind TEXT NOT NULL,currency TEXT NOT NULL,
       amount_micros INTEGER,body TEXT NOT NULL,source_body TEXT NOT NULL,PRIMARY KEY(environment,owner,attempt_id));
+      CREATE INDEX IF NOT EXISTS model_usage_attempts_day ON model_usage_attempts(environment,owner,local_date);
       CREATE TABLE IF NOT EXISTS model_usage_policy (
       environment TEXT NOT NULL,owner TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,
       paused_at TEXT,resumed_day TEXT,reserve_start_seq INTEGER NOT NULL DEFAULT 0,
@@ -147,7 +152,6 @@ export class ModelUsage {
       }
     }
     if(!existing){
-      if(attempt.source_context&&attempt.status!=='started')throw Error('USAGE_STARTED_REQUIRED');
       const price=attempt.status==='started'?this.price(attempt):undefined;
       const fact=attempt.status==='started'?{...attempt,...(price?{price_version:price.price_version}:{})}:this.priced(attempt,undefined,billing);
       this.db.prepare('INSERT INTO model_usage_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(fact.environment,fact.owner,

@@ -3,12 +3,22 @@ import CryptoKit
 
 /// The formal schema validates the wire; these DTOs project its one revision or draft.
 enum AssistantModelSettingsWire {
-    struct State: Decodable { let environment_id: String; let desired: Int; let groups: [String: ModelSettingsGroup] }
+    struct ClientModels: Decodable, Sendable {
+        enum Semantics: String, Decodable, Sendable { case committed_startup_snapshot }
+        struct Role: Decodable, Sendable { let role: String; let model_id: String?; let enabled: Bool }
+        let semantics: Semantics; let revision: Int; let roles: [Role]
+    }
+    struct State: Decodable, Sendable {
+        let environment_id: String; let desired: Int; let groups: [String: ModelSettingsGroup]
+        let client_models: ClientModels?
+        let integrity: ModelSettingsIntegrity?
+    }
     struct Page: Decodable {
         let environment_id: String
         let revision: Int
         let desired: Int
         let groups: [String: ModelSettingsGroup]
+        let integrity: ModelSettingsIntegrity?
         let usage: ModelSettingsUsage?
         let items: [Item]
         let next_offset: Int?
@@ -32,7 +42,7 @@ enum AssistantModelSettingsWire {
             }
         }
     }
-    indirect enum Value: Codable {
+    indirect enum Value: Codable, Equatable, Sendable {
         case null, bool(Bool), number(Double), string(String), array([Value]), object([String: Value])
         init(from decoder: Decoder) throws {
             let c = try decoder.singleValueContainer()

@@ -183,10 +183,10 @@ test('sealed scope, object SHA and full source budget cannot be bypassed by a sm
   const small = new MediaProcessor(f.storage, new Map(), {...config, max_input_bytes: 100});
   await assert.rejects(small.prepareRequest(aligned.segment, aligned.views), /MODEL_INPUT_BUDGET_EXCEEDED/);
   const objectPath = join(f.directory, 'objects', aligned.views[0]!.chunk.object_hash);
-  const before = await readFile(objectPath);
+  const before = await f.storage.read('objects',aligned.views[0]!.chunk.object_hash);
   const tampered = Buffer.from(before);
   tampered[0] = tampered[0]! ^ 1;
-  await writeFile(objectPath, tampered);
+  await f.storage.replace('objects',aligned.views[0]!.chunk.object_hash,tampered);
   await assert.rejects(f.processor.prepareRequest(aligned.segment, aligned.views), /MEDIA_OBJECT_INTEGRITY/);
 });
 
@@ -204,11 +204,11 @@ test('pending historical input without contract is refused, while historical cac
   const d = await f.processor.process(aligned.segment, aligned.views, [cap]);
   const key = digest([aligned.segment.raw_ref, aligned.segment.segment_id, 1]);
   const inputPath = join(f.directory, 'processed-media-inputs', key);
-  const input = JSON.parse(await readFile(inputPath, 'utf8'));
+  const input = JSON.parse(Buffer.from(await f.storage.read('processed-media-inputs',key)).toString());
   delete input.input_contract;
-  await writeFile(inputPath, canonical(input));
+  await f.storage.replace('processed-media-inputs',key,Buffer.from(canonical(input)));
   assert.deepEqual(await f.processor.process(aligned.segment, aligned.views, async () => {throw new Error('no health');}), d);
-  await rm(join(f.directory, 'processed-media', key));
+  await f.storage.removeOriginals([{namespace:'processed-media',key}]);
   await assert.rejects(f.processor.process(aligned.segment, aligned.views, [cap]), /MEDIA_INPUT_CONTRACT_REVISION_REQUIRED/);
 });
 

@@ -3,6 +3,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from unittest.mock import patch as patch_settings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -11,6 +12,7 @@ from mobilerun.agent.common.events import RecordUIStateEvent
 from mobilerun.agent.fast_agent.events import FastAgentInputEvent, FastAgentResponseEvent
 
 import server
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 from step_trace import StepTrace
 
 
@@ -24,6 +26,8 @@ SCREEN = [{"text": "千问"}, *({"text": ""} for _ in range(6)),
           {"children": [{"text": "示例店丙，距离 2 公里"}, {"contentDescription": "参考价 88 元"}]}]
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class PartialFindings(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

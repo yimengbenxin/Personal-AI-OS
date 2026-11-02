@@ -5,7 +5,7 @@ description: 由依米通过原生 computer_use 和主人 Mac 上的 CuaDriver �
 
 # 用自己的 Computer Use
 
-先读 local-tools 的设备库存。顺序是应用自己的已核实接口、已有应用 helper、原生 `computer_use`。动作由你自己判断和执行；不让 Codex、OpenCode、Claude 或其他 AI 代替你操作或测试。微信先读 wechat，只走主人 Mac。
+先读 personal_aios:local-tools 的设备库存。顺序是应用自己的已核实接口、已有应用 helper、原生 `computer_use`。动作由你自己判断和执行；不让 Codex、OpenCode、Claude 或其他 AI 代替你操作或测试。微信先读 personal_aios:wechat，只走主人 Mac。
 
 `computer_use` 是 Hermes 的原生工具。产品只把它的 driver 传输接到当前主人 Mac，工坊 terminal 仍在工坊。多个 Mac 在线时传真实 device_id。每次调用都重新核对配对、主人 run 和暂停状态；断线、撤销、暂停时停止，不换电脑。配置不等于安装，安装不等于获权，工具成功不等于业务完成。
 
@@ -24,7 +24,7 @@ description: 由依米通过原生 computer_use 和主人 Mac 上的 CuaDriver �
 
 后台操作优先。主人最近 2 秒有键鼠输入时，产品拒绝输入动作。不得持续重试争夺输入。后台动作明确失败后，才考虑显式 `delivery_mode="foreground"`；原生 driver 在该动作后恢复原前台。产品不接受 bring_to_front 或 raise_window 的持久前台切换。微信可能自行抬起窗口，必须实测原前台是否恢复，不能仅凭文档保证。
 
-CJK 先用已验证的应用接口或 helper。微信的剪贴板 helper 已支持保存、粘贴和恢复全部可物化类型，继续按 wechat 执行。原生 `type` 的当前 Mac 行为须经过真实 CJK 验收；若 AX 写入失败就保留失败证据，不假定它已经完成剪贴板回退，不新增另一套粘贴程序。
+CJK 先用已验证的应用接口或 helper。微信的剪贴板 helper 已支持保存、粘贴和恢复全部可物化类型，继续按 personal_aios:wechat 执行。原生 `type` 的当前 Mac 行为须经过真实 CJK 验收；若 AX 写入失败就保留失败证据，不假定它已经完成剪贴板回退，不新增另一套粘贴程序。
 
 结束时沿原生 session 生命周期清理。核对原前台、剪贴板和实际业务结果。结果未知时先只读核对，不重放发送。工具调用、结果和授权进入原有 Hermes 记录，不另建一份成功事实或报告路径。截图只为本次判断保留，确认后清理本次临时图像。
 

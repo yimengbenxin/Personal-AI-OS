@@ -1,0 +1,6 @@
+[Unit]
+Description=Load renewed OpenAI relay credentials
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-restart paios-openai-connect.service

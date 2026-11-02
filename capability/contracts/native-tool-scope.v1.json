@@ -1,0 +1,74 @@
+{
+  "contract": "paios.native-tool-scope.v1",
+  "restricted_tools": {
+    "care": [
+      "paios_open_reply",
+      "paios_health_query",
+      "paios_terminal_question",
+      "paios_call_offer"
+    ],
+    "guest": [
+      "web_search",
+      "web_extract",
+      "paios_open_reply"
+    ],
+    "owner_uncertain": [
+      "web_search",
+      "web_extract",
+      "paios_open_reply"
+    ],
+    "build": [
+      "paios_open_reply",
+      "terminal",
+      "process_manage",
+      "execute_code",
+      "read_file",
+      "write_file",
+      "patch",
+      "search_files",
+      "skills_list",
+      "skill_view",
+      "skill_manage",
+      "skills_hub",
+      "todo_list"
+    ]
+  },
+  "conversation_tools": [
+    "delegate_task",
+    "clarify",
+    "skills_list",
+    "skill_view",
+    "session_search",
+    "paios_background_status",
+    "mcp__self__runtime_query",
+    "mcp__self__runtime_status",
+    "paios_open_reply",
+    "paios_terminal_question",
+    "paios_call_offer",
+    "paios_l3_query",
+    "paios_l3_inspect",
+    "paios_l5_locate",
+    "paios_l5_read",
+    "paios_ambient_journal_search",
+    "paios_visual_recall",
+    "kanban_create",
+    "kanban_list",
+    "kanban_show"
+  ],
+  "action_toolsets": {
+    "terminal": [
+      "terminal",
+      "process_manage"
+    ],
+    "file": [
+      "read_file",
+      "write_file",
+      "patch",
+      "search_files"
+    ]
+  },
+  "desktop_prefixes": [
+    "mcp__desktop__",
+    "mcp_desktop_"
+  ]
+}

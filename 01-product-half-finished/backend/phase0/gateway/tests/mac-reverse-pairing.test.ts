@@ -13,6 +13,9 @@ test('reverse QR HTTP flow binds immutable Mac key, requires signed owner phone,
   const phoneToken='phone-bearer-token-123456';
   const query=async(sql:string,args:unknown[]=[])=>{
     const request=requests.get(String(args[0]));
+    if(sql.startsWith('SELECT count(*)::int AS rows'))return {rows:[{rows:requests.size,
+      bytes:[...requests.values()].reduce((total,row)=>total+Buffer.byteLength(JSON.stringify(row.registration)),0),
+      incoming_bytes:Buffer.byteLength(String(args[0]))}]};
     if(sql==='BEGIN')snapshot=structuredClone({requests,devices});
     if(sql==='ROLLBACK'){const old=snapshot as {requests:typeof requests;devices:typeof devices};requests.clear();for(const [k,v] of old.requests)requests.set(k,v);devices.splice(0,devices.length,...old.devices);}
     if(sql.startsWith('DELETE FROM mac_pairing_requests WHERE nonce_sha256'))requests.delete(String(args[0]));

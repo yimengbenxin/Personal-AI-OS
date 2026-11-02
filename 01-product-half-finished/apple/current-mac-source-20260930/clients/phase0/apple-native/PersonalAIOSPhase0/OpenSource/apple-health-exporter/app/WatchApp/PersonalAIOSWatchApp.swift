@@ -29,6 +29,7 @@ struct PersonalAIOSWatchApp: App {
             recorder: WatchUtteranceRecorder()
         )
         connectivity.yimiStore.onScopeChange = { [weak talk] in talk?.reset() }
+        connectivity.yimiStore.onHistoryChange = { [weak talk] in talk?.reset() }
         _talk = StateObject(wrappedValue: talk)
         widgetPublisher = WatchWidgetPublisher(store: connectivity.yimiStore, workout: workout)
         extensionDelegate.workoutCoordinator = workout

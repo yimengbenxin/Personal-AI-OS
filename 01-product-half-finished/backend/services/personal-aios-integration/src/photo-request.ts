@@ -1,6 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {check, ContractError} from './contracts.ts';
 
+export const PHOTO_REQUEST_TIMEOUT_MS=60000;
+
 /** Correlates one encrypted camera upload with its requesting tool call. Capture policy owns admission. */
 export class PhotoRequests {
   private closed=false;
@@ -8,10 +10,10 @@ export class PhotoRequests {
   async capture(device:string,publish:(frame:string,expires_at_ms:number)=>Promise<void>,completed?:(result:Record<string,unknown>)=>Promise<void>):Promise<Record<string,unknown>> {
     check(!this.closed,'RUNTIME_CLOSED',503);
     check(![...this.pending.values()].some(request=>request.device===device),'CAMERA_REQUEST_BUSY',409);
-    const frame=randomUUID(),expires_at_ms=Date.now()+20000;let timer:ReturnType<typeof setTimeout>|undefined;
+    const frame=randomUUID(),expires_at_ms=Date.now()+PHOTO_REQUEST_TIMEOUT_MS;let timer:ReturnType<typeof setTimeout>|undefined;
     const received=new Promise<Record<string,unknown>>((resolve,reject)=>{
       this.pending.set(frame,{device,resolve,reject,stopAcquisition:()=>clearTimeout(timer),deferred:false,acquired:false,expires_at_ms,publish,completed});
-      timer=setTimeout(()=>{this.pending.delete(frame);reject(new ContractError('CAMERA_REQUEST_TIMEOUT',504));},20000);
+      timer=setTimeout(()=>{this.pending.delete(frame);reject(new ContractError('CAMERA_REQUEST_TIMEOUT',504));},PHOTO_REQUEST_TIMEOUT_MS);
     });
     // Attach both failures before publication can race an upload or a disconnect.
     try {const [result]=await Promise.all([received,publish(frame,expires_at_ms)]);return result;}

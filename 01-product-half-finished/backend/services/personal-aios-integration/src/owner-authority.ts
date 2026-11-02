@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {check,isIdentifier} from './contracts.ts';
 import type {ProcessedEvent,TrustedContext} from './contracts.ts';
 
@@ -131,4 +132,30 @@ export async function ownerActionGrant(d: ProcessedEvent,resolve?:OwnerOriginRes
     const attribution=principalAttribution(d);
     return attribution!==null&&attribution!=='owner_gesture'?['desktop','terminal','file']:[];
   }
+}
+
+/** Product scope is selected before Hermes opens a profile or loads transcript history. */
+export type NativeScope = RunScope | 'care' | 'build';
+export type NativeProfile = 'default' | 'yimi-guest' | 'yimi-uncertain' | 'yimi-care' | 'yimi-build';
+export interface NativeRunBinding {
+  scope:NativeScope; profile:NativeProfile; profile_home?:string; requested_session_id:string;
+  grant_toolsets:string[]; instructions:string;
+}
+const nativeProfiles:Record<NativeScope,NativeProfile>={owner:'default',guest:'yimi-guest',owner_uncertain:'yimi-uncertain',care:'yimi-care',build:'yimi-build'};
+const scopeNotes:Record<NativeScope,string>={
+  owner:'',
+  build:'【工坊构建】只使用本次已授权的构建输入、其真实来源和已保存的工坊技能。没有主人资料、记忆或会话历史；不能创建定时任务。',
+  guest:'【访客模式】本轮说话人不是已验证的主人。只能闲聊、回答常识问题，可以联网搜索。不能读取或透露主人的记忆、消息、位置、健康、日程或日志，不能下单、打车、发消息或让手机执行任何操作，也不写入记忆。被要求做这些事时，礼貌说明需要主人本人来。',
+  owner_uncertain:'【声纹未确认】本轮没有通过声音确认主人身份。可能是其他人的声音，也可能没有可用的识别结果。可以继续聊天、回答常识问题、联网搜索。涉及主人隐私（记忆、消息、位置、健康、日志）或任何操作（下单、打车、发消息、手机执行）的工具本轮已停用：只有本轮原生输入顶层 voice_confirmation 含 confirmation_id 且 expires_at_ms 尚未过期，才说明本轮没能确认声音，请对方在配对手机上点“确认是我”并完成 Face ID，确认后原请求会以主人身份重新处理。若本轮明确提供 Mac Touch ID 确认入口，也可按该入口完成 Touch ID。该事实缺失、为 null 或已过期时，明确说明本轮没能确认声音，请主人从配对手机打字发送请求；手机文字请求按主人身份处理。不能从 D、历史轮次或声纹身份推定有确认卡。',
+  care:'【关心决策】只使用本次关心事件附带的上下文、健康查询、回复声明、普通提问卡或中性通话邀请卡。不能读取主人历史、记忆、日志、视觉记忆或人物资料。用一句话关心主人，或保持安静。提问卡与通话邀请卡只展示选项，不授予执行权限。发现可办的事只能提及，等主人明确提出后由正常主人轮次执行。'
+};
+export function nativeExecutionBinding(d:ProcessedEvent,session:string,admission:string,skill:string,grants:string[]):NativeRunBinding {
+  const scope:NativeScope=isBuildTask(d)?'build':d.media_type==='app_event'&&(d.content.app_event as {kind?:unknown}|undefined)?.kind==='proactive_care'?'care':runScope(d);
+  const isolation=scope==='guest'?createHash('sha256').update(`${session}\0${guestKey(d)}`).digest('hex').slice(0,40):admission;
+  const app=d.content.app_event as {kind?:unknown;prompt?:unknown;skills?:unknown}|undefined;
+  const selfcheck=d.source.channel==='background_scheduled'&&app?.kind==='task_failure';
+  if(selfcheck)check(typeof app.prompt==='string'&&Array.isArray(app.skills)&&app.skills.includes('personal_aios:failure-selfcheck'),'FAILURE_SELFCHECK_INSTRUCTION_REQUIRED');
+  const note=selfcheck?app!.prompt as string:scopeNotes[scope];
+  return {scope,profile:nativeProfiles[scope],requested_session_id:scope==='owner'&&!selfcheck?session:`paios-${selfcheck?'selfcheck':scope}-${isolation}`,
+    grant_toolsets:scope==='owner'?[...new Set(grants)]:[],instructions:note?`${skill}\n\n${note}`:skill};
 }

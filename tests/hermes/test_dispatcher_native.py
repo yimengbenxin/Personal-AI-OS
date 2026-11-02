@@ -259,50 +259,6 @@ def test_session_busy_completion_retries_same_run_and_acknowledges_ingestion_onc
         reset_hermes_home_override(token)
 
 
-@pytest.mark.parametrize('scope', ['owner', 'guest', 'owner_uncertain', 'care'])
-def test_conversation_surface_and_execution_catalog_preserve_scope_and_grants(tmp_path, scope):
-    import yaml
-    from gateway.run_scope import bind_action_grants, restrict_agent, tool_block
-    from tools.delegate_tool_toolsets import _resolve_child_toolsets
-    token = set_hermes_home_override(tmp_path)
-    config = {'personal_aios': {'delegated_toolsets': ['memory', 'web', 'terminal', 'file', 'messaging', 'cronjob'],
-                                'grantable_toolsets': ['terminal', 'file']}}
-    (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
-    names = ['delegate_task', 'skills_list', 'skill_view', 'skill_manage', 'session_search',
-             'paios_l3_query', 'paios_open_reply', 'paios_terminal_question', 'paios_health_query',
-             'paios_visual_analyze', 'terminal', 'read_file', 'send_message', 'cronjob_manage']
-    names.append('paios_background_status')
-    def surface(): return [{'type': 'function', 'function': {'name': n}} for n in names]
-    parent = SimpleNamespace(platform='api_server', tools=surface(), enabled_toolsets=['memory', 'delegation'],
-                             _delegate_depth=0)
-    try:
-        bind_action_grants(parent, ['file'] if scope == 'owner' else [], config)
-        restrict_agent(parent, scope)
-        assert 'delegate_task' in parent.valid_tool_names
-        assert ('paios_background_status' in parent.valid_tool_names) == (scope == 'owner')
-        assert (tool_block(parent, 'paios_background_status') is None) == (scope == 'owner')
-        assert not {'terminal', 'read_file', 'send_message', 'cronjob_manage', 'skill_manage',
-                    'paios_health_query', 'paios_visual_analyze'} & parent.valid_tool_names
-        assert all(tool_block(parent, name) for name in ['terminal', 'read_file', 'send_message', 'paios_visual_analyze'])
-        enabled, disabled = _resolve_child_toolsets(parent, None, 'leaf')
-        assert {'web', 'terminal', 'file', 'messaging', 'cronjob'} <= set(enabled)
-        assert not {'messaging', 'cronjob'} & set(disabled)
-        child = SimpleNamespace(platform='subagent', tools=surface(), enabled_toolsets=enabled, _delegate_depth=1,
-                                _paios_delegate_toolsets=parent._paios_delegate_toolsets,
-                                _paios_action_denied=parent._paios_action_denied,
-                                _paios_desktop_denied=parent._paios_desktop_denied)
-        restrict_agent(child, getattr(parent, '_paios_run_scope', None))
-        if scope == 'owner':
-            assert tool_block(child, 'read_file') is None
-            assert tool_block(child, 'terminal')
-            assert tool_block(child, 'send_message') is None
-        else:
-            assert tool_block(child, 'read_file') and tool_block(child, 'send_message')
-            assert ('paios_health_query' in child.valid_tool_names) == (scope == 'care')
-    finally:
-        reset_hermes_home_override(token)
-
-
 def test_api_history_reload_holds_the_native_lease_even_without_waiting(tmp_path):
     from agent.turn_facade_lease import admit_durable_turn_lease
     from hermes_state import SessionDB
@@ -333,49 +289,19 @@ def test_api_history_reload_holds_the_native_lease_even_without_waiting(tmp_path
         db.close()
 
 
-def test_provider_action_injection_uses_catalog_then_inherited_scope(tmp_path):
-    import yaml
-    from agent.memory_manager import inject_memory_provider_tools
-    from gateway.run_scope import restrict_agent, tool_block
-    token = set_hermes_home_override(tmp_path)
-    (tmp_path / 'config.yaml').write_text(yaml.safe_dump({'personal_aios': {'delegated_toolsets': ['memory']}}))
-    schemas = [{'name': name, 'description': name, 'parameters': {'type': 'object', 'properties': {}}}
-               for name in ['paios_open_reply', 'paios_l3_query', 'paios_action_request', 'paios_payment', 'paios_health_query']]
-    manager = SimpleNamespace(get_all_tool_schemas=lambda: schemas)
-    try:
-        for scope in ['owner', 'guest', 'owner_uncertain', 'care']:
-            parent = SimpleNamespace(platform='api_server', _memory_manager=manager, tools=[], valid_tool_names=set(),
-                                     enabled_toolsets=['memory'], disabled_toolsets=[], _delegate_depth=0)
-            inject_memory_provider_tools(parent)
-            restrict_agent(parent, scope)
-            assert not {'paios_action_request', 'paios_payment', 'paios_health_query'} & parent.valid_tool_names
-            child = SimpleNamespace(platform='subagent', _memory_manager=manager, tools=[], valid_tool_names=set(),
-                                    enabled_toolsets=['memory'], _delegate_depth=1,
-                                    _paios_delegate_toolsets=parent._paios_delegate_toolsets)
-            inject_memory_provider_tools(child, inherit_from=parent)
-            restrict_agent(child, getattr(parent, '_paios_run_scope', None))
-            assert ('paios_payment' in child.valid_tool_names) == (scope == 'owner')
-            assert ('paios_action_request' in child.valid_tool_names) == (scope == 'owner')
-            assert ('paios_health_query' in child.valid_tool_names) == (scope in ['owner', 'care'])
-            if scope != 'owner':
-                assert tool_block(child, 'paios_payment')
-    finally:
-        reset_hermes_home_override(token)
-
-
 def test_completion_resumes_before_sibling_finishes_and_reports_each_current_ack():
     agent = SimpleNamespace(_interrupt_requested=False)
     snapshots = []
     bridge = RunDelegation(agent, lambda waiting: snapshots.append(bridge.current_result['final_response']) if waiting else None)
     sibling_live = [True]
     bridge._live = lambda: [{'delegation_id': 'sibling'}] if sibling_live[0] else []
-    bridge.results.put({'delegation_id':'quick', 'summary':'owner link ready'})
+    bridge.results.put({'type':'async_delegation', 'delegation_id':'quick', 'status':'completed', 'summary':'owner link ready'})
     calls = []
     def resume(text, history):
         calls.append(text)
         if len(calls) == 1:
             assert sibling_live[0] and 'owner link ready' in text
-            bridge.results.put({'delegation_id':'sibling', 'summary':'sibling evidence'})
+            bridge.results.put({'type':'async_delegation', 'delegation_id':'sibling', 'status':'completed', 'summary':'sibling evidence'})
             sibling_live[0] = False
             return {'final_response':'second ack', 'messages':[]}
         assert 'sibling evidence' in text
@@ -427,34 +353,4 @@ def test_native_cancel_interrupts_waiting_children_without_resuming_model(tmp_pa
         assert result['interrupted'] is True and release.is_set()
     finally:
         release.set()
-        reset_hermes_home_override(token)
-
-
-def test_native_cron_catalog_cannot_grant_terminal_file_or_desktop(tmp_path):
-    import yaml
-    from gateway.run_scope import restrict_agent, tool_block, runtime_scope
-    from tools.delegate_tool_toolsets import _resolve_child_toolsets
-    token = set_hermes_home_override(tmp_path)
-    (tmp_path / 'config.yaml').write_text(yaml.safe_dump({'personal_aios': {
-        'delegated_toolsets': ['memory', 'terminal', 'file', 'desktop'],
-        'grantable_toolsets': ['terminal', 'file', 'desktop']}}))
-    names = ['delegate_task', 'terminal', 'read_file', 'mcp__desktop__click']
-    def surface(): return [{'type':'function', 'function':{'name':n}} for n in names]
-    parent = SimpleNamespace(platform='cron', tools=surface(), enabled_toolsets=['memory', 'delegation'],
-                             _delegate_depth=0)
-    try:
-        # Scheduler constructs no API action grants. The source binds this empty authority before spawning.
-        with runtime_scope('owner'):
-            restrict_agent(parent, None)
-        assert parent._paios_action_denied and parent._paios_desktop_denied
-        assert parent.valid_tool_names == {'delegate_task'}
-        enabled, _ = _resolve_child_toolsets(parent, None, 'leaf')
-        assert {'terminal', 'file', 'desktop'} <= set(enabled)
-        child = SimpleNamespace(platform='subagent', tools=surface(), enabled_toolsets=enabled, _delegate_depth=1,
-                                _paios_delegate_toolsets=parent._paios_delegate_toolsets,
-                                _paios_action_denied=parent._paios_action_denied,
-                                _paios_desktop_denied=parent._paios_desktop_denied)
-        restrict_agent(child, None)
-        assert all(tool_block(child, name) for name in ['terminal', 'read_file', 'mcp__desktop__click'])
-    finally:
         reset_hermes_home_override(token)

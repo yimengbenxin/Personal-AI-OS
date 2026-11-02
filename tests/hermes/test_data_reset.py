@@ -1,272 +1,153 @@
-"""RQ-102 drill: cut history, live authorities, interruptions and expiry; no production endpoints."""
+"""RQ-102 delete drill: one copy survives off the host, history is gone, every retained authority is unchanged."""
 import json
-import os
 from pathlib import Path
-import shutil
-import tempfile
-from unittest.mock import patch
+import sqlite3
 
 import pytest
-from data_reset_fixtures import Stores, write
+from data_reset_fixtures import Stores, kit, write
 from data_reset_pg_fixture import pg_server, postgres
 import data_reset
 import data_reset_manifest as journal
-import data_reset_quarantine as moving
-import data_reset_retention as retention
-from data_reset_inventory import clear_hash, inventory, keep_hashes, public_plan, voice
-from data_reset_layout import matches
-from data_reset_policy import EPOCH_PATH, GUARD, TTL, VOICE_KEY
-from data_reset_sqlite import connect, quote
+from data_reset_inventory import inventory, keep_hashes, voice
+from data_reset_policy import EPOCH_PATH, VOICE_KEY
+
+MARKER = b'synthetic-private-history-marker'
 
 
 @pytest.fixture
 def stores(tmp_path):
-    return Stores(tmp_path)
+    (tmp_path / 'stores').mkdir()
+    return Stores(tmp_path / 'stores')
 
 
-def snapshot(stores):
-    result = {}
-    for role, path in stores.roots.items():
-        root = Path(path)
-        for file in root.rglob('*'):
-            relative = str(file.relative_to(root))
-            if not file.is_file() or file.is_symlink() or relative == EPOCH_PATH:
-                continue
-            if role == 'owner' and relative == 'central-storage/voiceprints/'+VOICE_KEY:
-                state = voice(file,stores.settings)
-                value = {key:state[key] for key in ('counts','settings_sha256','clear_sha256')}
-                value['owner_sha256'] = state['metadata']['owner_sha256']
-            elif role == 'owner' and relative == 'central-storage/payment/payment.sqlite':
-                with connect(file) as db:
-                    schema = db.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').fetchall()
-                    rows = {name:sorted(db.execute('SELECT * FROM '+quote(name)).fetchall(),key=repr)
-                            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")}
-                    value = {'schema':schema,'rows':rows}
-            elif role == 'owner' and relative in ('central-storage/payment/payment.sqlite-wal','central-storage/payment/payment.sqlite-shm'):
-                continue  # The payment snapshot includes committed WAL rows, independent of checkpoint layout.
-            else:
-                value = file.read_bytes()
-            result[role+'/'+relative] = value
-    return result
+def test_timeline_fixture_has_current_schema_and_history_for_both_principals(stores):
+    with sqlite3.connect(Path(stores.roots['owner']) / 'central-storage/timeline/timeline.sqlite') as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() == ('paios.timeline-store.v3',)
+        assert db.execute('SELECT principal_id,item_id,text,source_class FROM items ORDER BY principal_id').fetchall() == [
+            (principal, principal, MARKER.decode(), 'iphone') for principal in ('guest', 'owner')]
 
 
-def test_cycle_keeps_every_setting_and_restores_cut_history(stores, postgres):
-    original = snapshot(stores)
-    before = data_reset.run(stores.settings,'plan',postgres,stores.cold)
-    result = data_reset.run(stores.settings,'quarantine',postgres,stores.cold)
-    receipt = journal.load(stores.settings,result['receipt'])
-    assert all(e['action']!='control' for e in receipt['entries'])
-    assert json.loads((Path(stores.roots['owner'])/EPOCH_PATH).read_text())!='0'*32
-    assert result['verification']['manifest_complete'] and result['verification']['keep_verified']
-    assert keep_hashes(before) == keep_hashes(inventory(stores.settings,postgres,stores.cold))
-    assert all(matches(e['quarantine'],e) for e in receipt['entries'])
-    assert stores.node(True) == {'owner_enrolled':True,'samples':5}
-    pinned = {r['table']:r for r in inventory(stores.settings,postgres,stores.cold)['postgres']}
-    assert pinned['public.apple_physical_canary_bindings']['keep_rows']==1
-    assert pinned['public.realtime_sessions']['keep_rows']==1 and pinned['public.device_leases']['keep_rows']==2
-    assert result['expires_at']-receipt['quarantined_at']==TTL
-    output = json.dumps(public_plan(before))
-    assert 'sha256' not in output and 'synthetic-credential-never-print' not in output
-    assert before['hardlink_pairs'] and all(v is None or '.rq102-quarantine' in v for v in before['quarantine'].values())
-    assert data_reset.run(stores.settings,'verify',postgres,stores.cold,result['receipt'])['clear_verified']
-    live = inventory(stores.settings,postgres,stores.cold)
-    live_keep = keep_hashes(live)
-    voice_revisions = {r['root']+'/'+r['path']:r['voiceprint']['metadata']['revision']
-                       for r in live['files'] if r['action'] == 'voiceprint'}
-    cut_revisions = {r['root']+'/'+r['path']:r['voiceprint']['metadata']['revision']
-                      for r in before['files'] if r['action'] == 'voiceprint'}
-    cut_clear = {r['root']+'/'+r['path']:clear_hash(r) for r in before['files'] if r['action'] in moving.MIXED}
-    restored = data_reset.run(stores.settings,'rollback',postgres,stores.cold,result['receipt'])
-    assert restored['inode_counts_verified'] and snapshot(stores)==original
-    receipt = journal.load(stores.settings,result['receipt'])
-    assert all(matches(e['original'],e.get('rollback_stage',e)) for e in receipt['entries'])
-    after = inventory(stores.settings,postgres,stores.cold)
-    assert keep_hashes(after) == live_keep
-    for row in after['files']:
-        if row['action'] == 'voiceprint':
-            key = row['root']+'/'+row['path']
-            assert row['voiceprint']['metadata']['revision'] == max(cut_revisions[key],voice_revisions[key])+1
-    assert {r['root']+'/'+r['path']:clear_hash(r) for r in after['files'] if r['action'] in moving.MIXED} == cut_clear
-    assert retention.expire(stores.settings,at=result['expires_at']+1)=={'expired_quarantines':1,'pending_quarantines':0}
-    assert snapshot(stores)==original
-    if destination := os.environ.get('RQ102_EVIDENCE_DIR'):
-        folder=Path(destination); folder.mkdir(parents=True,exist_ok=True)
-        (folder/'synthetic-plan.json').write_text(json.dumps(public_plan(before),indent=2))
-        (folder/'synthetic-result.json').write_text(json.dumps({'synthetic_only':True,'retained_bytes':before['source_bytes'],
-            'pg_dump_bytes':result['pg_dump_bytes'],'expires_in_seconds':TTL,'keep_objects':receipt['verification']['keep_objects'],
-            'keep_sha256':receipt['verification']['keep_sha256'],'quarantine_verified':True,'rollback_verified':True,
-            'expiry_verified':True,'original_roots':len(receipt['entries'])},indent=2))
+def tree(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in Path(root).rglob('*') if p.is_file() and not p.is_symlink()}
 
 
-def test_hardlinks_across_clear_and_keep_are_isolated_before_expiry(stores):
-    kept=Path(stores.roots['hermes'])/'skills/hardlink.txt'; info=kept.stat()
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    receipt=journal.load(stores.settings,result['receipt'])
-    shared=next(e for e in receipt['entries'] if e['path']=='central-storage/stream-revisions')
-    for name in ('shared','clear-twin'):
-        saved = Path(shared['quarantine'])/name
-        assert saved.stat().st_ino != info.st_ino and saved.stat().st_nlink == 1
-        assert saved.read_bytes() == kept.read_bytes() == b'synthetic shared inode'
-    assert kept.stat().st_ino == info.st_ino and kept.stat().st_nlink == 1
-    retention.expire(stores.settings,at=result['expires_at']+1)
-    assert kept.stat().st_ino==info.st_ino and kept.read_bytes()==b'synthetic shared inode'
-    assert kept.stat().st_nlink==1
+def everything(stores):
+    return {role: tree(path) for role, path in stores.roots.items()}
 
 
-def test_cross_filesystem_target_is_refused_without_copying_or_mutation(stores):
-    original=snapshot(stores)
-    with tempfile.TemporaryDirectory(prefix='rq102-cross-device-',dir=os.environ.get('RQ102_CROSS_DEVICE_DIR', '/dev/shm')) as directory:
-        assert Path(directory).stat().st_dev != Path(stores.roots['owner']).stat().st_dev
-        stores.settings['quarantine_parents']={'owner':directory}
-        with pytest.raises(ValueError,match='CROSS_FILESYSTEM'):
-            data_reset.run(stores.settings,'plan',cold=stores.cold)
-        with pytest.raises(ValueError,match='CROSS_FILESYSTEM'):
-            moving.rename(Path(stores.roots['errands'])/'job.done',Path(directory)/'no-copy')
-        assert not list(Path(directory).iterdir())
-    assert snapshot(stores)==original
+def leftovers(stores):
+    """Every byte of history the host still holds, anywhere under its roots or reset state."""
+    found = []
+    for base in [*stores.roots.values(), stores.settings['state_dir']]:
+        for path in Path(base).rglob('*'):
+            if path.is_file() and not path.is_symlink() and MARKER in path.read_bytes():
+                found.append(str(path))
+    return found
 
 
-@pytest.mark.parametrize('stop_at', [1, 3])
-def test_interruption_after_rename_before_journal_update_resumes(stores, stop_at):
-    original=snapshot(stores); rename=moving.rename; calls=[]
-    def interrupted(source,target):
-        rename(source,target); calls.append(target)
-        if len(calls)==stop_at:
-            raise KeyboardInterrupt('synthetic power loss after rename')
-    with patch.object(moving,'rename',interrupted):
-        with pytest.raises(KeyboardInterrupt):
-            data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    path=next(Path(stores.settings['state_dir']).glob('data-reset-*.json'))
-    assert json.loads(path.read_text())['state']=='quarantining'
-    assert retention.expire(stores.settings,at=10**12)=={'expired_quarantines':0,'pending_quarantines':1}
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    assert result['state']=='quarantined'
-    data_reset.run(stores.settings,'rollback',cold=stores.cold,receipt_path=result['receipt'])
-    assert snapshot(stores)==original
+def run(stores, tmp_path, postgres=None, cold_mode='delete', mutation=''):
+    return data_reset.delete(stores.settings, postgres, stores.cold,
+                             cold_mode=cold_mode, backup_command=kit(tmp_path / 'kit', mutation))
 
 
-def test_interrupted_cold_move_rolls_back_with_the_original_mixed_file(stores,postgres):
-    original=snapshot(stores); move=stores.cold.move
-    def interrupted(source,target):
-        move(source,target); raise KeyboardInterrupt('synthetic interrupted MOVE reply')
-    with patch.object(stores.cold,'move',interrupted):
-        with pytest.raises(KeyboardInterrupt):
-            data_reset.run(stores.settings,'quarantine',postgres,stores.cold)
-    path=next(Path(stores.settings['state_dir']).glob('data-reset-*.json'))
-    result=data_reset.run(stores.settings,'rollback',postgres,stores.cold,str(path))
-    assert result['rollback_verified'] and snapshot(stores)==original
-    assert stores.node(True)['owner_enrolled']
+def test_delete_keeps_settings_authorizations_training_and_system_and_leaves_no_history(stores, tmp_path, postgres):
+    owner, hermes = Path(stores.roots['owner']), Path(stores.roots['hermes'])
+    write(owner, 'central-storage/send-consents-v1/' + 'a' * 64, b'{"granted":true}')
+    write(owner, 'central-storage/personality-zones/' + 'b' * 64, b'{"current":0}')
+    write(owner, 'appearance-images/image-00000000-0000-4000-8000-000000000001.json', b'{"owner":"synthetic"}')
+    stores.settings['appearance_images'] = 'appearance-images/'  # the Gateway's configured directory (settings())
+    before = inventory(stores.settings, postgres)
+    keep = keep_hashes(before)
+    kept_bytes = {r['id']: (Path(before['roots'][r['root']]) / r['path']).read_bytes()
+                  for r in before['files'] if r['action'] == 'keep' and not (Path(before['roots'][r['root']]) / r['path']).is_symlink()}
+    drive = tree(tmp_path / 'stores/drive')
+    epoch = (owner / EPOCH_PATH).read_text()
+    result = run(stores, tmp_path, postgres)
+    assert result['state'] == 'deleted' and result['verification']['clear_verified']
+    after = inventory(stores.settings, postgres)
+    assert keep_hashes(after) == keep
+    assert {r['id']: (Path(after['roots'][r['root']]) / r['path']).read_bytes() for r in after['files'] if r['id'] in kept_bytes} == kept_bytes
+    # Owner and assistant training and unprovable clusters survive; payment history and face people do not.
+    assert stores.node(True) == {'owner_enrolled': True, 'samples': 5}
+    state = voice(owner / 'central-storage/voiceprints' / VOICE_KEY, stores.settings)
+    assert state['counts'] == {'owner_sets': 1, 'clusters': 1, 'face_people': 0, 'learned_owner': 1,
+                               'conversation_owner': 1, 'call_owner': 1, 'assistant': 1}
+    assert state['clear_counts'] == {'fields': 0}
+    with sqlite3.connect(owner / 'central-storage/payment/payment.sqlite') as db:
+        assert db.execute('SELECT count(*) FROM events').fetchone() == (0,)
+        assert db.execute('SELECT count(*) FROM device_keys').fetchone() == (1,)
+        assert db.execute("SELECT key FROM meta ORDER BY key").fetchall() == [('environment',), ('schema',)]
+    # Every effect consent kind, persona preferences, avatar looks and send consents stay.
+    assert len(list((owner / 'central-storage/effect-consents').iterdir())) == 2
+    for path in ('central-storage/personality-zones/' + 'b' * 64, 'central-storage/send-consents-v1/' + 'a' * 64,
+                 'appearance-images/image-00000000-0000-4000-8000-000000000001.json'):
+        assert (owner / path).is_file()
+    # History is gone from every root and from the reset's own state; no staging or archive survives on the host.
+    assert leftovers(stores) == []
+    assert not (hermes / 'state.db').exists() and not (owner / 'central-storage/objects').exists()
+    assert not journal.work_for(stores.settings).exists()
+    assert not list(Path(stores.settings['state_dir']).glob('.inspection-*'))
+    for role in ('errands', 'core', 'desktop_in', 'desktop_out'):
+        assert Path(stores.roots[role]).is_dir() and not any(Path(stores.roots[role]).iterdir())
+    # The keep inode behind a clear hardlink alias is untouched; the alias names are gone.
+    assert (hermes / 'skills/hardlink.txt').read_bytes() == b'synthetic shared inode'
+    assert (hermes / 'skills/hardlink.txt').stat().st_nlink == 1
+    # PostgreSQL: clear rows gone, pinned device leases and keep tables unchanged.
+    tables = {r['table']: r for r in after['postgres']}
+    assert tables['public.paios_l3_payloads']['rows'] == 0 and tables['public.paired_devices']['rows'] == 1
+    assert tables['public.device_leases']['keep_rows'] == 2 and tables['public.device_leases']['clear_rows'] == 0
+    # Clients drop local history; packages keep one recovery pin per enabled version.
+    assert (owner / EPOCH_PATH).read_text() != epoch
+    pins = next((owner / 'central-storage/capability-registry').glob('*.json'))
+    assert [p['reason'] for p in json.loads(pins.read_text())] == ['RQ-102-N15']
+    # Branch 2b: the whole cloud tier is copied to K before its originals and local index are deleted.
+    assert tree(tmp_path / 'stores/drive') == {}
+    assert tree(tmp_path / 'kit/K/cold') == drive
+    assert not (owner / 'central-storage/cold.sqlite').exists()
+    # The copy exists off the host and holds the history bytes.
+    copied = b''.join(p.read_bytes() for p in (tmp_path / 'kit/K').rglob('*') if p.is_file())
+    assert MARKER in copied
+    assert run(stores, tmp_path, postgres) == result
 
 
-def test_keep_drift_blocks_prestart_verify_but_is_preserved_by_rollback(stores):
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    write(Path(stores.roots['hermes']),'skills/tool/SKILL.md',b'changed synthetic setting')
-    with pytest.raises(ValueError,match='KEEP_HASH_CHANGED'):
-        data_reset.run(stores.settings,'verify',cold=stores.cold,receipt_path=result['receipt'])
-    assert data_reset.run(stores.settings,'rollback',cold=stores.cold,receipt_path=result['receipt'])['rollback_verified']
-    assert (Path(stores.roots['hermes'])/'skills/tool/SKILL.md').read_bytes() == b'changed synthetic setting'
+def test_cold_delete_removes_exactly_the_planned_objects_after_the_copy(stores, tmp_path):
+    drive = tmp_path / 'stores/drive'
+    planned = sorted(tree(drive))
+    result = run(stores, tmp_path, cold_mode='delete')
+    assert result['cold_deleted'] == len(planned) == 3
+    assert tree(drive) == {}
+    assert sorted(p.relative_to(tmp_path / 'kit/K/cold').as_posix() for p in (tmp_path / 'kit/K/cold').rglob('*') if p.is_file()) == planned
 
 
-def test_manifest_must_cover_every_root_before_any_rollback(stores):
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    path=Path(result['receipt']); row=json.loads(path.read_text()); row['entries'].pop(); journal.save(path,row)
-    with pytest.raises(ValueError,match='MANIFEST_INCOMPLETE'):
-        data_reset.run(stores.settings,'rollback',cold=stores.cold,receipt_path=str(path))
+def test_unchanged_data_and_no_deletion_when_the_backup_fails(stores, tmp_path):
+    original = everything(stores)
+    with pytest.raises(ValueError, match='^RESET_BACKUP_COMMAND_FAILED$'):
+        run(stores, tmp_path, mutation='exit')
+    assert everything(stores) == original
+    assert journal.load(stores.settings) is None and not journal.work_for(stores.settings).exists()
 
 
-def test_expiry_missing_mount_stays_pending_and_retries(stores):
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    row=journal.load(stores.settings,result['receipt']); base=Path(row['storage'][0]['path'])
-    marker=base/'.rq102-storage-id'; detached=base/'.detached-id'; marker.rename(detached)
-    assert retention.expire(stores.settings,at=result['expires_at']-1)['expired_quarantines']==0
-    assert retention.expire(stores.settings,at=result['expires_at']+1)=={'expired_quarantines':0,'pending_quarantines':1}
-    assert json.loads(Path(result['receipt']).read_text())['state']=='expiry_pending'
-    detached.rename(marker)
-    assert retention.expire(stores.settings,at=result['expires_at']+2)=={'expired_quarantines':1,'pending_quarantines':0}
-    with pytest.raises(ValueError,match='EXPIRED'):
-        journal.load(stores.settings,result['receipt'])
-
-
-def test_partial_expiry_never_claims_success_and_can_retry(stores):
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    remove=retention.shutil.rmtree
-    def refused(path,*a,**kw):
-        if Path(path).name=='RQ-102-N15':
-            raise PermissionError('synthetic busy filesystem')
-        return remove(path,*a,**kw)
-    with patch.object(retention.shutil,'rmtree',refused):
-        assert retention.expire(stores.settings,at=result['expires_at']+1)['pending_quarantines']==1
-    assert retention.expire(stores.settings,at=result['expires_at']+2)['expired_quarantines']==1
-
-
-def test_new_history_is_displaced_during_rollback_and_expires(stores):
-    original=snapshot(stores); result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    write(Path(stores.roots['owner']),'central-storage/new-namespace/new',b'synthetic new history')
-    write(stores.directory/'drive','originals/2026-10-26/new.jpg',b'synthetic new photo')
-    data_reset.run(stores.settings,'rollback',cold=stores.cold,receipt_path=result['receipt'])
-    assert snapshot(stores)==original
-    row=journal.load(stores.settings,result['receipt']); assert row['displaced']
-    assert retention.expire(stores.settings,at=result['expires_at']+1)['expired_quarantines']==1
-
-
-def test_unknown_pg_table_and_symlinked_clear_data_fail_closed(stores,postgres):
-    postgres.query('CREATE TABLE protected_unknown_baseline(id integer);')
-    with pytest.raises(ValueError,match='UNCLASSIFIED_TABLE'):
-        inventory(stores.settings,postgres,stores.cold)
-    (Path(stores.roots['owner'])/'leak').symlink_to(Path(stores.settings['baselines'][0]))
-    with pytest.raises(ValueError,match='SYMLINK_REFUSED'):
-        inventory(stores.settings)
-
-
-def test_one_time_reset_and_empty_fresh_sqlite(stores):
-    import sqlite3
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    with pytest.raises(ValueError,match='ALREADY_APPLIED'):
-        data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    path=Path(stores.roots['hermes'])/'state.db'
-    with sqlite3.connect(path) as db:
-        db.execute('CREATE TABLE sessions(id TEXT)')
-    assert data_reset.run(stores.settings,'verify',cold=stores.cold,receipt_path=result['receipt'])['clear_verified']
-    with sqlite3.connect(path) as db:
-        db.execute("INSERT INTO sessions VALUES('new synthetic history')")
-    with pytest.raises(ValueError,match='CLEAR_FILE_REMAINS'):
-        data_reset.run(stores.settings,'verify',cold=stores.cold,receipt_path=result['receipt'])
-
-
-def test_quarantine_needs_no_history_sized_free_space(stores):
-    usage=shutil.disk_usage
-    def space(path):
-        return usage(path)._replace(free=GUARD+3*1024**3+(1<<20))
-    with patch.object(moving.shutil,'disk_usage',space):
-        result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    assert result['pg_dump_bytes']==0 and result['retained_bytes']>0
-
-
-def test_interrupted_mixed_projection_can_resume_and_rollback_without_changing_owner(stores):
-    from data_reset_policy import VOICE_KEY
-    original=snapshot(stores); rename=moving.rename
-    def interrupted(source,target):
-        rename(source,target)
-        if Path(source).name==VOICE_KEY:
-            raise KeyboardInterrupt('synthetic power loss with owner projection staged')
-    with patch.object(moving,'rename',interrupted):
-        with pytest.raises(KeyboardInterrupt):
-            data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    assert stores.node(True)['owner_enrolled']
-    data_reset.run(stores.settings,'rollback',cold=stores.cold,receipt_path=result['receipt'])
-    assert snapshot(stores)==original
-
-
-def test_missing_cloud_storage_identity_never_counts_as_deletion(stores):
-    result=data_reset.run(stores.settings,'quarantine',cold=stores.cold)
-    row=journal.load(stores.settings,result['receipt'])
-    stores.cold.prefix='.rq102-quarantine/2099-01-01-RQ-102-N15'
-    assert data_reset.run(stores.settings,'verify',cold=stores.cold,receipt_path=result['receipt'])['clear_verified']
-    assert stores.cold.prefix==row['cold_prefix']
-    marker=stores.directory/'drive'/('.rq102-quarantine/.storage-'+row['cold_identity'])
-    detached=marker.with_name('.detached'); marker.rename(detached)
-    assert retention.expire(stores.settings,at=result['expires_at']+1)=={'expired_quarantines':0,'pending_quarantines':1}
-    assert (stores.directory/'drive'/row['cold_prefix']).exists()
-    detached.rename(marker)
-    assert retention.expire(stores.settings,at=result['expires_at']+2)['expired_quarantines']==1
+def test_payment_wal_keep_rows_survive_and_history_in_the_wal_is_deleted(stores, tmp_path):
+    import shutil
+    payment = Path(stores.roots['owner']) / 'central-storage/payment/payment.sqlite'
+    wal, saved = Path(str(payment) + '-wal'), tmp_path / 'saved'
+    saved.mkdir()
+    db = sqlite3.connect(payment)
+    db.execute('PRAGMA journal_mode=WAL'); db.execute('PRAGMA wal_autocheckpoint=0')
+    db.execute("INSERT INTO device_keys VALUES('watch','device','owner','synthetic-watch-key',2,NULL)")
+    db.execute("INSERT INTO events(at_ms,principal_id,kind,actor,data,prev_hash,hash) VALUES(2,'owner','history','owner','{}','b','c')")
+    db.commit()
+    shutil.copyfile(payment, saved / 'db'); shutil.copyfile(wal, saved / 'wal')
+    db.close()  # Closing checkpoints; put back the crash-consistent pair whose new rows live only in the WAL.
+    shutil.copyfile(saved / 'db', payment); shutil.copyfile(saved / 'wal', wal)
+    with sqlite3.connect(saved / 'db') as plain:
+        assert plain.execute("SELECT count(*) FROM device_keys WHERE device_id='watch'").fetchone() == (0,)
+    row = next(r for r in inventory(stores.settings)['files'] if r['action'] == 'payment')
+    assert [c['path'] for c in row['companions']] == ['central-storage/payment/payment.sqlite-wal']
+    result = run(stores, tmp_path)
+    assert result['state'] == 'deleted' and not wal.exists()
+    with sqlite3.connect(payment) as live:
+        assert sorted(r[0] for r in live.execute('SELECT device_id FROM device_keys')) == ['phone', 'watch']
+        assert live.execute('SELECT count(*) FROM events').fetchone() == (0,)
+    copies = sorted(p.read_bytes() for p in (tmp_path / 'kit/K').glob('mixed-*'))
+    assert (saved / 'wal').read_bytes() in copies  # The whole original WAL went to the copy, not lost.

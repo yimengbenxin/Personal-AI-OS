@@ -1,11 +1,17 @@
 """Linux syscall evidence from a parent tracer, outside the package chroot."""
 import ctypes
+import errno
 import json
 import os
 import resource  # Load before chroot hides a non-system interpreter's extension directory.
 import signal
 import struct
 import sys
+
+
+class ScmpArgCmp(ctypes.Structure):
+    _fields_ = [('arg', ctypes.c_uint), ('op', ctypes.c_int),
+                ('datum_a', ctypes.c_uint64), ('datum_b', ctypes.c_uint64)]
 
 
 def drop_privileges():
@@ -17,8 +23,12 @@ def drop_privileges():
         if libc.prctl(24, capability, 0, 0, 0):
             raise OSError('cannot drop package capability')
     seccomp = ctypes.CDLL('libseccomp.so.2')
+    seccomp.seccomp_arch_native.restype = ctypes.c_uint32
+    seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
     seccomp.seccomp_init.restype = ctypes.c_void_p
     seccomp.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    seccomp.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
+                                              ctypes.c_uint, ctypes.POINTER(ScmpArgCmp)]
     seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
     seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
     policy = seccomp.seccomp_init(0x7fff0000)
@@ -31,6 +41,18 @@ def drop_privileges():
             number = seccomp.seccomp_syscall_resolve_name(name)
             if number < 0 or seccomp.seccomp_rule_add(policy, 0x00050000 | 38, number, 0):
                 raise OSError('cannot restrict package syscall')
+        # CLONE_UNTRACED suppresses ptrace fork/clone events. Keep ordinary forks and
+        # threads available, but reject this bit before an unmonitored child exists.
+        # Native clone has reversed stack/flags arguments on s390 and s390x.
+        flags_index = {0xc000003e: 0, 0xc00000b7: 0, 0x00000016: 1, 0x80000016: 1}.get(
+            seccomp.seccomp_arch_native())
+        if flags_index is None:
+            raise OSError('unsupported native clone ABI')
+        clone = seccomp.seccomp_syscall_resolve_name(b'clone')
+        untraced = ScmpArgCmp(flags_index, 7, 0x00800000, 0x00800000)  # SCMP_CMP_MASKED_EQ
+        if clone < 0 or seccomp.seccomp_rule_add_array(
+                policy, 0x00050000 | errno.EPERM, clone, 1, ctypes.byref(untraced)):
+            raise OSError('cannot restrict untraced package clone')
         if seccomp.seccomp_load(policy):
             raise OSError('cannot load package syscall policy')
     finally:

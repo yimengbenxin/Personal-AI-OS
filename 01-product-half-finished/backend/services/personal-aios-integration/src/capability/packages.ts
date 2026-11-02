@@ -26,6 +26,7 @@ export interface PackageTool {
   aliases?:string[]; transport_name?:string; version_digest?:string;
   principal_id?:string;
   send_consent?:SendPolicy;
+  prepared_resource_release?:{reference:string;original_tool:string;outcomes:Record<string,string>};
 }
 /** The deploy config selects packages; their manifests alone declare tool identity and policy. */
 export function packageSelection():PackageSelection {

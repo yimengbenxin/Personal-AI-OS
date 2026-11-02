@@ -8,7 +8,7 @@ import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/realtime-public-cont
 import { canonical, type ProcessedEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';
-import {nativeRunStreamFixture,waitForNativeCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
+import {nativeRunStreamFixture,waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import { RunAdmission } from '../../../services/personal-aios-integration/src/admission.ts';
 import { OutputTargetAuthority } from '../../../services/personal-aios-integration/src/routing.ts';
 import { OutputAuthority } from '../../../services/personal-aios-integration/src/output.ts';
@@ -20,7 +20,6 @@ import type { LiveKitCloudParticipantPort } from '../src/livekit-cloud-participa
 import { FormalSourceAuthority } from '../src/personal-aios-formal-source.ts';
 import { createFormalTextIngress, FORMAL_TEXT_INPUT_TOPIC, FORMAL_TEXT_OUTPUT_TOPIC } from '../src/personal-aios-formal-text.ts';
 const NATIVE_REQUEST_TIMEOUT_MS=1000;
-const eventually=(predicate:()=>boolean|Promise<boolean>)=>waitForNativeCondition(predicate,NATIVE_REQUEST_TIMEOUT_MS);
 const now='2026-10-01T00:00:00.000Z', future='2026-10-01T01:00:00.000Z';
 const sessionRef={ref_type:'realtime_session',ref_id:'source-session'}, leaseRef={ref_type:'device_lease',ref_id:'source-lease'};
 function fixture(modes=['text']) {

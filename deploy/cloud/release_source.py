@@ -25,6 +25,8 @@ PROTECTED = ('deploy/', '.dockerignore', 'integrations/hermes/verify-producer.mj
              H + 'send_recipients.py', I + 'capability/send-', 'capability/contracts/send-recipient',
              G + 'personal-aios-payment-source.ts', G + 'personal-aios-payment-wire.ts', G + 'paired-device-',
              G + 'call-speech-identity.ts', G + 'owner-mac-ssh.ts', I + 'care/authority.ts',
+             'capability/packages/phone/server/payment.py', 'capability/packages/phone/server/host.py',
+             'integrations/connectors/phone_executor/server.py',
              'integrations/connectors/phone_executor/payment_guard.py',
              'integrations/connectors/phone_executor/payment_checkpoint.py',
              'integrations/connectors/phone_executor/payment_lineage.py',

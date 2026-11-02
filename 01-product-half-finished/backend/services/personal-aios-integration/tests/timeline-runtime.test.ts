@@ -19,11 +19,12 @@ import {buildTimelineContext} from '../src/timeline.ts';
 
 async function fixture(t:test.TestContext,notifications?:{title:string;body:string}[]|((notice:{title:string;body:string})=>Promise<void>),voice?:{calls:number},stagingOutreach?:ConstructorParameters<typeof PersonalAIOSRuntime>[0]['staging_outreach'],historyWait?:{aborted:number}){
   const root=await mkdtemp(join(tmpdir(),'paios-timeline-runtime-')),storage=new PosixStorage(join(root,'storage'));
-  const runs=new Map<string,NativeRun>(),inputs=new Map<string,{input:string;run_scope?:string;guest_key?:string}>(),decisions:unknown[]=[],mirrors=new Map<string,{session:string;input:string;captured_at:string}>(),bodies:{input:string;instructions:string;session_id:string}[]=[];let sequence=0;
+  const runs=new Map<string,NativeRun>(),inputs=new Map<string,{input:string;session_id:string}>(),decisions:unknown[]=[],mirrors=new Map<string,{session:string;input:string;captured_at:string}>(),bodies:{input:string;instructions:string;session_id:string}[]=[];let sequence=0;
   const histories=new Map<string,{role:string;content:string;timestamp:number;tool_calls?:unknown}[]>();
   // Exercise HermesClient's actual wire decoder and approval response validation.
-  const native=new HermesClient('http://127.0.0.1:1','fixture-token-abcdefghijklmnop',1000000,1048576,undefined,async(input,init)=>{
-    const path=new URL(String(input)).pathname,body=init?.body?JSON.parse(String(init.body)):undefined;
+  const native=new HermesClient('http://127.0.0.1:1','fixture-token-abcdefghijklmnop',1000000,1048576,'/fixture',async(input,init)=>{
+    const url=new URL(String(input)),prefix=url.pathname.match(/^\/p\/([^/]+)/u),path=prefix?url.pathname.slice(prefix[0].length):url.pathname,
+      profileHome=prefix?`/fixture/profiles/${prefix[1]}`:'/fixture',body=init?.body?JSON.parse(String(init.body)):undefined;
     if(path==='/v1/paios/front-turn'){
       const session=`native-front-${body.session_id}`;
       // The native endpoint is idempotent per processed event: a replay returns the same transcript without a second message.
@@ -43,8 +44,8 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
       inputs.set(body.session_id,body);
       bodies.push(body);const messages=histories.get(body.session_id)??[];histories.set(body.session_id,messages);
       messages.push({role:'user',content:body.input,timestamp:Date.now()/1000});
-      const run:NativeRun={run_id:`run-${++sequence}`,session_id:body.care_decision?`care-${sequence}`:body.session_id,conversation_session_id:body.session_id,status:'running',...(body.care_decision?{}:{})};runs.set(run.run_id,run);
-      return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',...run,granted_toolsets:body.grant_toolsets??[],...(body.run_scope?{run_scope:body.run_scope}:{})},{status:202});
+      const run:NativeRun={run_id:`run-${++sequence}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};runs.set(run.run_id,run);
+      return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profileHome,...run},{status:202});
     }
     const run=runs.get(path.split('/')[3]!)!;
     if(path.endsWith('/events')){
@@ -58,7 +59,7 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
           const current=JSON.stringify(run);
           if(current!==previous){
             emit({event:previous?'run.updated':'run.snapshot',seq:++seq,activity_events:[],
-              run:{schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',...run}});
+              run:{schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profileHome,...run}});
             if(!previous)emit({event:'message.interim',seq:++seq,text:'正在核对日程'});
             previous=current;
           }
@@ -74,7 +75,7 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
         ...(run.approval_results[0]!.confirmation?{confirmation:run.approval_results[0]!.confirmation}:{})});
     }
     if(path.endsWith('/stop'))run.status='cancelled';
-    return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',...run});
+    return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profileHome,...run});
   });
   const devices=[['phone','phone','owner',PHONE_CAPABILITIES],['mac','mac','owner',MAC_CAPABILITIES],['glasses','glasses','owner',GLASSES_CAPABILITIES],['foreign','mac','other',MAC_CAPABILITIES]].map(([device_id,device_type,principal_id,capabilities])=>({
     principal_id,device_id,device_type,capabilities,channel:'fixture',consent_ref:'fixture',route_version:'route',output_modes:voice?['text','voice']:['text'],token_sha256:sha256(String(device_id))}));
@@ -94,7 +95,18 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
   const [phone,mac,glasses,foreign]=await Promise.all(['phone','mac','glasses','foreign'].map(id=>runtime.authenticate(id)));
   const raw=(source:RegisteredDevice,event_id:string,payload:string|object):RawEvent=>({schema_version:EVENT_SCHEMA,event_id,device_id:source.device_id,device_type:source.device_type,
     captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:typeof payload==='string'?'text':'app_event',mime:typeof payload==='string'?'text/plain;charset=utf-8':'application/json',representation:'uploaded_original',payload:Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))});
-  return {runtime,output,archive,storage,native,admission,health,authority,root,phone:phone!,mac:mac!,glasses:glasses!,foreign:foreign!,raw,runs,inputs,decisions,errors,mirrors,bodies,histories};
+  const admittedRun=async(source:RegisteredDevice,session:string,processed:string)=>{
+    const event=await until(()=>runtime.event(source,session,processed),value=>!!value.admission.run_id);
+    const run=runs.get(event.admission.run_id!);assert.ok(run);
+    const binding=await admission.getNativeBinding(source.principal_id,session,processed);assert.ok(binding);
+    assert.equal(event.admission.session_id,session);
+    assert.equal(run.conversation_session_id,binding.requested_session_id);
+    assert.equal(run.session_id,binding.requested_session_id);
+    const raw=await native.status(run.run_id,native.consumerScope(binding));
+    assert.equal(raw.profile_home,binding.profile_home);
+    return run;
+  };
+  return {admittedRun,runtime,output,archive,storage,native,admission,health,authority,root,phone:phone!,mac:mac!,glasses:glasses!,foreign:foreign!,raw,runs,inputs,decisions,errors,mirrors,bodies,histories};
 }
 const ownerConfirmation=(run_id:string,request_id='')=>({confirmation_id:nativeApprovalId('owner',run_id,request_id),
   confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'},confirmed_at:'2026-10-22T00:00:00.000Z'});
@@ -109,10 +121,11 @@ test('typed submission survives its native history deadline without resending or
   assert.equal(accepted.processed_event.event_id,'history-deadline');
   assert.equal(historyWait.aborted,1,'the existing timeline deadline cancels the stalled history HTTP read');
   await until(()=>f.bodies.length,count=>count===1);
-  assert.match(f.bodies[0]!.instructions,/【同一条时间线】暂不可读取，不能据此认定此前没有对话。/);
+  assert.equal(f.bodies[0]!.instructions,'controlled','run instructions stay the byte-stable skill');
   assert.equal(f.bodies[0]!.session_id,'history-deadline-session');
   const admitted=await until(()=>f.runtime.event(f.phone,'history-deadline-session',accepted.processed_event.processed_event_id),value=>value.admission.run_id==='run-1');
   assert.equal(admitted.admission.run_id,'run-1');
+  assert.match(f.runtime.turnContext({run_id:'run-1'}).context,/^【同一条时间线】暂不可读取，不能据此认定此前没有对话。$/);
   assert.equal(f.bodies.length,1,'the first submitted D starts one native run without a terminal resend');
 });
 
@@ -121,7 +134,25 @@ test('timeline history deadline handling preserves caller cancellation and actua
   await assert.rejects(buildTimelineContext({signal:caller.signal,sessionOwner:async()=>undefined},'owner','session'),error=>error===cancelled);
   for(const failure of [new Error('controlled history failure'),new DOMException('controlled upstream timeout','TimeoutError')])
     await assert.rejects(buildTimelineContext({sessionOwner:async()=>undefined,
-      native:{sessions:async()=>{throw failure;},messages:async()=>[]}},'owner','session'),error=>error===failure);
+      native:{sessions:async()=>{throw failure;},messages:async()=>[],toolName:()=>undefined}},'owner','session'),error=>error===failure);
+});
+
+test('native user metadata cannot become an owner turn or hide valid timeline history',async t=>{
+  const f=await fixture(t),session='native-metadata-history',text='Retain the source owner request.';
+  const accepted=await f.runtime.submit(f.raw(f.phone,'native-metadata-owner',text),f.phone,session,true);
+  const run=await f.admittedRun(f.phone,session,accepted.processed_event.processed_event_id);
+  const rows=f.histories.get(run.session_id!)!,at=Date.now()/1000;
+  rows.push({role:'user',content:JSON.stringify({principal_id:'owner',processed_event_id:'d:'+'f'.repeat(64)}),timestamp:at},
+    {role:'assistant',content:'This answer followed metadata rather than an owner turn.',timestamp:at+1},
+    {role:'user',content:JSON.stringify(accepted.processed_event),timestamp:at+2},
+    {role:'assistant',content:'The authenticated owner request remains visible.',timestamp:at+3});
+  const context=await buildTimelineContext({native:{sessions:f.native.sessions.bind(f.native),messages:f.native.messages.bind(f.native),
+    toolName:name=>f.runtime.capabilityGateway.resolve(name)?.tool.name},
+    sessionOwner:async id=>id===run.session_id?'owner':undefined},'owner',run.session_id!);
+  assert.match(context,/主人：Retain the source owner request\./);
+  assert.match(context,/依米：The authenticated owner request remains visible\./);
+  assert.ok(!context.includes('This answer followed metadata'));
+  assert.ok(!context.includes('processed_event_id'));
 });
 
 test('package confirmation uses the existing owner surface and starts exactly one new native run for its result',async t=>{
@@ -226,6 +257,47 @@ test('依米 shipped-repair and 改回去 notices use the same durable system-no
   await assert.rejects(f.runtime.scheduledDelivery({...shipped,id:'release-shipped:x2',system_event:{...shipped.system_event,release_id:'x2',request_id:'NOT-HEX'}}),/SYSTEM_EVENT_REQUIRED/);
 });
 
+test('RQ-102 reset notice queued by release.py uses the ordinary owner scheduled-delivery path',async t=>{
+  const {execFileSync}=await import('node:child_process'),{fileURLToPath}=await import('node:url');
+  const f=await fixture(t),root=fileURLToPath(new URL('../../../../../',import.meta.url));
+  const state=join(f.root,'release-state'),releaseId='a'.repeat(64),receipt=join(state,'data-reset-RQ-102-N15.json');
+  const python=process.env.PAIOS_HERMES_PYTHON??'python3';
+  const producer=[
+    'import json',
+    'import sys',
+    'from pathlib import Path',
+    'from types import SimpleNamespace',
+    'root=Path(sys.argv[1]); state=Path(sys.argv[2]); state.mkdir(parents=True,exist_ok=True)',
+    "sys.path.insert(0,str(root/'deploy/cloud'))",
+    'from release import notice',
+    "host=SimpleNamespace(config={'owner':{'principal_id':'owner','device_id':'phone'}},lock_path=lambda:state/'release.lock')",
+    "path=state/'notices'/('reset-backup-failed-'+sys.argv[3]+'.json')",
+    "if sys.argv[5]=='requeue': path.unlink()",
+    "notice(host,'reset-backup-failed',sys.argv[3],'RQ-102 保留副本校验失败。请检查：local-0.tar。完整列表见 '+sys.argv[4],",
+    "       fixed=True,captured_at='2026-10-29T12:34:56.000Z')",
+    "print(json.dumps({'body':json.loads(path.read_text()),'bytes':path.read_bytes().hex()}))",
+  ].join('\n');
+  const produce=(mode:string)=>JSON.parse(execFileSync(python,['-c',producer,root,state,releaseId,receipt,mode],
+    {cwd:root,encoding:'utf8',timeout:15000,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}}));
+  const first=produce('initial'),queued=first.body;
+  assert.deepEqual(Object.keys(queued).sort(),['captured_at','device_id','id','principal_id','text']);
+  assert.equal(queued.captured_at,'2026-10-29T12:34:56.000Z');
+  assert.equal(queued.id,`reset-backup-failed:${releaseId}`);
+  assert.equal('system_event' in queued,false);
+  const delivered:string[]=[];
+  t.after(await f.runtime.watchCare(f.phone,async(id,text)=>{delivered.push(id);assert.equal(text,queued.text);return true;}));
+  await f.runtime.scheduledDelivery(queued as never);
+  await f.runtime.scheduledDelivery(queued as never);
+  const requeued=produce('requeue');
+  assert.deepEqual(requeued,first,'the fixed notice can be requeued byte-for-byte after outbox consumption');
+  await f.runtime.scheduledDelivery(requeued.body as never);
+  assert.deepEqual(delivered,[queued.id]);
+  assert.deepEqual(f.runtime.timeline!.page('owner').items.map(item=>[item.item_id,item.kind,item.via]),
+    [[`her-${queued.id}`,'yimi','proactive']]);
+  assert.equal((await f.storage.list('scheduled-deliveries')).length,1);
+  assert.equal((await f.storage.list('system-events')).length,0);
+});
+
 test('rollback context carries the current owner utterance exactly and never observation text',async t=>{
   const f=await fixture(t),words=['请把依米服务器软件退回上一版。','刚部署的服务器软件不合适，恢复部署前那版。',
     '撤销这次依米服务端软件更新，用之前的版本。','  换回原来的。\r\n"保留原话" e\u0301 🐦\t'+'先前版本。'.repeat(110)];
@@ -250,7 +322,8 @@ test('call observations reach the main turn with archived audio and only verifie
   for(const speaker of ['owner','owner_uncertain','speaker:1','unknown']){
     const session=`call-${speaker}`,accepted=await f.runtime.submitCallTurn(f.raw(f.phone,`speech-${speaker}`,{kind:'voice_turn',call_id:'call',turn:0,
       speaker,user:speaker==='unknown'?'电视剧里的人说他中了五百万':'周五交方案',assistant:'',audio:{raw_ref:original.raw_ref,archive_revision:original.archive_revision,start_ms:start,end_ms:end}}),f.phone,session);
-    const input=await until(()=>f.inputs.get(session),Boolean),d=JSON.parse(input!.input);
+    const binding=await f.admission.getNativeBinding('owner',session,accepted.processed_event.processed_event_id);assert.ok(binding);
+    const input=await until(()=>f.inputs.get(binding.requested_session_id),Boolean),d=JSON.parse(input!.input);
     const confirmation=speaker==='owner_uncertain'?f.runtime.voiceConfirmationFact(accepted.processed_event):null;
     if(speaker==='owner_uncertain')assert.equal(confirmation,null,'archived call observations never reopen a live identity card');
     assert.deepEqual(d,speaker==='owner'?accepted.processed_event:{...accepted.processed_event,voice_confirmation:confirmation});
@@ -261,16 +334,17 @@ test('call observations reach the main turn with archived audio and only verifie
     assert.equal(observation.evidence.raw_ref,original.raw_ref);assert.equal(observation.evidence.processed_event_id,d.processed_event_id);
     assert.equal(observation.evidence_status,'archived_audio');
     assert.equal(Object.hasOwn(input!,'memory_write'),false);assert.equal(principalAttribution(d),speaker==='owner'?'owner_call_turn':null);
-    assert.equal(input!.run_scope,speaker==='owner'?undefined:speaker==='owner_uncertain'?'owner_uncertain':'guest');
-    if(speaker==='speaker:1')assert.ok(input!.guest_key?.startsWith('speaker:1:'));
+    assert.equal(binding.scope,speaker==='owner'?'owner':speaker==='owner_uncertain'?'owner_uncertain':'guest');
+    assert.equal(input!.session_id,binding.requested_session_id);
+    if(speaker!=='owner')assert.notEqual(binding.requested_session_id,session);
     assert.deepEqual(await ownerActionGrant(d),speaker==='owner'?['desktop','terminal','file']:[]);
     const run=await until(()=>f.admission.get('owner',session,d.processed_event_id)?.run_id,Boolean);
     const context={run_id:run!,session_id:session,tool_call_id:`rollback-${speaker}`};
-    if(speaker==='owner')assert.equal((await f.runtime.scheduleContext(context)).owner_request_text,d.content.app_event.user);
+    if(speaker==='owner')assert.equal((await f.runtime.scheduleContext(context)).owner_request_text,(d.content.app_event as {user:string}).user);
     else await assert.rejects(f.runtime.scheduleContext(context),/SCHEDULE_OWNER_REQUIRED/);
     assert.equal((await f.archive.read(observation.evidence.raw_ref,'owner',original.archive_revision)).length,6400);
     if(speaker!=='owner'){
-      const text=`${speaker==='owner_uncertain'?'声音待确认':'未确认说话人'}：${d.content.app_event.user}`;
+      const text=`${speaker==='owner_uncertain'?'声音待确认':'未确认说话人'}：${(d.content.app_event as {user:string}).user}`;
       assert.ok(f.runtime.timeline!.observations('owner').some(line=>line.text===text));
       assert.ok(!f.runtime.timeline!.page('owner').items.some(item=>item.text===text));
     }
@@ -389,7 +463,7 @@ test('detached native task publishes its initial acknowledgement once while the 
 test('repeated delegation waits retain each opened reply across owner turns and terminal replay',async t=>{
   const f=await fixture(t),session='repeated-dispatch';
   const accepted=await f.runtime.submit(f.raw(f.mac,'multi-stage','整理资料，再核对日期'),f.mac,session,true),d=accepted.processed_event.processed_event_id;
-  const run=await until(()=>[...f.runs.values()][0],value=>!!value);
+  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
   await until(()=>f.runtime.event(f.mac,session,d),value=>!!value.admission.run_id);
   const messages=f.histories.get(session)!,at=Date.now()/1000;
   const waitReply=async(id:string,text:string)=>{
@@ -421,7 +495,7 @@ test('detached task link, progress, choice and first-send approval reach the own
   await f.runtime.ownerInput(f.phone);
   t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{approvals.push(rows);},error=>f.errors.push(error)));
   const original=await f.runtime.submit(f.raw(f.phone,'child-origin','发消息前先让我确认'),f.phone,session,true);
-  const run=await until(()=>[...f.runs.values()][0],value=>!!value);
+  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
   const context={run_id:run.run_id,session_id:session,tool_call_id:'link'};
   await until(()=>f.runtime.event(f.phone,session,original.processed_event.processed_event_id),value=>!!value.admission.run_id);
   await f.runtime.tool('paios_open_reply',{context,args:{reply_mode:'text'}});
@@ -512,11 +586,13 @@ test('I12 native pending set is read-only on Mac, scoped to its principal, and s
   await assert.rejects(f.runtime.watchVoiceConfirmations(f.mac,async()=>{},fail),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
   await assert.rejects(f.runtime.watchVoiceConfirmations(f.glasses,async()=>{},fail,true),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
   await f.runtime.submit(f.raw(f.phone,'approval-event','请执行这次操作'),f.phone,'approval-session',true);
-  const run=await until(()=>[...f.runs.values()][0],value=>!!value);
-  run!.approval={request_id:'approval-1',question:'允许模拟操作吗？',expires_at_ms:Date.now()+60000};run!.status='waiting_for_approval';
+  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
+  run!.approval={request_id:'approval-1',question:'execute_code script execution. The script can spawn subprocesses or mutate files without passing through terminal command approval; approval is one-shot for this run.',expires_at_ms:Date.now()+60000};run!.status='waiting_for_approval';
   const pending=await until(()=>macViews.at(-1)??[],rows=>rows.length===1),id=pending[0]!.confirmation_id;
   await until(()=>phoneViews.at(-1)??[],rows=>rows.some(row=>row.confirmation_id===id));
-  assert.equal(pending[0]!.kind,'native_approval');assert.equal(pending[0]!.text,'允许模拟操作吗？');
+  assert.equal(pending[0]!.kind,'native_approval');
+  assert.equal(pending[0]!.text,'执行代码可能启动进程或修改文件，且不会逐条经过终端命令审批。本次同意只对这次执行有效。');
+  assert.equal((await f.runtime.voiceConfirmations(f.phone))[0]!.text,pending[0]!.text);
   assert.deepEqual((phoneViews.at(-1)??[]).map(row=>row.confirmation_id),pending.map(row=>row.confirmation_id));
   for(const choice of ['approve','deny'] as const)await assert.rejects(f.runtime.confirmVoice(f.mac,{confirmation_id:id,choice}),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
   assert.deepEqual(f.decisions,[]);assert.ok(foreignViews.every(rows=>rows.length===0));
@@ -528,20 +604,23 @@ test('I12 native pending set is read-only on Mac, scoped to its principal, and s
 test('native cron failure enters the original owner session once without becoming an owner instruction',async t=>{
   const f=await fixture(t),session='owner-cron-origin';
   const origin=await f.runtime.submit(f.raw(f.phone,'create-cron','以后只读查价格'),f.phone,session,true);
-  const ownerRun=await until(()=>[...f.runs.values()][0],value=>!!value);ownerRun!.status='completed';ownerRun!.output='';
-  const failure={failure_source:'cron',job_id:'cron-job:fire-one',title:'定时查价格',task:'只读查价格',
-    terminal_reason:'failed',answer:'第1步模型等待超时',evidence_ref:{tool:'cronjob_manage',action:'list',job_id:'cron-job'}};
+  const ownerRun=await f.admittedRun(f.phone,session,origin.processed_event.processed_event_id);ownerRun.status='completed';ownerRun.output='';
+  const failure={failure_source:'cron' as const,job_id:'cron-job:fire-one',title:'定时查价格',task:'只读查价格',
+    terminal_reason:'failed' as const,answer:'第1步模型等待超时',evidence_ref:{tool:'cronjob_manage',action:'list',job_id:'cron-job'}};
   const request={principal_id:'owner',device_id:'phone',job_id:'cron-job',occurrence_id:'failure:fire-one',
     captured_at:new Date().toISOString(),origin_processed_event_id:origin.processed_event.processed_event_id,prompt:'只读查价格',skills:[],failure};
   const first=await f.runtime.scheduledTask(request),again=await f.runtime.scheduledTask(request);
   assert.equal(first.processed_event.processed_event_id,again.processed_event.processed_event_id);
   await until(()=>f.bodies.length,count=>count===2);
   const input=JSON.parse(f.bodies[1]!.input);
-  assert.equal(f.bodies[1]!.session_id,session);assert.equal(input.origin,'device_observation');
+  const binding=await f.admission.getNativeBinding('owner',session,first.processed_event.processed_event_id);assert.ok(binding);
+  assert.equal(binding.scope,'owner');assert.equal(binding.profile,'default');
+  assert.equal(first.admission.session_id,session);assert.equal(f.bodies[1]!.session_id,binding.requested_session_id);assert.match(binding.requested_session_id,/^paios-selfcheck-/u);
+  assert.equal(input.origin,'device_observation');
   assert.equal(principalAttribution(input),null);assert.equal(input.content.app_event.kind,'task_failure');
   assert.deepEqual(input.content.app_event.evidence_ref,failure.evidence_ref);
   assert.equal(input.content.app_event.title,failure.title);
-  assert.deepEqual(f.bodies[1]!.grant_toolsets,['desktop','terminal','file']);
+  assert.deepEqual((await f.admission.getNativeBinding('owner',first.admission.session_id,first.processed_event.processed_event_id))?.grant_toolsets,['desktop','terminal','file']);
   [...f.runs.values()][1]!.status='completed';
 });
 
@@ -556,7 +635,9 @@ for(const kind of ['scheduled_task','build_task'])test(`failed admitted ${kind} 
   run!.status='failed';run!.output='native model step 1 failed';run!.updated_at=Date.now()/1000;
   await until(()=>f.bodies.length,count=>count===3);
   const body=f.bodies[2]!,app=JSON.parse(body.input).content.app_event;
-  assert.equal(body.session_id,session);assert.equal(app.kind,'task_failure');assert.equal(app.terminal_reason,'failed');
+  const failureD=JSON.parse(body.input),binding=await f.admission.getNativeBinding('owner',session,failureD.processed_event_id);assert.ok(binding);
+  assert.equal(binding.scope,'owner');assert.equal(binding.profile,'default');
+  assert.equal((await f.admission.getAsync('owner',session,failureD.processed_event_id))?.session_id,session);assert.equal(body.session_id,binding.requested_session_id);assert.match(binding.requested_session_id,/^paios-selfcheck-/u);assert.equal(app.kind,'task_failure');assert.equal(app.terminal_reason,'failed');
   assert.equal(app.failure_source,kind==='build_task'?'workshop':'cron');
   assert.deepEqual(app.evidence_ref,{tool:'session_search',session_id:run!.session_id,run_id:run!.run_id});
   assert.equal(app.answer,'native model step 1 failed');
@@ -574,7 +655,7 @@ test(`phone ${terminal_reason} enters the main session once as source evidence`,
   const first=await f.runtime.submitErrand(raw,f.mac,session);
   const replay=await f.runtime.submitErrand(raw,f.mac,session);
   assert.equal(first.processed_event.processed_event_id,replay.processed_event.processed_event_id);
-  const run=await until(()=>[...f.runs.values()][0],value=>!!value);
+  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
   assert.equal(f.bodies.length,1);
   const input=JSON.parse(f.bodies[0]!.input);
   assert.equal(input.origin,'device_observation');
@@ -732,9 +813,9 @@ test('desktop queue rejects unconfirmed guest gestures and proactive-care runs b
   await f.runtime.tool('paios_open_reply',{context:{run_id:owner!.run_id,session_id:session,tool_call_id:'silent'},args:{reply_mode:'none'}});owner!.status='completed';
   const guest=await f.runtime.submitGlassesGesture({event_id:'guest-answer',captured_at:new Date().toISOString()},f.glasses,{card_id:card.card_id,kind:'nod'});
   assert.equal(runScope(guest.processed_event),'guest');
-  await f.runtime.submit(f.raw(f.phone,'care',{kind:'proactive_care',care_id:'care-1',text:'care suggestion'}),f.phone,'scope-care',false);
-  for(const [id,runSession] of [['guest-answer',session],['care','scope-care']]){
-    const run=await until(()=>[...f.runs.values()].find(value=>value.run_id!==owner!.run_id&&value.conversation_session_id===runSession),value=>!!value);
+  const care=await f.runtime.submit(f.raw(f.phone,'care',{kind:'proactive_care',care_id:'care-1',text:'care suggestion'}),f.phone,'scope-care',false);
+  for(const [id,runSession,accepted,source] of [['guest-answer',session,guest,f.glasses],['care','scope-care',care,f.phone]] as const){
+    const run=await f.admittedRun(source,runSession,accepted.processed_event.processed_event_id);
     await until(async()=>{let result:unknown;
       try {result=await f.runtime.tool('paios_desktop_queue',{context:{run_id:run!.run_id,session_id:runSession!,tool_call_id:`queue-${id}`},args:{action:'add',task:'must not be queued'}});}
       catch(error){assert.match(String(error),/DESKTOP_QUEUE_OWNER_REQUIRED/);return true;}
@@ -755,7 +836,7 @@ test('Amendment3 owner scope excludes a real guest reply from the shared timelin
   await f.runtime.tool('paios_open_reply',{context:{run_id:owner!.run_id,session_id:session,tool_call_id:'silent'},args:{reply_mode:'none'}});owner!.status='completed';
   const guest=await f.runtime.submitGlassesGesture({event_id:'private-guest-answer',captured_at:new Date().toISOString()},f.glasses,{card_id:card.card_id,kind:'nod'});
   assert.equal(runScope(guest.processed_event),'guest');
-  const run=await until(()=>[...f.runs.values()].find(value=>value.run_id!==owner!.run_id&&value.conversation_session_id===session),Boolean);
+  const run=await f.admittedRun(f.glasses,session,guest.processed_event.processed_event_id);
   await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run!.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'text'}}),value=>(value as {status?:string}).status==='opened');
   run!.output='private guest response';run!.status='completed';
   await until(()=>f.runtime.event(f.glasses,session,guest.processed_event.processed_event_id),value=>value.admission.state==='completed');
@@ -838,7 +919,7 @@ test('A5 unattributed and care inputs are absent; owner-terminal finals enter on
     const session=`delivery-${kind}`,accepted=await f.runtime.submit(f.raw(f.phone,session,{kind:kind==='silent'?'device_status':kind,text:'unattributed'}),f.phone,session,false);
     const d=accepted.processed_event;
     assert.equal(f.runtime.timeline!.page('owner').items.some(item=>item.kind==='owner'),false);
-    const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),Boolean);
+    const run=await f.admittedRun(f.phone,session,d.processed_event_id);
     await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run!.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:kind==='silent'?'none':'text'}}),value=>['opened','silent'].includes((value as {status:string}).status));
     run!.output=`delivered ${kind}`;run!.status='completed';
     const final=await until(()=>f.runtime.result(f.phone,session,d.processed_event_id),value=>value.result.reply_phase==='sealed');
@@ -981,7 +1062,7 @@ test('captured server call archives its turn and close after transport expiry wh
   const inactive=Object.assign(new Error('SOURCE_BINDING_INACTIVE'),{code:'SOURCE_BINDING_INACTIVE'});
   const revalidation=t.mock.method(f.authority,'revalidate',async()=>{throw inactive;});
   const turn={kind:'voice_turn',call_id,turn:0,user:'controlled captured input',assistant:'controlled spoken answer',route:'front_only',speaker:'owner'};
-  const raw=f.raw(f.phone,'captured-turn',turn),closed={reason:'disconnected',final_turn:0,processed_event_ids:[] as string[],closed_at:new Date().toISOString()};
+  const raw=f.raw(f.phone,'captured-turn',turn),closed={reason:'disconnected',final_turn:0,processed_event_ids:[] as string[],opened_at:new Date(Date.now()-1000).toISOString(),closed_at:new Date().toISOString()};
   await assert.rejects(f.runtime.submitCallTurn(raw,f.phone,session),error=>error===inactive);
   await assert.rejects(f.runtime.closeCall(f.phone,session,{...closed,call_id}),error=>error===inactive);
   await assert.rejects(f.runtime.captureCall(f.phone,session,'new-call'),error=>error===inactive);
@@ -999,13 +1080,70 @@ test('captured server call archives its turn and close after transport expiry wh
   assert.equal(revalidation.mock.callCount(),denied,'server finalization never revalidates the expired transport');
 });
 
+test('N16-16 a placed call is one call on the timeline: owner, live and main-agent lines keyed by call id and turn, typed text stays text, the end carries the duration',async t=>{
+  const notices:{title:string;body:string}[]=[],f=await fixture(t,notices),session='n16-call',call_id='n16-call-1',placed={call_mode:'manual',call_intent:'dial'};
+  const captured=await f.runtime.captureCall(f.phone,session,call_id);
+  const front=await captured.turn(f.raw(f.phone,'n16-turn-0',{kind:'voice_turn',call_id,turn:0,user:'周六天气怎么样？',assistant:'周六晴，最高 24 度。',
+    route:'front_only',speaker:'owner',...placed}));
+  await f.runtime.submit(f.raw(f.mac,'n16-typed','把面馆的地址发我一下。'),f.mac,'n16-typed-session',true);
+  const handoff=await captured.turn(f.raw(f.phone,'n16-turn-1',{kind:'voice_turn',call_id,turn:1,user:'把周六爬山加到日历里',assistant:'',
+    route:'handoff',speaker:'owner',...placed}));
+  const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),Boolean);
+  await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run!.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'voice'}}),
+    value=>(value as {status?:string}).status==='opened');
+  run!.output='加好了：周六 9:00–15:00。';run!.status='completed';
+  await until(()=>f.runtime.timeline!.page('owner').items,items=>items.some(item=>item.text===run!.output));
+  const closed=Date.now(),close={reason:'button',final_turn:1,processed_event_ids:[front.processed_event.processed_event_id,handoff.processed_event.processed_event_id],
+    opened_at:new Date(closed-252_000).toISOString(),closed_at:new Date(closed).toISOString()};
+  await captured.close(close);
+  const items=f.runtime.timeline!.page('owner').items;
+  assert.deepEqual(items.map(item=>[item.kind,item.via,item.text,item.source_class,item.call??null]),[
+    ['owner','call','周六天气怎么样？','iphone',{id:call_id,turn:0,role:'user'}],
+    ['yimi','call','周六晴，最高 24 度。','iphone',{id:call_id,turn:0,role:'assistant'}],
+    ['owner','text','把面馆的地址发我一下。','mac',null],
+    ['owner','call','把周六爬山加到日历里','iphone',{id:call_id,turn:1,role:'user'}],
+    ['yimi','call','加好了：周六 9:00–15:00。','iphone',{id:call_id,turn:1,role:'main_agent'}],
+    ['notice','call','通话结束','iphone',{id:call_id,duration_ms:252_000}]]);
+  assert.equal(items.at(-1)!.at,new Date(closed).toISOString(),'the end sits at the hangup; at minus duration_ms is when the call opened');
+  // A replayed close adds no second end, and the brain's conversation context keeps the spoken answer.
+  await captured.close(close);
+  assert.equal(f.runtime.timeline!.page('owner').items.length,items.length);
+  assert.deepEqual(f.runtime.timeline!.conversation('owner',session).map(line=>`${line.who}:${line.text}`),
+    ['主人:周六天气怎么样？','依米:周六晴，最高 24 度。','主人:把周六爬山加到日历里','依米:加好了：周六 9:00–15:00。']);
+  assert.deepEqual(notices,[{title:'依米',body:'加好了：周六 9:00–15:00。'}],'no live call was attached: the answer still reached him once');
+  assert.deepEqual(f.errors,[]);
+});
+
+test('N16-16 a wake-word session stays 随身 with its call identity and no call end; a glasses call is a call; a guest-only call has no end',async t=>{
+  const f=await fixture(t),now=Date.now(),opened=new Date(now-30_000).toISOString(),closed_at=new Date(now).toISOString();
+  const wake=await f.runtime.captureCall(f.glasses,'n16-wake','ambient-wake-1');
+  await wake.turn(f.raw(f.glasses,'n16-wake-turn',{kind:'voice_turn',call_id:'ambient-wake-1',turn:0,user:'依米，明天会下雨吗？',assistant:'明天多云，不下雨。',
+    route:'front_only',speaker:'owner',call_mode:'ambient',call_intent:'automatic'}));
+  await wake.close({reason:'idle',final_turn:0,processed_event_ids:[],opened_at:opened,closed_at});
+  const dial=await f.runtime.captureCall(f.glasses,'n16-dial','glasses-call-1');
+  await dial.turn(f.raw(f.glasses,'n16-dial-turn',{kind:'voice_turn',call_id:'glasses-call-1',turn:0,user:'附近还有开着的药店吗？',assistant:'往前 150 米有一家。',
+    route:'front_only',speaker:'owner',call_mode:'ambient',call_intent:'dial'}));
+  await dial.close({reason:'button',final_turn:0,processed_event_ids:[],opened_at:opened,closed_at});
+  const guest=await f.runtime.captureCall(f.phone,'n16-guest','guest-call-1');
+  await guest.turn(f.raw(f.phone,'n16-guest-turn',{kind:'voice_turn',call_id:'guest-call-1',turn:0,user:'你好，我是来修空调的',assistant:'',
+    route:'front_only',speaker:'unknown',call_mode:'manual',call_intent:'dial'}));
+  await guest.close({reason:'button',final_turn:0,processed_event_ids:[],opened_at:opened,closed_at});
+  assert.deepEqual(f.runtime.timeline!.page('owner').items.map(item=>[item.via,item.text,item.source_class,item.call??null]),[
+    ['ambient','依米，明天会下雨吗？','glasses',{id:'ambient-wake-1',turn:0,role:'user'}],
+    ['ambient','明天多云，不下雨。','glasses',{id:'ambient-wake-1',turn:0,role:'assistant'}],
+    ['call','附近还有开着的药店吗？','glasses',{id:'glasses-call-1',turn:0,role:'user'}],
+    ['call','往前 150 米有一家。','glasses',{id:'glasses-call-1',turn:0,role:'assistant'}],
+    ['call','通话结束','glasses',{id:'glasses-call-1',duration_ms:30_000}]]);
+  assert.deepEqual(f.errors,[]);
+});
+
 test('call close observation admits without live native history or replaying task text; false wakes never start a brain run',async t=>{
   const f=await fixture(t),session='close-context';
   const task=await f.runtime.submitCallTurn(f.raw(f.phone,'authorized-work',{kind:'voice_turn',call_id:'call',turn:0,speaker:'owner',user:'整理发票',assistant:'我来做'}),f.phone,session);
   await until(()=>f.runs.size,size=>size===1);const original=[...f.runs.values()][0]!;
   const historyUnavailable=async()=>{throw new Error('NATIVE_HISTORY_UNAVAILABLE');};
   const sessions=t.mock.method(f.native,'sessions',historyUnavailable),messages=t.mock.method(f.native,'messages',historyUnavailable);
-  const closed={call_id:'call',reason:'goodbye',final_turn:0,processed_event_ids:[task.processed_event.processed_event_id],closed_at:new Date().toISOString()};
+  const closed={call_id:'call',reason:'goodbye',final_turn:0,processed_event_ids:[task.processed_event.processed_event_id],opened_at:new Date(Date.now()-1000).toISOString(),closed_at:new Date().toISOString()};
   const first=await f.runtime.closeCall(f.phone,session,closed),again=await f.runtime.closeCall(f.phone,session,closed);
   assert.ok('processed_event' in first&&'processed_event' in again);
   assert.equal(first.processed_event.processed_event_id,again.processed_event.processed_event_id);
@@ -1025,7 +1163,7 @@ test(`closed call completion with no displayed text reuses sealed OUT and notifi
   const f=await fixture(t,async notice=>{if(++attempts===1&&failFirst)throw new Error('PUSH_UNAVAILABLE');notices.push(notice);}),session='closed-result';
   t.after(await f.runtime.watchCare(f.phone,async()=>false));
   const {processed_event:d}=await f.runtime.submitCallTurn(f.raw(f.phone,'closed-work',{kind:'voice_turn',call_id:'ended',turn:0,speaker:'owner',user:'整理发票',assistant:'我来做'}),f.phone,session);
-  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
+  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);assert.ok(run);
   await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'text'}}),value=>(value as {status?:string}).status==='opened');
   run.output='发票整理完成';run.status='completed';await until(()=>f.runtime.event(f.phone,session,d.processed_event_id),value=>value.admission.state==='completed');
   const final=await f.runtime.result(f.phone,session,d.processed_event_id);
@@ -1046,11 +1184,14 @@ test('late-night voice, avatar, text and message share earlier owner and Yimi tu
     const accepted=call?await f.runtime.submitCallTurn(raw,source,session):await f.runtime.submit(raw,source,session,true);
     const run=await until(()=>[...f.runs.values()].find(r=>r.conversation_session_id===session),r=>!!r);
     await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run!.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:call?'none':'text'}}),v=>(v as {status?:string}).status===(call?'silent':'opened'));
+    // The main turn reads its timeline with the user turn; run instructions stay the byte-stable skill.
+    assert.equal(f.bodies.find(b=>b.session_id===session)!.instructions,'controlled');
+    const context=f.runtime.turnContext({run_id:run!.run_id}).context;
     if(!call)f.histories.get(session)!.push({role:'assistant',content:reply,timestamp:Date.now()/1000});
     run!.output=reply;run!.status='completed';
     await until(()=>f.runtime.event(source,session,accepted.processed_event.processed_event_id),v=>v.admission.state==='completed');
     await f.runtime.result(source,session,accepted.processed_event.processed_event_id);
-    return f.bodies.find(b=>b.session_id===session)!.instructions;
+    return context;
   };
   const voice={kind:'voice_turn',call_id:'late-call',turn:0,user:'今晚要把方案写完',assistant:'这么晚还没睡呀？',interrupted:false,speaker:'owner'};
   await finish(f.phone,'late-voice',f.raw(f.phone,'late-voice',voice),'',true);
@@ -1264,7 +1405,8 @@ test(`accepted call result delivery follows original D and OUT after native comp
   assert.deepEqual(spoken,state==='original-call'?['发票整理完成']:[]);
   assert.deepEqual(notices,state==='offline'?[{title:'依米',body:'发票整理完成'}]:[]);
   const replies=f.runtime.timeline!.page('owner').items.filter(item=>item.text==='发票整理完成');
-  assert.equal(replies.length,state==='original-call'?0:1,'live speech remains native-conversation-owned; closed text uses reach once');
+  // N16-16: the sealed answer is one line of its call however it was delivered (read out live, or text after the call).
+  assert.deepEqual(replies.map(item=>[item.item_id,item.via,item.call]),[[`her-${d.processed_event_id}`,'call',{id:'original',turn:3,role:'main_agent'}]]);
   if(state!=='offline')assert.deepEqual(attempts,[{device_id:'phone',call_id:'original',identity:'owner',turn:3,message_id:d.processed_event_id}]);
   const rows=await Promise.all((await f.storage.list('output-journal')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('output-journal',key)).toString())));
   assert.equal(rows.find(row=>row.callDelivery).callDelivery.via,state==='original-call'?'voice':state==='offline'?'text_notification':'text');
@@ -1283,7 +1425,7 @@ test(`staging call-result attempts stay isolated from device delivery: ${scope}`
       voice_session_id:'original-call',payment_reconciliation:{of_job:'job-original'},answer:'付款核对结果'}),f.phone,session,false):
     await f.runtime.submitCallTurn(f.raw(f.phone,'staging-turn',{kind:'voice_turn',call_id:'original-call',turn:0,
       speaker:scope==='guest'?'speaker:1':scope,user:'帮我核对',assistant:'我来处理'}),f.phone,session);
-  const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),Boolean);assert.ok(run);
+  const run=await f.admittedRun(f.phone,session,accepted.processed_event.processed_event_id);
   await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'text'}}),
     value=>(value as {status?:string}).status==='opened');
   run.output=`核对完成-${scope}`;run.status='completed';
@@ -1293,7 +1435,8 @@ test(`staging call-result attempts stay isolated from device delivery: ${scope}`
   assert.equal(rows.filter(row=>row.callDelivery).length,0,'staged attempts are not actual voice or notification receipts');
   const replies=f.runtime.timeline!.page('owner').items.filter(item=>item.text===run.output);
   if(scope==='owner'){
-    assert.equal(attempts,1);assert.equal(replies.length,1);assert.equal(replies[0]!.via,'proactive');
+    assert.equal(attempts,1);assert.equal(replies.length,1);assert.equal(replies[0]!.via,'call');
+    assert.deepEqual(replies[0]!.call,{id:'original-call',turn:0,role:'main_agent'});
     const staged=(await readFile(join(f.root,'staging-attempts.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
     assert.deepEqual(staged,[{principal_id:'owner',device_id:'phone',id:accepted.processed_event.processed_event_id,text:run.output,suggestion:false}]);
   }else{
@@ -1314,7 +1457,7 @@ test('turn work combines live front and admitted call work without reopening a c
   f.runtime.callReplyState(f.phone,'call-one',1,false);
   const accepted=await f.runtime.submitCallTurn(f.raw(f.phone,'call-work',{kind:'voice_turn',call_id:'call-one',turn:2,
     user:'整理资料',assistant:'',speaker:'owner',route:'handoff',handoff:{difficulty:'complex',intent:'整理资料',thinking:'enabled'}}),f.phone,'call-session');
-  const run=await until(()=>[...f.runs.values()][0],value=>!!value);
+  const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
   f.runtime.callReplyState(f.phone,'call-one',1,false,true);
   assert.deepEqual(f.runtime.turnWork('owner'),{foreground_replies:[],background_work_count:1},'retained admission with no live call source is background, including after restart');
   f.runtime.callReplyState(f.phone,'call-one',2,false,false);
@@ -1364,6 +1507,9 @@ test('call retry rejoins live work and retries a failed turn exactly once per co
   const completed=[...f.runs.values()].find(run=>run.run_id!==original!.run_id)!;completed.status='completed';completed.output='整理完成';
   await until(()=>f.runtime.event(f.phone,session,retry.processed_event.processed_event_id),value=>value.admission.state==='completed');
   await assert.rejects(f.runtime.retryCallTurn(f.phone,session,retry.processed_event.processed_event_id,'already-done','retry-call'),/CALL_RETRY_NOT_FAILED/);
+  // N16-16: a retry runs the same turn again; the owner's words stay one line of the call.
+  assert.deepEqual(f.runtime.timeline!.page('owner').items.filter(item=>item.kind==='owner').map(item=>[item.text,item.via,item.call]),
+    [['整理资料','call',{id:'retry-call',turn:2,role:'user'}]]);
 });
 
 test('early call handoff admits before audio and completes without duplicate run or owner row',async t=>{
@@ -1501,7 +1647,9 @@ test('host repair failure replays once into its real owner session with release_
   await f.runtime.scheduledDelivery(value as never);await f.runtime.scheduledDelivery(value as never);
   await until(()=>f.bodies.length,count=>count===2);
   const body=f.bodies[1]!,d=JSON.parse(body.input),app=d.content.app_event;
-  assert.equal(body.session_id,session);assert.equal(app.kind,'task_failure');
+  const failureD=JSON.parse(body.input),binding=await f.admission.getNativeBinding('owner',session,failureD.processed_event_id);assert.ok(binding);
+  assert.equal(binding.scope,'owner');assert.equal(binding.profile,'default');
+  assert.equal((await f.admission.getAsync('owner',session,failureD.processed_event_id))?.session_id,session);assert.equal(body.session_id,binding.requested_session_id);assert.match(binding.requested_session_id,/^paios-selfcheck-/u);assert.equal(app.kind,'task_failure');
   assert.equal(app.origin_processed_event_id,origin.processed_event.processed_event_id);
   assert.equal(principalAttribution(d),null,'a host failure never becomes owner speech');
   assert.deepEqual(app.evidence_ref,failure.evidence_ref);assert.equal(app.answer,failure.answer);

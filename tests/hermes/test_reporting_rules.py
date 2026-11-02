@@ -1,30 +1,16 @@
 """One product reporting contract reaches main and selfcheck native prompts."""
 from pathlib import Path
-from types import SimpleNamespace
-from test_skill_authority import profile
 from test_consent_nonblocking import consent
+from test_provider_context import schemas, native_runtime
 import pytest
 
 
 PRODUCT = Path(__file__).parents[2] / 'integrations/hermes/personal_aios'
 
 
-def test_shared_reporting_contract_reaches_native_parent_and_child(profile, monkeypatch):
-    from hermes_cli import plugins
-    from integrations.hermes import personal_aios
+def test_shared_reporting_contract_reaches_native_parent_and_child(consent):
     from run_agent import AIAgent
     from tools.delegate_tool_progress import _build_child_system_prompt
-    manager = plugins.PluginManager()
-    manager._discovered = True
-    context = plugins.PluginContext(plugins.PluginManifest(
-        name='personal_aios', key='personal_aios', source='user'), manager)
-    personal_aios.register(SimpleNamespace(
-        register_memory_provider=lambda *a: None, register_tool=lambda *a, **kw: True,
-        register_hook=lambda *a: None, register_middleware=lambda *a: None,
-        register_platform=lambda *a, **kw: None,
-        register_platform_handler=lambda *a: None,
-        register_system_prompt_section=context.register_system_prompt_section))
-    monkeypatch.setattr(plugins, '_plugin_manager', manager)
     heading = '### 只报告记录支持的事实'
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
     rules = (heading + main.split(heading, 1)[1].split('\n### ', 1)[0]).strip()
@@ -50,3 +36,28 @@ def test_native_dual_loader_owns_one_shared_reporting_section(consent):
     assert consent.manager.unload('personal_aios')
     assert consent.manager.render_system_prompt_sections({}) == []
     assert not consent.manager._memory_hook_registrations
+
+
+@pytest.mark.parametrize('consent', ['general-first', 'memory-first'], indirect=True)
+def test_native_reporting_section_uses_current_platform_receipt_contract(consent):
+    sections = [section for section in consent.manager.render_system_prompt_sections({})
+                if section.id == 'personal-aios.reporting']
+    assert len(sections) == 1
+    reporting = sections[0].content
+    assert 'report={refs,deferred_count,model_view}' in reporting
+    assert 'ReceiptLedger' in reporting and 'carry' in reporting and 'novelty' in reporting
+    main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
+    for obsolete in ('task_records', 'confirmation_receipts', 'prior_reports',
+                     'local_reports', 'report_delta', 'observation_facts'):
+        assert obsolete not in main, obsolete
+    for rule in ('模型说法不是事实', '账户批准不证明实体点击',
+                 '未变化的事实不是新进展', '读取 report 不产生 ACK',
+                 '只有 OUT 验证的设备显示或播放 ACK 才推进已送达事实记录',
+                 'ACK 未知不把同一事实变成新事实', '已经说过的内容不重复总结',
+                 '报告投递失败不撤销原任务成功', 'task_retry_allowed=false',
+                 'unknowns 和已鉴权原始来源中的未知均须保留',
+                 '不补造数值或单位', '101 ms 就是 101 ms',
+                 '已鉴权 task_failure D 中的 execution、delivery、request_context'):
+        assert rule in reporting, rule
+    assert '平台根据已鉴权失败观察' in main
+    assert '由原生层分派' not in main

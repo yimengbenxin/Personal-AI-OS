@@ -107,21 +107,11 @@ function internalSource(
 export function createRealtimePublicControlT04OwnerWriter(
   options: RealtimePublicControlT04OwnerWriterOptions,
 ): RealtimePublicControlT04OwnerWriter {
-  if (options === null || typeof options !== "object" || options.pool === undefined ||
-      typeof options.pool.connect !== "function" || options.service === undefined ||
-      typeof options.service.recordAcceptedUserActivity !== "function") {
-    throw new Error("T04_OWNER_WRITER_OPTIONS_INVALID");
-  }
-  if (options.stream !== undefined && typeof options.stream.readByIdempotency !== "function") {
-    throw new Error("T04_OWNER_WRITER_STREAM_INVALID");
-  }
   const purpose = options.purpose ?? "cycling_assistant";
   if (typeof purpose !== "string" || purpose.length === 0 || purpose !== purpose.trim()) {
     throw new Error("T04_OWNER_WRITER_PURPOSE_INVALID");
   }
-  if (options.source !== undefined &&
-      (options.source.environment !== "production" || typeof options.source.subscribe !== "function" ||
-       typeof options.source.isReady !== "function")) {
+  if (options.source !== undefined && options.source.environment !== "production") {
     throw new Error("T04_OWNER_WRITER_SOURCE_INVALID");
   }
 

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://personal-ai-os.local/contracts/terminal-message.v1.json",
-  "version": 4,
+  "version": 5,
   "schema": "paios.central.text-envelope.v1",
   "input_topic": "paios.central.text.v1",
   "output_topic": "paios.central.sealed-text.v1",
@@ -120,6 +120,7 @@
             "text",
             "ptt",
             "ambient",
+            "call",
             "errand",
             "proactive",
             "queue"
@@ -155,6 +156,9 @@
           "items": {
             "$ref": "#/$defs/timeline_attachment"
           }
+        },
+        "call": {
+          "$ref": "#/$defs/timeline_call"
         }
       },
       "dependencies": {
@@ -231,6 +235,85 @@
           "maximum": 9007199254740991
         }
       }
+    },
+    "timeline_call": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "description": "The call this item belongs to (via call; also via ambient for a session the wake word opened). A line carries its turn order and who said it: user is the owner, assistant the live call's own reply, main_agent the answer her main agent sealed for that turn. The call's end carries duration_ms from open to close; its at minus duration_ms is when the call opened. Group a call by id, never by item_id.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+        },
+        "turn": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "role": {
+          "enum": [
+            "user",
+            "assistant",
+            "main_agent"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "turn",
+            "role"
+          ],
+          "properties": {
+            "turn": {},
+            "role": {}
+          },
+          "not": {
+            "required": [
+              "duration_ms"
+            ],
+            "properties": {
+              "duration_ms": {}
+            }
+          }
+        },
+        {
+          "required": [
+            "duration_ms"
+          ],
+          "properties": {
+            "duration_ms": {}
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "turn"
+                ],
+                "properties": {
+                  "turn": {}
+                }
+              },
+              {
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {}
+                }
+              }
+            ]
+          }
+        }
+      ]
     },
     "avatar_profile": {
       "type": "object",
@@ -983,6 +1066,56 @@
           ],
           "head_seq": 2,
           "has_more": true
+        },
+        {
+          "schema_version": "paios.central.text-envelope.v1",
+          "operation": "timeline_items",
+          "session_id": "session-1",
+          "items": [
+            {
+              "seq": 3,
+              "item_id": "me-voice-turn-1",
+              "kind": "owner",
+              "via": "call",
+              "text": "周六天气怎么样？",
+              "at": "2026-10-14T14:02:05.000Z",
+              "source_class": "iphone",
+              "call": {
+                "id": "call-1",
+                "turn": 0,
+                "role": "user"
+              }
+            },
+            {
+              "seq": 4,
+              "item_id": "call-event-1",
+              "kind": "yimi",
+              "via": "call",
+              "text": "周六晴，最高 24 度。",
+              "at": "2026-10-14T14:02:05.000Z",
+              "source_class": "iphone",
+              "call": {
+                "id": "call-1",
+                "turn": 0,
+                "role": "assistant"
+              }
+            },
+            {
+              "seq": 5,
+              "item_id": "call-end-1",
+              "kind": "notice",
+              "via": "call",
+              "text": "通话结束",
+              "at": "2026-10-14T14:06:12.000Z",
+              "source_class": "iphone",
+              "call": {
+                "id": "call-1",
+                "duration_ms": 252000
+              }
+            }
+          ],
+          "head_seq": 5,
+          "has_more": false
         }
       ],
       "confirmations": [

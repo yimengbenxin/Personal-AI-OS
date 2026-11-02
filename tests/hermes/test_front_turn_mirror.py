@@ -31,10 +31,28 @@ async def test_front_mirror_survives_restart_is_native_readable_and_does_not_tou
     db.append_message('conversation', 'user', 'slow task')
     holder = 'pid=1:turn=slow:platform=api_server'
     assert db.acquire_session_turn_lease('conversation', holder, wait_seconds=0)
-    d = {'processed_event_id': 'front-event', 'principal_id': 'owner', 'user_identity': 'owner',
-        'origin': 'device_observation', 'media_type': 'app_event', 'captured_at': '2026-10-17T12:00:00Z',
-        'content': {'app_event': {'kind': 'voice_turn', 'user': '记住我刚吃了面条。', 'assistant': assistant, 'speaker': 'owner'}}}
-    body = {'session_id': 'conversation', 'processed_event_id': 'front-event',
+    root = Path(__file__).parents[2]
+    processed = subprocess.run(['node', '--input-type=module', '-e', """
+        import {RawArchive} from './01-product-half-finished/backend/services/personal-aios-integration/src/archive.ts';
+        import {PosixStorage} from './01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
+        import {UnifiedIngress} from './01-product-half-finished/backend/services/personal-aios-integration/src/ingress.ts';
+        import {readFileSync} from 'node:fs';
+        const {directory,assistant}=JSON.parse(readFileSync(0,'utf8')),storage=new PosixStorage(directory);
+        try {
+            const d=await new UnifiedIngress(new RawArchive(storage,1048576)).accept({
+                schema_version:'paios.event.v1',event_id:'front-event',device_id:'phone',device_type:'phone',
+                captured_at:'2026-10-17T12:00:00.000Z',source:{channel:'voice_front'},media_type:'app_event',
+                mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify({
+                    kind:'voice_turn',user:'记住我刚吃了面条。',assistant,speaker:'owner'}))},
+                {principal_id:'owner',device_id:'phone',device_type:'phone',consent_ref:'fixture',
+                 channel:'voice_front',submission:'owner_call_turn'});
+            console.log(JSON.stringify(d));
+        } finally {await storage.close();}
+    """], input=json.dumps({'directory': str(tmp_path / 'ingress'), 'assistant': assistant}),
+        text=True, capture_output=True, cwd=root, env=os.environ, timeout=15)
+    assert processed.returncode == 0, processed.stderr
+    d = json.loads(processed.stdout)
+    body = {'session_id': 'conversation', 'processed_event_id': d['processed_event_id'],
         'input': json.dumps(d, ensure_ascii=False), 'captured_at': d['captured_at']}
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:

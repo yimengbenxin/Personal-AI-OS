@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
 import {spawnSync} from 'node:child_process';
+import {pbkdf2} from 'node:crypto';
 import {PosixStorage} from '../src/storage.ts';
 import {canonical,digest,sha256} from '../src/contracts.ts';
 import type {FinalSession} from '../src/session-records.ts';
@@ -19,6 +20,27 @@ async function fixture(t:test.TestContext){
     objects:chunks.map((chunk,i)=>({key:sha256(chunk),offset:i?chunks[0]!.length:0,bytes:chunk.length})),ended_by:'explicit_stop'};
   return {root,storage,chunks,whole,metadata,key,alias,record};
 }
+
+test('reading a large compressed session leaves the event loop available',async t=>{
+  const f=await fixture(t),payload=Buffer.alloc(2048,0x41).toString('base64');
+  const record={...f.record,records:Array.from({length:2000},(_,n)=>({namespace:'stream-revisions',key:sha256(`journal-${n}`),bytes:payload}))};
+  await f.storage.publishFinal(record);
+  const reading=f.storage.readFinal(record.raw_ref);
+  const first=await Promise.race([reading.then(()=>'read'),new Promise<string>(resolve=>setImmediate(()=>resolve('event loop')))]);
+  assert.equal(first,'event loop','decompression must not prevent another event-loop turn');
+  assert.deepEqual(await reading,record);
+});
+
+test('a session deleted during decompression cannot be restored by its read cache',async t=>{
+  const f=await fixture(t);await f.storage.publishFinal(f.record);
+  const workers=Number(process.env.UV_THREADPOOL_SIZE??4),busy=Array.from({length:workers},()=>new Promise<void>((resolve,reject)=>{
+    pbkdf2('synthetic','fixture',200000,32,'sha256',error=>error?reject(error):resolve());
+  }));
+  const reading=f.storage.readFinal(f.record.raw_ref);
+  try{await new Promise<void>(resolve=>setImmediate(resolve));await f.storage.removeSessions([f.record.raw_ref]);
+    await reading;assert.equal(await f.storage.readFinal(f.record.raw_ref),null);
+  }finally{await Promise.all(busy);}
+});
 
 test('one compressed final resolves metadata aliases and raw slices after every old file is removed',async t=>{
   const f=await fixture(t);await f.storage.publish('objects',f.record.object_hash,f.whole);
@@ -36,7 +58,7 @@ test('one compressed final resolves metadata aliases and raw slices after every 
   assert.equal(await f.storage.hotSize('session-finals',id),finalBytes.length);
   assert.ok(await f.storage.modifiedAt('session-finals',id)>0);
   assert.deepEqual(await fs.readdir(join(f.root,'session-finals')),[]);
-  assert.deepEqual(await fs.readdir(join(f.root,'objects')),[f.record.object_hash]);
+  assert.deepEqual(await f.storage.listHot('objects'),[f.record.object_hash]);
   const db=new DatabaseSync(join(f.root,'session-records.sqlite'),{readOnly:true});
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get()!.n,1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM refs').get()!.n,4);
@@ -50,11 +72,11 @@ test('metadata replays keep folded winners; new single and batch raw publication
   assert.deepEqual((await f.storage.stageAlias('stream-revisions',f.key,f.alias)).winner,f.metadata);
   await f.storage.publishMany('stream-revisions',[{key:f.key,bytes:f.metadata}]);
   assert.deepEqual(await f.storage.listHot('stream-revisions'),[]);
-  assert.deepEqual(await fs.readdir(join(f.root,'objects')),[f.record.object_hash]);
+  assert.deepEqual(await f.storage.listHot('objects'),[f.record.object_hash]);
   assert.deepEqual(await f.storage.publish('objects',sha256(f.chunks[0]!),f.chunks[0]!),f.chunks[0]);
   await f.storage.publishMany('objects',[{key:sha256(f.chunks[1]!),bytes:f.chunks[1]!}]);
   for(const chunk of f.chunks)assert.deepEqual(await f.storage.readHot('objects',sha256(chunk)),chunk);
-  assert.deepEqual((await fs.readdir(join(f.root,'objects'))).sort(),[f.record.object_hash,...f.chunks.map(sha256)].sort());
+  assert.deepEqual((await f.storage.listHot('objects')).sort(),[f.record.object_hash,...f.chunks.map(sha256)].sort());
 });
 
 test('ownership and incomplete cleanup survive restart; final conflicts roll back atomically',async t=>{

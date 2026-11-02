@@ -208,6 +208,10 @@ final class WatchRideHandler {
     private var latestSequence: UInt64?
     private var currentWorkout: (id: String, startedAt: Date)?
     private var latestWorkoutSnapshot: Data?
+    private var terminalWorkoutID: String?
+    private var lastMetricSentAt: ContinuousClock.Instant?
+    private var pendingMetric: (snapshot: WatchCyclingMetricSnapshot, receivedAt: ContinuousClock.Instant)?
+    private var metricDelivery: Task<Void, Never>?
     var workoutSnapshotContext: [String: Any] {
         latestWorkoutSnapshot.map { [WatchCyclingWorkoutSnapshot.contextKey: $0] } ?? [:]
     }
@@ -220,6 +224,54 @@ final class WatchRideHandler {
     }
     func isLatest(_ value: UInt64) -> Bool { latestSequence == value }
     func metrics(_ snapshot: WatchCyclingMetricSnapshot, state: WatchCyclingWorkoutState?) -> UInt64? {
+        if state != nil {
+            // A rejected second start has its own attempt ID; the active ride continues.
+            if state != .started, let currentWorkout, currentWorkout.id != snapshot.workoutID {
+                return emitMetric(snapshot, state: state)
+            }
+            metricDelivery?.cancel()
+            metricDelivery = nil
+            pendingMetric = nil
+            if state == .started {
+                terminalWorkoutID = nil
+                lastMetricSentAt = nil
+            } else {
+                terminalWorkoutID = snapshot.workoutID
+            }
+            return emitMetric(snapshot, state: state)
+        }
+        guard terminalWorkoutID == nil,
+              currentWorkout == nil || currentWorkout?.id == snapshot.workoutID else { return nil }
+        let now = ContinuousClock.now
+        if let lastMetricSentAt, now < lastMetricSentAt.advanced(by: .seconds(1)) {
+            // Replace the pending value before encoding or allocating a persistent sequence.
+            pendingMetric = (snapshot, now)
+            latestSequence = nil
+            if metricDelivery == nil {
+                let deadline = lastMetricSentAt.advanced(by: .seconds(1))
+                metricDelivery = Task { [weak self] in
+                    do { try await ContinuousClock().sleep(until: deadline) }
+                    catch { return }
+                    guard let self, !Task.isCancelled else { return }
+                    self.metricDelivery = nil
+                    guard let pending = self.pendingMetric else { return }
+                    self.pendingMetric = nil
+                    // A suspended Watch must not send an expired metric when it wakes.
+                    guard pending.receivedAt.duration(to: .now) <= .seconds(WatchCyclingMetricEnvelope.freshnessInterval) else { return }
+                    self.lastMetricSentAt = .now
+                    _ = self.emitMetric(pending.snapshot, state: nil)
+                }
+            }
+            return nil
+        }
+        // A new callback can beat the suspended delivery task after its deadline.
+        metricDelivery?.cancel()
+        metricDelivery = nil
+        pendingMetric = nil
+        lastMetricSentAt = now
+        return emitMetric(snapshot, state: nil)
+    }
+    private func emitMetric(_ snapshot: WatchCyclingMetricSnapshot, state: WatchCyclingWorkoutState?) -> UInt64? {
         guard let value = sequence.next(),
               let data = try? WatchCyclingMetricEnvelope(snapshot: snapshot, sequence: value, workoutState: state).encodedStrict() else { return nil }
         latestSequence = value

@@ -53,6 +53,7 @@ final class WatchYimiStore: ObservableObject {
     private let credentials: any WatchCredentialStoring
     private let cacheKey = "paios.watch.yimi-state.v1"
     var onScopeChange: (() -> Void)?
+    var onHistoryChange: (() -> Void)?
     var sendAction: ((WatchAssistantAction, WatchYimiActionArguments) -> String?)?
     var currentScope: WatchBindingScope? { reducer.scope }
     var validCredential: WatchCredential? { validCredential(at: Date()) }
@@ -103,7 +104,10 @@ final class WatchYimiStore: ObservableObject {
             }
             let historyChanged = incoming.history_epoch != nil && incoming.history_epoch != state?.history_epoch
             if reducer.apply(incoming, fromContext: true) {
-                if historyChanged { lastReceipt = nil; lastCompletedRequest = nil }
+                if historyChanged {
+                    onHistoryChange?()
+                    lastReceipt = nil; lastCompletedRequest = nil
+                }
                 try publishState()
             }
             if let raw = context["watch_credential"] {
@@ -123,7 +127,10 @@ final class WatchYimiStore: ObservableObject {
             guard incoming.scope == currentScope else { report("忽略其他绑定的即时状态"); return }
             let historyChanged = incoming.history_epoch != nil && incoming.history_epoch != state?.history_epoch
             if reducer.apply(incoming, fromContext: false) {
-                if historyChanged { lastReceipt = nil; lastCompletedRequest = nil }
+                if historyChanged {
+                    onHistoryChange?()
+                    lastReceipt = nil; lastCompletedRequest = nil
+                }
                 try publishState()
             }
         } catch { report("即时状态接收失败：\(error)") }

@@ -17,7 +17,6 @@ async def test_failed_native_script_enters_main_agent_instead_of_only_notifying_
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     monkeypatch.delenv('PAIOS_STAGE', raising=False)
-    monkeypatch.setattr('gateway.warning_notifications.warning_notifications_enabled', lambda *args: warnings_enabled)
     owner = {'principal_id': 'fixture-owner', 'device_id': 'fixture-phone',
              'origin_processed_event_id': 'd:owner-request'}
     deliveries = []
@@ -31,7 +30,11 @@ async def test_failed_native_script_enters_main_agent_instead_of_only_notifying_
     token = set_hermes_home_override(tmp_path)
     try:
         cron.register(ctx, SimpleNamespace(_request=request))
-        (tmp_path / 'config.yaml').write_text('cron: {wrap_response: false}\nplatforms: {personal_aios: {enabled: true}}\n')
+        (tmp_path / 'config.yaml').write_text(
+            'cron: {wrap_response: false, failure_delivery: {personal_aios: raw_always}}\n'
+            'platforms: {personal_aios: {enabled: true}}\n'
+            f'display: {{suppress_warning_notifications: {str(not warnings_enabled).lower()}, '
+            'platforms: {personal_aios: {suppress_warning_notifications: false}}}\n')
         (tmp_path / 'scripts/fail.py').write_text('raise RuntimeError("fake model step 1 stalled")\n')
         adapter = platform_registry.create_adapter('personal_aios', PlatformConfig(enabled=True))
         job = create_job(prompt='只读检查报价', name='定时查价格', schedule='in 1m',

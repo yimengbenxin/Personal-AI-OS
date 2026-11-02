@@ -178,7 +178,6 @@ export class RealtimeCredentialFence implements CredentialFencePort {
   #closed = false;
 
   constructor(pool: Pool) {
-    if (!pool || typeof pool.connect !== "function") throw new TypeError("pool is required");
     this.#pool = pool;
   }
 
@@ -188,7 +187,6 @@ export class RealtimeCredentialFence implements CredentialFencePort {
 
   async lock(client: PoolClient, tupleInput: CredentialFenceTuple): Promise<void> {
     this.#assertOpen();
-    if (!client || typeof client.query !== "function") throw new TypeError("transaction client is required");
     const tuple = normalizeCredentialFenceTuple(tupleInput);
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -226,7 +224,6 @@ export class RealtimeCredentialFence implements CredentialFencePort {
 
   async install(client: PoolClient, tupleInput: CredentialFenceTuple): Promise<void> {
     this.#assertOpen();
-    if (!client || typeof client.query !== "function") throw new TypeError("transaction client is required");
     const tuple = normalizeCredentialFenceTuple(tupleInput);
     await this.lock(client, tuple);
     const active = await this.#readActive(client, tuple);
@@ -248,7 +245,6 @@ export class RealtimeCredentialFence implements CredentialFencePort {
 
   async withAdmission<T>(tupleInput: CredentialFenceTuple, callback: (client?: PoolClient) => Promise<T>): Promise<T> {
     this.#assertOpen();
-    if (typeof callback !== "function") throw new TypeError("admission callback is required");
     const tuple = normalizeCredentialFenceTuple(tupleInput);
     return withTransaction(this.#pool, async (client) => {
       await this.lock(client, tuple);

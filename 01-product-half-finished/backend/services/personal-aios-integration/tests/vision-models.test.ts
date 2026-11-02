@@ -6,7 +6,7 @@ import type {QwenVoiceConfiguration} from '../src/voice/qwen-resources.mjs';
 
 const voiceConfiguration: QwenVoiceConfiguration = {usable: true, provider: 'dashscope', model: 'qwen3.8-omni-flash-realtime',
   region: 'cn-beijing', endpoint: 'wss://synthetic.invalid', apiKey: 'existing-provider-key', voice: 'Tina', instructions: ''};
-const configuration={...voiceConfiguration,...parseEmbeddingConfiguration({model:'alternate-vl-embedding',endpoint:'https://alternate-embedding.invalid/vl-api'},voiceConfiguration)};
+const configuration={...voiceConfiguration,...parseEmbeddingConfiguration({model:'alternate-vl-embedding',endpoint:'https://alternate-embedding.invalid/vl-api'})};
 test('call intent transport sends only current utterance and rejects invalid public contracts',async()=>{
   const text='这一段由我来讲，你先安静一下',abort=new AbortController();
   let result:unknown={stop:true,guests:'unchanged',directed:true,hangup:false},status=200;
@@ -46,7 +46,9 @@ test('call intent has a three second deadline and preserves a shorter configured
   }
 });
 test('DashScope image and query share credentials and vector space; provider errors and dimension drift surface', async () => {
-  assert.throws(()=>parseEmbeddingConfiguration({model:''},configuration),/EMBEDDING_CONFIG/);
+  for(const missing of [undefined,{}, {model:'specified'}, {endpoint:configuration.endpoint}])
+    assert.throws(()=>parseEmbeddingConfiguration(missing),/EMBEDDING_CONFIG/);
+  assert.throws(()=>parseEmbeddingConfiguration({model:''}),/EMBEDDING_CONFIG/);
   const bodies: any[] = []; let mode = 'ok';
   const http: typeof fetch = async (url, options) => {
     assert.equal(String(url), configuration.endpoint);
@@ -100,23 +102,25 @@ test('caption declares a schema while owner questions retain the bounded free-te
 import {mkdtemp,readFile,readdir,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {parseCallTurnConfiguration} from '../src/voice/turn-model.mjs';
+import {parseCallTurnConfiguration,callThinkingSoundFits} from '../src/voice/turn-model.mjs';
 import {readTurnCorpus,readTurnAudio} from '../tools/turn-eval.ts';
-test('call turn configuration pins assets and binds enabled thinking audio to the selected model and voice',()=>{
+test('call turn configuration pins assets; the enabled thinking audio fits only the call model and voice it was rendered for',()=>{
   const pin={path:'/not-loaded/turn.onnx',sha256:'a'.repeat(64)},model='call-model',voice='call-voice';
   const config={enabled:true,model:pin,thinking_sound:{...pin,model,voice}};
-  assert.deepEqual(parseCallTurnConfiguration(config,model,voice),config);
+  assert.deepEqual(parseCallTurnConfiguration(config),config);
+  assert.equal(callThinkingSoundFits(config,model,voice),true);
   for(const selected of [[model,'other-voice'],['other-model',voice]])
-    assert.throws(()=>parseCallTurnConfiguration(config,selected[0]!,selected[1]!),/CALL_TURN_CONFIGURATION_INVALID/);
+    assert.equal(callThinkingSoundFits(config,selected[0]!,selected[1]!),false);
   const rollback={...config,enabled:false};
-  assert.deepEqual(parseCallTurnConfiguration(rollback,'other-model','other-voice'),rollback);
-  assert.deepEqual(parseCallTurnConfiguration({...config,thinking_reply_ms:2000},model,voice),{...config,thinking_reply_ms:2000});
+  assert.deepEqual(parseCallTurnConfiguration(rollback),rollback);
+  assert.equal(callThinkingSoundFits(rollback,model,voice),false);
+  assert.deepEqual(parseCallTurnConfiguration({...config,thinking_reply_ms:2000}),{...config,thinking_reply_ms:2000});
   for(const invalid of [{...config,unknown:true},{...config,enabled:'true'},{...config,collect:true},{...config,collect:false},
     {...config,threshold:1},{...config,max_wait_ms:99},{...config,thinking_reply_ms:2001},{...config,thinking_pause_ms:900},
     {...config,model:{...pin,path:'relative.onnx'}},{...config,model:{...pin,sha256:'invalid'}},
     {...config,thinking_sound:{...config.thinking_sound,sha256:'invalid'}},
     {...config,thinking_sound:{...config.thinking_sound,extra:true}}])
-    assert.throws(()=>parseCallTurnConfiguration(invalid,model,voice),/CALL_TURN_CONFIGURATION_INVALID/);
+    assert.throws(()=>parseCallTurnConfiguration(invalid),/CALL_TURN_CONFIGURATION_INVALID/);
 });
 test('offline corpus retains existing labels and legacy originals after collection removal',async t=>{
   const root=await mkdtemp(join(tmpdir(),'turn-collection-'));t.after(()=>rm(root,{recursive:true,force:true}));

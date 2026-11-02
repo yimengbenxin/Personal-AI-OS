@@ -1,0 +1,131 @@
+"""Release image regression: exact parents, changed dependencies and local build contexts."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location('build_images', ROOT / 'deploy/cloud/build_images.py')
+images = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(images)
+
+
+class ImageBuildTests(unittest.TestCase):
+    def test_parent_contract_rejects_dependency_drift_before_building(self):
+        contract = json.loads((ROOT / 'deploy/cloud/build-parents.n15.json').read_text())
+        # Public export rewrites package versions. Bind this fixture to the tested source's inputs.
+        contract['inputs'] = {name: images.blob(name) for name in contract['inputs']}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'parents.json'
+            path.write_text(json.dumps(contract))
+            actual_output = images.output
+            with patch.object(images, 'output', side_effect=lambda command: command[-1] if command[0] == 'docker' else actual_output(command)):
+                self.assertEqual(images.parent_contract(path), contract)
+            contract['inputs']['deploy/cloud/hermes.requirements.lock.txt'] = '0' * 40
+            path.write_text(json.dumps(contract))
+            with self.assertRaisesRegex(ValueError, 'BUILD_PARENT_INPUT_CHANGED'):
+                images.parent_contract(path)
+
+    def test_pinned_dockerfiles_are_the_ones_the_parents_were_validated_against(self):
+        # The public export never rewrites Dockerfiles, so these pins must match this tree exactly.
+        contract = json.loads((ROOT / 'deploy/cloud/build-parents.n15.json').read_text())
+        stale = [name for name, pinned in contract['inputs'].items()
+                 if name.startswith('deploy/cloud/Dockerfile.') and images.blob(name) != pinned]
+        self.assertEqual(stale, [])
+        self.assertIn('Dockerfile', json.dumps(contract['pin_review']))
+
+    def test_parent_build_updates_native_and_changed_dependencies_for_both_consumers(self):
+        contract_path = ROOT / 'deploy/cloud/build-parents.n15.json'
+        contract = json.loads(contract_path.read_text())
+        actual_blobs = {name: images.blob(name) for name in [*contract['inputs'], images.INTEGRATION + '/package-lock.json']}
+        contract['inputs'] = {name: actual_blobs[name] for name in contract['inputs']}
+        calls = []
+        environment = {f'PAIOS_{role.upper()}_IMAGE': 'paios-' + role + ':fixture' for role in images.ROLES}
+        environment['PAIOS_BUILD_COMMIT'] = 'a' * 40
+        # The N15 parent's locked native tree holds 3 tracked paths the new locked tree lacks.
+        parent_tree = ['gateway/run.py', 'tools/kept.py', 'gateway/platforms/old_reporting.py',
+                       'tests/fixtures/old_contract.json', 'tools/old dispatch.py']
+        new_tree = ['gateway/run.py', 'tools/kept.py', 'tools/new_thing.py']
+        def tree_listing(command):
+            if command[:2] == ['git', '-C']:
+                return '\0'.join(new_tree) + '\0'
+            if command[:2] == ['docker', 'run']:
+                self.assertEqual(command[-7:], ['-C', '/opt/hermes', 'ls-tree', '-r', '-z', '--name-only', 'HEAD'])
+                self.assertIn(contract['images']['hermes'], command)
+                return '\0'.join(parent_tree) + '\0'
+            return command[-1]
+        def build(builder, dockerfile, tag, contexts=(), **kwargs):
+            calls.append((tag, dockerfile.read_text(), dict(contexts), kwargs))
+            if 'hermes_native' in dict(contexts):
+                native = Path(dict(contexts)['hermes_native'])
+                self.assertFalse((native / '.dockerignore').exists())
+                self.assertEqual((native / 'hermes/.git/HEAD').read_text(), 'locked-head\n')
+                self.assertEqual((native / 'hermes/.dockerignore').read_text(), '.git\ntests\n')
+            return dict(tag=tag, id='sha256:' + 'a' * 64, size_bytes=1, seconds=0)
+        with tempfile.TemporaryDirectory() as directory:
+            cloud = Path(directory)
+            contract_path = cloud / 'parents.json'
+            contract_path.write_text(json.dumps(contract))
+            (cloud / '.build').mkdir()
+            (cloud / '.build/hermes/.git').mkdir(parents=True)
+            (cloud / '.build/hermes/.git/HEAD').write_text('locked-head\n')
+            (cloud / '.build/hermes/.dockerignore').write_text('.git\ntests\n')
+            for role in images.ROLES:
+                (cloud / ('Dockerfile.' + role)).write_text((images.CLOUD / ('Dockerfile.' + role)).read_text())
+            with patch.dict(os.environ, environment, clear=True), patch.object(images, 'CLOUD', cloud), \
+                    patch.object(images, 'output', side_effect=tree_listing), \
+                    patch.object(images, 'blob', side_effect=lambda name: actual_blobs[name]), \
+                    patch.object(images, 'build', side_effect=build), \
+                    patch.object(images, 'layout', side_effect=lambda image, path: 'oci-layout://' + str(path) + '@' + image), \
+                    patch.object(images.subprocess, 'run'), \
+                    patch('sys.argv', ['build_images.py', '--parents', str(contract_path), '--builder', 'warm-builder']):
+                result = images.main()
+        self.assertEqual(set(result['images']), set(images.ROLES))
+        self.assertEqual(result['parents'], contract['images'])
+        by_role = {tag.split(':')[0].removeprefix('paios-'): (text, contexts, kwargs)
+                   for tag, text, contexts, kwargs in calls}
+        for role, (text, contexts, _) in by_role.items():
+            self.assertIn('@' + contract['images'][role], contexts['source_parent'])
+            self.assertTrue(text.startswith('FROM source_parent\n'))
+        gateway, _, _ = by_role['gateway']
+        self.assertIn('npm ci --omit=dev', gateway)
+        self.assertIn('ENV NODE_ENV=production', gateway)
+        self.assertTrue(gateway.endswith('USER paios\n'))
+        hermes, contexts, kwargs = by_role['hermes']
+        self.assertIn('COPY --from=hermes_native /hermes/ /opt/hermes/', hermes)
+        self.assertIn('--check-running /opt/hermes', hermes)
+        self.assertNotIn('native_remove', contract)
+        removal = next(line for line in hermes.splitlines() if line.startswith('RUN ["rm"'))
+        self.assertEqual(json.loads(removal[4:]), ['rm', '/opt/hermes/gateway/platforms/old_reporting.py',
+                                                   '/opt/hermes/tests/fixtures/old_contract.json', '/opt/hermes/tools/old dispatch.py'])
+        self.assertLess(hermes.index('RUN ["rm"'), hermes.index('COPY --from=hermes_native'))
+        self.assertIn('hermes_native', contexts)
+        self.assertEqual(kwargs['mirror'], '0')
+        workshop, contexts, _ = by_role['workshop']
+        self.assertIn('gateway_runtime', contexts)
+        self.assertIn('/personal-aios-integration/node_modules', workshop)
+        self.assertNotIn('apt-get', '\n'.join(text for _, text, _, _ in calls))
+
+    def test_full_build_passes_proxy_args_and_pinned_local_context_to_buildx(self):
+        commands = []
+        def execute(command, **kwargs):
+            commands.append(command)
+        image = {'Id': 'sha256:' + 'b' * 64, 'Size': 123}
+        with patch.object(images, 'run', side_effect=execute), \
+                patch.object(images, 'output', return_value=json.dumps([image])):
+            result = images.build('warm', Path('Dockerfile.hermes'), 'paios-hermes:fixture',
+                                  [('paios-hermes-base:locked', 'oci-layout:///base@sha256:' + 'c' * 64)])
+        command = commands[0]
+        self.assertEqual(command[:4], ['docker', 'buildx', 'build', '--builder'])
+        self.assertIn('--load', command)
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):
+            self.assertIn(key, command)
+        self.assertIn('paios-hermes-base:locked=oci-layout:///base@sha256:' + 'c' * 64, command)
+        self.assertEqual(result['id'], image['Id'])
+
+
+if __name__ == '__main__':
+    unittest.main()

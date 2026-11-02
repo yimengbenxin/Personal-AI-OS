@@ -6577,8 +6577,8 @@
     },
     {
       "contract": "terminal-message.v1.json",
-      "version": 4,
-      "sha256": "ae9073704e8bd78d57daea7d1965b2afa2525a27eee71fa688e616abfc4ce081"
+      "version": 5,
+      "sha256": "a927edfba983b40739259f01890819e0b7603a54c237ae34353c6df28b8397eb"
     },
     {
       "contract": "owner-override-message.v1.json",
@@ -6596,9 +6596,9 @@
       "sha256": "ae6c1ad3df5f58dd37cba218b3355b1e6906078607cbd862c890e91681aa2649"
     },
     {
-      "contract": "model-settings.v1.json",
-      "version": 1,
-      "sha256": "bb596337017c289629093781b9278841cba55fc54b8bae83ecb23df400f117fc"
+      "contract": "model-settings.v2.json",
+      "version": 2,
+      "sha256": "2c03cf52f6b67dc9a08f6a8f6e208dc7def37b56c1e93341115bf1ecf55eff3e"
     }
   ]
 }

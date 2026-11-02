@@ -28,6 +28,10 @@ async function openMemory(...args:Parameters<typeof VisualMemory.open>) {
   };
   return store;
 }
+async function manifestKeys(root:string){
+  const storage=new PosixStorage(root,{read_only:true});
+  try{return await storage.listHot('manifests');}finally{await storage.close();}
+}
 
 
 test('persisted visual recall isolates owners; off skips faces; naming and range deletion revoke all frame evidence',async t=>{
@@ -136,7 +140,7 @@ test('failed indexing retracts derived evidence but keeps exact input in L5',asy
   await assert.rejects(store.ingest('owner','glasses',{frame_id:'bad',captured_at:new Date().toISOString(),image,
     trigger:'user_request',worn:true,private_paused:false}),/provider rejected/);
   assert.deepEqual(await readdir(join(directory,'frames')),[]);assert.deepEqual((await store.recall('owner',{})).frames,[]);
-  assert.equal((await readdir(join(root,'manifests'))).length,1);
+  assert.equal((await manifestKeys(root)).length,1);
 });
 
 test('recall and local deletion remain responsive during slow models and cancel active or queued capture',{timeout:10000},async t=>{
@@ -166,7 +170,7 @@ test('L5 retains every frame across duplicate filtering, small visual budgets, r
   const at=Date.now()-7*86400000;
   for(let n=0;n<4;n++)await store.ingest('owner','glasses',{frame_id:`frame-${n}`,captured_at:new Date(at+n*120000).toISOString(),image,trigger:'user_request',worn:true,private_paused:false});
   assert.equal((await store.ingest('owner','glasses',{frame_id:'near',captured_at:new Date(at+360001).toISOString(),image,trigger:'interval',worn:true,private_paused:false})).status,'near_duplicate');
-  assert.equal((await readdir(join(root,'manifests'))).length,5);
+  assert.equal((await manifestKeys(root)).length,5);
   assert.equal((await readdir(join(directory,'frames'))).length,4,'catalogue holds thumbnails only');
   const frames=(await store.recall('owner',{})).frames;await store.stageCold();
   for(const f of frames)assert.deepEqual(await store.imageBytes('owner',f.frame_id,true),image);

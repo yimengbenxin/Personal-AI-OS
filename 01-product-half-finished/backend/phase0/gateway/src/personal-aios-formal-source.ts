@@ -22,6 +22,7 @@ export interface FormalSourceOptions {
   watchSnapshot?: import('./apple-production-enrollment-owner.ts').AppleCurrentBindingSnapshotProvider;
   now?: () => number;
 }
+type DirectWatchContext = {token:string;continuityId:string;pairVersion:string};
 type Provenance = {watch?: {deviceId:string;clientInstanceId:string}; input: RealtimeBootstrapConnectedInput; fingerprint: string};
 // SDK roomOptions may contain native objects and key material; only source/auth facts are fingerprinted.
 const fingerprint = (input: RealtimeBootstrapConnectedInput) => digest(JSON.parse(JSON.stringify({
@@ -31,7 +32,7 @@ const fingerprint = (input: RealtimeBootstrapConnectedInput) => digest(JSON.pars
 export class FormalSourceAuthority implements SourceDeviceAuthority {
   private readonly watchAdmission = new AsyncLocalStorage<{token:string;client:CredentialFenceAdmissionClient;active:boolean}>();
   private readonly watchCredentials = new WeakMap<object,string>();
-  private readonly directWatchSources = new WeakMap<RegisteredDevice,string>();
+  private readonly directWatchSources = new WeakMap<RegisteredDevice,DirectWatchContext>();
   private readonly placeCredentials = new WeakMap<object,string>();
   private readonly placeSources = new WeakMap<RegisteredDevice,string>();
   private readonly scheduledSources = new WeakSet<RegisteredDevice>();
@@ -43,17 +44,18 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     const credential=Object.freeze({});this.watchCredentials.set(credential,token);
     this.options.credentialRegistry?.bind(this,credential);return credential;
   }
-  private async readDirectWatch(token:string, client?:CredentialFenceAdmissionClient):Promise<RegisteredDevice> {
+  private async readDirectWatch(token:string, client?:CredentialFenceAdmissionClient, expected?:DirectWatchContext):Promise<RegisteredDevice> {
     check(this.options.watchCredentials,'WATCH_CREDENTIAL_OWNER_REQUIRED',503);
     const admitted=this.watchAdmission.getStore();
-    const {binding,governance}=await this.options.watchCredentials.resolveCredential(token,client??(admitted?.active&&admitted.token===token?admitted.client:undefined));
+    const {binding,governance,continuityId}=await this.options.watchCredentials.resolveCredential(token,client??(admitted?.active&&admitted.token===token?admitted.client:undefined));
+    check(!expected || (expected.continuityId===continuityId && expected.pairVersion===binding.pairVersion),'service_unavailable',503);
     const refs=governance.consent_record_refs as {ref_type?:string;ref_id?:string}[];
     check(refs?.length===1&&refs[0]?.ref_type==='ConsentRecord'&&typeof refs[0].ref_id==='string','SOURCE_T03_CONSENT_REQUIRED',403);
     const source=sourceSnapshot({principal_id:binding.userId,device_id:binding.watch.deviceId,device_type:'watch',
       capabilities:WATCH_CAPABILITIES,channel:'watch_https',consent_ref:refs[0].ref_id,relay_device_id:binding.iphone.deviceId,
       output_target:{device_id:binding.iphone.deviceId,device_type:'phone'},output_modes:['text'],
       route_version:`route:watch:https:${digest({binding:binding.bindingId,pair:binding.pairVersion})}`});
-    this.directWatchSources.set(source,token);this.options.credentialRegistry?.bindSource(this,source);return source;
+    this.directWatchSources.set(source,{token,continuityId,pairVersion:binding.pairVersion});this.options.credentialRegistry?.bindSource(this,source);return source;
   }
   credentialForPlace(token:string):object {
     const credential=Object.freeze({});this.placeCredentials.set(credential,token);
@@ -115,15 +117,14 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
       const snapshot = client ? await provider.readCurrentBindingSnapshotInAdmission!(client) : await provider.readCurrentBindingSnapshot({continuityId:session.continuityId});
       check(snapshot && !Array.isArray(snapshot) && 'binding' in snapshot, 'SOURCE_WATCH_BINDING_REQUIRED',403);
       const pair = snapshot.formalWatchPairState; const watch = snapshot.formalWatchBinding;
-      check(pair?.status === 'active' && pair.requiresRebind === false && watch?.kind === 't02.apple.watch-binding.v1' &&
+      check(pair?.status === 'active' && pair.requiresRebind === false && watch?.kind === 't02.apple.watch-binding.v2' &&
         watch.status === 'active' && watch.pairVersion === pair.pairVersion && watch.userId === owner.userId &&
         watch.iphone.deviceId === owner.deviceId && watch.watch.deviceId !== owner.deviceId &&
         watch.watch.deviceId === provenance.watch.deviceId && watch.watch.clientInstanceId === provenance.watch.clientInstanceId &&
-        same(watch.realtimeSessionRef,session.realtimeSessionRef) && same(watch.iphone.deviceLeaseRef,lease.deviceLeaseRef) &&
         same(snapshot.binding.session.realtimeSessionRef,session.realtimeSessionRef) &&
         same(snapshot.binding.lease.deviceLeaseRef,lease.deviceLeaseRef) &&
         snapshot.binding.session.connectionEpoch === session.connectionEpoch &&
-        snapshot.binding.session.revision === session.revision && Date.parse(watch.expiresAt) > now,
+        snapshot.binding.session.revision === session.revision,
         'SOURCE_WATCH_BINDING_DENIED',403);
       const companion = sourceSnapshot({...handle,device_id:watch.watch.deviceId,device_type:'watch',capabilities:WATCH_CAPABILITIES,channel:'watch_connectivity',
         relay_device_id:owner.deviceId,output_target:{device_id:owner.deviceId,device_type:'phone'},route_version:`route:watch:${digest({primary:handle.route_version,
@@ -151,7 +152,6 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
       const binding=snapshot.formalWatchBinding,pair=snapshot.formalWatchPairState;
       check(binding?.status==='active'&&pair?.status==='active'&&!pair.requiresRebind&&binding.pairVersion===pair.pairVersion&&
         binding.userId===primary.principal_id&&binding.iphone.deviceId===primary.device_id&&binding.watch.deviceId===d.device_id&&
-        Date.parse(binding.expiresAt)>(this.options.now?.()??Date.now())&&
         routeVersion===`route:watch:https:${digest({binding:binding.bindingId,pair:binding.pairVersion})}`,'SOURCE_OUTPUT_ROUTE_CHANGED',403);
       return;
     }
@@ -191,11 +191,12 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     });
   }
   async withVoiceAction<T>(source:RegisteredDevice,modality:'audio'|'data',consume:()=>Promise<T>):Promise<T> {
-    const token=this.directWatchSources.get(source);
-    if(token){
+    const direct=this.directWatchSources.get(source);
+    if(direct){
+      const {token}=direct;
       check(this.options.watchCredentials,'WATCH_CREDENTIAL_OWNER_REQUIRED',503);
       const action=async(client:CredentialFenceAdmissionClient)=>{
-        const current=await this.readDirectWatch(token,client);
+        const current=await this.readDirectWatch(token,client,direct);
         check(canonical(current)===canonical(source),'VOICE_SOURCE_CHANGED',403);return consume();
       };
       const admitted=this.watchAdmission.getStore();
@@ -217,7 +218,7 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     });
   }
   async revalidate(source: RegisteredDevice): Promise<RegisteredDevice> {
-    const direct=this.directWatchSources.get(source);if(direct)return this.readDirectWatch(direct);
+    const direct=this.directWatchSources.get(source);if(direct)return this.readDirectWatch(direct.token,undefined,direct);
     if(this.scheduledSources.has(source))return this.scheduled(source.principal_id,source.device_id);
     const token=this.placeSources.get(source);if(token)return this.readPlace(token);
     const provenance = this.sources.get(source);
@@ -228,18 +229,30 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
       'SOURCE_IDENTITY_CHANGED', 403);
     return current;
   }
+  async captureWatchContext(source:RegisteredDevice):Promise<{session:string;pairVersion:string}> {
+    const context=this.directWatchSources.get(source);check(context,'SOURCE_PROVENANCE_REQUIRED',403);
+    const captured=await this.captureSource(source);
+    return {session:captured.binding.continuityId,pairVersion:context.pairVersion};
+  }
   /** Host-only issued-source context; client objects cannot cross the WeakMap source authority. */
   async captureSource(source:RegisteredDevice):ReturnType<AuthenticatedMediaSource['capture']> {
     const direct=this.directWatchSources.get(source);
     if(direct){
-      const current=await this.readDirectWatch(direct);
+      const current=await this.readDirectWatch(direct.token,undefined,direct);
       const admitted=this.watchAdmission.getStore();
-      const resolved=await this.options.watchCredentials!.resolveCredential(direct,admitted?.active&&admitted.token===direct?admitted.client:undefined);
+      const resolved=await this.options.watchCredentials!.resolveCredential(direct.token,admitted?.active&&admitted.token===direct.token?admitted.client:undefined);
       const binding=resolved.binding;
-      const active=await this.options.readCurrentBinding({realtimeSessionRef:binding.realtimeSessionRef});
-      check(active&&active.session.userId===binding.userId,'SOURCE_CURRENT_BINDING_REQUIRED',403);
-      return {trusted:{...current,submission:'observation'},binding:{realtimeSessionRef:binding.realtimeSessionRef,
-        deviceLeaseRef:binding.iphone.deviceLeaseRef as never,continuityId:active.session.continuityId,
+      check(resolved.continuityId===direct.continuityId && binding.pairVersion===direct.pairVersion,'service_unavailable',503);
+      const active=await this.options.readCurrentBinding({realtimeSessionRef:resolved.realtimeSessionRef});
+      const now=this.options.now?.()??Date.now();
+      check(active && active.session.state==='active' && active.session.continuityState==='active' &&
+        active.lease.state==='active' &&
+        Date.parse(active.session.continuityExpiresAt)>now && Date.parse(active.lease.expiresAt)>now,'service_unavailable',503);
+      check(active.session.userId===binding.userId && active.session.continuityId===direct.continuityId &&
+        active.session.activeDeviceId===binding.iphone.deviceId &&
+        this.options.sameRef(active.lease.deviceLeaseRef,resolved.iphoneDeviceLeaseRef),'SOURCE_CURRENT_BINDING_REQUIRED',403);
+      return {trusted:{...current,submission:'observation'},binding:{realtimeSessionRef:resolved.realtimeSessionRef,
+        deviceLeaseRef:resolved.iphoneDeviceLeaseRef as never,continuityId:active.session.continuityId,
         connectionEpoch:active.session.connectionEpoch,userId:binding.userId,deviceId:binding.watch.deviceId,purpose:active.lease.purpose}};
     }
     const provenance=this.sources.get(source);check(provenance,'SOURCE_PROVENANCE_REQUIRED',403);

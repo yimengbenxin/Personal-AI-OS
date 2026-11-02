@@ -42,7 +42,7 @@
     },
     {
       "id": "executor-deepseek",
-      "display_name": "手机执行器 DeepSeek（只读）",
+      "display_name": "手机执行器 DeepSeek",
       "wire_protocol": "chat_completions",
       "base_url": "https://api.deepseek.com",
       "credential_ref": "deepseek",
@@ -50,11 +50,28 @@
     },
     {
       "id": "executor-siliconflow",
-      "display_name": "手机执行器 SiliconFlow（只读）",
+      "display_name": "手机执行器 SiliconFlow",
       "wire_protocol": "chat_completions",
       "base_url": "https://api.siliconflow.cn/v1",
       "credential_ref": "siliconflow",
       "usage_capability": "unknown"
+    },
+    {
+      "id": "dashscope-embedding",
+      "display_name": "云端视觉 Embedding",
+      "wire_protocol": "dashscope_embedding",
+      "base_url": "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding",
+      "credential_ref": "dashscope",
+      "region": "cn-beijing",
+      "catalog_capability": "unavailable"
+    },
+    {
+      "id": "vidu",
+      "display_name": "Vidu 视频组件",
+      "wire_protocol": "vidu_component",
+      "base_url": "https://api.vidu.cn",
+      "credential_ref": "vidu",
+      "catalog_capability": "unavailable"
     }
   ],
   "roles": [
@@ -142,8 +159,8 @@
     {
       "id": "auxiliary.vision",
       "profile": "owner",
-      "provider_ref": "siliconflow-paios",
-      "model_id": "zai-org/GLM-5.3-Flash",
+      "provider_ref": "opencode-paios",
+      "model_id": "glm-5.3-flash",
       "parameters": {
         "max_output_tokens": 8192
       },
@@ -537,7 +554,6 @@
       "profile": "executor",
       "provider_ref": "executor-deepseek",
       "model_id": "deepseek-flash",
-      "read_only": true,
       "parameters": {
         "thinking": {
           "enabled": false
@@ -545,14 +561,13 @@
         "temperature": 0.2
       },
       "ordered_fallbacks": [],
-      "activation_boundary": "read_only"
+      "activation_boundary": "brain_idle"
     },
     {
       "id": "executor.fast.executor",
       "profile": "executor",
       "provider_ref": "executor-deepseek",
       "model_id": "deepseek-flash",
-      "read_only": true,
       "parameters": {
         "thinking": {
           "enabled": false
@@ -560,14 +575,13 @@
         "temperature": 0.1
       },
       "ordered_fallbacks": [],
-      "activation_boundary": "read_only"
+      "activation_boundary": "brain_idle"
     },
     {
       "id": "executor.fast.fast_agent",
       "profile": "executor",
       "provider_ref": "executor-deepseek",
       "model_id": "deepseek-flash",
-      "read_only": true,
       "parameters": {
         "thinking": {
           "enabled": false
@@ -575,14 +589,13 @@
         "temperature": 0.2
       },
       "ordered_fallbacks": [],
-      "activation_boundary": "read_only"
+      "activation_boundary": "brain_idle"
     },
     {
       "id": "executor.fast.app_opener",
       "profile": "executor",
       "provider_ref": "executor-deepseek",
       "model_id": "deepseek-flash",
-      "read_only": true,
       "parameters": {
         "thinking": {
           "enabled": false
@@ -590,14 +603,13 @@
         "temperature": 0
       },
       "ordered_fallbacks": [],
-      "activation_boundary": "read_only"
+      "activation_boundary": "brain_idle"
     },
     {
       "id": "executor.fast.structured_output",
       "profile": "executor",
       "provider_ref": "executor-deepseek",
       "model_id": "deepseek-flash",
-      "read_only": true,
       "parameters": {
         "thinking": {
           "enabled": false
@@ -605,23 +617,21 @@
         "temperature": 0
       },
       "ordered_fallbacks": [],
-      "activation_boundary": "read_only"
+      "activation_boundary": "brain_idle"
     },
     {
       "id": "executor.thorough",
       "profile": "executor",
-      "provider_ref": "executor-siliconflow",
-      "model_id": "zai-org/GLM-5.3-Flash",
-      "read_only": true,
+      "provider_ref": "opencode-paios",
+      "model_id": "glm-5.3-flash",
       "parameters": {
         "temperature": 0.2,
-        "thinking": {
-          "enabled": true,
-          "budget": 1024
+        "extra_body": {
+          "thinking_budget": 1024
         }
       },
       "ordered_fallbacks": [],
-      "activation_boundary": "read_only"
+      "activation_boundary": "brain_idle"
     },
     {
       "id": "local.vad",
@@ -692,6 +702,80 @@
       "parameters": {},
       "ordered_fallbacks": [],
       "activation_boundary": "read_only"
+    },
+    {
+      "id": "visual.embedding",
+      "profile": "owner",
+      "provider_ref": "dashscope-embedding",
+      "model_id": "qwen3-vl-embedding",
+      "parameters": {
+        "dimensions": 1024
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "video.generate",
+      "profile": "owner",
+      "provider_ref": "vidu",
+      "model_id": "vidu-s2",
+      "disabled": true,
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "visual.windows",
+      "profile": "owner",
+      "disabled": true,
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "client.apple.wakeword",
+      "profile": "owner",
+      "provider_ref": "local-runtime",
+      "model_id": "zipformer-epoch12-v1",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "client_restart"
+    },
+    {
+      "id": "client.glasses.wakeword",
+      "profile": "owner",
+      "provider_ref": "local-runtime",
+      "model_id": "zipformer-epoch12-v1",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "client_restart"
+    },
+    {
+      "id": "executor.ocr.det",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "PP-OCRv6_det_small.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.cls",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.rec",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "PP-OCRv6_rec_small.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
     }
   ]
 }

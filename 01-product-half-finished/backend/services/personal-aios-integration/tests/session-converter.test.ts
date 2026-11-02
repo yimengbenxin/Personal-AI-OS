@@ -12,7 +12,7 @@ const at='2026-10-01T00:00:00.000Z',budget={max_chunk_bytes:4096,max_total_bytes
 const trusted:TrustedContext={principal_id:'owner',device_id:'glasses',device_type:'glasses',channel:'livekit',consent_ref:'consent',submission:'observation'};
 const encode=(value:unknown)=>Buffer.from(canonical(value));
 async function fixture(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-converter-'));
-  const storage=new PosixStorage(root);t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});return {root,storage};}
+  const storage=new PosixStorage(root,{layout:'files'});t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});return {root,storage};}
 async function stream(f:Awaited<ReturnType<typeof fixture>>,id:string,count=3,legacy=false){
   const archive=new StreamArchive(f.storage,budget),manifests:StreamManifest[]=[];let raw_ref='';
   for(let seq=0;seq<count;seq++){
@@ -76,7 +76,7 @@ test('offline dry run never writes; converter preserves all legacy keys and raw 
   const rawKeys=await f.storage.listHot('objects'),rawBytes=await Promise.all(rawKeys.map(key=>f.storage.read('objects',key)));
   await f.storage.close();const applyStarted=performance.now(),result=await consolidateSessions(f.root,{apply:true,gatewayStopped:true}),applyMs=performance.now()-applyStarted;assert.equal(result.converted.length,2);
   console.log('SESSION_CONVERTER_MEASURED',JSON.stringify({sessions:2,raw_frames:6,raw_bytes:1200,dry_run_ms:dryMs,apply_ms:applyMs,before:result.before,after:result.after,freed:result.freed}));
-  const reader=new PosixStorage(f.root);t.after(()=>reader.close());
+  const reader=new PosixStorage(f.root,{layout:'files'});t.after(()=>reader.close());
   for(const fact of facts){assert.deepEqual(Buffer.from(await reader.read(fact.namespace,fact.key)),fact.bytes);await assert.rejects(fs.lstat(join(f.root,fact.namespace,fact.key)),{code:'ENOENT'});}
   for(let n=0;n<rawKeys.length;n++)assert.deepEqual(Buffer.from(await reader.read('objects',rawKeys[n]!)),Buffer.from(rawBytes[n]!));
   const archive=new RawArchive(reader,4096,()=>at,budget);t.after(()=>archive.close());
@@ -118,7 +118,7 @@ test('operator can close a legacy call/voice session without inferring analysis 
   const stats=await measureDisk(f.root);assert.equal(stats.files-stats.inodes,2,'one stream delta alias and one raw hard link share inodes');
   await assert.rejects(discoverSessions(f.root,['invalid']),/INVALID_CLOSED_REF/);await f.storage.close();
   const result=await consolidateSessions(f.root,{apply:true,gatewayStopped:true,closedRefs:[lane.raw_ref]});assert.deepEqual(result.converted,[lane.raw_ref]);
-  const reader=new PosixStorage(f.root);t.after(()=>reader.close());const final=await reader.readFinal(lane.raw_ref);assert.ok(final);assert.equal(final.ended_by,'offline_converter');
+  const reader=new PosixStorage(f.root,{layout:'files'});t.after(()=>reader.close());const final=await reader.readFinal(lane.raw_ref);assert.ok(final);assert.equal(final.ended_by,'offline_converter');
   assert.ok(!final.records.some(record=>record.namespace==='voice-turns'));assert.ok(result.retained.some(path=>path.startsWith('voice-turns/')));
   assert.deepEqual(Buffer.from(await reader.read('objects',alias)),Buffer.alloc(200,1));
 });
@@ -126,7 +126,7 @@ test('durable acquisition end marker authorizes conversion and preserves its end
   const f=await fixture(t),lane=await stream(f,'ended-session',1);
   await put(f.storage,'session-ends',{schema:'paios.session.end.v1',raw_ref:lane.raw_ref,revision:streamManifestRevision(lane.manifests[0]!),ended_by:'source_exhausted'},lane.raw_ref.slice(3));
   await f.storage.close();const result=await consolidateSessions(f.root,{apply:true,gatewayStopped:true});assert.deepEqual(result.converted,[lane.raw_ref]);
-  assert.ok(result.sessions[0]!.closed_by.includes('session-ends'));const reader=new PosixStorage(f.root);t.after(()=>reader.close());
+  assert.ok(result.sessions[0]!.closed_by.includes('session-ends'));const reader=new PosixStorage(f.root,{layout:'files'});t.after(()=>reader.close());
   assert.equal((await reader.readFinal(lane.raw_ref))!.ended_by,'source_exhausted');
 });
 test('converter resumes a committed final after a crash cuts original cleanup',async t=>{
@@ -140,7 +140,7 @@ test('converter resumes a committed final after a crash cuts original cleanup',a
   try{await assert.rejects(consolidateSessions(f.root,{apply:true,gatewayStopped:true}),/INJECTED_CLEANUP_CRASH/);}
   finally{PosixStorage.prototype.removeOriginals=remove;}
   const result=await consolidateSessions(f.root,{apply:true,gatewayStopped:true});assert.deepEqual(result.converted,[lane.raw_ref]);
-  const reader=new PosixStorage(f.root);t.after(()=>reader.close());
+  const reader=new PosixStorage(f.root,{layout:'files'});t.after(()=>reader.close());
   for(const fact of facts)assert.deepEqual(Buffer.from(await reader.read(fact.namespace,fact.key)),fact.bytes);
   for(const object of originals)assert.deepEqual(await reader.read('objects',object.key),object.bytes);
   assert.deepEqual(await reader.pendingFinals(),[]);

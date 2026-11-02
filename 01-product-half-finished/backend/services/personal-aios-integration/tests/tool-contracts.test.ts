@@ -1,35 +1,35 @@
 import { Ajv } from 'ajv';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
-import { mkdtemp,rm,writeFile,mkdir } from 'node:fs/promises';
+import { mkdtemp,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import {CapabilityGateway} from '../src/capability/gateway.ts';
+import {PosixStorage} from '../src/storage.ts';
 import { enabledToolSchemas } from '../src/tool-contracts.ts';
 import { prepareMemoryCommand, type MemoryCommandInput } from '../src/memory/tools.ts';
 import { commandDigest } from '../src/memory/contracts.ts';
 
-test('actual Hermes run-scope policy withholds owner data schemas and blocks forged dispatch', async t => {
-  const patch = readFileSync(new URL('../../../../../integrations/hermes/personal_aios/native-context.patch', import.meta.url), 'utf8');
-  const start = patch.indexOf('diff --git a/gateway/run_scope.py '), end = patch.indexOf('\ndiff --git ', start + 1);
-  assert.ok(start >= 0 && end > start);
-  const source = patch.slice(start, end).split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n');
-  const root=await mkdtemp(join(tmpdir(),'paios-scope-contract-'));t.after(()=>rm(root,{recursive:true,force:true}));
-  await mkdir(join(root,'platforms'));
-  await writeFile(join(root,'platforms/native-run.shape.schema.json'),readFileSync(new URL('../src/native-run.shape.schema.json',import.meta.url)));
-  await writeFile(join(root,'run_scope.py'),source);
-  const names = enabledToolSchemas({memory: true, health: true, contacts: true, visual:true,voiceprint:true}).map(schema => schema.name);
-  const code = `import json,sys,runpy\nfrom types import SimpleNamespace\nglobals().update(runpy.run_path(sys.argv[2]))\nnames=json.loads(sys.argv[1])\n` +
-    `for scope in (*RUN_SCOPES,'care'):\n agent=SimpleNamespace(tools=[{'function':{'name':n}} for n in names])\n restrict_agent(agent,scope)\n` +
-    ` for name in ['paios_health_query','paios_contacts_search','paios_visual_recall','paios_visual_delete','paios_people','paios_speaker_name','paios_personality_zone']:\n` +
-    `  allowed=scope=='owner' or scope=='care' and name=='paios_health_query'\n` +
-    `  assert (name in [_tool_name(t) for t in agent.tools]) == allowed\n` +
-    `  assert (tool_block(agent,name) is None) == allowed\n` +
-    ` for name in ['paios_terminal_question','paios_call_offer']:\n  assert (tool_block(agent,name) is None) == (scope in ('owner','care'))\n` +
-    ` assert tool_block(agent,'paios_open_reply') is None\n`;
-  const result = spawnSync('python3', ['-c', code, JSON.stringify(names),join(root,'run_scope.py')], {encoding: 'utf8', timeout: 10000});
-  assert.equal(result.status, 0, result.stderr || String(result.error));
+test('platform gateway withholds owner data schemas and blocks forged dispatch for restricted scope',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'paios-scope-contract-')),storage=new PosixStorage(root);
+  t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());
+  const schemas=enabledToolSchemas({memory:true,health:true,contacts:true,visual:true,voiceprint:true});
+  for(const scope of ['owner','owner_uncertain','guest','build','care']){
+    const binding={principal_id:'owner',run_id:'run',scope,invocation:'interactive' as const,
+      native:{conversation:false,grant_toolsets:['desktop','terminal','file']}};
+    const names=gateway.modelTools(binding,schemas).map(schema=>schema.name);
+    const decide=(tool_name:string)=>gateway.decide(binding,{tool_name,args:{},session_id:'native-session',task_id:'task',
+      turn_id:'turn',tool_call_id:'call-'+tool_name,api_request_id:'attempt'});
+    for(const name of ['paios_health_query','paios_contacts_search','paios_visual_recall','paios_visual_delete','paios_people','paios_speaker_name','paios_personality_zone']){
+      const allowed=scope==='owner'||scope==='care'&&name==='paios_health_query';
+      assert.equal(names.includes(name),allowed,scope+':'+name);
+      assert.equal((await decide(name)).action,allowed?'allow':'block',scope+':'+name);
+    }
+    for(const name of ['paios_terminal_question','paios_call_offer'])
+      assert.equal((await decide(name)).action,['owner','care'].includes(scope)?'allow':'block');
+    assert.equal((await decide('paios_open_reply')).action,'allow');
+  }
 });
 
 function input(): MemoryCommandInput {

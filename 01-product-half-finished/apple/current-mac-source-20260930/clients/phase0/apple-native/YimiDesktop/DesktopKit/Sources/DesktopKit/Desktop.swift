@@ -54,9 +54,7 @@ public actor Desktop: DesktopControl {
         }
         try FileStage.recoverPending(audit)
         if !guardPolicy.poisoned {
-            for directory in try audit.prune(auditDays: guardPolicy.config.audit_retention_days, undoDays: guardPolicy.config.undo_retention_days) {
-                if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
-            }
+            _ = try audit.prune(auditDays: guardPolicy.config.audit_retention_days, undoDays: guardPolicy.config.undo_retention_days)
         }
         self.store = canonicalStore; self.resources = resources; self.home = home; trashHandler = trash
         history = audit; policy = guardPolicy; contract = try ToolContract(); self.windowSharing = windowSharing

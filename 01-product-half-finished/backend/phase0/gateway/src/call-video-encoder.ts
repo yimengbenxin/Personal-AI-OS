@@ -1,7 +1,7 @@
 import {createCameraTransforms} from './call-camera-transform.ts';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { setPriority } from 'node:os';
+import { getPriority, setPriority } from 'node:os';
 import { setImmediate as yieldToCall } from 'node:timers/promises';
 import { VideoBufferType, type VideoFrame, type VideoFrameEvent } from '@livekit/rtc-node';
 import { ReadableStream, type ReadableStreamDefaultReader, type ReadableStreamDefaultController } from 'node:stream/web';
@@ -126,7 +126,7 @@ export function createCallVideoEncoder(trackId: string, archive: (segment: CallC
       '-pix_fmt', 'yuv420p', '-f', 'h264', 'pipe:1'], {stdio: ['pipe', 'pipe', 'pipe']});
     // Archive encoding is background work: lowest CPU priority, so live call audio, readiness and the model's view
     // always win a busy host; the bounded queue absorbs the difference; a full-priority encoder can starve them.
-    if (child.pid !== undefined) setPriority(child.pid, 19);
+    if (child.pid !== undefined && getPriority(child.pid) < 19) setPriority(child.pid, 19);
     let stderr = '';
     const state: Encoding = {child, ready: once(child,'spawn'), completion: Promise.resolve(), output: [], size: 0, width, height, rotation: event.rotation, frames: []};
     const fail = (error: Error) => {state.failure ??= error; child.kill('SIGKILL');};

@@ -1,6 +1,6 @@
 import {check} from './contracts.ts';
 import type {ModelProvider} from './model-settings-contract.ts';
-import {validateModelDestination} from './model-settings-probe.ts';
+import {validateModelDestination,modelDestinationTransport} from './model-settings-destination.ts';
 
 interface CatalogInput {provider:ModelProvider;key:string;allow_private_hosts?:readonly string[];now?:()=>number}
 /** Provider metadata only. Errors and upstream headers never enter the formal projection. */
@@ -9,17 +9,17 @@ export async function fetchModelCatalog(input:CatalogInput){
   const models:{id:string;display_name?:string}[]=[];
   const unavailable=()=>({status:'unavailable' as const,source:'provider_no_list',fetched_at,models,
     message:'服务商未提供模型列表，可填写模型 ID',safe_error:null});
-  if(provider.catalog_capability==='unavailable'||provider.wire_protocol==='local_onnx')return unavailable();
+  if(provider.catalog_capability==='unavailable'||['local_onnx','dashscope_embedding','vidu_component'].includes(provider.wire_protocol))return unavailable();
   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),10_000);
   try{
-    await validateModelDestination(provider,input.allow_private_hosts);
+    const addresses=await validateModelDestination(provider,input.allow_private_hosts);
     const anthropic=provider.wire_protocol==='anthropic_messages';
     const headers:Record<string,string>=anthropic?{'x-api-key':key,'anthropic-version':'2023-06-01'}:{Authorization:`Bearer ${key}`};
     let cursor:string|undefined,totalBytes=0;
     do{
       const url=new URL(provider.base_url.replace(/\/$/u,'')+'/models');
       if(anthropic){url.searchParams.set('limit','100');if(cursor)url.searchParams.set('after_id',cursor);}
-      const response=await fetch(url,{headers,signal:controller.signal,redirect:'error'});
+      const response=await modelDestinationTransport.request(url,{headers,signal:controller.signal},addresses,provider.egress_proxy);
       if([404,405,501].includes(response.status)){await response.body?.cancel();return unavailable();}
       if(!response.ok){await response.body?.cancel();throw Error('MODEL_SETTINGS_CATALOG_REJECTED');}
       const reader=response.body!.getReader(),chunks:Uint8Array[]=[];

@@ -10,15 +10,13 @@ struct RealtimeWireGovernance: Codable, Equatable, Sendable {
     let purposeTokenRefs: [String]
     let capabilityGrantRefs: [String]
 
-    private enum CodingKeys: String, CodingKey, CaseIterable {
+    private enum CodingKeys: String, CodingKey {
         case purposeScopes = "purpose_scopes"
         case consentRecordRefs = "consent_record_refs"
         case policyDecisionRefs = "policy_decision_refs"
         case purposeTokenRefs = "purpose_token_refs"
         case capabilityGrantRefs = "capability_grant_refs"
     }
-
-    static var wireFieldNames: Set<String> { Set(CodingKeys.allCases.map(\.rawValue)) }
 
     var wireObject: [String: Any] {
         ["purpose_scopes": purposeScopes, "consent_record_refs": consentRecordRefs,
@@ -36,6 +34,10 @@ enum RealtimeDevicePairingError: Error, Equatable, Sendable {
 /// The phone's one pairing with the Mac gateway, issued once by `mac-product-provision.ts pair`. The gateway's
 /// paired_devices row is the authority; the phone builds every control request from this pairing plus the binding
 /// the latest bootstrap returned.
+struct RealtimeClientWakeSnapshot: Codable, Equatable, Sendable {
+    let environmentID: String; let revision: Int; let deviceID: String; let userID: String
+    let role: String; let modelID: String?; let enabled: Bool
+}
 struct RealtimeDevicePairing: Codable, Equatable, Sendable {
     static let schema = "paios.device-pairing.v1"
 
@@ -52,10 +54,11 @@ struct RealtimeDevicePairing: Codable, Equatable, Sendable {
     var anchorOrigin: String? = nil
     var fallbackOrigin: String? = nil
     var canonicalSuccesses: Int? = nil
+    var clientWakeSnapshot: RealtimeClientWakeSnapshot? = nil
 
     var originalOrigin: String { anchorOrigin ?? origin }
 
-    private enum CodingKeys: String, CodingKey, CaseIterable {
+    private enum CodingKeys: String, CodingKey {
         case schema, origin, token, governance, media, capabilities
         case deviceType = "device_type"
         case deviceID = "device_id"
@@ -64,16 +67,14 @@ struct RealtimeDevicePairing: Codable, Equatable, Sendable {
         case anchorOrigin = "anchor_origin"
         case fallbackOrigin = "fallback_origin"
         case canonicalSuccesses = "canonical_successes"
+        case clientWakeSnapshot = "client_wake_snapshot"
     }
 
     static func decode(_ data: Data) throws -> RealtimeDevicePairing {
         guard (2...16_384).contains(data.count),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(object.keys).subtracting(["anchor_origin", "fallback_origin", "canonical_successes", "device_type", "capabilities"]) == Set(CodingKeys.allCases.map(\.rawValue)).subtracting(["anchor_origin", "fallback_origin", "canonical_successes", "device_type", "capabilities"]),
-              (object["device_type"] == nil && object["capabilities"] == nil) || (["glasses", "mac"].contains(object["device_type"] as? String ?? "") && object["capabilities"] is [String]),
-              let governance = object["governance"] as? [String: Any],
-              Set(governance.keys) == RealtimeWireGovernance.wireFieldNames,
-              let pairing = try? JSONDecoder().decode(RealtimeDevicePairing.self, from: data) else {
+              let pairing = try? JSONDecoder().decode(RealtimeDevicePairing.self, from: data),
+              (pairing.deviceType == nil && pairing.capabilities == nil)
+                || (["glasses", "mac"].contains(pairing.deviceType ?? "") && pairing.capabilities != nil) else {
             throw RealtimeDevicePairingError.invalidPairing
         }
         let refs = pairing.governance.consentRecordRefs + pairing.governance.policyDecisionRefs
@@ -117,14 +118,14 @@ struct RealtimeTerminalEnrollment: Sendable {
     let expiresAt: Date
 
     static func decode(_ data: Data, origin: String, deviceClass: RealtimeTerminalClass = .glasses, now: Date = Date()) throws -> Self {
+        struct Wire: Decodable { let schema, origin, token, expires_at: String }
         guard data.count <= 4_096,
-              let object = try JSONSerialization.jsonObject(with: data) as? [String: String],
-              Set(object.keys) == ["schema", "origin", "token", "expires_at"],
-              object["schema"] == "paios.\(deviceClass.rawValue)-enrollment.v1",
-              object["origin"] == origin || (deviceClass == .glasses && Set([origin, object["origin"] ?? ""]) == Set([RealtimeAPIOriginMigration.legacyOrigin, RealtimeAPIOriginMigration.canonicalOrigin])),
+              let object = try? JSONDecoder().decode(Wire.self, from: data),
+              object.schema == "paios.\(deviceClass.rawValue)-enrollment.v1",
+              object.origin == origin || (deviceClass == .glasses && Set([origin, object.origin]) == Set([RealtimeAPIOriginMigration.legacyOrigin, RealtimeAPIOriginMigration.canonicalOrigin])),
               (try? EndpointResolver.canonicalRealtimeOrigin(from: origin)) == origin,
-              object["token"]?.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
-              let timestamp = object["expires_at"] else { throw RealtimeDevicePairingError.invalidPairing }
+              object.token.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil else { throw RealtimeDevicePairingError.invalidPairing }
+        let timestamp = object.expires_at
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let fractional = formatter.date(from: timestamp)
@@ -170,6 +171,24 @@ protocol RealtimeDevicePairingStoring: Sendable {
 }
 
 extension RealtimeDevicePairingStoring {
+    func loadClientWakeSnapshot() throws -> RealtimeClientWakeSnapshot? {
+        guard let data = try loadPairingData() else { return nil }
+        let pairing = try RealtimeDevicePairing.decode(data)
+        guard let snapshot = pairing.clientWakeSnapshot else { return nil }
+        guard snapshot.deviceID == pairing.deviceID, snapshot.userID == pairing.userID,
+              snapshot.role == "client.apple.wakeword" else { throw RealtimeDevicePairingError.invalidPairing }
+        return snapshot
+    }
+    func saveClientWakeSnapshot(_ state: AssistantModelSettingsWire.State, deviceID: String, ownerIdentity: String? = nil) throws {
+        guard let data = try loadPairingData() else { throw RealtimeDevicePairingError.unavailable }
+        var pairing = try RealtimeDevicePairing.decode(data)
+        guard pairing.deviceID == deviceID else { throw RealtimeDevicePairingError.invalidPairing }
+        if let ownerIdentity, CentralOwnerDataIdentity.pairing(pairing) != ownerIdentity { throw RealtimeDevicePairingError.invalidPairing }
+        let role = state.client_models?.roles.first { $0.role == "client.apple.wakeword" }
+        pairing.clientWakeSnapshot = RealtimeClientWakeSnapshot(environmentID: state.environment_id, revision: state.desired,
+            deviceID: deviceID, userID: pairing.userID, role: "client.apple.wakeword", modelID: role?.model_id, enabled: role?.enabled == true)
+        guard try replacePairingData(JSONEncoder().encode(pairing), ifCurrent: data) else { throw RealtimeDevicePairingError.unavailable }
+    }
     func replacePairingData(_ data: Data, ifCurrent expected: Data) throws -> Bool {
         guard try loadPairingData() == expected else { return false }
         try replacePairingData(data)

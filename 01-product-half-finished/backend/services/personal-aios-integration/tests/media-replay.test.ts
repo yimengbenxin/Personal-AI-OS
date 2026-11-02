@@ -154,7 +154,7 @@ test('stable input contract replays nondeterministic elapsed output offline and 
   const second=await processor.process(updated.segment,updated.views,[capability()],2,first.processed_event_id);
   assert.equal(second.revision,2);assert.equal(calls,2);assert.equal(second.replaces_processed_event_id,first.processed_event_id);
   const key=(await storage.list('processed-media-inputs'))[0]!;
-  await fs.unlink(join(storage.root,'processed-media-inputs',key));
+  await storage.removeOriginals([{namespace:'processed-media-inputs',key}]);
   // At least the slot corresponding to that removed fixture input must now reject legacy replay explicitly.
   const outcomes=await Promise.allSettled([processor.process(aligned.segment,aligned.views,[]),
     processor.process(updated.segment,updated.views,[],2,first.processed_event_id)]);

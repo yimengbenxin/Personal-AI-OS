@@ -305,3 +305,96 @@ struct WaveBars: View {
 func yimiClock(_ seconds: Int) -> String {
     String(format: "%02d:%02d", max(0, seconds) / 60, max(0, seconds) % 60)
 }
+
+#if !os(watchOS)
+/// mm:ss since the call started, ticking once a second.
+struct CallClock: View {
+    let start: Date
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            Text(yimiClock(Int(context.date.timeIntervalSince(start))))
+        }
+    }
+}
+
+/// A section header is shared by the pinned phone section and the ordinary Mac stack.
+struct YimiCallSectionHeader: View {
+    let section: YimiCallSection
+    let localDevice: String
+    var live = false
+    var start: Date? = nil
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "phone.fill").foregroundStyle(Yimi.klein)
+            Text(live ? "通话中" : section.resumed ? "通话继续" : "语音通话")
+                .fontWeight(.semibold).foregroundStyle(Yimi.ink)
+            Text(section.deviceName(localDevice: localDevice)).foregroundStyle(Yimi.ink2)
+            Spacer(minLength: 4)
+            if live {
+                CallClock(start: start ?? section.date).monospacedDigit().accessibilityHidden(true)
+            } else { Text(section.date, format: .dateTime.hour().minute()) }
+        }
+        .font(.system(size: 13)).foregroundStyle(Yimi.ink2)
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Yimi.surface, in: UnevenRoundedRectangle(topLeadingRadius: Yimi.Radius.card, topTrailingRadius: Yimi.Radius.card))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(section.accessibilityLabel(localDevice: localDevice, live: live))
+        .accessibilityIdentifier("yimi.call.header." + section.id)
+    }
+}
+
+/// Only the middle of a long call is collapsible; the opening and the latest four lines stay readable.
+struct YimiCallSectionBody<LineContent: View>: View {
+    let section: YimiCallSection
+    @Binding var expanded: Bool
+    @ViewBuilder let lineContent: (YimiItem) -> LineContent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if section.foldedCount > 0 {
+                ForEach(Array(section.lines.prefix(2))) { line($0) }
+                Button {
+                    withAnimation(reduceMotion ? nil : Yimi.Motion.component) { expanded.toggle() }
+                } label: {
+                    Label("\(expanded ? "收起" : "展开")中间 \(section.foldedCount) 句", systemImage: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(Yimi.activityAccent)
+                .accessibilityIdentifier("yimi.call.expand." + section.id)
+                .accessibilityValue(expanded ? "已展开" : "已收起")
+                if expanded { ForEach(Array(section.lines.dropFirst(2).dropLast(4))) { line($0) } }
+                ForEach(Array(section.lines.suffix(4))) { line($0) }
+            } else { ForEach(section.lines) { line($0) } }
+            if let end = section.end {
+                Divider().overlay(Yimi.hair)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("通话结束 · " + YimiCallSection.durationLabel(end.callDuration!))
+                    Spacer(minLength: 4)
+                    Text(end.date, format: .dateTime.hour().minute())
+                }.font(.system(size: 12)).foregroundStyle(Yimi.ink2)
+                    .accessibilityElement(children: .combine)
+            } else if section.continues {
+                Text("通话还在继续").font(.system(size: 12)).foregroundStyle(Yimi.ink2)
+            }
+        }
+        .padding(.horizontal, 14).padding(.bottom, 14)
+        .padding(.top, section.isFooterOnly ? 14 : 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Yimi.surface, in: UnevenRoundedRectangle(bottomLeadingRadius: Yimi.Radius.card, bottomTrailingRadius: Yimi.Radius.card))
+        .accessibilityElement(children: .contain)
+        .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
+    }
+    private func line(_ item: YimiItem) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(item.role == "user" ? "你" : item.role == "main_agent" ? "依米·补充" : "依米")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(item.kind == .me ? Yimi.ink2 : Yimi.activityAccent)
+                .fixedSize(horizontal: true, vertical: false)
+            lineContent(item).frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(Yimi.ink).textSelection(.enabled)
+        }.accessibilityElement(children: .combine)
+    }
+}
+#endif

@@ -18,7 +18,7 @@ test('budget gate retains durable pending work; resume starts it through existin
     const url=new URL(String(input));assert.equal(url.pathname,'/v1/runs');creates++;
     const body=JSON.parse(String(init?.body));
     return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',
-      run_id:'usage-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'completed',granted_toolsets:[]},{status:202});
+      run_id:'usage-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'completed'},{status:202});
   });
   const storage=new PosixStorage(path),admission=new RunAdmission(storage,native,{max_pending_events:4,max_pending_bytes:100000,
     max_event_age_ms:10000,poll_interval_ms:1000,native_idempotency_retention_ms:86400000,policy_version:'usage-test'});

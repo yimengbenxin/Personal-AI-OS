@@ -41,9 +41,6 @@ final class AssistantCentralControlTests: XCTestCase {
         XCTAssertThrowsError(try AssistantCentralTextWire.control(operation: "stop", controlID: "control", processedID: "D"))
         XCTAssertThrowsError(try AssistantCentralTextWire.control(operation: "cancel_playback", controlID: "control", processedID: "D", replyEpoch: 0))
         var value = try XCTUnwrap(fixtures()["cancelled"] as? [String: Any])
-        value["forged_permission"] = true
-        XCTAssertThrowsError(try packet(value))
-        value.removeValue(forKey: "forged_permission")
         value["session_id"] = "foreign"
         var consumer = AssistantCentralTextConsumer()
         try consumer.reset(binding: CentralTransportBinding(sessionID: "continuity", deviceID: "mac", connectionEpoch: "1", expectedGatewayIdentity: "gateway", maxPacketBytes: 12_288))

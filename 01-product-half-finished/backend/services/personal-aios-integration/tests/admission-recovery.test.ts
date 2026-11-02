@@ -9,7 +9,7 @@ import {RunAdmission,type AdmissionPolicy} from './native-source-fixture.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
-import {EVENT_SCHEMA,type ProcessedEvent} from '../src/contracts.ts';
+import {EVENT_SCHEMA,canonical,digest,type ProcessedEvent} from '../src/contracts.ts';
 import {createPersonalAIOSAssembly} from '../src/assembly.ts';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
@@ -29,7 +29,7 @@ async function fixture(t:test.TestContext,configured=true){
  const runs=new Map<string,NativeRun>();const calls:{key:string;body:string}[]=[];let loss=true,disconnected=false,refusals=0,statusFailures=0;
  const native:NativeClient={create:async(body,key)=>{calls.push({key,body:JSON.stringify(body)});if(disconnected)throw Error('OFFLINE');
   if(refusals-->0)throw new NativeNotAcceptedError(refusals%2?'gateway_draining':'rate_limit_exceeded',10);
-  const old=runs.get(key);if(old)return {...old,replayed:true};const run={granted_toolsets:body.grant_toolsets??[],run_id:`r${runs.size+1}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};
+  const old=runs.get(key);if(old)return {...old,replayed:true};const run={run_id:`r${runs.size+1}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};
   runs.set(key,run);if(loss){loss=false;throw Error('CREATE_RESPONSE_LOST');}return {...run};},
  status:async(id)=>{if(statusFailures-->0)throw Error('STATUS_RESPONSE_LOST');const run=[...runs.values()].find(r=>r.run_id===id);assert.ok(run);return {...run};},cancel:async()=>{throw Error('not invoked');}};
  const cleanup:Array<()=>Promise<void>>=[];const instances:RunAdmission[]=[];const settings={...policy};if(!configured)delete settings.native_retry;
@@ -99,15 +99,16 @@ test('configured shared assembly listening lifecycle restores a run without new 
 test('real fresh Node process recovers Posix journal via original HermesClient without duplicate action',async t=>{
  const f=await fixture(t,false),first=await f.d('process');const old=f.admission();await old.admit(first,'session','skill');
  await until(()=>old.get('owner','session',first.processed_event_id)?.state==='reconcile_required');await old.close();
+ const nativeHome=sourceClient(f.native).routeTarget().profile_home;assert.ok(nativeHome);
  let posts=0;let seenKey='';let seenBody='';const run=[...f.runs.values()][0]!;
  const server=createServer((req,res)=>{const chunks:Buffer[]=[];req.on('data',chunk=>chunks.push(chunk));req.on('end',()=>{
   if(req.method==='POST'){posts++;seenKey=String(req.headers['idempotency-key']);seenBody=Buffer.concat(chunks).toString();}
-  res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({...run,schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/isolated/native-fixture',status:'completed',replayed:true}));});});
+  res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({...run,schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:nativeHome,status:'completed',replayed:true}));});});
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve())));
  const address=server.address();assert.ok(address&&typeof address==='object');
  const source=new URL('../src/',import.meta.url).href;
  const code=`const {RunAdmission}=await import(${JSON.stringify(source+'admission.ts')});const {PosixStorage}=await import(${JSON.stringify(source+'storage.ts')});const {HermesClient}=await import(${JSON.stringify(source+'hermes-client.ts')});
- const a=new RunAdmission(new PosixStorage(${JSON.stringify(f.path)}),new HermesClient(${JSON.stringify('http://127.0.0.1:'+address.port)},'fixture-token-abcdefghijklmnop',1000,8192),${JSON.stringify({...f.settings,native_retry:policy.native_retry})});
+ const a=new RunAdmission(new PosixStorage(${JSON.stringify(f.path)}),new HermesClient(${JSON.stringify('http://127.0.0.1:'+address.port)},'fixture-token-abcdefghijklmnop',1000,8192,${JSON.stringify(nativeHome)}),${JSON.stringify({...f.settings,native_retry:policy.native_retry})});
  await a.recover();let record;for(let i=0;i<100;i++){record=await a.readOnly('owner','session',${JSON.stringify(first.processed_event_id)});if(record?.state==='completed')break;await new Promise(r=>setTimeout(r,5));}await a.close();console.log(JSON.stringify({pid:process.pid,record}));if(record?.state!=='completed')process.exitCode=1;`;
  const result=await new Promise<{code:number|null;out:string;err:string}>(resolve=>{const child=spawn(process.execPath,['--input-type=module','-e',code]);let out='',err='';child.stdout.on('data',v=>out+=v);child.stderr.on('data',v=>err+=v);child.on('close',code=>resolve({code,out,err}));});
  assert.equal(result.code,0,result.err);assert.notEqual(JSON.parse(result.out).pid,process.pid);assert.equal(posts,1);assert.equal(f.runs.size,1);
@@ -200,4 +201,66 @@ test('recovery close after native stop never attaches another event stream',asyn
  closing=restarted.close();release.resolve();
  assert.equal(await Promise.race([closing.then(()=>'closed'),reopened.promise]),'closed');
  await closing;
+});
+
+// L01 (RQ-158): one corrupt record and one bound without a native binding are set aside; everything else restores and ingress opens.
+test('restore sets aside a corrupt and an unbound record; other messages are still admitted',async t=>{
+ const f=await fixture(t);f.set({loss:false});const bounds={max_event_age_ms:60000,native_idempotency_retention_ms:60000};
+ const old=f.admission(bounds),unbound=await f.d('unbound'),kept=await f.d('kept');
+ const key=(await old.admit(unbound,'session','skill')).idempotency_key.slice('paios:'.length);await old.admit(kept,'other','skill');
+ await until(()=>[unbound,kept].every(d=>old.get('owner',d===kept?'other':'session',d.processed_event_id)?.state==='running'));await old.close();
+ for(const namespace of ['run-bindings','admission-inputs']){
+  const saved=JSON.parse(Buffer.from(await f.storage.read(namespace,key)).toString());delete saved.native_binding;
+  await f.storage.replace(namespace,key,Buffer.from(canonical(saved)));
+ }
+ await f.storage.publish('admissions',digest('half-written'),Buffer.from('{"principal_id":"ow'));
+ const logged:unknown[][]=[];t.mock.method(console,'error',(...args:unknown[])=>{logged.push(args);});
+ const a=f.admission(bounds),next=await f.d('next');await a.recover();
+ assert.equal(a.get('owner','other',kept.processed_event_id)?.state,'running');
+ await a.admit(next,'session','skill');await until(()=>a.get('owner','session',next.processed_event_id)?.state==='running');
+ assert.equal(f.runs.size,3);assert.equal(logged.filter(args=>args[0]==='ADMISSION_RECORD_SET_ASIDE').length,2);
+});
+
+// Delivery of a settled run's reply is retried until the replay window (here 2 s, the larger of the two policy bounds) has passed.
+test('a reply that stays undeliverable ends at the replay window with one notice and no further attempt',async t=>{
+ const control=logicalBackoff(t),f=await fixture(t);f.set({loss:false});
+ const a=f.admission(),d=await f.d('undeliverable');control(a);
+ const attempts:number[]=[],told:string[]=[];
+ a.setTerminalOwner(async(entry,_native,undelivered)=>{if(undelivered){told.push(entry.d.processed_event_id);return;}attempts.push(Date.now());throw new Error('CARE_OUTREACH_UNAVAILABLE');});
+ const admitted=await a.admit(d,'session','skill'),key=admitted.idempotency_key.slice('paios:'.length);
+ await until(()=>a.get('owner','session',d.processed_event_id)?.state==='running');
+ [...f.runs.values()][0]!.status='completed';
+ await until(()=>told.length===1);
+ await until(async()=>!(await f.storage.list('admission-inputs')).includes(key));
+ assert.deepEqual(told,[d.processed_event_id]);
+ assert.ok(attempts.length>=2,'it retried while the window was open');
+ assert.ok(attempts.every(at=>at-attempts[0]!<2000),'and never offered the reply after the window had passed');
+ assert.equal(a.get('owner','session',d.processed_event_id),undefined);
+});
+test('a reply restored after the replay window is not offered again: the owner is told once and the obligation ends',async t=>{
+ const f=await fixture(t);f.set({loss:false});
+ const first=f.admission(),d=await f.d('restored-undeliverable');first.setTerminalOwner(async()=>{throw new Error('CARE_OUTREACH_UNAVAILABLE');});
+ const admitted=await first.admit(d,'session','skill'),key=admitted.idempotency_key.slice('paios:'.length);
+ await until(()=>first.get('owner','session',d.processed_event_id)?.state==='running');
+ [...f.runs.values()][0]!.status='completed';
+ await until(async()=>(await first.readOnly('owner','session',d.processed_event_id))?.state==='completed');await first.close();
+ assert.ok((await f.storage.list('admission-inputs')).includes(key),'the obligation survived the first process');
+ const record=JSON.parse(Buffer.from(await f.storage.read('admissions',key)).toString());
+ record.created_at_ms-=3600_000;record.deadline_ms-=3600_000;await f.storage.replace('admissions',key,Buffer.from(canonical(record)));
+ const restarted=f.admission(),told:string[]=[];let offered=0;
+ restarted.setTerminalOwner(async(entry,_native,undelivered)=>{if(undelivered)told.push(entry.d.processed_event_id);else offered++;});
+ await restarted.recover();await until(async()=>!(await f.storage.list('admission-inputs')).includes(key));
+ assert.deepEqual([told,offered],[[d.processed_event_id],0]);
+});
+test('a failing undelivered notice is reported and retried, never dropped silently',async t=>{
+ const control=logicalBackoff(t),f=await fixture(t);f.set({loss:false});
+ const a=f.admission(),d=await f.d('notice-fails');control(a);
+ const errors:unknown[]=[];let told=0;
+ a.setEventOwner(()=>{},error=>errors.push(error),()=>{});
+ a.setTerminalOwner(async(_entry,_native,undelivered)=>{if(!undelivered)throw new Error('CARE_OUTREACH_UNAVAILABLE');if(++told===1)throw new Error('TIMELINE_UNAVAILABLE');});
+ const admitted=await a.admit(d,'session','skill'),key=admitted.idempotency_key.slice('paios:'.length);
+ await until(()=>a.get('owner','session',d.processed_event_id)?.state==='running');
+ [...f.runs.values()][0]!.status='completed';
+ await until(async()=>told===2&&!(await f.storage.list('admission-inputs')).includes(key));
+ assert.deepEqual(errors.map(error=>String(error)),['Error: TIMELINE_UNAVAILABLE']);
 });

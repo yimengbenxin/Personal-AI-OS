@@ -2,20 +2,18 @@ import {createDashscopeProvider} from '../../../qwen-embedded/server/src/voice/p
 import {check} from '../contracts.ts';
 
 export interface EmbeddingConfiguration {model:string; endpoint:string}
-export function parseEmbeddingConfiguration(value:unknown, defaults:{endpoint:string}):EmbeddingConfiguration {
-  const input=value===undefined?{}:value;
+export function parseEmbeddingConfiguration(value:unknown):EmbeddingConfiguration {
+  const input=value;
   check(input!==null&&typeof input==='object'&&!Array.isArray(input),'VISION_EMBEDDING_CONFIG');
   const record=input as Record<string,unknown>;
   check(Object.keys(record).every(key=>['model','endpoint'].includes(key)),'VISION_EMBEDDING_CONFIG');
-  const defaultEndpoint=new URL('/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding',defaults.endpoint);
-  defaultEndpoint.protocol='https:';
-  const config={model:'qwen3-vl-embedding',endpoint:defaultEndpoint.href,...record};
+  const config=record;
   check([config.model,config.endpoint].every(value=>typeof value==='string'&&value.trim().length>0),
     'VISION_EMBEDDING_CONFIG');
   const endpoint=new URL(config.endpoint as string);
   check(endpoint.protocol==='https:'&&!endpoint.username&&!endpoint.password&&!endpoint.search&&!endpoint.hash,
     'VISION_EMBEDDING_ENDPOINT');
-  return config as EmbeddingConfiguration;
+  return {model:config.model as string,endpoint:config.endpoint as string};
 }
 
 /** Image and query embeddings share one configured DashScope client and vector space. */

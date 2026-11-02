@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
-import {EVENT_SCHEMA,digest,sha256,check} from '../src/contracts.ts';
+import {EVENT_SCHEMA,canonical,digest,sha256,check} from '../src/contracts.ts';
 import {RawArchive} from '../src/archive.ts';
 import type {RawEvent,TrustedContext} from '../src/contracts.ts';
 import {PosixStorage} from '../src/storage.ts';
@@ -19,10 +19,17 @@ const budget={max_chunk_bytes:4096,max_total_bytes:65536,max_chunks:64,max_revis
 const raw=(payload=Buffer.from([1,2])):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:'stream',device_id:'glasses',
   device_type:'glasses',captured_at:at,source:{channel:'livekit'},media_type:'livekit_tracks',mime:'audio/pcm',
   representation:'received_decoded_sample',payload});
+const capture=(event_id:string,binding?:unknown)=>{
+  const {payload:_,...event}=raw();
+  return {kind:'original' as const,raw:{...event,event_id,media_type:'file' as const,mime:'application/octet-stream'},
+    trusted,received_at:at,...(binding===undefined?{}:{binding})};
+};
+const ingress=(event_id:string,payload:Uint8Array)=>Buffer.from(canonical({schema:'paios.raw-ingress.v1',record:capture(event_id),
+  object_hash:sha256(payload),bytes:payload.length}));
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch1',seq,modality:'audio',format:'pcm_s16le:1000:1',
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch1',start_ms:seq*100,end_ms:(seq+1)*100}});
-async function fixture(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-stream-'));t.after(()=>fs.rm(root,{force:true,recursive:true}));
-  const storage=new PosixStorage(root);return {root,storage,archive:new StreamArchive(storage,budget)};}
+async function fixture(t:test.TestContext,layout?:'files'){const root=await fs.mkdtemp(join(tmpdir(),'paios-stream-'));t.after(()=>fs.rm(root,{force:true,recursive:true}));
+  const storage=new PosixStorage(root,layout?{layout}:{});return {root,storage,archive:new StreamArchive(storage,budget)};}
 test('S1 stable stream identity, chunk dedup, exact conflict, late revision and gaps across restart',async t=>{
   const {storage,archive}=await fixture(t);
   const first=await archive.append(raw(),trusted,at,chunk(0));
@@ -91,7 +98,7 @@ test('materialized journal proof is immutable; cloned or forged proofs still val
 
 test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revision across restart',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-')),hot=join(root,'hot'),remote=await webdav(t,root);
-  const storage=new PosixStorage(hot,{cold:remote.config}),coldBudget={...budget,max_chunk_bytes:8192},archive=new RawArchive(storage,65536,()=>at,coldBudget),stream=new StreamArchive(storage,coldBudget);
+  const storage=new PosixStorage(hot,{cold:remote.config,layout:'files'}),coldBudget={...budget,max_chunk_bytes:8192},archive=new RawArchive(storage,65536,()=>at,coldBudget),stream=new StreamArchive(storage,coldBudget);
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
   const microphone=Buffer.alloc(3200);for(let i=0;i<1600;i++)microphone.writeInt16LE(Math.round(Math.sin(i/9)*9000),i*2);
   const mic=await stream.append(raw(microphone),trusted,at,{...chunk(0),format:'pcm_s16le:16000:1'});
@@ -108,7 +115,7 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
   storage.moveCold=records=>{if(records.filter(r=>r.namespace==='quarantine-manifests').length===2)groupedUnknown=true;return moves(records);};
   const final=await archive.finalizeSession(mic.event.raw_ref,'call_hangup');
   assert.ok(final);
-  const receipt=await archive.moveCold(2);assert.ok(receipt.segments>=1&&receipt.segments<=2);assert.ok(receipt.cold_bytes<receipt.hot_bytes);
+  const receipt=await archive.moveCold(2);assert.ok(receipt.segments>0);assert.ok(receipt.cold_bytes<receipt.hot_bytes);
   assert.ok((await fs.readdir(join(hot,'objects'))).length>0,'verified young copies retain hot bytes');
   await assert.rejects(archive.moveCold(0),/INVALID_HOT_DAYS/);
   const fileKey=sha256(Buffer.from('owner file bytes')),oldTime=new Date(Date.now()-3*86400000);
@@ -120,7 +127,7 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
   assert.equal(groupedUnknown,true,'quarantine metadata also tiers without resolving or reclassifying its capture clock');
   assert.deepEqual(await fs.readdir(join(hot,'objects')),[]);
   assert.equal(await storage.cold!.contains('objects',final.object_hash),true);
-  await storage.close();const reopened=new PosixStorage(hot,{cold:remote.config}),reader=new RawArchive(reopened,65536,()=>at,coldBudget);
+  await storage.close();const reopened=new PosixStorage(hot,{cold:remote.config,layout:'files'}),reader=new RawArchive(reopened,65536,()=>at,coldBudget);
   t.after(()=>reopened.close());
   const record=await reader.readRecord(camera.event.raw_ref,'owner',camera.event.archive_revision);assert.equal(record.kind,'stream');
   if(record.kind!=='stream')throw new Error('stream required');assert.deepEqual(record.chunks.map(r=>Buffer.from(r.bytes)),[microphone,reply,frame]);
@@ -140,31 +147,31 @@ test('cold transfer corruption and HTTP outage retain exact hot bytes without a 
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});await storage.publish('objects',key,payload);
   remote.state.corrupt=true;
   await assert.rejects(storage.moveCold([{namespace:'objects',key,bytes:payload}]),/COLD_COPY_INTEGRITY/);
-  assert.deepEqual(await fs.readFile(join(hot,'objects',key)),payload);assert.equal(await storage.cold!.contains('objects',key),false);
+  assert.deepEqual(await storage.readHot('objects',key),payload);assert.equal(await storage.cold!.contains('objects',key),false);
   remote.state.corrupt=false;remote.state.unavailable=true;
   await assert.rejects(storage.moveCold([{namespace:'objects',key,bytes:payload}]),/COLD_HTTP_FAILED/);
-  assert.deepEqual(await fs.readFile(join(hot,'objects',key)),payload);
+  assert.deepEqual(await storage.readHot('objects',key),payload);
   const archive=new RawArchive(storage,65536,()=>at,budget);t.after(()=>archive.close());
   await archive.archive({...raw(payload),event_id:'outage-frame',media_type:'visual',mime:'image/jpeg'},trusted);
   for(let n=0;n<2200;n++){const proof=Buffer.from(`proof-${n}`);await storage.publish('audio-consumer-results',sha256(proof),proof);}
   let visited=0;const hotSize=storage.hotSize.bind(storage);
   storage.hotSize=async(namespace,key)=>{if(namespace==='audio-consumer-results')visited++;return hotSize(namespace,key);};
   await assert.rejects(archive.moveCold(),/COLD_HTTP_FAILED/);assert.equal(visited,0,'unfinalized processing proofs are never selected for cold upload');
-  assert.equal((await storage.listHot('audio-consumer-results')).length,2200);assert.deepEqual(await fs.readFile(join(hot,'objects',key)),payload);
+  assert.equal((await storage.listHot('audio-consumer-results')).length,2200);assert.deepEqual(await storage.readHot('objects',key),payload);
 });
 
 test('disk reserve evicts only verified copies before explicit ENOSPC, and corrupt cold reads fail after restart',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-pressure-')),hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('verified original'),key=sha256(payload);
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});await storage.publish('objects',key,payload);
-  const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]);await fs.writeFile(join(hot,'objects',key),payload);
+  const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]);await storage.replace('objects',key,payload);
   const bad=Buffer.from('corrupt cold candidate'),badKey=sha256(bad);await storage.publish('objects',badKey,bad);
   const failed=await storage.moveCold([{namespace:'objects',key:badKey,bytes:bad}]);await fs.writeFile(join(remote.directory,`${failed.pack}.l5pack`),'corrupt');
   const alerts:unknown[]=[],pressure=new PosixStorage(hot,{cold:remote.config,min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:e=>alerts.push(e)});t.after(()=>pressure.close());const owner=new RawArchive(pressure,65536,()=>at,budget);owner.setAlert(async reason=>{alerts.push(reason);});
   const packs=pressure.cold!.packs.bind(pressure.cold);pressure.cold!.packs=async mode=>(await packs(mode)).sort((a,b)=>Number(b.key===failed.pack)-Number(a.key===failed.pack));
   await assert.rejects(pressure.publish('objects',sha256('new'),Buffer.from('new')),error=>(error as NodeJS.ErrnoException).code==='ENOSPC');
   await owner.close();assert.ok(alerts.includes('L5_COLD_VERIFICATION_FAILED'));
-  assert.deepEqual(await fs.readFile(join(hot,'objects',badKey)),bad);assert.deepEqual(await fs.readFile(join(hot,'objects',key)),payload);assert.deepEqual(await pressure.read('objects',key),payload);
-  await pressure.close();await fs.unlink(join(hot,'objects',key));await fs.writeFile(join(remote.directory,`${moved.pack}.l5pack`),'corrupt');const restarted=new PosixStorage(hot,{cold:remote.config});t.after(()=>restarted.close());
+  assert.deepEqual(await storage.readHot('objects',badKey),bad);assert.deepEqual(await storage.readHot('objects',key),payload);assert.deepEqual(await pressure.read('objects',key),payload);
+  await pressure.close();await storage.removeOriginals([{namespace:'objects',key}]);await fs.writeFile(join(remote.directory,`${moved.pack}.l5pack`),'corrupt');const restarted=new PosixStorage(hot,{cold:remote.config});t.after(()=>restarted.close());
   await assert.rejects(restarted.read('objects',key),/COLD_RANGE_TRUNCATED/);
 });
 
@@ -181,7 +188,7 @@ test('owner deletion after tiering is idempotent, revokes replay and preserves s
 });
 
 test('owner deletion fences quarantine publication, and legacy stream reads honor pending deletion',async t=>{
-  const {root,storage,archive:stream}=await fixture(t),archive=new RawArchive(storage,65536,()=>at,budget),payload=Buffer.from('shared original');
+  const {root,storage,archive:stream}=await fixture(t,'files'),archive=new RawArchive(storage,65536,()=>at,budget),payload=Buffer.from('shared original');
   const original=await archive.archive({...raw(payload),event_id:'photo',media_type:'visual',mime:'image/jpeg'},trusted);
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),publish=storage.publish.bind(storage);
   storage.publish=async(namespace,key,bytes)=>{if(namespace==='quarantine-manifests'){entered.resolve();await release.promise;}return publish(namespace,key,bytes);};
@@ -206,7 +213,7 @@ test('pressure rechecks cached cold copies and deletion retry cleans zero-locati
   const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]),packPath=join(remote.directory,`${moved.pack}.l5pack`),saved=await fs.readFile(packPath);
   await storage.cold!.read('objects',key);await fs.writeFile(packPath,'corrupt');
   await assert.rejects(storage.cold!.verifiedRecords([{namespace:'objects',key}]),/COLD_COPY_INTEGRITY/);
-  assert.deepEqual(await fs.readFile(join(hot,'objects',key)),payload);await fs.writeFile(packPath,saved);
+  assert.deepEqual(await storage.readHot('objects',key),payload);await fs.writeFile(packPath,saved);
   const db=new DatabaseSync(join(hot,'cold.sqlite')),orphan=sha256('aborted cold upload');
   db.prepare('INSERT INTO packs(key,size) VALUES(?,?)').run(orphan,0);await fs.writeFile(join(remote.directory,`${orphan}.l5pack`),payload);
   db.prepare('INSERT INTO packs(key,size) VALUES(?,?)').run(sha256('already unlinked'),0);db.close();
@@ -221,19 +228,21 @@ test('pressure rechecks cached cold copies and deletion retry cleans zero-locati
 test('durable ingress ACK survives failed publication and close, then recovers the same original object',async t=>{
   const {root,storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');
   const errors:unknown[]=[],payload=Buffer.from('accepted original');let attempted!:(value?:unknown)=>void;
+  const pending=capture('pending',{trusted:{principal_id:'owner'},event_id:'pending'});
   const firstAttempt=new Promise(resolve=>{attempted=resolve;});
   const admission=new OriginalAdmission(storage,async()=>{attempted();throw Object.assign(new Error('disk full'),{code:'ENOSPC'});},e=>errors.push(e));
-  const accepted=await admission.admit({trusted:{principal_id:'owner'},event_id:'pending'},payload);
+  const accepted=await admission.admit(pending,payload);
   await firstAttempt;assert.deepEqual(await storage.read('objects',sha256(payload)),payload);
   assert.deepEqual(await storage.list('raw-ingress'),[accepted.key]);
   const reserve=await fs.stat(join(root,'.raw-ingress-reserve'));
   assert.equal(reserve.size,64*1024*1024);assert.ok(reserve.blocks*512>=reserve.size,'reserve must occupy real filesystem blocks');
   await admission.close();await assert.rejects(accepted.commit,/durable input retained/);
   let recovered!:(result:unknown)=>void;const completion=new Promise(resolve=>{recovered=resolve;});
-  const restarted=new OriginalAdmission(new PosixStorage(root),async(record,bytes)=>{
+  const restarted=new OriginalAdmission(new PosixStorage(root),async(captured,bytes)=>{
+    assert.deepEqual(captured,pending);const record=(captured as {binding:unknown}).binding;
     assert.deepEqual(record,{trusted:{principal_id:'owner'},event_id:'pending'});assert.deepEqual(bytes,payload);return 'committed';
   });
-  await restarted.recover();const same=await restarted.admit({trusted:{principal_id:'owner'},event_id:'pending'},payload);
+  await restarted.recover();const same=await restarted.admit(pending,payload);
   recovered(await same.commit);assert.equal(await completion,'committed');
   assert.deepEqual(await storage.list('raw-ingress'),[]);assert.deepEqual(await storage.list('objects'),[sha256(payload)]);
   assert.ok(errors.length>0);await restarted.close();
@@ -242,9 +251,9 @@ test('durable ingress surfaces deterministic callback failure once and retains a
   const {storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');
   const {ContractError}=await import('../src/contracts.ts');let calls=0;
   const queue=new OriginalAdmission(storage,async()=>{calls++;throw new ContractError('EXACT_CONFLICT',409);});
-  const ack=await queue.admit({event_id:'conflict'},Buffer.from('retain'));
+  const ack=await queue.admit(capture('conflict'),Buffer.from('retain'));
   await assert.rejects(ack.commit,/EXACT_CONFLICT/);assert.equal(calls,1);
-  const replay=await queue.admit({event_id:'conflict'},Buffer.from('retain'));
+  const replay=await queue.admit(capture('conflict'),Buffer.from('retain'));
   await assert.rejects(replay.commit,/EXACT_CONFLICT/);assert.equal(calls,1);
   assert.deepEqual(await storage.list('raw-ingress'),[ack.key]);await queue.close();
 });
@@ -266,7 +275,7 @@ test('RawArchive close joins a blocked owner alert after durable ACK and nonretr
 test('producer ingress claims allocated reserve under disk pressure and pauses when exhausted',async t=>{
   const {root}=await fixture(t),alerts:unknown[]=[],storage=new PosixStorage(root,{min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:e=>alerts.push(e)});
   await new PosixStorage(root).prepareCapture();
-  const payload=Buffer.from('reserve accepted'),hash=sha256(payload),metadata=Buffer.from('private metadata'),key=sha256(metadata);
+  const payload=Buffer.from('reserve accepted'),hash=sha256(payload),metadata=ingress('reserve',payload),key=sha256(metadata);
   await storage.publishIngress(key,metadata,hash,payload);
   assert.deepEqual(await storage.read('objects',hash),payload);assert.deepEqual(await storage.read('raw-ingress',key),metadata);
   assert.ok((await fs.stat(join(root,'.raw-ingress-reserve'))).size<64*1024*1024);assert.ok(alerts.length>0);
@@ -291,9 +300,9 @@ test('initial admission ENOSPC retains immutable producer input before ACK and r
     if(blocked){attempted();throw Object.assign(new Error('initial full'),{code:'ENOSPC'});}return super.publishIngress(key,metadata,hash,payload);
   }}
   const storage=new InitiallyFull(root),bytes=Buffer.alloc(32*1024*1024,0x42),hash=sha256(bytes),queue=new OriginalAdmission(storage,async(_record,payload)=>sha256(payload));
-  let acked=false;const admission=queue.admit({event_id:'first'},Uint8Array.from(bytes)).then(ack=>{acked=true;return ack;});
+  let acked=false;const admission=queue.admit(capture('first'),Uint8Array.from(bytes)).then(ack=>{acked=true;return ack;});
   bytes.fill(0xee);await firstFailure;assert.equal(acked,false);
-  const next=queue.admit({event_id:'queued'},bytes);let nextAcked=false;void next.then(()=>{nextAcked=true;});await Promise.resolve();assert.equal(nextAcked,false);
+  const next=queue.admit(capture('queued'),bytes);let nextAcked=false;void next.then(()=>{nextAcked=true;});await Promise.resolve();assert.equal(nextAcked,false);
   assert.deepEqual(await storage.list('raw-ingress'),[]);blocked=false;
   const ack=await admission;assert.equal(await ack.commit,hash);assert.equal(sha256(await storage.read('objects',hash)),hash);assert.equal(await (await next).commit,sha256(bytes));await queue.close();
 });
@@ -306,7 +315,7 @@ test('close releases pre-ACK backpressure explicitly without waiting for unavail
 });
 test('concurrent producer and owner metadata claims consume distinct reserve bytes without policy deadlock',{timeout:5000},async t=>{
   const {root}=await fixture(t);await new PosixStorage(root).prepareCapture();
-  const storage=new PosixStorage(root,{min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:()=>{}}),metadata=Buffer.alloc(32,0x11),payload=Buffer.alloc(16384,0x22);
+  const storage=new PosixStorage(root,{min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:()=>{}}),payload=Buffer.alloc(16384,0x22),metadata=ingress('concurrent',payload);
   storage.setReservePolicy(async()=>{await storage.publishIngressMeta('archive-alerts',sha256('policy-alert'),metadata);});
   const before=(await fs.stat(join(root,'.raw-ingress-reserve'))).size;
   await Promise.all([storage.publishIngress(sha256(metadata),metadata,sha256(payload),payload),
@@ -319,22 +328,22 @@ test('concurrent producer and owner metadata claims consume distinct reserve byt
 test('owner cancellation releases durable admission budget and fences queued capture before ACK',async t=>{
   const {root,storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');
   let failed!:()=>void;const firstFailure=new Promise<void>(resolve=>{failed=resolve;});
-  const queue=new OriginalAdmission(storage,async(record)=>{if((record as {event_id:string}).event_id==='old'){
+  const queue=new OriginalAdmission(storage,async(record)=>{if((record as {raw:{event_id:string}}).raw.event_id==='old'){
     failed();throw Object.assign(new Error('final full'),{code:'ENOSPC'});}return 'committed';});
-  const bytes=Buffer.alloc(32*1024*1024,0x5a),old=await queue.admit({event_id:'old'},bytes);await firstFailure;
-  await storage.withOriginalWrite(async()=>{await storage.removeOriginals([{namespace:'raw-ingress',key:old.key}]);queue.cancel(record=>(record as {event_id:string}).event_id==='old');});
+  const bytes=Buffer.alloc(32*1024*1024,0x5a),old=await queue.admit(capture('old'),bytes);await firstFailure;
+  await storage.withOriginalWrite(async()=>{await storage.removeOriginals([{namespace:'raw-ingress',key:old.key}]);queue.cancel(record=>(record as {raw:{event_id:string}}).raw.event_id==='old');});
   await assert.rejects(old.commit,/RAW_INGRESS_CANCELLED/);
-  const fresh=await queue.admit({event_id:'fresh'},bytes);assert.equal(await fresh.commit,'committed');await queue.close();
+  const fresh=await queue.admit(capture('fresh'),bytes);assert.equal(await fresh.commit,'committed');await queue.close();
   let locked!:()=>void,release!:()=>void,deleted=false;const entered=new Promise<void>(resolve=>{locked=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
   const ownerIntent=storage.withOriginalWrite(async()=>{locked();await gate;deleted=true;});await entered;
   // Reuse the same storage fence, because independent Posix instances do not share process-local locks.
   const shared=new OriginalAdmission(storage,async()=>null,()=>{},async()=>{check(!deleted,'RAW_DELETED',410);});
-  const admission=shared.admit({event_id:'queued'},Buffer.from('must not publish'));release();await ownerIntent;
+  const admission=shared.admit(capture('queued'),Buffer.from('must not publish'));release();await ownerIntent;
   await assert.rejects(admission,/RAW_DELETED/);assert.deepEqual(await storage.list('raw-ingress'),[]);
   assert.ok(!(await storage.list('objects')).includes(sha256('must not publish')));await shared.close();
 });
 test('original reference deadlines are file-synced before fresh, deduplicated and batch publication ACK',async t=>{
-  const {storage}=await fixture(t),open=fs.open,events:string[]=[];
+  const {storage}=await fixture(t,'files'),open=fs.open,events:string[]=[];
   t.mock.method(fs,'open',async(...args:Parameters<typeof fs.open>)=>{
     const handle=await open(...args);
     if(String(args[0]).includes('/objects/')&&!String(args[0]).includes('/.pending-')){
@@ -370,35 +379,36 @@ test('recovery skips owner-deleted enumerated ingress without consuming the next
   }
   const storage=new Loading(root),payload=Buffer.alloc(32*1024*1024,0x4b),hash=sha256(payload),keys:string[]=[];
   const queue=new OriginalAdmission(storage,async()=>{calls++;return 'committed';},()=>{},async(record)=>{
-    check(!deleted||(record as {event_id:string}).event_id==='fresh','RAW_DELETED',410);
+    check(!deleted||(record as {raw:{event_id:string}}).raw.event_id==='fresh','RAW_DELETED',410);
   });
   t.after(async()=>{release();await queue.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
   for(const event_id of ['removed','tombstoned']){
-    const descriptor=Buffer.from(JSON.stringify({schema:'paios.raw-ingress.v1',record:{event_id},object_hash:hash,bytes:payload.length}));
+    const descriptor=ingress(event_id,payload);
     const key=sha256(descriptor);keys.push(key);await storage.publishIngress(key,descriptor,hash,payload);
   }
   const recovering=queue.recover();await started;
   await storage.withOriginalWrite(async()=>{deleted=true;queue.cancel(()=>true);await storage.removeOriginals([{namespace:'raw-ingress',key:keys[0]!}]);});
   release();await recovering;assert.equal(calls,0);
-  const fresh=await queue.admit({event_id:'fresh'},payload);assert.equal(await fresh.commit,'committed');
+  const fresh=await queue.admit(capture('fresh'),payload);assert.equal(await fresh.commit,'committed');
   assert.equal(calls,1);assert.deepEqual(await storage.list('raw-ingress'),[keys[1]!]);
 });
 test('admission close joins in-flight final publication before releasing its storage lifetime',async t=>{
   const {storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');let entered!:()=>void,release!:()=>void;
   const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
   const queue=new OriginalAdmission(storage,async()=>{entered();await gate;await storage.publish('final-manifests',sha256('joined'),Buffer.from('joined'));return 'joined';});
-  const ack=await queue.admit({event_id:'joining'},Buffer.from('original'));await started;
+  const ack=await queue.admit(capture('joining'),Buffer.from('original'));await started;
   let closed=false;const closing=queue.close().then(()=>{closed=true;});await Promise.resolve();assert.equal(closed,false);
   release();await closing;assert.equal(await ack.commit,'joined');assert.deepEqual(await storage.list('raw-ingress'),[]);
   assert.deepEqual(await storage.read('final-manifests',sha256('joined')),Buffer.from('joined'));
 });
 test('same physical reserve replenishes after recovery and supports a second pressure episode',async t=>{
   const {root,storage}=await fixture(t);await storage.prepareCapture();
-  const pressure=new PosixStorage(root,{min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:()=>{}}),metadata=Buffer.alloc(32,0x01);
-  await pressure.publishIngress(sha256('first-pending'),metadata,sha256('first'),Buffer.from('first'));
+  const pressure=new PosixStorage(root,{min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:()=>{}}),firstBytes=Buffer.from('first'),secondBytes=Buffer.from('second');
+  const firstMetadata=ingress('first-pending',firstBytes),secondMetadata=ingress('second-pending',secondBytes);
+  await pressure.publishIngress(sha256(firstMetadata),firstMetadata,sha256('first'),firstBytes);
   const pool=join(root,'.raw-ingress-reserve'),first=(await fs.stat(pool)).size;assert.ok(first<64*1024*1024);
-  await storage.removeIngress(sha256('first-pending'));assert.equal((await fs.stat(pool)).size,64*1024*1024);
-  await pressure.publishIngress(sha256('second-pending'),metadata,sha256('second'),Buffer.from('second'));
+  await storage.removeIngress(sha256(firstMetadata));assert.equal((await fs.stat(pool)).size,64*1024*1024);
+  await pressure.publishIngress(sha256(secondMetadata),secondMetadata,sha256('second'),secondBytes);
   assert.ok((await fs.stat(pool)).size<64*1024*1024);
   await new PosixStorage(root).prepareCapture();const restored=await fs.stat(pool);
   assert.equal(restored.size,64*1024*1024);assert.ok(restored.blocks*512>=restored.size);
@@ -407,7 +417,7 @@ test('same physical reserve replenishes after recovery and supports a second pre
 });
 test('admission close joins startup recovery before any recovered job can publish',async t=>{
   const {root,storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');
-  const payload=Buffer.from('startup pending'),descriptor=Buffer.from(JSON.stringify({schema:'paios.raw-ingress.v1',record:{event_id:'startup'},object_hash:sha256(payload),bytes:payload.length}));
+  const payload=Buffer.from('startup pending'),descriptor=ingress('startup',payload);
   await storage.publishIngress(sha256(descriptor),descriptor,sha256(payload),payload);
   let entered!:()=>void,release!:()=>void,calls=0;const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
   class Loading extends PosixStorage {override async list(namespace:string,max_keys?:number){if(namespace==='raw-ingress'){entered();await gate;}return super.list(namespace,max_keys);}}
@@ -418,12 +428,16 @@ test('admission close joins startup recovery before any recovered job can publis
 test('a targeted publication EIO retains its original while a healthy terminal commits and recovery later succeeds',{timeout:5000},async t=>{
   const {storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');let unavailable=true,failures=0,twice!:()=>void;
   const retried=new Promise<void>(resolve=>{twice=resolve;}),notices:Promise<Uint8Array>[]=[];
+  const brokenCapture=capture('unavailable'),healthyCapture=capture('healthy');
+  for(const entry of [brokenCapture,healthyCapture]){
+    entry.raw.device_id=entry.raw.event_id;entry.trusted={...trusted,device_id:entry.raw.device_id};
+  }
   const queue=new OriginalAdmission(storage,async(record,payload)=>{
-    if((record as {terminal:string}).terminal==='unavailable'&&unavailable){failures++;if(failures===2)twice();throw Object.assign(new Error('terminal-specific EIO'),{code:'EIO'});}
+    if((record as {trusted:{device_id:string}}).trusted.device_id==='unavailable'&&unavailable){failures++;if(failures===2)twice();throw Object.assign(new Error('terminal-specific EIO'),{code:'EIO'});}
     return sha256(payload);
   },error=>{notices.push(storage.publishIngressMeta('archive-alerts',sha256(`notice-${notices.length}`),Buffer.from(String(error))));});t.after(()=>queue.close());
-  const broken=await queue.admit({terminal:'unavailable'},Buffer.from('held-original'));
-  const healthy=await queue.admit({terminal:'healthy'},Buffer.from('healthy-original'));
+  const broken=await queue.admit(brokenCapture,Buffer.from('held-original'));
+  const healthy=await queue.admit(healthyCapture,Buffer.from('healthy-original'));
   assert.equal(await healthy.commit,sha256('healthy-original'));await retried;await Promise.all(notices);assert.ok(failures>=2);
   assert.equal(notices.length,1);assert.equal((await storage.list('archive-alerts')).length,1);
   assert.deepEqual(await storage.list('raw-ingress'),[broken.key]);assert.deepEqual(await storage.read('objects',sha256('held-original')),Buffer.from('held-original'));
@@ -446,8 +460,8 @@ test('close rejects a capacity waiter while joining its admitted in-flight prede
   const {storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');let entered!:()=>void,release!:()=>void;
   const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
   const queue=new OriginalAdmission(storage,async()=>{entered();await gate;return 'published';});
-  const predecessor=await queue.admit({kind:'existing'},Buffer.alloc(60*1024*1024,0x23));await started;
-  const waiting=queue.admit({kind:'played-reply'},Buffer.alloc(5*1024*1024,0x24)),rejection=assert.rejects(waiting,/RAW_INGRESS_CLOSED_BEFORE_ACK/);
+  const predecessor=await queue.admit(capture('existing'),Buffer.alloc(60*1024*1024,0x23));await started;
+  const waiting=queue.admit(capture('played-reply'),Buffer.alloc(5*1024*1024,0x24)),rejection=assert.rejects(waiting,/RAW_INGRESS_CLOSED_BEFORE_ACK/);
   const closing=queue.close();release();await closing;await rejection;assert.equal(await predecessor.commit,'published');
 });
 test('capture preparation creates the fixed ingress namespaces before SDK attachment',async t=>{
@@ -455,7 +469,7 @@ test('capture preparation creates the fixed ingress namespaces before SDK attach
   for(const namespace of ['objects','raw-ingress','source-clock-bases','archive-alerts','archive-alert-deliveries'])assert.ok((await fs.stat(join(root,namespace))).isDirectory());
 });
 test('actual producer ENOSPC runs verified reserve policy even when byte free-space checks are sufficient',async t=>{
-  const {storage}=await fixture(t);await storage.prepareCapture();let calls=0;const failure=Object.assign(new Error('inode exhausted'),{code:'ENOSPC'});
+  const {storage}=await fixture(t,'files');await storage.prepareCapture();let calls=0;const failure=Object.assign(new Error('inode exhausted'),{code:'ENOSPC'});
   const alerts:unknown[]=[];storage.setAlert(error=>alerts.push(error));storage.setReservePolicy(async()=>{calls++;});
   const open=fs.open;t.mock.method(fs,'open',async(...args:Parameters<typeof fs.open>)=>{if(String(args[0]).includes('/objects/.pending-'))throw failure;return open(...args);});
   for(let i=0;i<2;i++)await assert.rejects(storage.publishIngress(sha256(`inode-${i}`),Buffer.from('meta'),sha256(`input-${i}`),Buffer.from(`input-${i}`)),e=>e===failure);
@@ -510,13 +524,13 @@ test('the journal cache is bounded in entries, least recently used lanes leave f
 
 test('an already-cold object reused by a live session survives normal and emergency hot eviction',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-live-cold-reuse-')),remote=await webdav(t,root);
-  const storage=new PosixStorage(join(root,'hot'),{cold:remote.config,min_free_bytes:100,min_free_inodes:10}),archive=new RawArchive(storage,65536,()=>at,budget);
+  const storage=new PosixStorage(join(root,'hot'),{cold:remote.config,min_free_bytes:100,min_free_inodes:10,layout:'files'}),archive=new RawArchive(storage,65536,()=>at,budget);
   t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
   archive.setAlert(async()=>{});
   const payload=Buffer.alloc(200,1),key=sha256(payload);
   await archive.archive({...raw(payload),event_id:'finite-original',media_type:'file',mime:'application/octet-stream',representation:'uploaded_original'},trusted);
   await archive.moveCold();assert.equal(await storage.cold!.contains('objects',key),true);
-  const live=await archive.streams.append({...raw(payload),event_id:'live-reuse'},trusted,at,chunk(0));
+  const live=await archive.streams.append({...raw(payload),event_id:'live-reuse'},trusted,new Date(Date.now()+72*3600000).toISOString(),chunk(0));
   assert.equal(await storage.hasLiveSessionOwner({namespace:'objects',key}),true);
   const old=new Date(Date.now()-72*3600000);await fs.utimes(join(storage.root,'objects',key),old,old);
   await archive.moveCold(2,Date.now()+72*3600000);

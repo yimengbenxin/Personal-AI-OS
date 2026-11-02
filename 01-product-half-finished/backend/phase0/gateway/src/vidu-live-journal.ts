@@ -12,32 +12,50 @@ export async function boundedViduOperation<T>(operation:Promise<T>,ms:number,cod
   finally{clearTimeout(timer);}
 }
 const WebSocket=createRequire(new URL('../../../services/qwen-embedded/server/src/voice/node-websocket.mjs',import.meta.url))('ws');
-type Live={baseUrl:string;id:string};
+type Live={baseUrl:string;id:string;modelRevision?:number};
 type Cleanup={apiKey:string;fetch?:typeof fetch;connect?:(url:string,headers:{Authorization:string})=>ViduSocket};
 type Retirement=Live&Cleanup&{socket?:ViduSocket;connId?:string;sendControl?:(type:number,payload:object)=>void};
-export type ViduLiveJournal={remember(baseUrl:string,id:string):void;forget(id:string):void;
-  readonly size:number;retire(options:Retirement):ReturnType<typeof retireViduLive>;stop():Promise<void>;
-  reconcile(options:Cleanup):Promise<void>};
+export type ViduLiveJournal={remember(baseUrl:string,id:string,modelRevision?:number):void;forget(id:string):void;
+  readonly size:number;readonly legacySize:number;adoptLegacy(revision:number,expectedBaseUrl:string):void;retire(options:Retirement):ReturnType<typeof retireViduLive>;stop():Promise<void>;
+  reconcile(options:Omit<Cleanup,'apiKey'>&{apiKey?:string}):Promise<void>};
 /** Contains provider IDs only, never RTC tokens or API credentials. One process owns this file. */
-export function createViduLiveJournal(path:string):ViduLiveJournal{
+export function createViduLiveJournal(path:string,routes?:{retain:(id:string,revision:number)=>void;release:(id:string)=>void;key:(revision:number)=>string}):ViduLiveJournal{
   let entries:Live[]=[];
   try{entries=JSON.parse(readFileSync(path,'utf8'));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-  check(Array.isArray(entries)&&entries.every(row=>typeof row.id==='string'&&typeof row.baseUrl==='string'),'VIDU_JOURNAL_INVALID',500);
+  check(Array.isArray(entries)&&entries.every(row=>typeof row.id==='string'&&typeof row.baseUrl==='string'&&(row.modelRevision===undefined||Number.isSafeInteger(row.modelRevision)&&row.modelRevision>0)),'VIDU_JOURNAL_INVALID',500);
   const save=()=>{mkdirSync(dirname(path),{recursive:true});writeFileSync(`${path}.tmp`,JSON.stringify(entries),{mode:0o600,flush:true});renameSync(`${path}.tmp`,path);
     const directory=openSync(dirname(path),'r');try{fsyncSync(directory);}finally{closeSync(directory);}};
+  for(const row of entries)if(row.modelRevision!==undefined){check(routes,'VIDU_JOURNAL_ROUTE_AUTHORITY_REQUIRED',503);routes.retain(row.id,row.modelRevision);}
+  const credentialsById=new Map<string,Cleanup>();
+  let transports:Pick<Cleanup,'fetch'|'connect'>={};
+  const credential=(row:Live):Cleanup=>{
+    if(row.modelRevision!==undefined)return {...transports,...credentialsById.get(row.id),apiKey:routes!.key(row.modelRevision)};
+    const value=credentials??credentialsById.get(row.id);check(value,'VIDU_JOURNAL_MIGRATION_REQUIRED',503);return value;
+  };
   let credentials:Cleanup|undefined,timer:NodeJS.Timeout|undefined,stopped=false;
   const flights=new Map<string,ReturnType<typeof retireViduLive>>(),retry=new Set<string>();
-  const schedule=()=>{if(stopped||timer||!credentials||!retry.size)return;
-    timer=setTimeout(()=>{timer=undefined;void Promise.allSettled(entries.filter(row=>retry.has(row.id)).map(row=>journal.retire({...credentials!,...row})))
+  const cleanup=(row:Live,options?:Retirement)=>{
+    const active=flights.get(row.id);if(active)return active;
+    // Credential resolution belongs to the same per-entry flight as transport and billing.
+    const flight=Promise.resolve().then(()=>retireViduLive({...row,...(options??credential(row)),journal}))
+      .catch(error=>{if(entries.some(entry=>entry.id===row.id))retry.add(row.id);throw error;})
+      .finally(()=>{flights.delete(row.id);schedule();});
+    flights.set(row.id,flight);return flight;
+  };
+  const schedule=()=>{if(stopped||timer||(!credentials&&!routes)||!retry.size)return;
+    timer=setTimeout(()=>{timer=undefined;void Promise.allSettled(entries.filter(row=>retry.has(row.id)).map(row=>cleanup(row)))
       .then(results=>{if(results.some(result=>result.status==='rejected'))process.stderr.write('VIDU_RETAINED_CLEANUP_FAILED\n');schedule();});},30000);timer.unref();};
-  const journal:ViduLiveJournal={remember:(baseUrl,id)=>{entries=entries.filter(row=>row.id!==id);entries.push({baseUrl,id});save();},
-    forget:id=>{entries=entries.filter(row=>row.id!==id);retry.delete(id);save();},get size(){return entries.length;},
-    retire:options=>{credentials??={apiKey:options.apiKey,...(options.fetch?{fetch:options.fetch}:{}),...(options.connect?{connect:options.connect}:{})};const active=flights.get(options.id);if(active)return active;
-      const flight=retireViduLive({...options,journal}).catch(error=>{if(entries.some(row=>row.id===options.id))retry.add(options.id);throw error;})
-        .finally(()=>{flights.delete(options.id);schedule();});flights.set(options.id,flight);return flight;},
+  const journal:ViduLiveJournal={adoptLegacy:(revision,expectedBaseUrl)=>{check(routes&&Number.isSafeInteger(revision)&&revision>0,'VIDU_JOURNAL_ROUTE_AUTHORITY_REQUIRED',503);
+      check(entries.filter(row=>row.modelRevision===undefined).every(row=>row.baseUrl===expectedBaseUrl),'VIDU_JOURNAL_LEGACY_ORIGIN_CONFLICT',409);
+      for(const row of entries)if(row.modelRevision===undefined){routes.retain(row.id,revision);row.modelRevision=revision;}save();},remember:(baseUrl,id,modelRevision)=>{if(modelRevision!==undefined){check(routes,'VIDU_JOURNAL_ROUTE_AUTHORITY_REQUIRED',503);routes.retain(id,modelRevision);}
+      entries=entries.filter(row=>row.id!==id);entries.push({baseUrl,id,...(modelRevision===undefined?{}:{modelRevision})});save();},
+    forget:id=>{entries=entries.filter(row=>row.id!==id);retry.delete(id);save();credentialsById.delete(id);routes?.release(id);},get size(){return entries.length;},get legacySize(){return entries.filter(row=>row.modelRevision===undefined).length;},
+    retire:options=>{const active=flights.get(options.id);if(active)return active;credentialsById.set(options.id,{apiKey:options.apiKey,...(options.fetch?{fetch:options.fetch}:{}),...(options.connect?{connect:options.connect}:{})});credentials??={apiKey:options.apiKey,...(options.fetch?{fetch:options.fetch}:{}),...(options.connect?{connect:options.connect}:{})};
+      return cleanup(options,options);},
     stop:async()=>{stopped=true;clearTimeout(timer);await Promise.allSettled(flights.values());},reconcile:async options=>{
-      credentials=options;
-      const results=await Promise.allSettled(entries.slice().map(row=>journal.retire({...options,...row})));
+      transports={...(options.fetch?{fetch:options.fetch}:{}),...(options.connect?{connect:options.connect}:{})};
+      credentials=options.apiKey===undefined?undefined:{...transports,apiKey:options.apiKey};
+      const results=await Promise.allSettled(entries.slice().map(row=>cleanup(row)));
       const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
       if(errors.length)throw new AggregateError(errors,'VIDU_RESTART_CLEANUP_FAILED');}};
   return journal;

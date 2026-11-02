@@ -1,8 +1,11 @@
-import type {VoiceResources,ThinkingModeConfiguration} from './contracts.ts';
+import type {createGptLiveSession} from './gpt-live-session.mjs';
+import type {VoiceResources,ThinkingModeConfiguration,VoiceCallFrontend} from './contracts.ts';
 import type {CallTurnConfiguration} from './turn-model.mjs';
 import type {HermesClient} from '../hermes-client.ts';
 export interface CallTurnResources {
-  config:CallTurnConfiguration;score(samples:Float32Array,signal?:AbortSignal):Promise<number>;thinking:Int16Array;
+  config:CallTurnConfiguration;score(samples:Float32Array,signal?:AbortSignal):Promise<number>;
+  /** The thinking sound for a call opened now; undefined when the saved call voice has none. */
+  readonly thinking:Int16Array|undefined;
 }
 export interface QwenVoiceConfiguration {
     usable: boolean;
@@ -27,8 +30,17 @@ export interface QwenTtsSocket {
   terminate(): void;
 }
 export function createQwenTtsTransport(configuration: QwenVoiceConfiguration, endpoint?: string): () => QwenTtsSocket;
+export interface QwenVoiceResources extends VoiceResources {
+  createFront(callbacks:{instructions:string;instructionsFor?:(vision:boolean)=>string;conversation_mode?:'chat'|'thinking';
+    delegationEnabled?:boolean;tools?:unknown[];onTool?:(name:string,args:unknown)=>unknown;
+    onEvent:(event:Record<string,unknown>)=>void;onError?:(error:unknown)=>void;onClose?:()=>void}):VoiceCallFrontend;
+  readonly frontVision:boolean;frontExpressive:boolean;ambientSilenceMs:number;frontGreeting?:{enabled?:boolean;text?:string};
+  thinkingMode?:ThinkingModeConfiguration;frontTurns?:CallTurnResources;
+  classifyCall?:HermesClient['classifyCall'];searchCall?:HermesClient['searchCall'];
+}
 export function createQwenVoiceResources(options: {
   configuration?: QwenVoiceConfiguration;
+  callModel?:()=>Parameters<typeof createGptLiveSession>[0]|undefined;
   authorizeWindow: VoiceResources['authorizeWindow'];
   authorizeFinal: VoiceResources['authorizeFinal'];
   recordConfirmation?: VoiceResources['recordConfirmation'];
@@ -36,7 +48,7 @@ export function createQwenVoiceResources(options: {
   recoverConfirmation?: VoiceResources['recoverConfirmation'];
   callTurns?:CallTurnResources;classifyCall?:HermesClient['classifyCall'];searchCall?:HermesClient['searchCall'];
   onError: VoiceResources['onError'];
-}): VoiceResources&{thinkingMode?:ThinkingModeConfiguration;frontTurns?:CallTurnResources;classifyCall?:HermesClient['classifyCall'];searchCall?:HermesClient['searchCall']};
+}): QwenVoiceResources;
 /** Provider protocol dialects are independent of the selected model. */
 export type DashScopeDialect = 'nested-audio' | 'flat-smart-turn' | 'flat-semantic-vad';
 export const DASHSCOPE_DIALECTS: Readonly<Record<DashScopeDialect, object>>;

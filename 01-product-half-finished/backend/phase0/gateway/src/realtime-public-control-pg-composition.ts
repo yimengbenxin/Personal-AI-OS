@@ -94,13 +94,6 @@ import type {
   SecretResolverPort,
 } from './livekit-cloud-token-signer.ts';
 import {
-  startV2GatewayLoopback,
-  type GatewayRuntimeConfig,
-  type V2GatewayLoopbackHandle,
-  type V2GatewayLoopbackStartOptions,
-} from './main.ts';
-import type { DeviceSessionAdapter } from './device-session-adapter.ts';
-import {
   createRealtimePublicControlAppleCyclingTelemetry,
   type AppleCyclingTelemetryInputPort,
   type RayneoCyclingTelemetryConsumerPort,
@@ -225,10 +218,6 @@ interface RealtimePublicControlPgCompositionCommonOptions {
   readonly schemaRegistry?: RealtimeSchemaRegistry;
   readonly maxBodyBytes?: number;
   readonly now?: () => number;
-  readonly gateway: Readonly<{
-    readonly config: GatewayRuntimeConfig;
-    readonly adapter: DeviceSessionAdapter;
-  }>;
   /** Optional one-shot Apple input and RayNeo delivery seam. It retains no telemetry payload. */
   readonly appleCycling?: Readonly<{
     readonly bindingSource?: "formal" | "canary";
@@ -254,10 +243,6 @@ interface RealtimePublicControlPgCompositionCommonOptions {
   readonly applePhysicalBinding?: ApplePhysicalCanaryBindingPostgresPort;
   /** Formal mutation capability built with the designated T03 primary authority. */
   readonly watchBinding?: NonNullable<RealtimePublicControlRuntimeOptions['watchBinding']>;
-  /** Source/unit seam; production defaults to the fixed main.ts starter. */
-  readonly startGateway?: (
-    options: V2GatewayLoopbackStartOptions,
-  ) => Promise<V2GatewayLoopbackHandle>;
 }
 
 export interface RealtimePublicControlPgInternalOwnedOptions
@@ -316,7 +301,6 @@ export interface RealtimePublicControlPgComposition {
   readonly bindAcceptedUserActivitySource?: () => void;
   readonly readiness: () => V2CompositionReadinessSnapshot;
   readonly preflight: () => Promise<void>;
-  readonly start: () => Promise<V2GatewayLoopbackHandle>;
   readonly close: () => Promise<void>;
 }
 
@@ -582,19 +566,6 @@ function narrowClaim(value: unknown): T11bDurableMediaStopClaim {
   fail('V2_EXTERNAL_EFFECT_CLAIM_INVALID');
 }
 
-function validateExternalEffectExecutor(value: unknown): RealtimeExternalEffectExecutor {
-  const executor = objectValue(value, 'V2_EXTERNAL_EFFECT_EXECUTOR_REQUIRED');
-  if (typeof executor.executeStage !== 'function' && typeof executor.executeMediaStage !== 'function') {
-    fail('V2_EXTERNAL_EFFECT_EXECUTOR_STAGE_REQUIRED');
-  }
-  for (const name of ['executeStage', 'executeMediaStage', 'suppressAndClose', 'executeHandoffSuppression', 'close'] as const) {
-    if (executor[name] !== undefined && typeof executor[name] !== 'function') {
-      fail(`V2_EXTERNAL_EFFECT_EXECUTOR_${name.toUpperCase()}_INVALID`);
-    }
-  }
-  return value as RealtimeExternalEffectExecutor;
-}
-
 /**
  * Adapt the broad T02 persistence port at the Windows boundary.  T02 owns
  * durable state and execution fencing; this wrapper only validates and
@@ -607,10 +578,6 @@ export function createT11bT02ExternalEffectCoordinatorPort(
     readonly requireCredentialGeneration?: boolean;
   }> = {},
 ): T11bT02ExternalEffectCoordinatorPort {
-  objectValue(coordinator, 'V2_EXTERNAL_EFFECT_COORDINATOR_REQUIRED');
-  for (const name of ['claim', 'restore', 'executeStage', 'commit', 'release', 'close'] as const) {
-    method(coordinator, name, `V2_EXTERNAL_EFFECT_COORDINATOR_${name.toUpperCase()}_REQUIRED`);
-  }
   let closeFlight: Promise<void> | undefined;
   const close = (): Promise<void> => {
     closeFlight ??= Promise.resolve().then(() => coordinator.close());
@@ -849,26 +816,6 @@ function currentBindingPort(
   });
 }
 
-function validateT04Owner(value: unknown): asserts value is T04ProductionOwner {
-  const owner = objectValue(value, 'V2_T04_OWNER_REQUIRED');
-  const activityAcceptance = objectValue(owner.activityAcceptance, 'V2_T04_ACTIVITY_ACCEPTANCE_REQUIRED');
-  method(activityAcceptance.port, 'verify', 'V2_T04_ACTIVITY_ACCEPTANCE_VERIFY_REQUIRED');
-  const readiness = objectValue(activityAcceptance.readiness, 'V2_T04_ACTIVITY_ACCEPTANCE_READINESS_REQUIRED');
-  if (readiness.environment !== 'production' || typeof readiness.owner !== 'string' ||
-      readiness.owner.trim().length === 0 || typeof readiness.isReady !== 'function') {
-    fail('V2_T04_ACTIVITY_ACCEPTANCE_READINESS_INVALID');
-  }
-  const source = objectValue(owner.source, 'V2_T04_OWNER_SOURCE_REQUIRED');
-  if (source.environment !== 'production' || typeof source.owner !== 'string' ||
-      source.owner.trim().length === 0 || typeof source.isReady !== 'function' ||
-      typeof source.subscribe !== 'function') {
-    fail('V2_T04_OWNER_SOURCE_INVALID');
-  }
-  method(owner, 'onBootstrapConnected', 'V2_T04_OWNER_HOOK_REQUIRED');
-  method(owner, 'preflight', 'V2_T04_OWNER_PREFLIGHT_REQUIRED');
-  method(owner, 'close', 'V2_T04_OWNER_CLOSE_REQUIRED');
-}
-
 export function createRealtimePublicControlPgComposition(
   options: RealtimePublicControlPgCompositionOptions,
 ): RealtimePublicControlPgComposition;
@@ -878,53 +825,9 @@ export function createRealtimePublicControlPgComposition(
 export function createRealtimePublicControlPgComposition(
   options: RealtimePublicControlPgCompositionOptions | TransitionalInternalOwnedOptions,
 ): RealtimePublicControlPgComposition {
-  objectValue(options, 'V2_COMPOSITION_OPTIONS_REQUIRED');
-  if (options.enabled !== true) fail('V2_COMPOSITION_MUST_BE_ENABLED');
-  if (options.controlHost !== LOOPBACK_HOST) fail('V2_COMPOSITION_CONTROL_HOST_INVALID');
-  if (options.t04Owner !== undefined && options.acceptedUserActivity !== undefined) {
-    fail('V2_ACCEPTED_USER_ACTIVITY_SOURCES_CONFLICT');
-  }
-  if (options.t04Owner !== undefined) validateT04Owner(options.t04Owner);
-  if (Object.hasOwn(options as object, 'handoffAuthority')) {
-    fail('V2_HANDOFF_AUTHORITY_INJECTION_FORBIDDEN');
-  }
-  if (Object.hasOwn(options as object, 'terminalCodec')) {
-    fail('V2_TERMINAL_CODEC_INJECTION_FORBIDDEN');
-  }
-  if (Object.hasOwn(options as object, 'handoffTerminalCodec')) {
-    fail('V2_HANDOFF_TERMINAL_CODEC_INJECTION_FORBIDDEN');
-  }
   const t02Plan = validateT02AuthorityPlan(options);
   if (t02Plan.mode === 'prebuilt-borrowed' && options.credentialFenceAdmission === undefined) fail('V2_CREDENTIAL_FENCE_ADMISSION_REQUIRED');
-  const externalEffectExecutor = t02Plan.mode === 'internal-owned'
-    ? validateExternalEffectExecutor(options.externalEffectExecutor)
-    : undefined;
-  objectValue(options.readiness, 'V2_READINESS_REQUIRED');
-  method(options.deviceCredential, 'resolve', 'V2_DEVICE_CREDENTIAL_REQUIRED');
-
-  method(options.gateway?.adapter, 'close', 'V2_GATEWAY_ADAPTER_REQUIRED');
-  method(options.ownerContext, 'resolve', 'V2_OWNER_CONTEXT_REQUIRED');
-  method(options.governance, 'evaluate', 'V2_GOVERNANCE_EVALUATE_REQUIRED');
-  method(options.governance, 'assertAuthorized', 'V2_GOVERNANCE_ASSERT_REQUIRED');
-  method(options.edge, 'authorize', 'V2_EDGE_REQUIRED');
-  method(options.bearer, 'authorize', 'V2_BEARER_REQUIRED');
-  method(options.cloud, 'bootstrap', 'V2_CLOUD_BOOTSTRAP_REQUIRED');
-  method(options.cloud, 'connectedRefresh', 'V2_CLOUD_REFRESH_REQUIRED');
-  method(options.cloud.secretResolver, 'resolve', 'V2_SECRET_RESOLVER_REQUIRED');
-  for (const [value, name, methods] of [
-    [options.e2ee, 'e2ee', ['issue']],
-    [options.e2eeCiphertext, 'e2eeCiphertext', ['resolve']],
-    [options.tokenSigner, 'tokenSigner', ['assertProjectUrl', 'sign', 'close']],
-    [options.participant, 'participant', ['connect', 'disconnect', 'snapshot', 'close']],
-  ] as const) {
-    for (const required of methods) method(value, required, `V2_${name.toUpperCase()}_${required.toUpperCase()}_REQUIRED`);
-  }
-  if (options.assistantBridge !== undefined) {
-    method(options.assistantBridge, 'onBootstrapConnected', 'V2_ASSISTANT_BRIDGE_HOOK_REQUIRED');
-    if (options.assistantBridge.close !== undefined && typeof options.assistantBridge.close !== 'function') {
-      fail('V2_ASSISTANT_BRIDGE_CLOSE_INVALID');
-    }
-  }
+  const externalEffectExecutor = t02Plan.mode === 'internal-owned' ? options.externalEffectExecutor : undefined;
   const pool = t02Plan.mode === 'internal-owned' ? createPostgresPool(t02Plan.postgres) : t02Plan.pool;
   const ownsPool = t02Plan.mode === 'internal-owned';
   let authority: ProductionAuthorityFactoryResult | undefined =
@@ -966,6 +869,7 @@ export function createRealtimePublicControlPgComposition(
       : createRealtimePublicControlAppleCyclingTelemetry({
           binding: applePhysicalBinding,
           bindingSource: options.appleCycling.bindingSource ?? 'formal',
+          readCurrentBinding: t02Plan.mode === 'prebuilt-borrowed' ? t02Plan.bundle.readCurrentBinding : boundAuthority.readCurrentBinding,
           input: options.appleCycling.input,
           consumer: options.appleCycling.consumer,
           ...(options.appleCycling.maxObservationAgeMs === undefined
@@ -1095,8 +999,6 @@ export function createRealtimePublicControlPgComposition(
       ...(options.maxBodyBytes === undefined ? {} : { maxBodyBytes: options.maxBodyBytes }),
     });
 
-    let handle: V2GatewayLoopbackHandle | undefined;
-    let startFlight: Promise<V2GatewayLoopbackHandle> | undefined;
     let closeFlight: Promise<void> | undefined;
     let closed = false;
     const readiness = (): V2CompositionReadinessSnapshot => {
@@ -1155,21 +1057,6 @@ export function createRealtimePublicControlPgComposition(
       })();
       return preflightFlight;
     };
-    const start = (): Promise<V2GatewayLoopbackHandle> => {
-      if (closed) return Promise.reject(new Error('V2_COMPOSITION_CLOSED'));
-      startFlight ??= (async () => {
-        await preflight();
-        const starter = options.startGateway ?? startV2GatewayLoopback;
-        const started = await starter({
-          config: options.gateway.config,
-          adapter: options.gateway.adapter,
-          publicRtcControl: controller,
-        });
-        handle = started;
-        return started;
-      })();
-      return startFlight;
-    };
     const bindAcceptedUserActivitySource = (): void => {
       if (closed) fail('V2_COMPOSITION_CLOSED');
       if (acceptedUserActivity === undefined) fail('V2_ACCEPTED_USER_ACTIVITY_SOURCE_NOT_CONFIGURED');
@@ -1187,16 +1074,12 @@ export function createRealtimePublicControlPgComposition(
         // Fence new user actions before the listener, runtime and durable
         // authority service begin their own close cascades.
         await attempt(() => acceptedUserActivity?.close());
-        await attempt(() => handle?.close());
         await attempt(() => appleCyclingTelemetry?.close());
         // The controller owns the runtime cascade: it closes the T11B adapter,
         // coordinator, cloud, participant, crypto, and signer exactly once.
         await attempt(() => controller.close());
         await attempt(() => options.assistantBridge?.close?.());
         await attempt(() => t04Owner?.close());
-        // The Gateway device-session adapter is a separate owner and is never
-        // closed by the public-control controller.
-        await attempt(() => options.gateway.adapter.close());
         if (t02Plan.mode === 'internal-owned') await attempt(() => boundAuthority.close());
         if (ownsPool) await attempt(() => closePostgresPool(pool));
         if (failures.length !== 0) throw new AggregateError(failures,'V2_COMPOSITION_CLOSE_FAILED');
@@ -1211,7 +1094,6 @@ export function createRealtimePublicControlPgComposition(
       ...(acceptedUserActivity === undefined ? {} : { bindAcceptedUserActivitySource }),
       readiness,
       preflight,
-      start,
       close,
     });
   } catch (error) {
@@ -1223,7 +1105,6 @@ export function createRealtimePublicControlPgComposition(
       else if (credentialFence !== undefined) void credentialFence.close().catch(() => undefined);
     }
     void closePort(options.cloud).catch(() => undefined);
-    void closePort(options.gateway.adapter).catch(() => undefined);
     if (t02Plan.mode === 'internal-owned') {
       void authority?.close().catch(() => undefined);
       if (ownsPool) void closePostgresPool(pool).catch(() => undefined);

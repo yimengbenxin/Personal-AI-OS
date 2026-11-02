@@ -42,15 +42,17 @@ test('owner-approved local selection persists independently of its effective pro
   f.commit('previous');assert.equal(f.authority.localState('vad')!.desired.entry.id,'vad-a');
   assert.equal(f.authority.localState('vad')!.effective.entry.id,'vad-b','revert also waits for verified activation');
 });
-test('catalog identity and artifact pins are frozen by approval; unknown, absent and owner-data switches refuse',t=>{
+test('catalog identity and artifact pins are frozen by approval; unknown and absent switches refuse',t=>{
   const f=fixture(t);assert.throws(()=>f.draft('not-pinned'),/LOCAL_MODEL_NOT_IN_CATALOG/);
   const d=f.draft();f.catalog.models[0]={...f.b,display_name:'Changed after review'};
   assert.throws(()=>f.authority.commitDraft(actor,d.draft_id,'changed'),/LOCAL_MODEL_CATALOG_CHANGED/);
   f.catalog.models[0]=f.b;rmSync((f.b.config as {model:{path:string}}).model.path);
   assert.throws(()=>f.draft(),/LOCAL_MODEL_NOT_INSTALLED/);
-  const face:LocalModelEntry={id:'face-new',display_name:'Face',kind:'face',config:{model:f.artifact('face.onnx')}};
+  const face:LocalModelEntry={id:'face-new',display_name:'Face',kind:'face',config:{detector:f.artifact('detector.onnx'),recognizer:f.artifact('recognizer.onnx')}};
+  assert.deepEqual(parseLocalModelCatalog({catalog_id:'fixture',models:[face]}).models,[face]);
+  assert.throws(()=>parseLocalModelCatalog({catalog_id:'fixture',models:[{...face,config:{detector:face.config.detector}}]}),/LOCAL_MODEL_CATALOG_INVALID/);
   f.authority.registerLocalBaseline({...face,id:'face-old'});f.catalog.models.push(face);
-  assert.throws(()=>f.authority.draft(actor,{action:'switch_local',expected_revision:0,local_kind:'face',local_target:face.id}),/LOCAL_MODEL_FACE_ENROLLMENT_REQUIRED/);
+  assert.ok(f.authority.draft(actor,{action:'switch_local',expected_revision:0,local_kind:'face',local_target:face.id}).draft_id);
   assert.equal(f.authority.read().desired,0);
 });
 test('wake model packages preserve approved words while accepting model-specific tokens',t=>{

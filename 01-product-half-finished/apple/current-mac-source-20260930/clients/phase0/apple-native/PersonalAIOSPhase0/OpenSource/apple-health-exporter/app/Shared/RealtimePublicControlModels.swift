@@ -132,7 +132,6 @@ struct RealtimeFormalWatchBinding: Codable, Equatable, Sendable {
     struct Endpoint: Codable, Equatable, Sendable {
         let deviceId: String
         let clientInstanceId: String
-        let deviceLeaseRef: RealtimeCanonicalReference
     }
     let bindingId: String
     let kind: String
@@ -141,9 +140,7 @@ struct RealtimeFormalWatchBinding: Codable, Equatable, Sendable {
     let installationId: String
     let userId: String
     let issuedAt: String
-    let expiresAt: String
     let canonicalPayloadSha256: String
-    let realtimeSessionRef: RealtimeCanonicalReference
     let iphone: Endpoint
     let watch: Endpoint
 

@@ -11,19 +11,26 @@ SOURCE = Path(__file__).parents[2] / 'integrations/hermes/personal_aios/self_too
 spec = importlib.util.spec_from_file_location('background_plugin.self_tools', SOURCE)
 self_tools = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(self_tools)
+IDS = {'session_id': 'new-continuity', 'task_id': 'native-task', 'turn_id': 'native-turn',
+       'tool_call_id': 'native-call', 'api_request_id': 'native-attempt'}
 
 
 @pytest.fixture
 def harness(monkeypatch):
-    state = SimpleNamespace(scope='owner', allowed=True, calls=[], tools={}, jobs=[])
+    state = SimpleNamespace(allowed=True, calls=[], tools={}, jobs=[], ids=dict(IDS))
     def module(name, **values):
         value = ModuleType(name)
         value.__dict__.update(values)
         monkeypatch.setitem(sys.modules, name, value)
-    module('gateway', __path__=[])
-    module('gateway.run_scope', current_scope=lambda: state.scope)
-    module('gateway.session_context', get_api_run_id=lambda session: 'probe-run')
-    module('tools', __path__=[])
+    monkeypatch.syspath_prepend(str(SOURCE.parents[2]))
+    from integrations.hermes import yimi_call_context as yimi_gateway
+    def current_call(*_args, **_kwargs):
+        if not all(state.ids.values()):
+            raise RuntimeError('native_tool_context_required')
+        return dict(state.ids)
+    monkeypatch.setattr(yimi_gateway, 'current_call', current_call)
+    from integrations.hermes.personal_aios import call_context
+    monkeypatch.setitem(sys.modules, 'background_plugin.call_context', call_context)
     module('tools.approval_context', _approval_tool_call_id=SimpleNamespace(get=lambda: 'call'))
     module('cron', __path__=[])
     module('cron.jobs', list_jobs=lambda **kwargs: state.jobs)
@@ -45,7 +52,14 @@ def harness(monkeypatch):
     def register_tool(name, toolset, schema, handler):
         state.tools[name] = handler
         return name
-    self_tools.register(SimpleNamespace(register_hook=lambda *args: None, register_tool=register_tool), SimpleNamespace(_request=request))
+    def gateway_request(operation, body):
+        state.calls.append((operation, body))
+        assert operation == 'tool-context'
+        return {'context': {'run_id': 'probe-run', 'session_id': body['session_id'],
+                            'tool_call_id': body['tool_call_id']}, 'scope': 'owner',
+                'grant_toolsets': [], 'is_child': False}
+    provider = SimpleNamespace(_request=request, _gateway_request=gateway_request)
+    self_tools.register(SimpleNamespace(register_hook=lambda *args: None, register_tool=register_tool), provider)
     return state
 
 
@@ -58,12 +72,12 @@ def test_new_continuity_observes_running_run_even_when_cron_completed(harness):
     assert result['active_runs'][0]['run_id'] == 'original-run'
     assert result['active_runs'][0]['state'] == 'running'
     assert [job['id'] for job in result['scheduled_jobs']] == ['trigger']
-    assert harness.calls[-1][1] == {'context': {'run_id': 'probe-run', 'session_id': 'new-continuity', 'tool_call_id': 'call'}, 'args': {'action': 'list'}}
+    assert harness.calls[-1][1] == {'context': {'run_id': 'probe-run', 'session_id': IDS['session_id'],
+        'tool_call_id': IDS['tool_call_id']}, 'args': {'action': 'list'}}
 
 
-@pytest.mark.parametrize('scope,allowed', [('guest', True), ('owner_uncertain', True), ('care', True), ('build', True), ('owner', False)])
-def test_status_requires_current_owner_request(harness, scope, allowed):
-    harness.scope, harness.allowed = scope, allowed
+def test_status_requires_platform_owner_admission(harness):
+    harness.allowed = False
     with pytest.raises(ValueError):
         harness.tools['paios_background_status']({}, session_id='new-continuity')
     assert not any(path.endswith('paios_task_amend') for path, _ in harness.calls)
@@ -75,13 +89,10 @@ def test_unavailable_current_work_never_returns_success_zero(harness):
         harness.tools['paios_background_status']({}, session_id='new-continuity')
 
 
-@pytest.mark.parametrize('missing', ['run_id', 'session_id', 'tool_call_id'])
-def test_status_never_queries_without_native_binding(harness, monkeypatch, missing):
-    if missing == 'run_id':
-        monkeypatch.setattr(sys.modules['gateway.session_context'], 'get_api_run_id', lambda session: '')
-    elif missing == 'tool_call_id':
-        monkeypatch.setattr(sys.modules['tools.approval_context'], '_approval_tool_call_id', SimpleNamespace(get=lambda: ''))
-    with pytest.raises(ValueError, match='SELF_RUN_BINDING_REQUIRED'):
+@pytest.mark.parametrize('missing', ['session_id', 'tool_call_id'])
+def test_status_never_queries_without_native_binding(harness, missing):
+    harness.ids[missing] = ''
+    with pytest.raises(RuntimeError, match='native_tool_context_required'):
         harness.tools['paios_background_status']({}, session_id='' if missing == 'session_id' else 'new-continuity')
     assert harness.calls == []
 
@@ -92,16 +103,3 @@ def test_cron_failure_does_not_turn_running_work_into_success_zero(harness, monk
     monkeypatch.setattr(sys.modules['cron.jobs'], 'list_jobs', unavailable)
     with pytest.raises(RuntimeError, match='cron unavailable'):
         harness.tools['paios_background_status']({}, session_id='new-continuity')
-
-
-@pytest.mark.parametrize('scope,allowed', [('owner', True), ('guest', False), ('owner_uncertain', False), ('care', False), ('build', False)])
-def test_native_foreground_surface_and_dispatch_match_scope(monkeypatch, scope, allowed):
-    from gateway import run_scope
-    monkeypatch.setattr(run_scope, '_bind_delegated_toolsets', lambda agent: None)
-    name = 'paios_background_status'
-    agent = SimpleNamespace(_paios_delegate_toolsets=['memory'], _delegate_depth=0,
-                            tools=[{'function': {'name': name}}, {'function': {'name': 'terminal'}}])
-    run_scope.restrict_agent(agent, scope)
-    assert (name in agent.valid_tool_names) is allowed
-    assert (run_scope.tool_block(agent, name) is None) is allowed
-    assert 'terminal' not in agent.valid_tool_names

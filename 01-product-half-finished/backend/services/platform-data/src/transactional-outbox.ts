@@ -277,8 +277,6 @@ export async function consumeOutboxOnce(
   event: OutboxEventRecord,
   handler: (event: OutboxEventRecord) => Promise<void>,
 ): Promise<boolean> {
-  if (typeof consumerName !== "string" || consumerName.length === 0 ||
-      !event || typeof handler !== "function") throw new TypeError("invalid outbox consumer input");
   if (!UUID.test(event.eventId) || !UUID.test(event.aggregateId) ||
       typeof event.aggregateType !== "string" || event.aggregateType.length === 0 ||
       typeof event.eventType !== "string" || event.eventType.length === 0 ||

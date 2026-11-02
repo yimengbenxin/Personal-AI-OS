@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory(dir='/tmp') as directory:
     cloud.ACCESS.mkdir()
     cloud.SECRETS = home / 'secrets'
     cloud.SECRETS.mkdir()
+    for name in ('hermes-api.key', 'hermes-internal.key'):
+        (cloud.SECRETS / name).write_text('synthetic-' + name + '-profile-material')
     for group, profile, variable in [('brain', 'owner', 'PAIOS_MODEL_SETTINGS_PROJECTION'),
                                      ('build', 'workshop', 'PAIOS_MODEL_SETTINGS_BUILD_PROJECTION')]:
         path = home / f'{group}.json'

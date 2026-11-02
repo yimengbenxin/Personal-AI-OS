@@ -14,7 +14,7 @@ import {UnifiedIngress} from '../src/ingress.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {PersonalAIOSRuntime,RunAdmission,type NativeRun} from './native-source-fixture.ts';
 import {MAC_CAPABILITIES} from '../src/source-authority.ts';
-import {EVENT_SCHEMA,sha256,digest} from '../src/contracts.ts';
+import {EVENT_SCHEMA,sha256,digest,type ProcessedEvent} from '../src/contracts.ts';
 import {policy} from './sealed-replay-check.ts';
 import {buildCallContext} from '../src/call-context.ts';
 import type {RegisteredDevice} from '../src/source-authority.ts';
@@ -83,7 +83,7 @@ test('upgrade retracts cached observation seqs without deleting context, replay 
   const visible=store.append({...item('owner','dispatch-owner',now),kind:'notice'})!,head=store.head('owner');
   const foreign=store.append({...item('other','observation:foreign',now),kind:'notice',via:'ambient'})!;
   await store.close();
-  // Simulate the production v2 store before the visibility upgrade.
+  // Simulate a v2 store before the visibility upgrade.
   const db=new DatabaseSync(join(path,'timeline.sqlite'));db.prepare("DELETE FROM meta WHERE key='observations-context-only'").run();db.close();
   store=new Timeline(options,storage,unreachable,noAdmission);
   const page=store.page('owner',{after_seq:head});
@@ -328,4 +328,71 @@ test('A6.4 additive metadata migration preserves v2 history, sequence, restart a
   assert.equal(store.append({...item('owner','with-attachments',now),attachments}),undefined);
   assert.deepEqual(store.page('owner',{after_seq:1}).items.map(row=>({seq:row.seq,attachments:row.attachments})),[{seq:2,attachments}]);
   assert.equal(store.head('owner'),2);assert.deepEqual(store.page('other').items,[]);
+});
+
+// A v2 items table: no call columns and a via CHECK without 'call'.
+const V2_ITEMS=`CREATE TABLE items(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,principal_id TEXT NOT NULL,item_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('owner','yimi','notice')),via TEXT NOT NULL CHECK(via IN ('text','ptt','ambient','errand','proactive','queue')),
+  text TEXT NOT NULL,at_ms INTEGER NOT NULL,source_class TEXT CHECK(source_class IS NULL OR source_class IN ('iphone','glasses','mac','watch')),
+  source_device_id TEXT,session_id TEXT,processed_event_id TEXT,attachments TEXT,UNIQUE(principal_id,item_id)) STRICT;`;
+
+test('N16-16 a v2 store upgrades in place: rows, seqs, attachments, replay keys and removals survive; call lines then fit',async t=>{
+  const root=await directory(t),storage=new PosixStorage(root),path=join(root,'timeline'),now=Date.now(),attachments=[{name:'发票.pdf',kind:'pdf' as const,size:1024}];
+  let store=new Timeline({directory:path},storage,unreachable,noAdmission);
+  store.append({...item('owner','me-typed',now),attachments,source_class:'mac'});
+  store.append({...item('owner','me-forgotten',now),processed_event_id:'d:forgotten'});store.remove('owner',['d:forgotten']);
+  store.append({...item('owner','her-reply',now),kind:'yimi',via:'proactive'});
+  const before=store.page('owner'),head=store.head('owner'),removals=store.page('owner',{after_seq:0}).removals;await store.close();
+  // Construct the synthetic legacy store: the v2 items table and schema tag.
+  const db=new DatabaseSync(join(path,'timeline.sqlite'));
+  db.exec(`BEGIN;${V2_ITEMS.replace('CREATE TABLE items(','CREATE TABLE items_v2(')}
+    INSERT INTO items_v2 SELECT seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments FROM items;
+    DROP TABLE items;ALTER TABLE items_v2 RENAME TO items;CREATE INDEX items_principal_seq ON items(principal_id,seq);
+    UPDATE meta SET value='paios.timeline-store.v2' WHERE key='schema';COMMIT;`);
+  // The root cause: the shipped v2 constraint has no place for a call line.
+  assert.throws(()=>db.prepare("INSERT INTO items(principal_id,item_id,kind,via,text,at_ms) VALUES('owner','x','owner','call','x',1)").run(),/CHECK constraint failed/);
+  db.close();
+  store=new Timeline({directory:path},storage,unreachable,noAdmission);t.after(()=>store.close());
+  assert.deepEqual(store.page('owner'),before);assert.equal(store.head('owner'),head);
+  assert.deepEqual(store.page('owner',{after_seq:0}).removals,removals);
+  assert.equal(store.append({...item('owner','me-typed',now),attachments,source_class:'mac'}),undefined,'replay keys survive the rebuild');
+  const line=store.append({...item('owner','me-call',now),via:'call',source_class:'iphone',call:{id:'call-1',turn:0,role:'user'}})!;
+  assert.equal(line.seq,head+1);assert.deepEqual(line.call,{id:'call-1',turn:0,role:'user'});
+  const reopened=new DatabaseSync(join(path,'timeline.sqlite'),{readOnly:true});
+  assert.equal((reopened.prepare("SELECT value FROM meta WHERE key='schema'").get() as {value:string}).value,'paios.timeline-store.v3');
+  assert.deepEqual((reopened.prepare('PRAGMA index_list(items)').all() as {name:string}[]).map(index=>index.name).filter(name=>!name.startsWith('sqlite_')),['items_principal_seq']);
+  reopened.close();
+  assert.equal(Timeline.resetConversation(path,Date.now()+60_000)?.delete_count,3,'the offline reset reads the v3 store');
+});
+
+test('N16-16 storage keeps call lines and ends well formed and pages them with their call',async t=>{
+  const root=await directory(t),now=Date.now(),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission);
+  t.after(()=>store.close());
+  store.append({...item('owner','line',now),via:'call',call:{id:'call-1',turn:3,role:'user'}});
+  store.append({...item('owner','answer',now),kind:'yimi',via:'call',call:{id:'call-1',turn:3,role:'main_agent'}});
+  store.append({...item('owner','end',now),kind:'notice',via:'call',call:{id:'call-1',duration_ms:65_000}});
+  store.append({...item('owner','legacy',now),via:'call'});
+  assert.deepEqual(store.page('owner').items.map(value=>[value.item_id,value.via,value.call??null]),[
+    ['line','call',{id:'call-1',turn:3,role:'user'}],['answer','call',{id:'call-1',turn:3,role:'main_agent'}],
+    ['end','call',{id:'call-1',duration_ms:65_000}],['legacy','call',null]]);
+  for(const call of [{id:'call-1',turn:0},{id:'call-1',role:'user'},{id:'call-1',turn:0,role:'user',duration_ms:1},{id:'call-1'},
+    {turn:0,role:'user'},{id:'call-1',duration_ms:-1},{id:'call-1',turn:0,role:'other'}])
+    assert.throws(()=>store.append({...item('owner',`bad-${JSON.stringify(call)}`,now),via:'call',call:call as never}),/CHECK constraint failed/,JSON.stringify(call));
+  assert.throws(()=>store.append({...item('owner','bad-via',now),via:'video' as never}),/CHECK constraint failed/);
+  assert.equal(store.page('owner').items.length,4,'a refused row leaves no replay key or sequence behind');
+  assert.ok(store.append({...item('owner','bad-via',now),via:'call',call:{id:'call-2',turn:0,role:'user'}}),'its id was not consumed');
+});
+
+test('an undelivered-reply notice is one owner item per request, stamped when it is told, and never written for a guest',async t=>{
+  const root=await directory(t),now=Date.parse('2026-10-31T08:00:00.000Z'),store=new Timeline({directory:join(root,'timeline'),now:()=>now},new PosixStorage(root),unreachable,noAdmission);
+  t.after(()=>store.close());
+  const request=(id:string,app?:Record<string,unknown>)=>({principal_id:'owner',device_id:'glasses',device_type:'glasses',origin:'device_observation',media_type:'app_event',
+    user_identity:'unknown',processed_event_id:id,received_at:'2026-10-18T14:16:00.000Z',content:app?{app_event:app}:{},speakers:[],processing:{path_id:'direct_app'}}) as unknown as ProcessedEvent;
+  // Thirteen days after the request: the notice is not placed at the request's own time, so the replay cutoff does not drop it.
+  store.undelivered(request('processed:wake-1'),'session');store.undelivered(request('processed:wake-1'),'session');
+  store.undelivered(request('processed:guest-1',{kind:'glasses_gesture'}),'session');
+  const items=store.page('owner').items;
+  assert.equal(items.length,1);
+  assert.deepEqual([items[0]!.kind,items[0]!.via,items[0]!.at],['notice','text',new Date(now).toISOString()]);assert.match(items[0]!.text,/没能送达/);
 });

@@ -1,7 +1,8 @@
 import ApplicationServices
 @main enum ReadAX {
     static func main() { run("ax-read", counts: [0]) { _ in
-        let output = try axWindows().enumerated().map { index, window -> [String: Any] in
+        // Reading AX is passive: WeChat may stay behind the owner's app, and nothing is activated or posted.
+        let output = try axWindows(try wechat()).enumerated().map { index, window -> [String: Any] in
             let nodes = descendants(window)
             let inputs = nodes.filter { string($0, kAXRoleAttribute) == kAXTextAreaRole }
             let chats = inputs.filter { !string($0, kAXTitleAttribute).isEmpty && string($0, kAXTitleAttribute) != "搜索" }

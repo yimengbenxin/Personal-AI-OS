@@ -125,6 +125,8 @@
   "voice_frontend": {
     "provider": "dashscope",
     "model": "qwen3.8-omni-flash-realtime",
+    "dialect": "nested-audio",
+    "transcription_model": "qwen3-asr-flash-realtime",
     "region": "cn-beijing",
     "endpoint": "${PAIOS_DASHSCOPE_ENDPOINT}",
     "key_file": "${PAIOS_SECRET_ROOT}/dashscope.key",
@@ -147,7 +149,7 @@
         }
       },
       "greeting": {
-        "enabled": true
+        "enabled": false
       },
       "silence_duration_ms": 1200,
       "session_options": {
@@ -414,7 +416,8 @@
       "push": false
     }
   },
-  "session_folding": true,
+  "session_folding": false,
+  "storage_layout": "files",
   "archive_tiering": {
     "cold": {
       "url": "http://cold-webdav:5244/dav",

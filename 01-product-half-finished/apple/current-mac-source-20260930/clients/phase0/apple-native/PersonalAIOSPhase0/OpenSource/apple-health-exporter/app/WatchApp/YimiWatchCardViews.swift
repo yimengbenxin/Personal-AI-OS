@@ -37,7 +37,7 @@ struct YimiWatchErrandView: View {
                     }
                     Button(told ? "已告诉依米" : pendingID != nil ? "正在告诉依米…" : item.state == .stopping ? "正在停下…" : "停下") { confirmsStop = true }
                         .foregroundStyle(Yimi.danger).disabled(item.state == .stopping || pendingID != nil || told)
-                } else { Text("这件事已结束") }
+                } else { Text("这件事的状态待确认") }
                 if let error = actionError ?? store.lastError { Text(error).font(.footnote).foregroundStyle(Yimi.danger) }
             }.padding(.horizontal, 10)
         }.confirmationDialog("让依米停下这件事？她会马上停手；已经做完的步骤不会撤销。", isPresented: $confirmsStop, titleVisibility: .visible) {

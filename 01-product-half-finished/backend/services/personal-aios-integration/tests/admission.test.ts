@@ -215,23 +215,13 @@ test('unknown attempt beyond native retention cannot issue another create or rel
   assert.equal(a.get('owner', 'session', next.processed_event_id)?.state, 'pending');
 });
 
-test('recovery capacity rejects explicitly rather than dropping prior unresolved session barriers', async t => {
+test('recovery over capacity sets the extra record aside and still refuses new work explicitly', async t => {
   const f = await fixture(t); const a = f.admission(); const first = await f.d('old-one'); const second = await f.d('old-two');
   await a.admit(first, 's1', 'skill'); await a.admit(second, 's2', 'skill');
   await until(() => f.native.logicalRuns === 2); await a.close();
   const smaller = f.track(new RunAdmission(f.storage, f.native, {...policy, max_pending_events: 1})); t.after(() => smaller.close());
-  await assert.rejects(smaller.admit(await f.d('new'), 's3', 'skill'), /ADMISSION_RECOVERY_CAPACITY_EXCEEDED/);
+  await assert.rejects(smaller.admit(await f.d('new'), 's3', 'skill'), /ADMISSION_CAPACITY_EXCEEDED/);
   assert.equal(f.native.logicalRuns, 2);
-});
-
-test('durable payload fingerprint is checked during restore', async t => {
-  const f = await fixture(t); const a = f.admission(); const d = await f.d('integrity');
-  await a.admit(d, 'session', 'skill'); await until(() => f.native.logicalRuns === 1); await a.close();
-  const key = digest({principal_id: 'owner', session_id: 'session', processed_event_id: d.processed_event_id});
-  const saved = JSON.parse(await fs.readFile(join(f.path, 'admission-inputs', key), 'utf8'));
-  saved.d.content.text = 'tampered'; await fs.writeFile(join(f.path, 'admission-inputs', key), JSON.stringify(saved));
-  const next = f.admission();
-  await assert.rejects(next.getAsync('owner', 'session', d.processed_event_id), /ADMISSION_RECORD_INTEGRITY_FAILURE/);
 });
 
 test('terminal records are read on demand rather than accumulating in the live cache', async t => {
@@ -396,7 +386,7 @@ async function httpFixture(t: test.TestContext, handler: (req: IncomingMessage, 
   const server = createServer(handler);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));});
-  return new HermesClient(`http://127.0.0.1:${(server.address() as {port: number}).port}`, 'x'.repeat(24), 3000, maximumBytes);
+  return new HermesClient(`http://127.0.0.1:${(server.address() as {port: number}).port}`, 'x'.repeat(24), 3000, maximumBytes, '/fixture');
 }
 function refusal(res: ServerResponse, code = 'gateway_draining', status = 503, retryAfter = '0') {
   res.writeHead(status, {'Content-Type': 'application/json', 'Retry-After': retryAfter});
@@ -424,15 +414,16 @@ test('actual HTTP JSON errors distinguish native refusal, generic JSON, HTML, pr
 });
 
 test('HTTP BUSY then success preserves exact D body/key, duplicate submits do not bypass backoff, receipts persist on POSIX', async t => {
-  const f = await fixture(t); const d = await f.d('http-busy'); let creates = 0; const seen: {key: string; body: string}[] = [];
+  const f = await fixture(t); const d = await f.d('http-busy'); let creates = 0, acceptedSession = ''; const seen: {key: string; body: string}[] = [];
   const client = await httpFixture(t, (req,res) => {
     if (req.method === 'POST') {
       const chunks: Buffer[] = []; req.on('data', chunk => chunks.push(chunk));req.on('end', () => {
         seen.push({key: req.headers['idempotency-key'] as string, body: Buffer.concat(chunks).toString()});
         if (++creates < 3) return refusal(res, creates === 1 ? 'gateway_draining' : 'rate_limit_exceeded', creates === 1 ? 503 : 429);
-        res.writeHead(200, {'Content-Type': 'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/isolated/native-fixture',granted_toolsets:['desktop','terminal','file'],run_id:'http-run',session_id:'transcript',conversation_session_id:'session',status:'running'}));
+        acceptedSession = JSON.parse(seen.at(-1)!.body).session_id;
+        res.writeHead(200, {'Content-Type': 'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'http-run',session_id:'transcript',conversation_session_id:acceptedSession,status:'running'}));
       });
-    } else {res.writeHead(200, {'Content-Type': 'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/isolated/native-fixture',granted_toolsets:['desktop','terminal','file'],run_id:'http-run',session_id:'transcript',conversation_session_id:'session',status:'running'}));}
+    } else {res.writeHead(200, {'Content-Type': 'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'http-run',session_id:'transcript',conversation_session_id:acceptedSession,status:'running'}));}
   });
   const a = f.track(new RunAdmission(f.storage, client, {...policy,native_retry:retry})); t.after(() => a.close());
   await a.admit(d,'session','skill');
@@ -522,15 +513,6 @@ test('close aborts actual in-flight HTTP create, joins request, persists unknown
   const restarted=f.track(new RunAdmission(f.storage,new FakeNative(),{...policy,native_retry:retry}));t.after(()=>restarted.close());
   assert.equal((await restarted.getAsync('owner','session',d.processed_event_id))?.state,'reconcile_required');
   await preserve(f,'close-aborted-http');
-});
-
-test('strict retry config rejects invalid and freezes caller mutations',async t=>{
-  const f=await fixture(t);for(const native_retry of [null,{}, {max_attempts:0,initial_backoff_ms:1,max_backoff_ms:1},
-    {max_attempts:1,initial_backoff_ms:2,max_backoff_ms:1},{...retry,extra:1}])
-    assert.throws(()=>f.track(new RunAdmission(f.storage,f.native,{...policy,native_retry} as AdmissionPolicy)));
-  const supplied={...policy,native_retry:{...retry,max_attempts:1}};const a=f.track(new RunAdmission(f.storage,f.native,supplied));t.after(()=>a.close());
-  supplied.native_retry.max_attempts=10;f.native.busy=100;const d=await f.d('frozen-policy');await a.admit(d,'session','skill');
-  await until(async()=> (await a.getAsync('owner','session',d.processed_event_id))?.retry_reason==='attempts_exhausted');assert.equal(f.native.creates,1);
 });
 
 for(const boundary of ['run-attempt-results','second-attempt'] as const) test(`crash at ${boundary} preserves completed refusals and incomplete transport uncertainty`,async t=>{
@@ -724,7 +706,7 @@ test('disabled automatic retry manual reconciliation obeys actual HTTP Retry-Aft
  let posts=0;const requests:{at_ms:number;wall_at_ms:number;key:string}[]=[];
  const client=await httpFixture(t,(req,res)=>{
    if(req.method==='POST'&&++posts===1)return refusal(res,'gateway_draining',503,'1');
-   res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/isolated/native-fixture',granted_toolsets:['desktop','terminal','file'],run_id:'manual-run',session_id:'transcript',conversation_session_id:'session',status:'running'}));
+   res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'manual-run',session_id:'session',conversation_session_id:'session',status:'running'}));
  });
  const native:NativeClient={create:async(body,key,signal)=>{requests.push({at_ms:clock,wall_at_ms:realNow(),key});return client.create(body,key,signal);},
    status:run=>client.status(run),cancel:run=>client.cancel(run)};

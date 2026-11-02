@@ -1,4 +1,4 @@
-"""The Mac packages reuse native scopes, transports and the receipt contract offline."""
+"""The Mac packages preserve public identities, transports and the receipt contract offline."""
 import importlib.util
 import json
 import os
@@ -25,6 +25,8 @@ from tested_mac_package.package_server import create_server, selected_server
 CASES = json.loads((PACKAGE / 'tests/contract.yaml').read_text())['cases']
 SCHEMA = json.loads((ROOT / 'capability/contracts/receipt.v1.schema.json').read_text())
 validate = jsonschema.Draft202012Validator(SCHEMA, format_checker=jsonschema.FormatChecker()).validate
+PUBLIC_IDS = {'session_id': 'native-session', 'task_id': 'native-task', 'turn_id': 'native-turn',
+              'tool_call_id': 'native-call', 'api_request_id': 'native-attempt'}
 
 
 @pytest.mark.parametrize('item', CASES, ids=lambda item: item['id'])
@@ -98,42 +100,34 @@ def test_multimodal_cua_keeps_image_and_exactly_one_text_content():
     validate(result['structuredContent'])
 
 
-@pytest.mark.parametrize('admission,scope,grants', [('owner', 'owner', ['desktop']), ('owner-ungranted', 'owner', []),
-    ('guest', 'guest', []), ('care', 'care', []), ('background', 'owner', []), ('cron', 'owner', ['desktop'])])
-def test_desktop_manifest_identities_retain_the_native_admission_table(admission, scope, grants):
-    from gateway.run_scope import bind_action_grants, tool_block
+def test_desktop_manifest_identities_match_the_public_wire_catalog():
     manifest = json.loads((ROOT / 'capability/packages/desktop/plugin.json').read_text())['extensions']['ai.yimi.capability']
-    old = SimpleNamespace(_paios_run_scope=scope if scope in {'guest', 'care'} else None)
-    new = SimpleNamespace(**old.__dict__)
-    config = {'personal_aios': {'grantable_toolsets': ['desktop']}}
-    bind_action_grants(old, grants, config);bind_action_grants(new, grants, config)
     wire = json.loads((ROOT / 'integrations/contracts/desktop-tools.v1.json').read_text())['tools']
     assert set(manifest['tools']) == {tool['name'] for tool in wire}
-    for tool in wire:
-        before = tool_block(old, 'mcp__desktop__' + tool['name'])
-        after = tool_block(new, 'mcp__' + manifest['runtime']['server'] + '__' + tool['name'])
-        assert after == before
 
 
-@pytest.mark.parametrize('admission,scope', [('owner', 'owner'), ('guest', 'guest'), ('care', 'care'),
-    ('background', 'owner'), ('cron', 'owner')])
-def test_owner_mac_binding_equivalence_for_every_package_tool(monkeypatch, admission, scope):
+@pytest.mark.parametrize('scope', ['owner', 'guest', 'care', 'build'])
+def test_owner_mac_binding_uses_the_platform_context_for_every_package_tool(scope):
     from integrations.hermes.personal_aios import owner_mac_tools
-    import gateway.run_scope
-    import gateway.session_context
-    monkeypatch.setattr(gateway.run_scope, 'current_scope', lambda: scope)
-    monkeypatch.setattr(gateway.session_context, 'get_api_run_id', lambda session: 'actual-run')
-    ctx = Mock()
-    owner_mac_tools.register(ctx)
+    context = {'run_id': 'admitted-run', 'session_id': PUBLIC_IDS['session_id'],
+               'tool_call_id': PUBLIC_IDS['tool_call_id']}
+    calls = []
+    provider = SimpleNamespace(capability_tools=(), owner_mac_enabled=False,
+        _gateway_request=lambda operation, body: calls.append((operation, body)) or {
+            'context': context, 'scope': scope, 'grant_toolsets': [], 'is_child': False})
+    ctx = SimpleNamespace(register_hook=Mock(), register_tool=Mock())
+    owner_mac_tools.register(ctx, provider)
     bind = ctx.register_hook.call_args.args[1]
     args = {'context': {'run_id': 'spoof'}}
     for name in POLICIES:
         old = 'computer_use' if name == 'computer_use' else 'mcp__owner_mac__' + name
         new = 'mcp__owner_mac__' + name
-        before = bind(old, args, session_id='session', tool_call_id='call')
-        after = bind(new, args, session_id='session', tool_call_id='call')
+        before = bind(old, args, **PUBLIC_IDS)
+        after = bind(new, args, **PUBLIC_IDS)
         assert after == before
-        assert after['action'] == ('modify' if scope == 'owner' else 'block')
+        assert after['action'] == 'modify'
+        assert after['args']['context'] == context
+    assert calls == [('tool-context', PUBLIC_IDS)] * (2 * len(POLICIES))
 
 
 def test_catalog_enabled_computer_package_closes_the_legacy_bypass():

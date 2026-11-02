@@ -1,0 +1,387 @@
+{
+  "providers": [
+    {
+      "id": "deepseek-paios",
+      "display_name": "Mac DeepSeek",
+      "wire_protocol": "chat_completions",
+      "base_url": "https://api.deepseek.com",
+      "credential_ref": "deepseek"
+    },
+    {
+      "id": "siliconflow-paios",
+      "display_name": "Mac SiliconFlow vision",
+      "wire_protocol": "chat_completions",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "credential_ref": "siliconflow"
+    },
+    {
+      "id": "dashscope-embedding",
+      "display_name": "\u4e91\u7aef\u89c6\u89c9 Embedding",
+      "wire_protocol": "dashscope_embedding",
+      "base_url": "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding",
+      "credential_ref": "dashscope",
+      "region": "cn-beijing",
+      "catalog_capability": "unavailable"
+    },
+    {
+      "id": "vidu",
+      "display_name": "Vidu \u89c6\u9891\u7ec4\u4ef6",
+      "wire_protocol": "vidu_component",
+      "base_url": "https://api.vidu.cn",
+      "credential_ref": "vidu",
+      "catalog_capability": "unavailable"
+    },
+    {
+      "id": "local-runtime",
+      "display_name": "\u672c\u5730\u6a21\u578b\u8d44\u4ea7\uff08\u53ea\u8bfb\uff09",
+      "wire_protocol": "local_onnx",
+      "base_url": "",
+      "credential_ref": null
+    }
+  ],
+  "roles": [
+    {
+      "id": "brain",
+      "profile": "owner",
+      "provider_ref": "deepseek-paios",
+      "model_id": "deepseek-flash",
+      "parameters": {
+        "context_limit": 262144,
+        "max_output_tokens": 8192,
+        "thinking": {
+          "enabled": true
+        }
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "delegation",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "cron",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.vision",
+      "profile": "owner",
+      "provider_ref": "siliconflow-paios",
+      "model_id": "zai-org/GLM-5.3-Flash",
+      "parameters": {
+        "max_output_tokens": 8192
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.title_generation",
+      "profile": "owner",
+      "disabled": true,
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "call.intent",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.compression",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.skills_hub",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.approval",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.review",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.mcp",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.memory_query_rewrite",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.tts_audio_tags",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.triage_specifier",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.kanban_decomposer",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.profile_describer",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.goal_judge",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.curator",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.monitor",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.background_review",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.moa_reference",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "auxiliary.moa_aggregator",
+      "profile": "owner",
+      "inherit_from": "brain",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "visual.embedding",
+      "profile": "owner",
+      "provider_ref": "dashscope-embedding",
+      "model_id": "qwen3-vl-embedding",
+      "parameters": {
+        "dimensions": 1024
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "video.generate",
+      "profile": "owner",
+      "provider_ref": "vidu",
+      "model_id": "vidu-s2",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "visual.windows",
+      "profile": "owner",
+      "disabled": true,
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "client.apple.wakeword",
+      "profile": "owner",
+      "provider_ref": "local-runtime",
+      "model_id": "zipformer-epoch12-v1",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "client_restart"
+    },
+    {
+      "id": "client.glasses.wakeword",
+      "profile": "owner",
+      "provider_ref": "local-runtime",
+      "model_id": "zipformer-epoch12-v1",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "client_restart"
+    },
+    {
+      "id": "executor.fast.manager",
+      "profile": "executor",
+      "provider_ref": "deepseek-paios",
+      "model_id": "deepseek-flash",
+      "parameters": {
+        "thinking": {
+          "enabled": false
+        },
+        "temperature": 0.2
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.fast.executor",
+      "profile": "executor",
+      "provider_ref": "deepseek-paios",
+      "model_id": "deepseek-flash",
+      "parameters": {
+        "thinking": {
+          "enabled": false
+        },
+        "temperature": 0.1
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.fast.fast_agent",
+      "profile": "executor",
+      "provider_ref": "deepseek-paios",
+      "model_id": "deepseek-flash",
+      "parameters": {
+        "thinking": {
+          "enabled": false
+        },
+        "temperature": 0.2
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.fast.app_opener",
+      "profile": "executor",
+      "provider_ref": "deepseek-paios",
+      "model_id": "deepseek-flash",
+      "parameters": {
+        "thinking": {
+          "enabled": false
+        },
+        "temperature": 0
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.fast.structured_output",
+      "profile": "executor",
+      "provider_ref": "deepseek-paios",
+      "model_id": "deepseek-flash",
+      "parameters": {
+        "thinking": {
+          "enabled": false
+        },
+        "temperature": 0
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.thorough",
+      "profile": "executor",
+      "provider_ref": "siliconflow-paios",
+      "model_id": "zai-org/GLM-5.3-Flash",
+      "parameters": {
+        "temperature": 0.2,
+        "extra_body": {
+          "thinking_budget": 1024
+        }
+      },
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.det",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "PP-OCRv6_det_small.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.cls",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.rec",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "PP-OCRv6_rec_small.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    }
+  ]
+}

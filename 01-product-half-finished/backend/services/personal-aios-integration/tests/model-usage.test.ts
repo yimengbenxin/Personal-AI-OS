@@ -205,11 +205,14 @@ test('nonrun auxiliary started pins price before inference; terminal finalizes s
  assert.equal(notices.at(-1)!.system_event.alert_kind,'estimated');
  await assert.rejects(usage.record({...terminal,source_context:{...source_context,device_id:'forged'}} as unknown as UsageAttempt),/USAGE_ATTEMPT_CONFLICT/);db.close();
 });
-test('nonrun terminal without a persisted start refuses; a start without price never reprices at finish',async()=>{
+test('a source terminal whose start never arrived is recorded and counted; a start without price never reprices at finish',async()=>{
  const {usage,db}=setup(),source_context={kind:'capture',raw_ref:`l5:${'a'.repeat(64)}`,archive_revision:'b'.repeat(64),principal_id:'owner',device_id:'phone'};
  const started={...base,status:'started',source_context} as unknown as UsageAttempt;
  const terminal={...started,status:'completed',input_tokens:100,output_tokens:10,cache_read_tokens:0,cache_write_tokens:0} as UsageAttempt;
- await assert.rejects(usage.record(terminal),/USAGE_STARTED_REQUIRED/);await usage.record(started);usage.setPrices([price]);
+ // The start was lost while the usage service was down; the finish arrives after it recovers and still counts for the day.
+ await usage.record({...terminal,attempt_id:'start-lost',cost:{kind:'known',amount:2,currency:'CNY'}});
+ assert.equal(usage.summary('staging','owner').attempts,1);assert.equal(usage.summary('staging','owner').known_cny,2);
+ await usage.record(started);usage.setPrices([price]);
  await usage.record(terminal);assert.equal(usage.recentAttempts('staging','owner')[0]!.cost.kind,'unknown');db.close();
 });
 

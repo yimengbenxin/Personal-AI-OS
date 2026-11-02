@@ -321,7 +321,7 @@ struct MoveSession: Codable, Sendable {
     private var fix: MoveFix?
     private(set) var watchWorkoutID: String?
     private var awaitingWatchSnapshot = false
-    private var lastWatchSnapshotSequence: UInt64 = 0
+    private(set) var lastWatchSnapshotSequence: UInt64 = 0
     var isActive: Bool { !awaitingWatchSnapshot && (ride != nil || navigation != nil) }
 
     init() {}

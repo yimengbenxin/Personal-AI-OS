@@ -8,7 +8,7 @@ const rideId='00000000-0000-4000-8000-000000000001';
 
 // Exercise the real ingress and movement owner with controlled durable-write completion.
 async function movementFixture(t:import('node:test').TestContext,_navigation?:unknown,_options?:unknown,
-  hooks:{publish?:(packet:any)=>Promise<void>;event?:()=>Promise<void>;projection?:()=>Promise<void>}={}) {
+  hooks:{publish?:(packet:any)=>Promise<void>;event?:()=>Promise<void>;projection?:()=>Promise<void>;send?:(packet:Record<string,unknown>)=>Promise<void>}={}) {
   const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'rtc_typed_text',capabilities:[]};
   const durable=new Set<string>(),events:any[]=[],packets:any[]=[],listeners=new Map<string,Set<(...args:any[])=>void>>();
   const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),
@@ -17,7 +17,7 @@ async function movementFixture(t:import('node:test').TestContext,_navigation?:un
     localParticipant:{sendText:async()=>{},publishData:async(bytes:Uint8Array)=>{
       const packet=JSON.parse(Buffer.from(bytes).toString());packets.push(packet);await hooks.publish?.(packet);
     }}};
-  const movement=new Movement({send:async()=>{},position:async()=>({lat:0,lng:0}),say:async()=>{},
+  const movement=new Movement({send:async(_principal,_terminal,packet)=>hooks.send?.(packet),position:async()=>({lat:0,lng:0}),say:async()=>{},
     event:async(_owner,id,_at,body,onDurable)=>{await hooks.event?.();if(!durable.has(id)){durable.add(id);events.push(body);}await onDurable?.();await hooks.projection?.();}});
   const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},cameraReady:async()=>{},movementReady:async()=>movement.phoneConnected('owner'),authenticate:async()=>source,watchPayments:async()=>()=>{},paymentDetach:async()=>{},
     terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async()=>()=>{},
@@ -29,7 +29,7 @@ async function movementFixture(t:import('node:test').TestContext,_navigation?:un
     currentBinding:{credentialIdentity:'terminal',continuityId:'session'},enabledMedia:{data:true}} as never);
   t.after(()=>bridge.close());
   const send=(body:unknown)=>{for(const listener of listeners.get(RoomEvent.DataReceived)??[])listener(Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);};
-  return {phone:{send,out:(operation:string)=>packets.filter(p=>p.operation===operation)},events,at:()=> '2026-10-18T00:00:00.000Z'};
+  return {bridge,phone:{send,out:(operation:string)=>packets.filter(p=>p.operation===operation)},events,at:()=> '2026-10-18T00:00:00.000Z'};
 }
 
 test('movement lifecycle ACK follows durable acceptance and retries the same ID without duplicate history',{timeout:3000},async t=>{
@@ -74,4 +74,20 @@ test('durable lifecycle ACK is not blocked by failed terminal projections',{time
   assert.equal((await acknowledged.promise).lifecycle_id,lifecycle_id);
   assert.equal(m.events.filter(e=>e.kind==='ride_start').length,1);
   assert.equal((await rejected.promise).request_operation,'ride_state','projection errors remain visible');
+});
+
+test('ingress close joins a ride write even when its summary delivery has failed',{timeout:3000},async t=>{
+  const writing=deferred<void>(),release=deferred<void>(),failed=deferred<void>();
+  const m=await movementFixture(t,undefined,{}, {event:async()=>{writing.resolve();await release.promise;},
+    send:async packet=>{if(packet.operation==='ride_summary'){failed.resolve();throw new Error('controlled glasses transport failure');}}});
+  m.phone.send({operation:'ride_state',ride_id:rideId,state:'ended',at:m.at(),started_by:'phone',
+    summary:{started_at:m.at(),ended_at:m.at(),distance_m:100,moving_s:20,elapsed_s:30,avg_kmh:16,max_kmh:25}});
+  await Promise.all([writing.promise,failed.promise]);
+  let closed=false;
+  const closing=m.bridge.close().then(()=>{closed=true;});
+  try {
+    await new Promise(setImmediate);
+    assert.equal(closed,false,'the failed transport must not detach the pending durable event from shutdown');
+  } finally {release.resolve();await closing;}
+  assert.equal(m.events.filter(e=>e.kind==='ride_end').length,1);
 });

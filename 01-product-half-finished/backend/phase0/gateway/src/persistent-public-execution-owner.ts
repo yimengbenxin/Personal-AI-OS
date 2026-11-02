@@ -28,7 +28,7 @@ import { createSourceMediaClock, SourceClockUnavailableError, sourceStorageUnava
 import { createFormalPcmIngress, pcmEventId, type PcmCaptureBudget, type VoiceWindowPurpose } from './personal-aios-formal-pcm.ts';
 import {embedSpeech,CALL_INTERRUPT_MIN_SPEECH_MS,speechQuality,type SpeechEmbeddingCache} from '../../../services/personal-aios-integration/src/voiceprint/contracts.ts';
 import { createVoiceCallSession, type FrontSession } from './voice-call-session.ts';
-import {assertVideoCallConfiguration,VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL} from './vidu-call-session.ts';
+import {assertVideoCallConfiguration,VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL,type VideoCallConfiguration} from './vidu-call-session.ts';
 import {createViduComponentPlayout} from './vidu-component-playout.ts';
 import { createCallPlayout,CALL_PCM_LIMITS,type CallPlayout } from './call-playout.ts';
 import type { LiveKitCloudTokenSignerPort } from './livekit-cloud-token-signer.ts';
@@ -76,6 +76,27 @@ export interface FormalPcmResources {
   cameraStreamFactory?:Parameters<typeof createCallCamera>[0]['streamFactory'];
   cameraEncoderFactory?:Parameters<typeof createCallCamera>[0]['encoderFactory'];
 }
+export function createComponentVoiceFrontend(createFront:(callbacks:never)=>FrontSession,
+  callbacks:Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0],
+  component:{enabled:boolean;avatar:()=>boolean;action:(args:unknown)=>unknown}):FrontSession {
+  let conversationMode=callbacks.conversation_mode;
+  const instructions=(value:string)=>component.enabled&&conversationMode!=='thinking'?`${value}\n${VIDU_COMPONENT_RULES}\n${component.avatar()?'数字人已打开。动作只控制数字人，不能冒充主人的摄像头。':'数字人未打开。不能执行数字人动作。'}`:value;
+  let tools=callbacks.tools??[];
+  const combined=()=>conversationMode==='thinking'?[]:[...tools,...(component.enabled&&component.avatar()?[VIDU_GESTURE_TOOL]:[])];
+  const session=createFront({...callbacks,instructions:instructions(callbacks.instructions),
+    instructionsFor:(vision:boolean)=>instructions(callbacks.instructionsFor?.(vision)??callbacks.instructions),tools:combined(),
+    onTool:(name:string,args:unknown)=>name==='avatar_gesture'?component.action(args):callbacks.onTool?.(name,args)} as never);
+  if(!component.enabled)return session;
+  return Object.create(session,{setInstructions:{enumerable:true,get:()=>{
+    const update=session.setInstructions;if(!update)return undefined;
+    return (value:string,extra?:Parameters<NonNullable<FrontSession['setInstructions']>>[1])=>{
+      const previousTools=tools;if(extra?.tools)tools=extra.tools;
+      const previous=conversationMode;conversationMode=extra?.conversation_mode??conversationMode;
+      return update.call(session,instructions(value),{...extra,tools:combined()}).catch(error=>{conversationMode=previous;tools=previousTools;throw error;});
+    };
+  }}});
+}
+
 interface SharedTerminalSource {
   authority: FormalSourceAuthority;
   pcm: () => ReturnType<typeof createFormalPcmIngress>|undefined;
@@ -123,7 +144,8 @@ type PersistentPublicExecutionOptions = PersistentPublicExecutionSelection & {
   avatarSigner?:LiveKitCloudTokenSignerPort;
   avatarOrigin?:string;
   avatarToken?:string;
-  videoCall?:Pick<Parameters<typeof createViduComponentPlayout>[0],'configuration'|'apiKey'|'fetch'|'connect'|'journal'>;
+  videoCall?:Pick<Parameters<typeof createViduComponentPlayout>[0],'fetch'|'connect'|'journal'>&(
+    {configuration:VideoCallConfiguration;apiKey:string}|{resolve:()=>{configuration:VideoCallConfiguration;apiKey:string;modelRevision:number}});
   callRejoinWindowS?:number;
 };
 
@@ -155,7 +177,7 @@ export async function createPersistentPublicExecutionHost(options: Omit<Persiste
       ...(options.pcm.continuous?{continuous:{...options.pcm.continuous,onError:options.onError}}:{}),
       // The one voiceprint registry labels local transcription segments; its speaker model must be the engine's.
       ...(options.central.voiceprint?{speakers:options.central.voiceprint}:{}),
-    },options.pcm.ports,options.central.local_models) : undefined);
+    },options.pcm.ports,options.central.local_models,options.central.model_settings?.authority) : undefined);
   const notify=options.stagingEffects?.notify??options.notify;
   let assembly:ReturnType<typeof createPersonalAIOSAssembly>|undefined,desktopRelay:SharedExecution['desktop'];
   let errands:SharedExecution['errands'];
@@ -219,7 +241,7 @@ export async function createPersistentPublicExecutionHost(options: Omit<Persiste
 }
 
 export async function createPersistentPublicExecutionOwner(options: PersistentPublicExecutionOptions) {
-  if(options.videoCall)assertVideoCallConfiguration(options.videoCall.configuration);
+  if(options.videoCall&&'configuration' in options.videoCall)assertVideoCallConfiguration(options.videoCall.configuration);
   const mode = options.executionOwner;
   check(mode === 'hermes_text', 'PUBLIC_EXECUTION_OWNER_INVALID');
   check(options.central && !['devices','sourceAuthority','media','output'].some(key=>Object.hasOwn(options.central!,key)), 'CENTRAL_OWNED_RESOURCES_REQUIRED');
@@ -444,9 +466,8 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
         let renderer:ReturnType<typeof createViduComponentPlayout>|undefined,route:CallPlayout=phone,revision=0,closed=false,position=0,origin=0;
         // Pin the appearance when the call opens, including calls that enable the avatar later.
         const appearance=Promise.allSettled([options.avatar&&terminalAuthority
-          ? options.avatar.activeAvatarId(terminalAuthority.userId).then(avatar_id=>({...options.videoCall!.configuration,
-            avatar_id:avatar_id??options.videoCall!.configuration.avatar_id}))
-          : Promise.resolve(options.videoCall!.configuration)]);
+          ? options.avatar.activeAvatarId(terminalAuthority.userId)
+          : Promise.resolve(null)]);
         const retiring=new Set<Promise<void>>();
         const retire=(previous:typeof renderer)=>{const work=Promise.resolve().then(()=>previous?.close());retiring.add(work);
           void work.then(()=>retiring.delete(work),()=>{});return work;};
@@ -471,18 +492,22 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
           await Promise.all([...retiring]);await phone.drain();if(!current())return;
           const [pinned]=await appearance;
           if(pinned!.status==='rejected')throw pinned!.reason;
-          const configuration=pinned!.value;
           if(!current())return;
-          const next=createViduComponentPlayout({id,configuration,apiKey:options.videoCall!.apiKey,budget,
-            ...(options.videoCall!.fetch?{fetch:options.videoCall!.fetch}:{}),onError,...(options.videoCall!.connect?{connect:options.videoCall!.connect}:{}),
-            ...(options.videoCall!.journal?{journal:options.videoCall!.journal}:{}),
-            onReset:resetAvatar,onRetired:pcm=>played?.(pcm,'estimate'),
-            onMedia:async media=>{if(current()){await callSinks.onState(id,call?.active()===id?'live':'connecting',{mode,avatar:true,avatar_revision:expected,media});}},
-            onEnded:()=>{if(!closed&&renderer===next){avatarFailure='VIDU_COMPONENT_ENDED';
-              if(current())void call!.setAvatar(id,false).catch(options.onError);
-              else{avatarMode=false;voice();void retire(next).catch(onError);void call!.setAvatar(id,false).catch(options.onError);}}}});
-          renderer=componentOutput=next;
-          try{await next.open();if(current()){await phone.drain();if(current()){
+          let next:ReturnType<typeof createViduComponentPlayout>|undefined;
+          try{
+            // Resolve only for this paid acquisition; a missing video role cannot reject voice setup, and it reaches the phone like any other open failure.
+            const video='resolve' in options.videoCall!?options.videoCall.resolve():options.videoCall!;
+            const configuration={...video.configuration,avatar_id:pinned!.value??video.configuration.avatar_id};
+            next=createViduComponentPlayout({id,configuration,apiKey:video.apiKey,...('modelRevision' in video?{modelRevision:video.modelRevision}:{}),budget,
+              ...(options.videoCall!.fetch?{fetch:options.videoCall!.fetch}:{}),onError,...(options.videoCall!.connect?{connect:options.videoCall!.connect}:{}),
+              ...(options.videoCall!.journal?{journal:options.videoCall!.journal}:{}),
+              onReset:resetAvatar,onRetired:pcm=>played?.(pcm,'estimate'),
+              onMedia:async media=>{if(current()){await callSinks.onState(id,call?.active()===id?'live':'connecting',{mode,avatar:true,avatar_revision:expected,media});}},
+              onEnded:()=>{if(!closed&&renderer===next){avatarFailure='VIDU_COMPONENT_ENDED';
+                if(current())void call!.setAvatar(id,false).catch(options.onError);
+                else{avatarMode=false;voice();void retire(next).catch(onError);void call!.setAvatar(id,false).catch(options.onError);}}}});
+            renderer=componentOutput=next;
+            await next.open();if(current()){await phone.drain();if(current()){
                 position=playedSamples();origin=next.playedSamples!();route=next;avatarMode=true;return;}}
             if(renderer===next){avatarMode=false;voice();}await retire(next);}
           catch(error){const cleanup=retire(next);try{if(!closed&&generation===revision){avatarMode=false;avatarFailure='VIDU_COMPONENT_CREATE_FAILED';voice();
@@ -496,19 +521,8 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
           close:async()=>{closed=true;revision++;avatarMode=false;const previous=renderer;renderer=componentOutput=undefined;
             const result=await Promise.allSettled([retire(previous),...retiring,Promise.resolve().then(()=>phone.close())]);
             const errors=result.flatMap(item=>item.status==='rejected'?[item.reason]:[]);if(errors.length)throw new AggregateError(errors,'CALL_PLAYOUT_CLEANUP_FAILED');}};
-      },createFront:callbacks=>{
-        let conversationMode=callbacks.conversation_mode;
-        const instructions=(value:string)=>component&&conversationMode!=='thinking'?`${value}\n${VIDU_COMPONENT_RULES}\n${avatarMode?'数字人已打开。动作只控制数字人，不能冒充主人的摄像头。':'数字人未打开。不能执行数字人动作。'}`:value;
-        let tools=callbacks.tools??[];
-        const combined=()=>conversationMode==='thinking'?[]:[...tools,...(component&&avatarMode?[VIDU_GESTURE_TOOL]:[])];
-        const session=createFront({...callbacks,instructions:instructions(callbacks.instructions),tools:combined(),
-          onTool:(name:string,args:unknown)=>name==='avatar_gesture'?
-            avatarMode&&componentOutput?componentOutput.action((args as {action?:unknown})?.action):{sent:false}:callbacks.onTool?.(name,args)} as never);
-        const update=session.setInstructions?.bind(session);return component&&update?{...session,setInstructions:(value,extra)=>{
-          const previousTools=tools;if(extra?.tools)tools=extra.tools;
-          const previous=conversationMode;conversationMode=extra?.conversation_mode??conversationMode;
-          return update(instructions(value),{...extra,tools:combined()}).catch(error=>{conversationMode=previous;tools=previousTools;throw error;});}}:session;
-      },
+      },createFront:callbacks=>createComponentVoiceFrontend(createFront,callbacks,{enabled:!!component,avatar:()=>avatarMode,
+        action:args=>avatarMode&&componentOutput?componentOutput.action((args as {action?:unknown})?.action):{sent:false}}),
       resolveTurnAudio:references=>paymentCallAudio(references,
         {pcm:()=>pcmIngress,clock},central.runtime.existingArchive()),
       ...(front?.frontTurns?{turns:front.frontTurns}:{}),...(front?.classifyCall?{classifySpeech:front.classifyCall}:{}),

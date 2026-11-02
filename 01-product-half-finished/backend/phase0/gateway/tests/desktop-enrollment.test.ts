@@ -79,3 +79,16 @@ test('I14 ledgered migration supports fresh, 0016 upgrade, adoption and rollback
     assert.deepEqual(await migrateDatabase(pool,full),{status:'migrated',adopted:[],applied:[],verified:head});
   }finally{await pool.end();await admin.query('DROP DATABASE '+name+' WITH (FORCE)');await admin.end();await rm(before17,{recursive:true,force:true});}
 });
+
+test('cloud front rate admission limits anonymous Mac requests without throttling other routes',()=>{
+  const edge=readFileSync(new URL('../../../../../deploy/cloud/front.conf.in',import.meta.url),'utf8');
+  for(const key of ['source','global']){
+    const map=new RegExp('map \\$request_uri \\$paios_mac_pairing_'+key+' \\{([^}]+)\\}').exec(edge)?.[1];
+    assert.ok(map,'native rate key must be owned by the cloud front');
+    assert.match(map,/default\s+"";/,'unrelated routes have an empty, uncounted key');
+    assert.match(map,/"\/v1\/devices\/mac\/pairing\/request"/);
+    assert.match(edge,new RegExp('limit_req_zone \\$paios_mac_pairing_'+key+' zone=paios_mac_pairing_'+key+':32k rate=[1-9][0-9]*r/m;'));
+    assert.match(edge,new RegExp('limit_req zone=paios_mac_pairing_'+key+' burst=[1-9][0-9]* nodelay;'));
+  }
+  assert.match(edge,/limit_req_status 429;/);
+});

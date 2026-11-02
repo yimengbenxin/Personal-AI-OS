@@ -90,8 +90,6 @@ skills:
   create_dir: ''
   guard_agent_created: true
   external_dirs:
-  - /opt/paios/integrations/hermes/personal_aios/errands
-  - /opt/paios/integrations/hermes/personal_aios/shared-skills
   - /opt/paios/capability/packages/mijia/skills
 security:
   allow_private_urls: false
@@ -142,6 +140,7 @@ terminal:
   cwd: /workshop
   ssh_isolated: true
 personal_aios:
+  skill_groups: [errands, shared-skills]
   internal_base_url: http://127.0.0.1:18661
   internal_key_file: /run/secrets/hermes-internal.key
   grantable_toolsets:

@@ -11,18 +11,23 @@ import {unknown,waiting,to_mcp_result} from '../../../../../../capability/sdk/ts
 interface Operation {key:string;principal_id:string;scope_session_id:string;target_id:string;plan:TextPlan;state:'pending'|'settled';result?:PresentationResult}
 export class MeetingExecution {
   private readonly flights=new Map<string,Promise<unknown>>();
+  private loaded:Promise<void>|undefined;private readonly pendingRows=new Map<string,Map<string,Operation>>();
   readonly storage:StoragePort;readonly scopes:ScopeGrants;readonly observations:MeetingObservations;readonly ports:MeetingPorts;readonly now:()=>number;
   constructor(storage:StoragePort,scopes:ScopeGrants,observations:MeetingObservations,ports:MeetingPorts,now=Date.now){this.storage=storage;this.scopes=scopes;this.observations=observations;this.ports=ports;this.now=now;}
   private async serial<T>(key:string,run:()=>Promise<T>){const flight=(this.flights.get(key)??Promise.resolve()).catch(()=>{}).then(run);this.flights.set(key,flight);try{return await flight;}finally{if(this.flights.get(key)===flight)this.flights.delete(key);}}
   private async read(principal:string,key:string){return this.scopes.store.read<Operation>('meeting-operations',digest([principal,key]));}
-  private async save(operation:Operation){return this.scopes.store.serial(`meeting-operation:${operation.principal_id}:${operation.key}`,async()=>{
+  private track(operation:Operation){const key=canonical([operation.principal_id,operation.target_id]),rows=this.pendingRows.get(key)??new Map<string,Operation>();
+    if(operation.state==='pending')rows.set(operation.key,operation);else rows.delete(operation.key);
+    if(rows.size)this.pendingRows.set(key,rows);else this.pendingRows.delete(key);}
+  private load(){return this.loaded??=(async()=>{for(const key of await this.storage.list('meeting-operations'))
+    this.track(JSON.parse(Buffer.from(await this.storage.read('meeting-operations',key)).toString()) as Operation);})();}
+  private async save(operation:Operation){await this.load();return this.scopes.store.serial(`meeting-operation:${operation.principal_id}:${operation.key}`,async()=>{
     const prior=await this.read(operation.principal_id,operation.key);
-    if(prior?.state==='settled'&&prior.result&&(prior.result.structuredContent.job?.revision??1)>=(operation.result?.structuredContent.job?.revision??1))return prior;
-    check(this.storage.replace,'MEETING_STORAGE_REQUIRED');await this.storage.replace('meeting-operations',digest([operation.principal_id,operation.key]),Buffer.from(canonical(operation)));return operation;
+    if(prior?.state==='settled'&&prior.result&&(prior.result.structuredContent.job?.revision??1)>=(operation.result?.structuredContent.job?.revision??1)){this.track(prior);return prior;}
+    check(this.storage.replace,'MEETING_STORAGE_REQUIRED');await this.storage.replace('meeting-operations',digest([operation.principal_id,operation.key]),Buffer.from(canonical(operation)));this.track(operation);return operation;
   });}
   async pending(workspace:MeetingWorkspace){
-    for(const key of await this.storage.list('meeting-operations')){const operation=JSON.parse(Buffer.from(await this.storage.read('meeting-operations',key)).toString()) as Operation;
-      if(operation.principal_id===workspace.principal_id&&operation.target_id===workspace.target.target_id&&operation.state==='pending')return operation;}
+    await this.load();return this.pendingRows.get(canonical([workspace.principal_id,workspace.target.target_id]))?.values().next().value;
   }
   private uncertain(operation:Operation,code:string):PresentationResult{return to_mcp_result(unknown({job:{id:operation.key,revision:operation.result?.structuredContent.job?.revision??1},
     status:{reason_code:code},values:[{key:'idempotency_key',value:operation.key,unit:'key',provenance:'observed',source:'platform:meeting-operation',as_of:new Date(this.now()).toISOString()}],
@@ -68,6 +73,7 @@ export class MeetingExecution {
       const operation:Operation={key,principal_id:workspace.principal_id,scope_session_id:workspace.scope_session_id,target_id:workspace.target.target_id,plan,state:'pending'};
       const claim=JSON.parse(Buffer.from(await this.storage.publish('meeting-operations',digest([workspace.principal_id,key]),Buffer.from(canonical(operation)))).toString()) as Operation;
       check(canonical(claim)===canonical(operation),'MEETING_IDEMPOTENCY_CONFLICT',409);
+      this.track(claim);
       let result:PresentationResult;
       try{
         await this.observations.guard(workspace.principal_id,workspace.scope_session_id);

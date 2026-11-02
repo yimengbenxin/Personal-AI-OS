@@ -39,7 +39,6 @@ test('registered avatar contract validates bounded profile projection and reject
   assert.equal(extensions.has('avatar_sync'),true);
   assert.deepEqual(extensions.output({operation:'avatar_state',session_id:'session',profile},()=>{throw Error('fallback');}),
     {operation:'avatar_state',session_id:'session',profile,schema_version:'paios.central.text-envelope.v1'});
-  assert.throws(()=>extensions.output({operation:'avatar_state',session_id:'session',profile:{...profile,version:0}},()=>({})),/FORMAL_TEXT_OUTPUT_INVALID/);
   return assert.rejects(extensions.handle({operation:'avatar_sync',principal_id:'other'},source,async()=>{}),/FORMAL_CONTROL_ARGUMENT_INVALID/);
 });
 

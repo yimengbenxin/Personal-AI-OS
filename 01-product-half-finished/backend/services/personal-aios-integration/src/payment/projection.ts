@@ -49,7 +49,7 @@ export function recordsProjection(store:PaymentStore,principal:string,before?:st
     cursor=decoded as [number,string];
   }
   check(Number.isSafeInteger(limit)&&limit>=1&&limit<=50,'FORMAL_PAYMENT_INPUT_INVALID');
-  const payments=store.principalPayments(principal,cursor);
+  const payments=store.paymentPage(principal,limit,cursor);
   const candidates=payments.slice(0,limit).map(p=>recordItem(store,p));
   const shape=(items:Record<string,unknown>[])=>{
     const last=payments[items.length-1];

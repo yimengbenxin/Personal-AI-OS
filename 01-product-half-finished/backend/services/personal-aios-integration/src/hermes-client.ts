@@ -1,4 +1,6 @@
 import Ajv2020Module from 'ajv/dist/2020.js';
+import {createHmac} from 'node:crypto';
+import type {NativeProfile,NativeRunBinding} from './owner-authority.ts';
 import {readFileSync} from 'node:fs';
 import { check, ContractError, sha256, principalAttribution, type ProcessedEvent } from './contracts.ts';
 import type {StructuredVisionRequest} from './visual/models.ts';
@@ -10,8 +12,7 @@ export type ModelExecutionContext = {run_id:string;session_id:string}|ModelSourc
 export interface NativeRun {
   run_id: string; session_id?: string; conversation_session_id?: string; status: string; output?: string; replayed?: boolean; turn_exit_reason?: string;
   schema?: 'hermes.run.v2'; shape_sha256?: string; profile_home?: string;
-  granted_toolsets?: string[]; updated_at?:number; seq?:number; activity_events?:NativeRunEvent[];
-  run_scope?: 'owner' | 'owner_uncertain' | 'guest' | 'build';
+  updated_at?:number; seq?:number; activity_events?:NativeRunEvent[];
   approval?: NativeApproval; approval_results?: NativeApprovalResult[];
   native_final_response?: NativeFinalResponse | null; native_final_response_error?: unknown;
 }
@@ -23,20 +24,19 @@ export interface NativeFinalResponse {
   message_id: number; sha256: string; phase: 'final_buffer'; after_tool_call_id: string | null; after_tool_name: string | null;
   last_tool_message_id: number | null; previous_message_id: number | null; previous_message_role: string | null;
 }
-// One source-pinned primitive contract. Compile once; business qualification remains native.
-const shapeBytes=readFileSync(new URL('./native-run.shape.schema.json',import.meta.url));
-export const NATIVE_RUN_SHAPE_SHA256='b725baece0ba60cdcf1789b5964224e94a08768c3cd252ed30a12a517ebda210';
-check(sha256(shapeBytes)===NATIVE_RUN_SHAPE_SHA256,'NATIVE_RUN_SCHEMA_PIN_MISMATCH');
-const shape=JSON.parse(shapeBytes.toString('utf8'));
-export const NATIVE_RUN_SCOPE_TOOLS: Readonly<Record<'care' | 'guest' | 'owner_uncertain' | 'build', readonly string[]>> =
-  Object.freeze(Object.fromEntries(Object.entries(shape['x-paios-run-scope-tools']).map(([scope, names]) =>
-    [scope, Object.freeze(names as string[])]))) as Readonly<Record<'care' | 'guest' | 'owner_uncertain' | 'build', readonly string[]>>;
-const ajv=new Ajv2020Module.default({strict:true,allErrors:false});
-ajv.addKeyword('x-paios-run-scope-tools');
+// The fields we read, compiled once. Unknown Hermes fields are dropped, never rejected, so an upstream addition does not break runs.
+const shape=JSON.parse(readFileSync(new URL('./native-run.shape.schema.json',import.meta.url),'utf8'));
+export const NATIVE_RUN_SHAPE_SHA256='f32838886f0daee3c6509de2e4b47a656faab398d9044d32565fc3491ee944f5';
+export {NATIVE_SCOPE_TOOLS as NATIVE_RUN_SCOPE_TOOLS} from './capability/scope.ts';
+const ajv=new Ajv2020Module.default({strict:true,allErrors:false,removeAdditional:true});
 ajv.addSchema(shape);
 const runShape=ajv.getSchema(shape.$id+'#/$defs/run')!;
 const proofShape=ajv.getSchema(shape.$id+'#/$defs/proof')!;
-export interface NativeConsumerScope {conversation_session_id: string; profile_home?: string}
+export interface NativeConsumerScope {conversation_session_id: string; profile_home?: string; profile?:NativeProfile}
+export function deriveNativeProfileKey(rootKey:string,profile:NativeProfile):string {
+  check(['default','yimi-guest','yimi-uncertain','yimi-care','yimi-build'].includes(profile),'NATIVE_PROFILE_INVALID');
+  return profile==='default'?rootKey:createHmac('sha256',rootKey).update(`paios.hermes.profile.v1:${profile}`).digest('hex');
+}
 export interface NativeRunEvent {
   event:string;run_id:string;timestamp:number;seq?:number;run?:NativeRun;activity_events?:NativeRunEvent[];
   text?:string;subagent_id?:string;child_session_id?:string;goal?:string;status?:string;error?:boolean;
@@ -64,10 +64,8 @@ function validateNativeEvent(event:NativeRunEvent,runId:string,maximumBytes:numb
     'HERMES_SUBAGENT_OUTCOME_INVALID',502);
 }
 export function decodeNativeRun(value: unknown, profile?: string, expectedRun?: string, expectedConversation?: string): NativeRun {
-  check(runShape(value),'HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID',502);
   const native=structuredClone(value) as NativeRun;
-  check(native.shape_sha256===NATIVE_RUN_SHAPE_SHA256 && (profile===undefined || native.profile_home===profile),
-    'HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID',502);
+  check(runShape(native) && (profile===undefined || native.profile_home===profile),'HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID',502);
   check(expectedRun===undefined || native.run_id===expectedRun,'HERMES_NATIVE_RUN_BINDING_INVALID',502);
   check(expectedConversation===undefined || nativeConversationSession(native)===expectedConversation,'NATIVE_CONVERSATION_SCOPE_MISMATCH',502);
   if ('native_final_response_error' in native && (typeof native.native_final_response_error!=='string' || !native.native_final_response_error))
@@ -117,6 +115,16 @@ export class HermesClient {
     this.profile = profile; this.maximumBytes = maximumBytes; this.fetcher=fetcher;
     this.baseUrl = baseUrl.replace(/\/$/u, ''); this.token = token; this.timeoutMs = timeoutMs;
   }
+  routeTarget(profile:NativeProfile='default'):{prefix:string;profile_home?:string;api_key:string} {
+    const api_key=deriveNativeProfileKey(this.token,profile);
+    check(profile==='default'||this.profile!==undefined,'NATIVE_PROFILE_HOME_REQUIRED');
+    return {prefix:profile==='default'?'':`/p/${profile}`,...(this.profile?{profile_home:profile==='default'?this.profile:`${this.profile.replace(/\/$/u,'')}/profiles/${profile}`}:{ }),api_key};
+  }
+  consumerScope(binding:NativeRunBinding):NativeConsumerScope {
+    const target=this.routeTarget(binding.profile);
+    check(binding.profile_home===target.profile_home,'NATIVE_PROFILE_BINDING_CONFLICT',503);
+    return {conversation_session_id:binding.requested_session_id,profile:binding.profile,...(binding.profile_home?{profile_home:binding.profile_home}:{})};
+  }
   /** Authenticated package host operations use the same native transports, including live channel adapters. */
   async capability(operation:string,body:unknown):Promise<any>{
     const response=await this.fetcher(`${this.baseUrl}/v1/paios/capability/${operation}`,{method:'POST',redirect:'error',
@@ -150,15 +158,6 @@ export class HermesClient {
       'guests' in payload && ['allow','revoke','unchanged'].includes(payload.guests as string),'HERMES_CALL_INTENT_INVALID',502);
     return payload as CallIntent;
   }
-  async routeSelfcheckResult(result:import('./runtime.ts').ErrandResult):Promise<boolean> {
-    const response=await this.fetcher(`${this.baseUrl}/v1/paios/selfcheck-result`,{method:'POST',redirect:'error',
-      headers:{Authorization:`Bearer ${this.token}`,'Content-Type':'application/json'},body:JSON.stringify({result}),
-      signal:AbortSignal.timeout(this.timeoutMs)});
-    const payload=await this.responseJSON(response,this.maximumBytes,'HERMES_SELFCHECK_RESULT') as {absorbed?:unknown};
-    check(response.ok,`HERMES_HTTP_${response.status}`,response.status);
-    check(typeof payload.absorbed==='boolean','HERMES_SELFCHECK_RESULT_INVALID',502);
-    return payload.absorbed;
-  }
   async mirrorCallTurn(d:ProcessedEvent,session:string,signal?:AbortSignal):Promise<string> {
     const turn=d.content.app_event as {kind?:unknown;user?:unknown;assistant?:unknown};
     check(principalAttribution(d)==='owner_call_turn' && turn?.kind==='voice_turn' && typeof turn.user==='string' &&
@@ -187,8 +186,9 @@ export class HermesClient {
   }
   async events(runId:string,onEvent:(event:NativeRunEvent)=>void|Promise<void>,signal?:AbortSignal,afterSeq=0,scope?:NativeConsumerScope):Promise<void> {
     let lastSeq=afterSeq;
-    const response=await this.fetcher(`${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/events?after_seq=${afterSeq}`,{
-      headers:{Authorization:`Bearer ${this.token}`},redirect:'error',
+    const target=this.routeTarget(scope?.profile);
+    const response=await this.fetcher(`${this.baseUrl}${target.prefix}/v1/runs/${encodeURIComponent(runId)}/events?after_seq=${afterSeq}`,{
+      headers:{Authorization:`Bearer ${target.api_key}`},redirect:'error',
       ...(signal?{signal}:{})});
     check(response.ok,`HERMES_HTTP_${response.status}`,response.status);
     check(response.headers.get('content-type')?.split(';')[0]==='text/event-stream' && response.body,
@@ -206,7 +206,7 @@ export class HermesClient {
         lastSeq=event.seq!;
       }
       if(event.event==='run.snapshot'||event.event==='run.updated')
-        event.run=decodeNativeRun(event.run,scope?.profile_home??this.profile,runId,scope?.conversation_session_id);
+        event.run=decodeNativeRun(event.run,scope?.profile_home??target.profile_home,runId,scope?.conversation_session_id);
       if(event.event==='run.snapshot'){
         check(Array.isArray(event.activity_events),'HERMES_ACTIVITY_SNAPSHOT_INVALID',502);
         for(const current of event.activity_events!)validateNativeEvent(current,runId,this.maximumBytes);
@@ -255,10 +255,11 @@ export class HermesClient {
       response.ok ? 502 : response.status);}
   }
   private async request(path: string, method = 'GET', body?: unknown, key?: string, signal?: AbortSignal, expectedRun?: string, scope?: NativeConsumerScope): Promise<NativeRun> {
-    check(this.profile===undefined || scope?.profile_home===undefined || this.profile===scope.profile_home, 'NATIVE_MEMORY_CONFIG_INVALID');
-    const headers: Record<string,string> = {Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json', 'X-Hermes-Run-Contract':'hermes.run.v2'};
+    const target=this.routeTarget(scope?.profile);
+    check(scope?.profile_home===undefined||target.profile_home===scope.profile_home,'NATIVE_PROFILE_BINDING_CONFLICT');
+    const headers: Record<string,string> = {Authorization: `Bearer ${target.api_key}`, 'Content-Type': 'application/json', 'X-Hermes-Run-Contract':'hermes.run.v2'};
     if (key !== undefined) headers['Idempotency-Key'] = key;
-    const response = await this.fetcher(`${this.baseUrl}${path}`, {method, headers, redirect: 'error',
+    const response = await this.fetcher(`${this.baseUrl}${target.prefix}${path}`, {method, headers, redirect: 'error',
       ...(body === undefined ? {} : {body: JSON.stringify(body)}), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs)});
     const payload = await this.responseJSON(response, this.maximumBytes);
     if (!response.ok) {
@@ -277,7 +278,7 @@ export class HermesClient {
       }
       throw new ContractError(`HERMES_HTTP_${response.status}`, response.status);
     }
-    return decodeNativeRun(payload, scope?.profile_home ?? this.profile, expectedRun, scope?.conversation_session_id);
+    return decodeNativeRun(payload, scope?.profile_home ?? target.profile_home, expectedRun, scope?.conversation_session_id);
   }
   // One authenticated transport/configured-runtime probe; this does not execute a model or certify its output.
   async ready(maximumBytes: number): Promise<boolean> {
@@ -291,28 +292,23 @@ export class HermesClient {
     return payload.platform === 'hermes-agent' && payload.readiness?.checks?.session_store?.status === 'ok' &&
       payload.readiness.checks.model?.status === 'ok';
   }
-  /** A restricted run_scope must come back acknowledged: an accepted run that ignored it is stopped, never trusted. */
-  async create(body: {input: string; instructions: string; session_id: string;
-    grant_toolsets?: string[]; run_scope?: 'owner_uncertain' | 'guest' | 'build'; guest_key?: string; care_decision?: true; turn_budget?: 'background';
-    model_options?: {reasoning: {enabled: boolean}}}, key: string, signal?: AbortSignal): Promise<NativeRun> {
-    const run = await this.request('/v1/runs', 'POST', body, key, signal, undefined, {conversation_session_id: body.session_id});
-    if (body.run_scope !== undefined && run.run_scope !== body.run_scope ||
-        body.care_decision && run.session_id === body.session_id ||
-        body.grant_toolsets !== undefined && JSON.stringify(run.granted_toolsets?.slice().sort()) !== JSON.stringify(body.grant_toolsets.slice().sort())) {
-      await this.cancel(run.run_id, {conversation_session_id: body.session_id}).catch(() => undefined);
-      throw new ContractError('HERMES_RUN_SCOPE_NOT_ENFORCED', 502);
-    }
-    return run;
+  async create(body: {input: string; instructions: string; session_id: string; turn_budget?: 'background';
+    model_options?: {reasoning: {enabled: boolean}}}, key: string, signal?: AbortSignal, scope?:NativeConsumerScope): Promise<NativeRun> {
+    return this.request('/v1/runs','POST',body,key,signal,undefined,scope??{conversation_session_id:body.session_id});
   }
   status(runId: string, scope?: NativeConsumerScope): Promise<NativeRun> { return this.request(`/v1/runs/${encodeURIComponent(runId)}`, 'GET', undefined, undefined, undefined, runId, scope); }
   async steer(runId:string,text:string,amendmentId:string,scope:NativeConsumerScope):Promise<{delivered_to:'delegate'|'parent_replan';delegate_task_ids?:string[]}> {
     await this.status(runId,scope);
-    const response=await this.fetcher(`${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`,{
-      method:'POST',redirect:'error',headers:{Authorization:`Bearer ${this.token}`,'Content-Type':'application/json'},
+    const target=this.routeTarget(scope.profile);
+    const response=await this.fetcher(`${this.baseUrl}${target.prefix}/v1/runs/${encodeURIComponent(runId)}/steer`,{
+      method:'POST',redirect:'error',headers:{Authorization:`Bearer ${target.api_key}`,'Content-Type':'application/json'},
       body:JSON.stringify({text,amendment_id:amendmentId}),signal:AbortSignal.timeout(this.timeoutMs)});
     const value=await this.responseJSON(response,this.maximumBytes) as {object?:unknown;run_id?:unknown;amendment_id?:unknown;
-      accepted?:unknown;delivered_to?:unknown;delegate_task_ids?:unknown};
-    check(response.ok,`HERMES_HTTP_${response.status}`,response.status);
+      accepted?:unknown;delivered_to?:unknown;delegate_task_ids?:unknown;error?:{code?:unknown}};
+    if(!response.ok){
+      const code=value?.error?.code;check(typeof code==='string'&&code.length>0,'NATIVE_AMENDMENT_ERROR_INVALID',502);
+      throw new ContractError(code,response.status);
+    }
     check(value.object==='hermes.run.steer'&&value.run_id===runId&&value.amendment_id===amendmentId&&value.accepted===true&&
       ['delegate','parent_replan'].includes(String(value.delivered_to))&&
       (value.delegate_task_ids===undefined||Array.isArray(value.delegate_task_ids)&&value.delegate_task_ids.every(id=>typeof id==='string')),
@@ -324,8 +320,9 @@ export class HermesClient {
     // Check the current native binding before answering; the producer owns the winning answer and timeout.
     const run=await this.status(runId,scope);
     check(run.approval?.request_id===requestId,'NATIVE_APPROVAL_NOT_PENDING',409);
-    const response=await this.fetcher(`${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/approval`,{
-      method:'POST',headers:{Authorization:`Bearer ${this.token}`,'Content-Type':'application/json'},redirect:'error',
+    const target=this.routeTarget(scope.profile);
+    const response=await this.fetcher(`${this.baseUrl}${target.prefix}/v1/runs/${encodeURIComponent(runId)}/approval`,{
+      method:'POST',headers:{Authorization:`Bearer ${target.api_key}`,'Content-Type':'application/json','X-Hermes-Run-Contract':'hermes.run.v2'},redirect:'error',
       body:JSON.stringify({request_id:requestId,choice,...(confirmation?{confirmation}:{})}),signal:AbortSignal.timeout(this.timeoutMs)});
     const result=await this.responseJSON(response,this.maximumBytes) as {object?:unknown;run_id?:unknown;request_id?:unknown;choice?:unknown;confirmation?:OwnerConfirmation};
     check(response.ok,`HERMES_HTTP_${response.status}`,response.status);
@@ -347,25 +344,27 @@ export class HermesClient {
   }
   /** L4 reads for cross-terminal context projections: the native session store's most recently active sessions,
    *  and one session's latest messages. Read-only; their own byte budget (messages carry tool results). */
-  async sessions(limit: number, signal?: AbortSignal): Promise<{id: string}[]> {
-    const page = await this.read(`/api/sessions?limit=${Math.max(1, Math.min(50, Math.trunc(limit)))}`, signal) as {data?: unknown};
+  async sessions(limit: number, signal?: AbortSignal, scope?:NativeConsumerScope): Promise<{id: string}[]> {
+    const page = await this.read(`/api/sessions?limit=${Math.max(1, Math.min(50, Math.trunc(limit)))}`, signal,scope) as {data?: unknown};
     check(Array.isArray(page?.data), 'HERMES_INVALID_RESPONSE', 502);
     return (page.data as {id?: unknown;_lineage_root_id?:unknown}[]).filter(s => typeof s?.id === 'string')
       .map(s => ({id: typeof s._lineage_root_id==='string'?s._lineage_root_id:s.id as string}));
   }
-  async session(sessionId:string):Promise<{id:string;ended_at:number|null;end_reason:string|null}> {
-    const page=await this.read(`/v1/paios/sessions/${encodeURIComponent(sessionId)}/state`) as {session?:{id:string;ended_at:number|null;end_reason:string|null}};
+  async session(sessionId:string,scope?:NativeConsumerScope):Promise<{id:string;ended_at:number|null;end_reason:string|null}> {
+    const page=await this.read(`/v1/paios/sessions/${encodeURIComponent(sessionId)}/state`,undefined,scope) as {session?:{id:string;ended_at:number|null;end_reason:string|null}};
     check(typeof page.session?.id==='string'&&(page.session.ended_at===null||typeof page.session.ended_at==='number'&&Number.isFinite(page.session.ended_at)),
       'HERMES_SESSION_STATE_INVALID',502);
     return page.session;
   }
-  async messages(sessionId: string, limit: number, signal?: AbortSignal, offset = 0): Promise<{role: string; content?: unknown; timestamp?: unknown; tool_calls?: unknown; tool_name?: unknown; tool_call_id?: unknown; finish_reason?: unknown}[]> {
-    const page = await this.read(`/api/sessions/${encodeURIComponent(sessionId)}/messages?order=latest&limit=${Math.max(1, Math.min(200, Math.trunc(limit)))}${offset ? `&offset=${Math.trunc(offset)}` : ''}`, signal) as {data?: unknown};
+  async messages(sessionId: string, limit: number, signal?: AbortSignal, offset = 0, scope?:NativeConsumerScope, includeCompacted = false): Promise<{role: string; content?: unknown; timestamp?: unknown; tool_calls?: unknown; tool_name?: unknown; tool_call_id?: unknown; finish_reason?: unknown}[]> {
+    const page = await this.read(`/api/sessions/${encodeURIComponent(sessionId)}/messages?order=latest&limit=${Math.max(1, Math.min(200, Math.trunc(limit)))}${offset ? `&offset=${Math.trunc(offset)}` : ''}${includeCompacted ? '&include_compacted=true' : ''}`, signal,scope) as {data?: unknown};
     check(Array.isArray(page?.data), 'HERMES_INVALID_RESPONSE', 502);
     return (page.data as {role?: unknown}[]).filter(m => typeof m?.role === 'string') as {role: string}[];
   }
-  private async read(path: string, signal?: AbortSignal): Promise<unknown> {
-    const response = await this.fetcher(`${this.baseUrl}${path}`, {headers: {Authorization: `Bearer ${this.token}`}, redirect: 'error',
+  private async read(path: string, signal?: AbortSignal,scope?:NativeConsumerScope): Promise<unknown> {
+    const target=this.routeTarget(scope?.profile);
+    check(scope?.profile_home===undefined||scope.profile_home===target.profile_home,'NATIVE_PROFILE_BINDING_CONFLICT');
+    const response = await this.fetcher(`${this.baseUrl}${target.prefix}${path}`, {headers: {Authorization: `Bearer ${target.api_key}`}, redirect: 'error',
       signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(this.timeoutMs)])});
     const payload = await this.responseJSON(response, HISTORY_READ_BYTES, 'HERMES_HISTORY');
     check(response.ok, `HERMES_HTTP_${response.status}`, response.status);

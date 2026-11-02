@@ -57,8 +57,13 @@ export function openOwnerDatabase(directory:string,file:string,ddl:string,schema
   } catch(error) {if(db.isTransaction)db.exec('ROLLBACK');db.close();throw error;}
   return db;
 }
-/** One IMMEDIATE transaction: all of `work` or none of it. */
+/** One IMMEDIATE transaction: all of `work` or none of it. Nested work commits only with its enclosing transaction. */
 export function inTransaction<T>(db:DatabaseSync,work:()=>T):T {
+  if(db.isTransaction){
+    db.exec('SAVEPOINT owner_nested');
+    try{const value=work();db.exec('RELEASE owner_nested');return value;}
+    catch(error){if(db.isTransaction){db.exec('ROLLBACK TO owner_nested');db.exec('RELEASE owner_nested');}throw error;}
+  }
   db.exec('BEGIN IMMEDIATE');
   try {const value=work();db.exec('COMMIT');return value;}
   catch(error){

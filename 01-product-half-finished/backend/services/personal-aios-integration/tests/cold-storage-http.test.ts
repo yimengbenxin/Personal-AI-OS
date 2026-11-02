@@ -130,7 +130,7 @@ test('backup folder creation rejects forbidden MKCOL before uploading; URL query
 
 
 test('stalled then failing remote eviction leaves healthy hot ingress unfenced and stops the sweep',{timeout:5000},async t=>{
-  const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config}),archive=new RawArchive(storage,65536);
+  const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config,layout:'files'}),archive=new RawArchive(storage,65536);
   await storage.prepareCapture();
   for(const text of ['first retained original','second retained original']){
     const r={...record(text),namespace:'objects'};await storage.publish(r.namespace,r.key,r.bytes);await storage.moveCold([r]);
@@ -196,4 +196,27 @@ if(process.argv[process.argv.indexOf('-c:a')+1]==='pcm_s16le'){
   assert.equal(f.cold.snapshot().active,0);assert.equal(f.cold.snapshot().input_bytes,0);
   assert.equal(await f.cold.contains(r.namespace,r.key),false);
   await f.cold.move([record('next accepted original')]);
+});
+
+import {DatabaseSync} from 'node:sqlite';
+test('pack listings probe locations by pack per row instead of scanning every location (per-minute tier stall)',async t=>{
+  const f=await fixture(t),receipts=[];
+  for(const text of ['first','second','third'])receipts.push(await f.cold.move([record(text)]));
+  f.state.corrupt=true;await assert.rejects(f.cold.move([record('unreferenced')]),/COLD_COPY_INTEGRITY/u);f.state.corrupt=false;
+  const referenced=receipts.map(r=>r.pack).sort(),all=(await f.cold.packs()).map(p=>p.key),unreferenced=all.filter(k=>!referenced.includes(k));
+  assert.equal(unreferenced.length,1);
+  const seen:string[]=[],prepare=DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare=function(this:DatabaseSync,sql:string){seen.push(sql);return prepare.call(this,sql);} as typeof prepare;
+  try{
+    assert.deepEqual((await f.cold.packs(true)).map(p=>p.key),referenced);
+    assert.deepEqual((await f.cold.packs(true,referenced[0]!,1)).map(p=>p.key),[referenced[1]]);
+    assert.deepEqual((await f.cold.packs('unreferenced')).map(p=>p.key),unreferenced);
+  }finally{DatabaseSync.prototype.prepare=prepare;}
+  const db=new DatabaseSync(join(f.root,'hot','cold.sqlite'),{readOnly:true});t.after(()=>db.close());
+  const listings=seen.filter(sql=>/FROM packs/u.test(sql));assert.equal(listings.length,3);
+  for(const sql of listings){
+    const plan=db.prepare('EXPLAIN QUERY PLAN '+sql).all('',8).map(row=>String(row.detail));
+    assert.ok(!plan.some(step=>/^SCAN l(ocations)?\b|LIST SUBQUERY/u.test(step)),`${sql}: ${plan.join(' | ')}`);
+    assert.ok(plan.some(step=>/^SEARCH l(ocations)?\b.*\(pack=\?\)|FOR IN-OPERATOR/u.test(step)),`${sql}: ${plan.join(' | ')}`);
+  }
 });

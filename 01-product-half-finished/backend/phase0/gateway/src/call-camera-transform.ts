@@ -1,5 +1,5 @@
 import {fork,type ChildProcess} from 'node:child_process';
-import {setPriority} from 'node:os';
+import {getPriority,setPriority} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {VideoBufferType,VideoFrame} from '@livekit/rtc-node';
 import sharp from 'sharp';
@@ -53,7 +53,7 @@ export function createCameraTransforms(){
     if(!child){
       const env={...process.env};delete env.NODE_TEST_CONTEXT;
       child=fork(fileURLToPath(import.meta.url),['--paios-camera-transform'],{env,execArgv:process.execArgv.filter(arg=>!arg.startsWith('--test')),serialization:'advanced',stdio:['ignore','ignore','inherit','ipc']});
-      if(child.pid!==undefined)setPriority(child.pid,19);
+      if(child.pid!==undefined&&getPriority(child.pid)<19)setPriority(child.pid,19);
       child.on('message',(message:Response)=>{const job=jobs.get(message.id);if(!job)return;jobs.delete(message.id);
         message.error?job.reject(new Error(message.error)):job.resolve(message);});
       child.on('error',fail);child.on('exit',(code,signal)=>{if(!closed)fail(new Error(`CALL_CAMERA_TRANSFORM_EXIT:${code}:${signal}`));});

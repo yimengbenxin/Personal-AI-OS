@@ -25,18 +25,32 @@ final class WatchYimiMessagesTests: XCTestCase {
             XCTAssertLessThanOrEqual(try decoded.encodedStrict().count, 8192)
         }
     }
-    func testRejectsUnknownKeysAtEveryNestedBoundaryWithOrdinaryDecoder() throws {
+    func testStateIgnoresAdditiveDisplayFieldsButKeepsDecisionBoundariesClosed() throws {
         var value = state; value["avatar"] = [:]
-        XCTAssertThrowsError(try decode(value))
-        for key in ["latest", "question", "care", "payment_pending", "ride"] {
+        XCTAssertNoThrow(try decode(value))
+        for key in ["latest", "care", "ride"] {
+            var value = state, nested = try XCTUnwrap(state[key] as? [String: Any]); nested["unknown"] = true; value[key] = nested
+            XCTAssertNoThrow(try decode(value), key)
+        }
+        var value2 = state, errands = try XCTUnwrap(state["errands"] as? [[String: Any]])
+        errands[0]["unknown"] = 1; value2["errands"] = errands; XCTAssertNoThrow(try decode(value2))
+        for key in ["question", "payment_pending", "scope"] {
             var value = state, nested = try XCTUnwrap(state[key] as? [String: Any]); nested["unknown"] = true; value[key] = nested
             XCTAssertThrowsError(try decode(value), key)
         }
-        var value2 = state, errands = try XCTUnwrap(state["errands"] as? [[String: Any]])
-        errands[0]["unknown"] = 1; value2["errands"] = errands; XCTAssertThrowsError(try decode(value2))
         var value3 = state, question = try XCTUnwrap(state["question"] as? [String: Any])
         var options = try XCTUnwrap(question["options"] as? [[String: Any]]); options[0]["unknown"] = 1
         question["options"] = options; value3["question"] = question; XCTAssertThrowsError(try decode(value3))
+    }
+    func testUnknownDisplayKindsDoNotDiscardCareOrAuthorizeErrandActions() throws {
+        var value = state, latest = try XCTUnwrap(value["latest"] as? [String: Any])
+        latest["kind"] = "future_kind"; value["latest"] = latest
+        var errands = try XCTUnwrap(value["errands"] as? [[String: Any]])
+        errands[0]["state"] = "future_state"; value["errands"] = errands
+        let decoded = try decode(value)
+        XCTAssertNil(decoded.latest); XCTAssertTrue(decoded.errands.isEmpty)
+        XCTAssertEqual(decoded.care?.text, "你还好吗？")
+        XCTAssertEqual(decoded.scope, try decode(state).scope)
     }
     func testRejectsVersionsKindsLinksAndNegativeRevision() throws {
         for (key, bad) in [("version", 2 as Any), ("kind", "state"), ("link", "offline"), ("rev", -1)] {

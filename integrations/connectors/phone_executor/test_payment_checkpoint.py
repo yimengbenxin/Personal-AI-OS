@@ -9,6 +9,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch as patch_settings
 from unittest import mock
 import xml.etree.ElementTree as ET
 
@@ -17,6 +18,7 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from payment_checkpoint import CheckpointConfig, PaymentCheckpoint, PaymentError, PaymentHTTPClient, Screen
 import server
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 from payment_capture_fixture import frame
 
 
@@ -655,6 +657,8 @@ class CheckpointHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertIn("未尝试取消", result["answer"])
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class AgentCheckpoint(unittest.IsolatedAsyncioTestCase):
     async def test_I2_I3_source_namespace_and_labelled_item_identity_survive_redraw(self):
         base = ["订单详情", "订单号：current-order-1", "总计 ¥16.60", "收款方：一点点",

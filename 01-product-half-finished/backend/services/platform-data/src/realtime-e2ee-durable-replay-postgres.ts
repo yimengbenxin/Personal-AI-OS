@@ -323,7 +323,6 @@ export class RealtimeE2eeDurableReplayPostgres implements RealtimeE2eeDurableRep
   #closed = false;
 
   constructor(pool: Pool, options: RealtimeE2eeDurableReplayPostgresOptions = {}) {
-    if (!pool || typeof pool.connect !== "function") throw new TypeError("pool is required");
     this.#pool = pool;
     this.#claimId = options.claimId ?? randomUUID;
   }

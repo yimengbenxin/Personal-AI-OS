@@ -75,7 +75,7 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   assert.equal(latest().owner_chat,true);
   for(const changes of [{owner:'attacker'},{provider_id:'other'},{model_id:'other'},{base_url:'https://other.invalid'},
     {session_id:'not-admitted'},{original_usage:{prompt_tokens:'fake-inference-key-1234'}}]){
-    const response=await post('usage',{...attempt,attempt_id:'rejected',...changes});assert.ok(response.status>=400);
+    const response=await post('usage',{...attempt,attempt_id:'rejected',...changes});assert.equal(response.status,200,'L07: not recorded, never a failed model call');
     assert.ok(!(await response.text()).includes('fake-inference-key-1234'));
   }
   assert.equal(usage.summary('test','real-owner').attempts,1);assert.equal(usage.summary('test','attacker').attempts,0);
@@ -92,7 +92,7 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   assert.equal(latest().owner_chat,false,'remote builder retains the same admitted owner without using the chat reserve');
   assert.equal((await responseObject(await post('admission',{...context,profile:'builder',role:'build'}))).allowed,false);
   assert.equal((await post('admission',{...context,profile:'rogue',role:'build'})).status,403);
-  assert.equal((await post('usage',{...attempt,attempt_id:'rogue-builder',profile:'rogue',role:'build.workshop'})).status,403);
+  assert.equal((await post('usage',{...attempt,attempt_id:'rogue-builder',profile:'rogue',role:'build.workshop'})).status,200);
   usage.resume('test','real-owner');assert.equal((await responseObject(await post('admission',{...context,role:'delegation'}))).allowed,true);
   const price={environment:'test',provider_id:'fake-provider',model_id:'fake-model',currency:'CNY',price_version:'synthetic-price-v1',
     source:'Synthetic acceptance only',updated_at:'2026-10-23T00:00:00.000Z',input_per_million:2,output_per_million:2,
@@ -114,9 +114,9 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   assert.equal((await post('usage',start)).status,200);assert.equal(latest().status,'started');
   assert.equal(latest().owner_chat,false);
   for(const source_context of [{...captureSource,device_id:'forged'},{...captureSource,principal_id:'attacker'},{...captureSource,archive_revision:'a'.repeat(64)}]){
-    assert.ok((await post('usage',{...start,attempt_id:'bad-caption',source_context})).status>=400);
+    assert.equal((await post('usage',{...start,attempt_id:'bad-caption',source_context})).status,200);
   }
-  assert.ok((await post('usage',{...start,attempt_id:'bad-role',role:'delegation'})).status>=400);
+  assert.equal((await post('usage',{...start,attempt_id:'bad-role',role:'delegation'})).status,200);
   const terminal={...start,phase:'terminal',status:'completed',input_tokens:100,output_tokens:10,original_usage:{prompt_tokens:100,completion_tokens:10,cached_tokens:0,cache_creation_input_tokens:0}};
   assert.equal((await post('usage',terminal)).status,200);assert.equal((await post('usage',terminal)).status,200);
   assert.equal(latest().status,'completed');
@@ -126,7 +126,7 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   const callSource={kind:'call',raw_ref:audio.raw_ref,archive_revision:audio.archive_revision,principal_id:'real-owner',device_id:'phone',call_id:'call-source',continuity:'call-continuity'};
   assert.equal((await post('usage',{...start,attempt_id:'call-intent',request_id:'call-request',role:'call.intent',session_id:audio.raw_ref,source_context:callSource})).status,200);
   assert.equal(latest().owner_chat,true);
-  assert.ok((await post('usage',{...start,attempt_id:'forged-call',role:'call.intent',session_id:audio.raw_ref,source_context:{...callSource,call_id:'other-call'}})).status>=400);
+  assert.equal((await post('usage',{...start,attempt_id:'forged-call',role:'call.intent',session_id:audio.raw_ref,source_context:{...callSource,call_id:'other-call'}})).status,200);
   // A live call's microphone is one PCM stream whose head advances on every append. The classifier cites the exact
   // revision of the utterance's first chunk, which later chunks (the rest of the utterance, the trailing silence) supersede.
   const pcm={schema_version:EVENT_SCHEMA,event_id:'call-microphone-lane',device_id:'phone',device_type:'phone' as const,captured_at:new Date().toISOString(),
@@ -141,8 +141,8 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   const liveStart={...start,attempt_id:'live-call-intent',request_id:'live-call-request',role:'call.intent',session_id:laneRef,source_context:liveSource};
   const live=await post('usage',liveStart);assert.equal(live.status,200,await live.text());
   assert.equal((await post('usage',{...liveStart,phase:'terminal',status:'completed',input_tokens:5,output_tokens:1,original_usage:{prompt_tokens:5,completion_tokens:1}})).status,200);
-  assert.ok((await post('usage',{...liveStart,attempt_id:'unknown-revision',source_context:{...liveSource,archive_revision:'b'.repeat(64)}})).status>=400);
-  assert.ok((await post('usage',{...liveStart,attempt_id:'other-device',source_context:{...liveSource,device_id:'watch'}})).status>=400);
+  assert.equal((await post('usage',{...liveStart,attempt_id:'unknown-revision',source_context:{...liveSource,archive_revision:'b'.repeat(64)}})).status,200);
+  assert.equal((await post('usage',{...liveStart,attempt_id:'other-device',source_context:{...liveSource,device_id:'watch'}})).status,200);
   release.resolve();let bound=false,lastRecord:unknown;
   for(let index=0;index<100;index++){
     const record=await admission.readOnly('real-owner','canonical-session',d.processed_event_id);
@@ -153,7 +153,7 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   const cronSource={kind:'run',run_id:'native-wire-run',session_id:'canonical-session',principal_id:'real-owner',processed_event_id:d.processed_event_id};
   const cronStart={...start,attempt_id:'cron-attempt',request_id:'cron-request',role:'cron',run_id:'native-wire-run',session_id:'canonical-session',source_context:cronSource};
   assert.equal((await post('usage',cronStart)).status,200);assert.equal(latest().owner_chat,false);
-  assert.ok((await post('usage',{...cronStart,attempt_id:'forged-cron',source_context:{...cronSource,processed_event_id:'forged'}})).status>=400);
+  assert.equal((await post('usage',{...cronStart,attempt_id:'forged-cron',source_context:{...cronSource,processed_event_id:'forged'}})).status,200);
   const cronTerminal={...cronStart,phase:'terminal',status:'completed',input_tokens:100,output_tokens:10,original_usage:{prompt_tokens:100,completion_tokens:10,cached_tokens:0,cache_creation_input_tokens:0}};
   assert.equal((await post('usage',cronTerminal)).status,200);assert.equal((await post('usage',cronTerminal)).status,200);
   usage.pause('test','real-owner');const cronAdmission={environment:'test',profile:'owner',run_id:'native-wire-run',session_id:'canonical-session',role:'cron',source_context:cronSource};

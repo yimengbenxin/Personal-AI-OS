@@ -7,6 +7,9 @@ from urllib.request import Request, urlopen
 
 
 def preflight(role):
+    from agent.model_usage import source_context
+    if role == 'cron' and not source_context.get():
+        raise RuntimeError('MODEL_USAGE_SOURCE_REQUIRED_RESCHEDULE')
     if __package__:
         from .model_usage import _context, _projection
     else:
@@ -20,7 +23,7 @@ def preflight(role):
     request = Request(os.environ['PAIOS_MODEL_SETTINGS_SERVICE_URL'].rstrip('/') + '/internal/model-settings/admission',
         data=json.dumps(body).encode(), headers={'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + Path(os.environ['PAIOS_MODEL_SETTINGS_TOKEN_FILE']).read_text().strip()})
-    with urlopen(request, timeout=15) as response:
+    with urlopen(request) as response:
         result = json.loads(response.read(65536))
     return None if result['allowed'] else result
 
@@ -42,7 +45,7 @@ def journal_remote(attempt):
     request = Request(os.environ['PAIOS_MODEL_SETTINGS_JOURNAL_URL'].rstrip('/') + '/api/model-settings/usage',
         data=json.dumps(attempt).encode(), headers={'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + Path(os.environ['PAIOS_MODEL_SETTINGS_TOKEN_FILE']).read_text().strip()})
-    with urlopen(request, timeout=15) as response:
+    with urlopen(request) as response:
         response.read(65536)
 
 

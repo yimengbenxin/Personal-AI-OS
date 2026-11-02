@@ -5,7 +5,9 @@ export interface CallTurnConfiguration {
   threshold?:number;max_wait_ms?:number;thinking_reply_ms?:number;
 }
 export const THINKING_MAX_BYTES:number;
-export function parseCallTurnConfiguration(value:unknown,model:string,voice:string):CallTurnConfiguration;
+export function parseCallTurnConfiguration(value:unknown):CallTurnConfiguration;
+export function callThinkingSoundFits(config:CallTurnConfiguration|undefined,model:string|undefined,voice:string|undefined):boolean;
+export const CALL_THINKING_SOUND_OFF_TEXT:string;
 export function openTurnModel(config:ModelFile):Promise<{
   score(samples:Float32Array,signal?:AbortSignal):Promise<number>;
   snapshot():{

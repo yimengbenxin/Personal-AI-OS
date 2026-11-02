@@ -357,7 +357,6 @@ export class MemoryAuthorityRepository implements MemoryRepository, MemoryCandid
   readonly environment: "production" | "non-production";
 
   constructor(pool: Pool, options: MemoryAuthorityRepositoryOptions = {}) {
-    if (!pool || typeof pool.connect !== "function") throw new TypeError("pool is required");
     this.pool = pool;
     if (options.canonicalIdentity !== undefined) this.canonicalIdentity = options.canonicalIdentity;
     if (options.canonicalCodec !== undefined) this.canonicalCodec = options.canonicalCodec;

@@ -1,221 +1,229 @@
-"""One source cut on real stores/PG and two filesystems; no candidate image build."""
-import json
+"""The cut seal and the point of no return: any write before deletion refuses; after the receipt, only forward."""
 import os
+import json
 from pathlib import Path
-import shutil
-import tempfile
-import threading
-import time
-from types import SimpleNamespace
+import subprocess
+import sys
 
 import pytest
-from data_reset_fixtures import Stores, write
-from data_reset_pg_fixture import pg_server, postgres
+from data_reset_fixtures import Stores, kit, write
 import data_reset
+import data_reset_backup as backup
 import data_reset_cut as cut
-import data_reset_inventory as scanning
+import data_reset_delete as engine
 import data_reset_manifest as journal
-import data_reset_quarantine as moving
-import release
+import data_reset_walk as walk
+from data_reset_inventory import inventory, keep_hashes
+from test_data_reset_release import product as release_product, arguments
 import release_data_reset
 
 
 @pytest.fixture
 def stores(tmp_path):
-    value = Stores(tmp_path)
-    with tempfile.TemporaryDirectory(prefix='rq102-cut-', dir=os.environ.get('RQ102_CROSS_DEVICE_DIR', '/dev/shm')) as other:
-        target = Path(other)/'desktop_out'
-        shutil.move(value.roots['desktop_out'], target)
-        value.roots['desktop_out'] = str(target)
-        assert target.stat().st_dev != Path(value.roots['owner']).stat().st_dev
-        yield value
+    (tmp_path / 'stores').mkdir()
+    return Stores(tmp_path / 'stores')
 
 
-def test_live_writers_stop_then_migrate_then_one_bound_cut(stores, postgres, monkeypatch):
-    home = Path(stores.roots['hermes']); stopped = threading.Event(); writes = []
-    for relative in ('state/progress.jsonl', 'cron/runner.log'):
-        write(home, relative, b'initial state\n')
-    def writer():
-        while not stopped.is_set():
-            for relative in ('logs/call.log', 'cron/runner.log', 'state/progress.jsonl'):
-                with (home/relative).open('ab') as stream:
-                    stream.write(b'live history\n')
-            stage = stores.directory/'atomic-stage'
-            previous_inode = (home/'cron/jobs.json').stat().st_ino
-            stage.write_bytes(b'atomic state')
-            stage.replace(home/'cron/jobs.json')
-            writes.append((previous_inode, (home/'cron/jobs.json').stat().st_ino)); time.sleep(.005)
-    worker = threading.Thread(target=writer); worker.start()
-    try:
-        preview = data_reset.run(stores.settings, 'plan', postgres, stores.cold)
-    finally:
-        stopped.set(); worker.join()
-    assert len(writes) > 1
-    assert all(old != new for old, new in writes)
-    assert all((home/p).stat().st_size > len(b'initial state\n') for p in ('state/progress.jsonl', 'cron/runner.log'))
-    write(home, 'cron/migration.txt', b'post-stop migrated state')
-    audit = "'{\"schema\":\"l3.audit.v1\",\"status\":\"active\",\"applicability_status\":\"applicable\"}'"
-    postgres.query("INSERT INTO paios_l3_versions VALUES('post-stop-migration','fact',1,"+audit+");")
-    events = []; original_inventory = data_reset.inventory; prepare = journal.prepare
-    def inventory(*args, **kwargs):
-        events.append('plan' if kwargs.get('cut') else 'verification'); return original_inventory(*args, **kwargs)
-    def prepared(settings, before, cold=None, **kwargs):
-        assert events == ['plan', 'review', 'capacity']
-        assert before['preimage'] == cut.plan_digest(before) == kwargs['review']['plan_digest']
-        assert kwargs['review']['preview_delta']['gated'] is False
-        assert kwargs['review']['preview_delta']['cut'] != kwargs['review']['preview_delta']['preview']
-        return prepare(settings, before, cold, **kwargs)
-    review, capacity = cut.review, cut.capacity
-    def reviewed(*args, **kwargs):
-        events.append('review'); return review(*args, **kwargs)
-    def budget(*args, **kwargs):
-        events.append('capacity'); return capacity(*args, **kwargs)
-    monkeypatch.setattr(data_reset, 'inventory', inventory)
-    monkeypatch.setattr(journal, 'prepare', prepared)
-    monkeypatch.setattr(cut, 'review', reviewed); monkeypatch.setattr(cut, 'capacity', budget)
-    # Only the cut scan needs PG.inventory; post-reset verify is independently allowed.
-    original_pg_inventory = type(postgres).inventory
-    calls = []; declarations = []; original_declarations = type(postgres).declarations
-    def pg_inventory():
-        calls.append(1)
-        assert len(calls) <= 2
-        return original_pg_inventory(postgres)
-    monkeypatch.setattr(postgres, 'inventory', pg_inventory)
-    def declared():
-        declarations.append(1)
-        return original_declarations(postgres)
-    monkeypatch.setattr(postgres, 'declarations', declared)
-    result = data_reset.run(stores.settings, 'quarantine', postgres, stores.cold, preview=scanning.public_plan(preview))
-    row = journal.load(stores.settings, result['receipt'])
-    assert result['state'] == 'quarantined' and result['verification']['keep_verified']
-    assert events == ['plan', 'review', 'capacity', 'verification'] and len(calls) == len(declarations) == 2
-    assert row['cut']['plan_digest'] == row['before']['preimage']
-    assert len(row['cut']['capacity']['per_filesystem']) >= 2
-    assert all(e['state'] == 'moved' for e in row['entries'])
+def everything(stores, drive=None):
+    roots = [*stores.roots.values(), *([drive] if drive else [])]
+    return {str(p): p.read_bytes() for root in roots for p in Path(root).rglob('*') if p.is_file() and not p.is_symlink()}
 
 
-def test_capacity_counts_the_isolated_hardlink_copies_once(stores):
-    plan = data_reset.run(stores.settings, 'plan')
-    copied = sum(Path(path).stat().st_size for path in {p['clear'] for p in plan['hardlink_pairs']})
-    mixed = sum(row['bytes'] for row in plan['files'] if row['action'] in moving.MIXED)
-    assert copied > 0
-    assert cut.capacity(stores.settings, plan)['additional_bytes_estimate'] == 3*mixed + copied
+def delete(stores, tmp_path):
+    return data_reset.delete(stores.settings, None, stores.cold, cold_mode='delete',
+                             backup_command=kit(tmp_path / 'kit'))
 
 
-@pytest.mark.parametrize('mutation', ['growth', 'atomic', 'postgres', 'cold', 'cold_overwrite', 'new_file', 'digest'])
-def test_write_after_cut_is_refused_before_journal_or_any_move(stores, postgres, monkeypatch, mutation):
-    capacity = cut.capacity; calls = []
-    def after_plan(settings, plan, pg=None, cold=None):
-        result = capacity(settings, plan, pg, cold)
-        home = Path(stores.roots['hermes'])
-        if mutation == 'growth':
-            with (home/'logs/call.log').open('ab') as stream: stream.write(b'late write')
-        elif mutation == 'atomic':
-            stage = home/'cron/.late'; stage.write_bytes(b'new state'); stage.replace(home/'cron/jobs.json')
-        elif mutation == 'new_file':
-            write(home, 'sessions/late.jsonl', b'late history')
-        elif mutation == 'postgres':
-            pg.query("INSERT INTO paios_l3_versions VALUES('late','fact',1,"
-                     "'{\"schema\":\"l3.audit.v1\",\"status\":\"active\",\"applicability_status\":\"applicable\"}');")
-        elif mutation == 'cold':
-            write(stores.directory/'drive', 'originals/2026-10-27/late.jpg', b'late cold')
-        elif mutation == 'cold_overwrite':
-            target = next((stores.directory/'drive').rglob('*.jpg'))
-            target.write_bytes(b'x'*target.stat().st_size)
-        else:
-            plan['files'][0]['bytes'] += 1
-        return result
-    monkeypatch.setattr(cut, 'capacity', after_plan)
-    monkeypatch.setattr(moving, 'rename', lambda *a: calls.append(a))
-    monkeypatch.setattr(stores.cold, 'move', lambda *a: calls.append(a))
-    with pytest.raises(ValueError, match='^RESET_CUT_(WRITTEN|POSTGRES_WRITTEN|COLD_WRITTEN|PLAN_CHANGED)$'):
-        data_reset.run(stores.settings, 'quarantine', postgres, stores.cold)
-    assert not calls and not list(Path(stores.settings['state_dir']).glob('data-reset-*.json'))
+def same_size(path):
+    data = Path(path).read_bytes()
+    Path(path).write_bytes(bytes(reversed(data)) if len(set(data)) > 1 else b'x' * len(data))
 
 
-def test_late_write_after_prepare_is_refused_before_first_move(stores, postgres, monkeypatch):
-    prepare = journal.prepare; moved = []
-    def interrupted(*args, **kwargs):
-        result = prepare(*args, **kwargs)
-        write(Path(stores.roots['hermes']), 'sessions/late.jsonl', b'late after intent')
-        return result
-    monkeypatch.setattr(journal, 'prepare', interrupted)
-    monkeypatch.setattr(moving, 'rename', lambda *a: moved.append(a))
-    monkeypatch.setattr(stores.cold, 'move', lambda *a: moved.append(a))
-    with pytest.raises(ValueError, match='^RESET_CUT_WRITTEN$'):
-        data_reset.run(stores.settings, 'quarantine', postgres, stores.cold)
-    path, = Path(stores.settings['state_dir']).glob('data-reset-*.json')
-    assert not moved and all(e['state'] == 'pending' for e in json.loads(path.read_text())['entries'])
-    # A durable intent is not permission to bypass the same cut on the retry.
-    with pytest.raises(ValueError, match='^RESET_CUT_WRITTEN$'):
-        data_reset.run(stores.settings, 'quarantine', postgres, stores.cold)
-    assert not moved and all(e['state'] == 'pending' for e in json.loads(path.read_text())['entries'])
+MUTATIONS = {
+    'clear-file-same-size': lambda s: same_size(Path(s.roots['owner']) / 'central-storage/objects' / ('b' * 64)),
+    'new-file-in-clear-row': lambda s: write(Path(s.roots['owner']), 'central-storage/objects/' + 'e' * 64, b'late'),
+    'new-row-in-mixed-directory': lambda s: write(Path(s.roots['owner']), 'central-storage/late-namespace/x', b'late'),
+    'keep-file': lambda s: same_size(Path(s.roots['hermes']) / 'config.yaml'),
+    'pure-clear-root': lambda s: write(Path(s.roots['errands']), 'late.request', b'late'),
+    'mixed-file': lambda s: os.utime(Path(s.roots['owner']) / 'central-storage/payment/payment.sqlite', ns=(1, 1)),
+    'selected-backup': lambda s: write(Path(s.roots['snapshot_spool']), 'snapshot-20261028T000000Z.age', b'late'),
+    'cold-object': lambda s: same_size(next((Path(s.roots['owner']).parent / 'drive').rglob('*.jpg'))),
+}
 
 
-@pytest.mark.parametrize('short_capacity', [False, True])
-def test_crash_before_first_move_resumes_same_cut_only_if_capacity_still_fits(stores, postgres, monkeypatch, short_capacity):
-    prepare = journal.prepare
-    def interrupted(*args, **kwargs):
-        prepare(*args, **kwargs)
-        raise KeyboardInterrupt('power loss after durable intent, before first move')
-    with monkeypatch.context() as injection:
-        injection.setattr(journal, 'prepare', interrupted)
+@pytest.mark.parametrize('mutation', sorted(MUTATIONS))
+def test_any_write_while_the_copy_runs_refuses_before_any_deletion(stores, tmp_path, monkeypatch, mutation):
+    real, expected = backup.run, {}
+    def copy_then_write(*args):
+        receipt = real(*args)
+        MUTATIONS[mutation](stores)
+        expected.update(everything(stores, tmp_path / 'stores/drive'))
+        return receipt
+    monkeypatch.setattr(backup, 'run', copy_then_write)
+    with pytest.raises(ValueError, match='^RESET_CUT_(COLD_)?WRITTEN$'):
+        delete(stores, tmp_path)
+    assert everything(stores, tmp_path / 'stores/drive') == expected
+    assert journal.load(stores.settings) is None and not journal.work_for(stores.settings).exists()
+
+
+def test_crash_while_copying_reuses_the_same_cut_only_while_nothing_changed(stores, tmp_path, monkeypatch):
+    digests, real, discard = [], backup.validate, journal.discard
+    monkeypatch.setattr(backup, 'validate', lambda plan, receipt: (digests.append(plan['plan_digest']), real(plan, receipt))[1])
+    def killed(*args):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, 'run', killed)
+        patch.setattr(journal, 'discard', lambda settings: None)  # A hard kill runs no cleanup.
         with pytest.raises(KeyboardInterrupt):
-            data_reset.run(stores.settings, 'quarantine', postgres, stores.cold)
-    path, = Path(stores.settings['state_dir']).glob('data-reset-*.json')
-    original_digest = json.loads(path.read_text())['cut']['plan_digest']
-    if short_capacity:
-        capacity = cut.capacity
-        def short(*args, **kwargs):
-            value = capacity(*args, **kwargs); value['per_filesystem'][0]['free_bytes'] = 0
-            return value
-        monkeypatch.setattr(cut, 'capacity', short)
-        with pytest.raises(ValueError, match='^RESET_CUT_CAPACITY$'):
-            data_reset.run(stores.settings, 'quarantine', postgres, stores.cold)
-        row = json.loads(path.read_text())
-        assert all(e['state'] == 'pending' and Path(e['original']).exists() for e in row['entries'])
-    else:
-        result = data_reset.run(stores.settings, 'quarantine', postgres, stores.cold)
-        assert result['state'] == 'quarantined'
-        assert result['cut']['plan_digest'] == original_digest
+            delete(stores, tmp_path)
+    first = journal.load(stores.settings)
+    assert first['state'] == 'backing_up'
+    assert delete(stores, tmp_path)['state'] == 'deleted'
+    assert digests == [first['plan']['preimage']] * 3  # Copy acceptance, then pre- and post-delete verification.
 
 
-def test_existing_cold_prefix_refuses_before_any_hot_move(stores, monkeypatch):
-    stores.cold.mkdir(stores.cold.prefix)
-    # Reach cold-prefix validation independently of host free space and inodes.
-    monkeypatch.setattr(cut, 'shutil', SimpleNamespace(disk_usage=lambda path: SimpleNamespace(free=2**60)))
-    monkeypatch.setattr(cut, 'os', SimpleNamespace(statvfs=lambda path: SimpleNamespace(f_favail=2**30)))
-    moved = []; monkeypatch.setattr(moving, 'rename', lambda *a: moved.append(a))
-    with pytest.raises(ValueError, match='^RESET_COLD_QUARANTINE_EXISTS$'):
-        data_reset.run(stores.settings, 'quarantine', cold=stores.cold)
-    assert not moved and (Path(stores.roots['hermes'])/'sessions/owner.jsonl').is_file()
+def test_crash_while_copying_then_a_write_replans_instead_of_deleting_a_stale_cut(stores, tmp_path, monkeypatch):
+    def killed(*args):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, 'run', killed)
+        patch.setattr(journal, 'discard', lambda settings: None)
+        with pytest.raises(KeyboardInterrupt):
+            delete(stores, tmp_path)
+    stale = journal.load(stores.settings)['plan']['preimage']
+    write(Path(stores.roots['owner']), 'central-storage/objects/' + 'f' * 64, b'synthetic-private-history-marker')
+    result = delete(stores, tmp_path)
+    assert result['state'] == 'deleted' and result['plan'] != stale
+    assert not (Path(stores.roots['owner']) / 'central-storage/objects').exists()
 
 
-def test_capacity_short_on_second_filesystem_prevents_candidate_service_start(stores, postgres, monkeypatch):
-    capacity = cut.capacity; calls = []; active = set()
-    def short(*args, **kwargs):
-        value = capacity(*args, **kwargs)
-        device = Path(stores.roots['desktop_out']).stat().st_dev
-        next(r for r in value['per_filesystem'] if r['device'] == device)['free_bytes'] = 0
-        return value
-    def run(args, **kwargs):
-        calls.append(args)
-        if args[0] == 'up': active.update(args)
-        return SimpleNamespace(stdout='')
-    state = Path(stores.settings['state_dir'])
-    host = SimpleNamespace(config={'profiles': []}, suffix='', stage='production', lock_path=lambda: state/'release.lock')
-    monkeypatch.setattr(cut, 'capacity', short)
+@pytest.mark.parametrize('point', ['mixed-during-build', 'mixed-after-publish', 'local-midway', 'packages', 'epoch', 'cold-midway'])
+def test_interruption_after_the_receipt_only_resumes_forward(stores, tmp_path, monkeypatch, point):
+    keep = keep_hashes(inventory(stores.settings))
+    calls = []
+    real_run = backup.run
+    def backup_call(*args):
+        calls.append('--verify' if args[3] == '--verify' else 'copy')
+        return real_run(*args)
+    monkeypatch.setattr(backup, 'run', backup_call)
+    with monkeypatch.context() as patch:
+        if point == 'mixed-during-build':
+            patch.setattr(engine, 'mixed_state', lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+        elif point == 'mixed-after-publish':
+            patch.setattr(engine, 'sync_directory', lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+        elif point == 'local-midway':
+            real, seen = walk.remove, []
+            def remove(path, keep_root=False):
+                seen.append(path)
+                if len(seen) == 3:
+                    raise KeyboardInterrupt
+                return real(path, keep_root)
+            patch.setattr(walk, 'remove', remove)
+        elif point == 'packages':
+            import data_reset_packages
+            patch.setattr(data_reset_packages, 'seed', lambda owner: (_ for _ in ()).throw(KeyboardInterrupt()))
+        elif point == 'epoch':
+            patch.setattr(data_reset, 'epoch', lambda settings: (_ for _ in ()).throw(KeyboardInterrupt()))
+        else:
+            real, seen = stores.cold.delete, []
+            def remote(path):
+                seen.append(path)
+                if len(seen) == 2:
+                    raise KeyboardInterrupt
+                return real(path)
+            patch.setattr(stores.cold, 'delete', remote)
+        with pytest.raises(KeyboardInterrupt):
+            delete(stores, tmp_path)
+    assert journal.load(stores.settings)['state'] == 'deleting'
+    result = delete(stores, tmp_path)
+    assert result['state'] == 'deleted' and calls == ['copy', '--verify', '--verify', '--verify']
+    assert keep_hashes(inventory(stores.settings)) == keep
+    assert not list((tmp_path / 'stores/drive').rglob('*.l5pack'))
+
+
+def test_capacity_refusal_writes_and_deletes_nothing(stores, tmp_path, monkeypatch):
+    original = everything(stores)
+    monkeypatch.setitem(stores.settings['capacity'], 'reserve_inodes', 10**15)
     with pytest.raises(ValueError, match='^RESET_CUT_CAPACITY$'):
-        release.start(host, stores.directory, run, {}, before_services=lambda:
-                      data_reset.run(stores.settings, 'quarantine', postgres, stores.cold))
-    assert not {'gateway', 'hermes', 'workshop', 'workshop-link'} & active
-    assert not list(state.glob('data-reset-*.json'))
-    assert (Path(stores.roots['hermes'])/'sessions/owner.jsonl').exists()
+        delete(stores, tmp_path)
+    assert everything(stores) == original and journal.load(stores.settings) is None
+    assert not (tmp_path / 'kit/K').exists()
 
 
-@pytest.mark.parametrize('field,value', [('margin_bytes', 2*1024**3-1), ('reserve_bytes', -1), ('reserve_inodes', True)])
-def test_release_capacity_policy_is_explicit_and_cannot_lower_cut_margin(stores, field, value):
-    plan = data_reset.run(stores.settings, 'plan')
+@pytest.mark.parametrize('field', ['free_bytes', 'free_inodes'])
+def test_capacity_loss_during_backup_refuses_before_the_delete_fence(stores, tmp_path, monkeypatch, field):
+    original, real_run, real_capacity = everything(stores), backup.run, cut.capacity
+    def copied(*args):
+        receipt = real_run(*args)
+        def capacity(*args, **kwargs):
+            result = real_capacity(*args, **kwargs)
+            result['per_filesystem'][0][field] = 0
+            return result
+        monkeypatch.setattr(cut, 'capacity', capacity)
+        return receipt
+    monkeypatch.setattr(backup, 'run', copied)
+    with pytest.raises(ValueError, match='^RESET_CUT_CAPACITY$'):
+        delete(stores, tmp_path)
+    assert everything(stores) == original and journal.load(stores.settings) is None
+
+
+def test_external_capacity_check_consumes_the_verified_stopped_cut_before_deletion(stores, tmp_path):
+    seen = []
+    def check(plan, capacity):
+        value = journal.load(stores.settings)
+        assert value['state'] == 'backing_up' and value['plan']['preimage'] == plan['preimage']
+        assert (journal.work_for(stores.settings) / 'backup-receipt.json').is_file()
+        assert (Path(stores.roots['hermes']) / 'state.db').exists()
+        seen.append(plan['preimage'])
+        return {'status': 'PASS', 'plan_digest': plan['preimage']}
+    result = data_reset.delete(stores.settings, None, stores.cold, cold_mode='delete',
+                              backup_command=kit(tmp_path / 'kit'), capacity_check=check)
+    assert result['state'] == 'deleted' and seen == [result['plan']] * 2
+    assert result['capacity_check'] == {'status': 'PASS', 'plan_digest': result['plan']}
+
+
+@pytest.mark.parametrize('refuse', [False, True])
+def test_release_command_passes_capacity_check_inside_its_writer_fence(release_product, capsys, refuse):
+    seen = []
+    def check(plan, capacity):
+        assert not {'gateway', 'hermes', 'workshop', 'release-watchdog'} & release_product.active
+        assert journal.load(release_product.stores.settings)['state'] == 'backing_up'
+        seen.append(plan['preimage'])
+        if refuse:
+            raise ValueError('RESET_KIT_CAPACITY')
+        return {'status': 'PASS', 'plan_digest': plan['preimage']}
+    if refuse:
+        with pytest.raises(RuntimeError, match='^RESET_KIT_CAPACITY$'):
+            release_data_reset.command(release_product.host, arguments(release_product), capacity_check=check)
+        assert journal.load(release_product.stores.settings) is None
+        assert (Path(release_product.stores.roots['hermes']) / 'state.db').exists()
+    else:
+        release_data_reset.command(release_product.host, arguments(release_product), capacity_check=check)
+        result = json.loads(capsys.readouterr().out)
+        assert result['state'] == 'deleted' and result['capacity_check']['plan_digest'] == seen[0]
+    assert seen and {'gateway', 'hermes'} <= release_product.active
+
+
+@pytest.mark.parametrize('field,value', [('reserve_bytes', None), ('margin_bytes', 2 * 1024**3 - 1), ('reserve_inodes', -1)])
+def test_capacity_policy_is_explicit_and_cannot_lower_the_margin(stores, field, value):
     stores.settings['capacity'][field] = value
     with pytest.raises(ValueError, match='^RESET_CAPACITY_POLICY$'):
-        cut.capacity(stores.settings, plan)
+        cut.capacity(stores.settings, inventory(stores.settings))
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux') or not os.environ.get('RQ102_CROSS_DEVICE_DIR'),
+                    reason='Needs the private user/mount namespace of the Linux reset run (RQ102_CROSS_DEVICE_DIR)')
+@pytest.mark.parametrize('where', ['inside-a-clear-row', 'beside-the-rows'])
+def test_a_nested_mount_refuses_before_any_write(stores, tmp_path, where):
+    owner = Path(stores.roots['owner'])
+    inner = owner / ('central-storage/objects/mounted' if where == 'inside-a-clear-row' else 'central-storage/mounted-namespace')
+    inner.mkdir()
+    subprocess.run(['mount', '-t', 'tmpfs', '-o', 'size=1m', 'rq102', str(inner)], check=True)
+    try:
+        write(inner, 'other-device', b'not classified by the policy')
+        original = everything(stores)
+        with pytest.raises(ValueError, match='^RESET_CROSS_FILESYSTEM$'):
+            delete(stores, tmp_path)
+        assert everything(stores) == original and journal.load(stores.settings) is None
+    finally:
+        subprocess.run(['umount', str(inner)], check=True)

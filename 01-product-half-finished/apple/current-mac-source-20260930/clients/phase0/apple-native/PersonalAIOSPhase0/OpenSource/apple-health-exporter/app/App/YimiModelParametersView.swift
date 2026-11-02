@@ -7,8 +7,11 @@ struct YimiModelParametersView: View {
     @State private var budget = ""
     @State private var output = ""
     @State private var context = ""
+    @State private var dimensions = ""
     @State private var temperature = ""
     @State private var reasoning = ""
+    @State private var extraBody = ""
+    @State private var extraBodyLoaded = false
     @State private var error: String?
     var body: some View {
         Form {
@@ -23,14 +26,22 @@ struct YimiModelParametersView: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
             }
             Section("生成参数") {
+                TextField("声音（留空不指定）", text: Binding(get: { parameters.voice ?? "" }, set: { parameters.voice = $0.isEmpty ? nil : $0 }))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
                 numberField("最多输出 tokens", text: $output)
                 numberField("上下文上限", text: $context)
+                numberField("嵌入向量维度", text: $dimensions)
                 TextField("温度（留空使用默认）", text: $temperature).keyboardType(.decimalPad)
+            }
+            Section("服务商额外参数（JSON 对象）") {
+                TextEditor(text: $extraBody).font(.system(.body, design: .monospaced)).frame(minHeight: 120)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("保留服务商专用字段。留空移除全部额外参数；更换服务商时请检查这些字段。").font(.footnote)
             }
             Section {
                 Text("留空表示不覆盖。服务商是否接受参数，以测试连接和实际运行结果为准。")
                     .font(.footnote).foregroundStyle(Yimi.ink2)
-                Button("保存到编辑草稿", action: apply).frame(minHeight: 44)
+                Button("保存到编辑草稿", action: apply).frame(minHeight: 44).disabled(!extraBodyLoaded)
             }
             if let error { Section { Text(error).foregroundStyle(Yimi.danger) } }
         }.navigationTitle("高级参数").tint(Yimi.klein)
@@ -39,23 +50,32 @@ struct YimiModelParametersView: View {
                 budget = parameters.thinking?.budget.map(String.init) ?? ""
                 output = parameters.max_output_tokens.map(String.init) ?? ""
                 context = parameters.context_limit.map(String.init) ?? ""
+                dimensions = parameters.dimensions.map(String.init) ?? ""
                 temperature = parameters.temperature.map { String($0) } ?? ""
                 reasoning = parameters.reasoning_effort ?? ""
+                do {
+                    extraBody = try parameters.extra_body.map { try AssistantModelSettingsWire.pretty($0) } ?? ""
+                    extraBodyLoaded = true
+                } catch { self.error = "无法读取额外参数：\(error.localizedDescription)" }
             }
     }
     private func numberField(_ title: String, text: Binding<String>) -> some View {
         TextField(title + "（留空使用默认）", text: text).keyboardType(.numberPad)
     }
     private func apply() {
-        let integers = [budget, output, context]
+        let integers = [budget, output, context, dimensions]
         guard integers.allSatisfy({ $0.isEmpty || (Int($0).map { $0 > 0 } ?? false) }),
               temperature.isEmpty || (Double(temperature).map { $0.isFinite && $0 >= 0 && $0 <= 2 } ?? false) else {
-            error = "token 数量需为正整数，温度需在 0 到 2 之间。"; return
+            error = "token 数量和嵌入维度需为正整数，温度需在 0 到 2 之间。"; return
         }
         var next = parameters
+        do {
+            try next.setExtraBodyJSON(extraBody)
+        } catch { self.error = "额外参数需为有效 JSON 对象：\(error.localizedDescription)"; return }
         next.thinking = thinking == "inherit" ? nil : ModelSettingsThinking(enabled: thinking == "on", budget: Int(budget))
         next.max_output_tokens = Int(output)
         next.context_limit = Int(context)
+        next.dimensions = Int(dimensions)
         next.temperature = Double(temperature)
         next.reasoning_effort = reasoning.isEmpty ? nil : reasoning
         parameters = next

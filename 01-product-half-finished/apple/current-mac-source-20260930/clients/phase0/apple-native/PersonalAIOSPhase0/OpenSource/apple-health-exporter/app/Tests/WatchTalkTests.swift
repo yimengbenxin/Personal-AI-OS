@@ -123,7 +123,7 @@ final class WatchTalkTests: XCTestCase {
         XCTAssertEqual(poll.url?.query, "wait=25")
         XCTAssertNil(poll.httpBody)
     }
-    func testStrictResponsesRejectCrossTurnExtraFieldsAndWrongEndpoint() throws {
+    func testResponsesRejectCrossTurnAndWrongEndpointButSkipUnknownFields() throws {
         let value = audio()
         let id = value.id.uuidString
         func data(_ text: String) -> Data { Data(text.utf8) }
@@ -131,11 +131,14 @@ final class WatchTalkTests: XCTestCase {
         XCTAssertEqual(try WatchTalkHTTP.decode(data("{\"status\":\"working\",\"turn_id\":\"\(id)\"}"), statusCode: 200, action: .poll(value.id)), .working)
         XCTAssertEqual(try WatchTalkHTTP.decode(data("{\"status\":\"replied\",\"turn_id\":\"\(id)\",\"text\":\"在呢\"}"), statusCode: 200, action: .poll(value.id)), .replied("在呢"))
         for text in ["{\"status\":\"working\",\"turn_id\":\"\(UUID())\"}",
-                     "{\"status\":\"working\",\"turn_id\":\"\(id)\",\"extra\":1}",
                      "{\"status\":\"failed\",\"reason\":\"unknown\"}"] {
             XCTAssertThrowsError(try WatchTalkHTTP.decode(data(text), statusCode: 200, action: .poll(value.id)))
         }
         XCTAssertThrowsError(try WatchTalkHTTP.decode(data("{\"status\":\"working\",\"turn_id\":\"\(id)\"}"), statusCode: 200, action: .upload(value)))
+        XCTAssertEqual(try WatchTalkHTTP.decode(data("{\"status\":\"working\",\"turn_id\":\"\(id)\",\"extra\":1}"), statusCode: 200, action: .poll(value.id)), .working)
+        XCTAssertEqual(try WatchTalkHTTP.decode(data("{\"status\":\"future\",\"turn_id\":\"\(id)\"}"), statusCode: 200, action: .poll(value.id)), .unrecognized)
+        XCTAssertEqual(try WatchTalkHTTP.decode(data("{\"status\":\"failed\",\"reason\":\"future_reason\"}"), statusCode: 503, action: .upload(value)), .unrecognized)
+        XCTAssertThrowsError(try WatchTalkHTTP.decode(data("{\"status\":\"future\",\"turn_id\":\"\(UUID())\"}"), statusCode: 200, action: .poll(value.id)))
         XCTAssertEqual(try WatchTalkHTTP.decode(data("{\"status\":\"failed\",\"reason\":\"not_heard\"}"), statusCode: 422, action: .upload(value)), .failed(.not_heard))
         XCTAssertThrowsError(try WatchTalkHTTP.decode(data("{\"status\":\"failed\",\"reason\":\"not_heard\"}"), statusCode: 200, action: .upload(value)))
     }

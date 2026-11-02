@@ -18,6 +18,8 @@ npm ci --prefix capability
 if [[ $suite == executor ]]; then
   python3 -m venv .scratch/executor-venv
   .scratch/executor-venv/bin/python -m pip install --require-hashes -r integrations/connectors/phone_executor/requirements.lock.txt
+  # Native plugin fixtures load Hermes' YAML configuration.
+  .scratch/executor-venv/bin/python -m pip install "$(sed -n '/^ruamel[.]yaml==/p' ci/hermes-python312.requirements.txt)"
 else
   python3 -m venv .scratch/hermes-venv
   # Editable metadata belongs to a build copy; public-tests.py imports the sealed producer through PYTHONPATH.

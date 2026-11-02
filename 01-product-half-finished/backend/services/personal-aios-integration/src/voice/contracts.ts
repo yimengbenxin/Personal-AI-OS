@@ -2,6 +2,21 @@ import type {Json, ArchivedEvent} from '../contracts.ts';
 import type {RegisteredDevice} from '../source-authority.ts';
 import type {MediaProcessRequest} from '../media/service.ts';
 export interface VoiceIdentity {connectionId:string;connectionEpoch:number}
+export type VoiceConversationMode='chat'|'thinking';
+/** The platform voice provider ABI. Call permission and playback owners consume it. */
+export interface VoiceCallFrontend {
+  connect():Promise<unknown>;appendAudio(base64:string,context?:{source_turn:number}):void|number;appendImage?(jpegBase64:string):void;
+  continuous?:boolean;vision?:boolean;instructionsMutable?:boolean;replaceOnModeChange?:boolean;bindDelegation?(id:string,turn:number):void;outputDrained?(turn:number,played:boolean,outputId?:string):void;
+  respond(text:string,isCurrent?:()=>boolean,context?:{source_turn?:number;message_id?:string}):Promise<unknown>;
+  context(text:string):Promise<unknown>;close():void;cancel?():void|Promise<void>;
+  hear?(input:string|{audio:string}):Promise<unknown>;discardReply?(responseId:string):void;
+  setInstructions?(instructions:string,options?:{tools?:unknown[];conversation_mode?:VoiceConversationMode}):Promise<void>;
+  setOutputPaused?(paused:boolean):void;clearInput?():void;commitInput?():unknown;requestReply?(isCurrent?:()=>boolean):Promise<unknown>;
+  /** Transport readiness and local upload drain; neither proves remote acceptance. */
+  ready?():boolean;audioSent?():Promise<unknown>;
+  /** Optional pickup greeting. The call owner supplies its scoped event and delivery. */
+  greet?(event:string,delivery:string):Promise<unknown>;
+}
 export interface ThinkingModeConfiguration {
   enabled:boolean;
   reader_instructions:string;

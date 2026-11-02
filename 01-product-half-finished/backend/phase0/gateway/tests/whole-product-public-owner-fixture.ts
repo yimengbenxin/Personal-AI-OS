@@ -18,7 +18,6 @@ import {
   type ProductionPortRegistration,
 } from '../../../services/realtime-core/src/production-owner-ports.ts';
 import type {
-  RealtimePublicControlPgCompositionOptions,
   RealtimePublicControlPgPrebuiltBorrowedOptions,
   V2CompositionReadinessInput,
   V2T11bOwnerPorts,
@@ -106,12 +105,10 @@ export function makePublicControl(options: {
   activitySource?: 'ready' | 'missing' | 'non-production' | 'not-ready';
 } = {}): {
   readonly handoff: RayneoPersistentPublicControlOwnerHandoff;
-  readonly gatewayClose: () => number;
   readonly bundleClose: () => number;
   readonly lifecycle: () => readonly string[];
   readonly activityCounts: () => Readonly<{ subscribe: number; unsubscribe: number; close: number }>;
 } {
-  let gatewayCloseCount = 0;
   let bundleCloseCount = 0;
   const lifecycle: string[] = [];
   let activitySubscribeCount = 0;
@@ -224,12 +221,7 @@ export function makePublicControl(options: {
     credentialFenceAdmission: { withAdmission: async (_tuple: unknown, run: () => Promise<unknown>) => run(), verifyReconnect: async () => undefined, ownsClose: false },
     ...(t04Owner === undefined ? {} : { t04Owner }),
   } as unknown as RayneoPersistentPublicControlOwnerHandoff['composition'];
-  const gateway: RealtimePublicControlPgCompositionOptions['gateway'] = {
-    config: { precontactAdmission: 'OPEN_NORMAL',
-      gateway: {livekitUrl:'wss://ai.example.invalid'},
-      deviceLanSecurity: {publicOrigin:'https://ai.example.invalid'} } as never,
-    adapter: { close: async () => { gatewayCloseCount += 1; lifecycle.push('composition'); } } as never,
-  };
+  const gateway = {livekitUrl: 'wss://ai.example.invalid', publicApiUrl: 'https://ai.example.invalid'};
   const handoff = Object.freeze({
     ownerProtection: Object.freeze({ isOwnerProtected: () => true, assertOwnerProtected: () => undefined }),
     secretFileReader: fileReader, composition,
@@ -248,7 +240,6 @@ export function makePublicControl(options: {
   });
   return {
     handoff,
-    gatewayClose: () => gatewayCloseCount,
     bundleClose: () => bundleCloseCount,
     lifecycle: () => Object.freeze([...lifecycle]),
     activityCounts: () => Object.freeze({

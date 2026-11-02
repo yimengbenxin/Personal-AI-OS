@@ -183,7 +183,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.live = try snapshot(9, seconds: 10).encodedStrict()
         sender.receivedApplicationContext = [WatchCyclingWorkoutSnapshot.contextKey: try snapshot(9, seconds: 10).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let initial = await recorder.values
@@ -201,6 +201,143 @@ final class MoveRecoveryTests: XCTestCase {
         let current = await recorder.values
         XCTAssertEqual(current, [snapshot(9, seconds: 10)])
     }
+    func testOrdinaryPhoneProjectionDoesNotQueryWorkoutAgain() async throws {
+        let sender = RecoveryQuerySender(), recorder = RecoverySnapshotRecorder()
+        sender.live = try snapshot(8, seconds: 10).encodedStrict()
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender)
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
+        let state = try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
+            latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()
+        try adapter.publishYimiState(state, credential: nil)
+        await adapter.waitForPendingDeliveries()
+        for _ in 0..<100 { try adapter.publishYimiState(state, credential: nil) }
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 1)
+        let values = await recorder.values
+        XCTAssertEqual(values.count, 1)
+        adapter.reachabilityChanged()
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 2, "Reachability is still an explicit recovery edge")
+    }
+    func testOnlyAcceptedRecoverySuppressesOrdinaryQueriesAndEdgesRecoverAgain() async throws {
+        let sender = RecoveryQuerySender(), recorder = RecoverySnapshotRecorder()
+        let state = try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
+            latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender)
+        sender.live = try snapshot(1, seconds: 1).encodedStrict()
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false } // Rejected/locked owner never confirms.
+        try adapter.publishYimiState(state, credential: nil)
+        await adapter.waitForPendingDeliveries()
+        adapter.setWorkoutSnapshotHandler { value in
+            await recorder.record(value)
+            return true
+        }
+        adapter.receiveApplicationContext([WatchCyclingWorkoutSnapshot.contextKey: sender.live!])
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 2, "The same live sequence retries after a rejected owner gate")
+        for sequence in 2...100 {
+            let incoming = try snapshot(UInt64(sequence), seconds: Double(sequence)).encodedStrict()
+            adapter.receiveApplicationContext([WatchCyclingWorkoutSnapshot.contextKey: incoming])
+        }
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 2, "Confirmed ordinary contexts do not query or re-enter pairing checks")
+        sender.live = try snapshot(101, seconds: 101, state: .ended).encodedStrict()
+        adapter.receiveApplicationContext([WatchCyclingWorkoutSnapshot.contextKey: sender.live!])
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 3)
+        sender.isReachable = false
+        adapter.receiveUserInfo(["payload": try metric(102, seconds: 102, state: .ended).encodedStrict()])
+        await adapter.waitForPendingDeliveries()
+        sender.isReachable = true
+        adapter.reachabilityChanged()
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 4)
+    }
+    func testSameWorkoutContextDoesNotInvalidateSuspendedAcceptance() async throws {
+        let sender = RecoveryQuerySender(), entered = expectation(description: "owner gate suspended")
+        let gate = AsyncStream<Void>.makeStream()
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender)
+        adapter.setWorkoutSnapshotHandler { _ in
+            entered.fulfill()
+            for await _ in gate.stream { break }
+            return true
+        }
+        sender.live = try snapshot(1, seconds: 1).encodedStrict()
+        let state = try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
+            latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()
+        try adapter.publishYimiState(state, credential: nil)
+        await fulfillment(of: [entered], timeout: 2)
+        sender.live = nil // The next query has not produced a valid reply while the first owner gate waits.
+        adapter.receiveApplicationContext([WatchCyclingWorkoutSnapshot.contextKey: try snapshot(2, seconds: 2).encodedStrict()])
+        gate.continuation.yield(()); gate.continuation.finish()
+        await adapter.waitForPendingDeliveries()
+        adapter.receiveApplicationContext([WatchCyclingWorkoutSnapshot.contextKey: try snapshot(3, seconds: 3).encodedStrict()])
+        await adapter.waitForPendingDeliveries()
+        XCTAssertEqual(sender.queryCount, 2, "An unchanged workout must not starve a successful asynchronous owner gate")
+    }
+    func testRunningSnapshotBurstHandlesOnlyFirstAndLatest() async throws {
+        let sender = RecoveryQuerySender(), recorder = RecoverySnapshotRecorder()
+        let state = try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
+            latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()
+        sender.applicationContext = ["yimi_state": state]
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender)
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
+        for sequence in 1...100 {
+            sender.live = try snapshot(UInt64(sequence), seconds: Double(sequence)).encodedStrict()
+            adapter.receiveApplicationContext([:])
+        }
+        await adapter.waitForPendingDeliveries()
+        let values = await recorder.values
+        XCTAssertEqual(values.map { $0.metric.sequence }, [1, 100])
+    }
+    func testPendingSnapshotPrecedesQueuedTerminalMetric() async throws {
+        let sender = RecoveryQuerySender(), recorder = RecoverySnapshotRecorder()
+        let state = try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
+            latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()
+        sender.applicationContext = ["yimi_state": state]
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender, metricHandler: { await recorder.recordMetric($0) })
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
+        for sequence in 1...2 {
+            sender.live = try snapshot(UInt64(sequence), seconds: Double(sequence)).encodedStrict()
+            adapter.receiveApplicationContext([:])
+        }
+        adapter.receiveUserInfo(["payload": try metric(3, seconds: 3, state: .ended).encodedStrict()])
+        await adapter.waitForPendingDeliveries()
+        let order = await recorder.sequences
+        XCTAssertEqual(order, [1, 2, 3], "A pending running snapshot cannot arrive after its terminal metric")
+    }
+    func testSnapshotBackpressureKeepsLatestMetricsAndLifecycleBoundaries() async throws {
+        let sender = RecoveryQuerySender(), recorder = RecoverySnapshotRecorder()
+        let entered = expectation(description: "first snapshot suspended")
+        let gate = AsyncStream<Void>.makeStream()
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender)
+        adapter.setWorkoutSnapshotHandler { value in
+            await recorder.record(value)
+            if value.metric.sequence == 1 {
+                entered.fulfill()
+                for await _ in gate.stream { break }
+            }
+            return false
+        }
+        let state = try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
+            latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()
+        sender.live = try snapshot(1, seconds: 1).encodedStrict()
+        try adapter.publishYimiState(state, credential: nil)
+        await fulfillment(of: [entered], timeout: 2)
+        for sequence in 2...100 {
+            sender.live = try snapshot(UInt64(sequence), seconds: Double(sequence)).encodedStrict()
+            adapter.receiveApplicationContext([:])
+        }
+        sender.live = try snapshot(101, seconds: 101, state: .ended).encodedStrict()
+        adapter.receiveApplicationContext([:])
+        sender.live = try snapshot(102, seconds: 102, id: "new-workout").encodedStrict()
+        adapter.receiveApplicationContext([:])
+        gate.continuation.yield(()); gate.continuation.finish()
+        await adapter.waitForPendingDeliveries()
+        let values = await recorder.values
+        XCTAssertEqual(values.map { $0.metric.sequence }, [1, 100, 101, 102])
+        XCTAssertEqual(values.map { $0.metric.workoutState }, [.started, .started, .ended, .started])
+    }
     func testCachedStartRemainsDormantOfflineAndRetriesWhenReachable() async throws {
         let sender = RecoveryQuerySender(), recorder = RecoverySnapshotRecorder()
         sender.isReachable = false
@@ -209,7 +346,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.applicationContext = ["yimi_state": try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let offline = await recorder.values
@@ -238,7 +375,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.applicationContext = ["yimi_state": try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let current = await recorder.values
@@ -250,7 +387,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.applicationContext = ["yimi_state": try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.receiveApplicationContext([WatchCyclingWorkoutSnapshot.contextKey: try snapshot(7, seconds: 8).encodedStrict()])
         await adapter.waitForPendingDeliveries()
         let current = await recorder.values
@@ -264,7 +401,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.applicationContext = ["yimi_state": try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let current = await recorder.values
@@ -278,7 +415,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.applicationContext = ["yimi_state": try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let ended = await recorder.values
@@ -303,7 +440,7 @@ final class MoveRecoveryTests: XCTestCase {
         sender.applicationContext = ["yimi_state": try WatchYimiState(version: 1, kind: "yimi_state", rev: 1, link: .ok, scope: scope,
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil).encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let values = await recorder.values
@@ -317,7 +454,7 @@ final class MoveRecoveryTests: XCTestCase {
             latest: nil, question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil)
         sender.applicationContext = ["yimi_state": try state.encodedStrict()]
         let adapter = WatchConnectivityPhoneAdapter(sender: sender)
-        adapter.setWorkoutSnapshotHandler { await recorder.record($0) }
+        adapter.setWorkoutSnapshotHandler { await recorder.record($0); return false }
         adapter.activationChanged(isActivated: true, error: nil)
         await adapter.waitForPendingDeliveries()
         let values = await recorder.values
@@ -327,7 +464,9 @@ final class MoveRecoveryTests: XCTestCase {
 
 private actor RecoverySnapshotRecorder {
     private(set) var values: [WatchCyclingWorkoutSnapshot] = []
-    func record(_ value: WatchCyclingWorkoutSnapshot) { values.append(value) }
+    private(set) var sequences: [UInt64] = []
+    func record(_ value: WatchCyclingWorkoutSnapshot) { values.append(value); sequences.append(value.metric.sequence) }
+    func recordMetric(_ value: WatchCyclingMetricEnvelope) { sequences.append(value.sequence) }
 }
 
 private final class RecoveryQuerySender: WatchPhoneConnectivitySending {
@@ -337,11 +476,13 @@ private final class RecoveryQuerySender: WatchPhoneConnectivitySending {
     var applicationContext: [String: Any] = [:]
     var live: Data?
     var wrongNonce = false
+    private(set) var queryCount = 0
     func activate() {}
     func enqueueUserInfo(_ userInfo: [String: Any]) {}
     func updateApplicationContext(_ context: [String: Any]) throws { applicationContext = context }
     func sendMessage(_ message: [String: Any], replyHandler: (([String: Any]) -> Void)?, errorHandler: ((Error) -> Void)?) {
         guard let nonce = message["cycling_workout_query"] as? String else { return }
+        queryCount += 1
         var reply: [String: Any] = ["cycling_workout_query": wrongNonce ? "wrong" : nonce]
         reply[WatchCyclingWorkoutSnapshot.contextKey] = live
         replyHandler?(reply)

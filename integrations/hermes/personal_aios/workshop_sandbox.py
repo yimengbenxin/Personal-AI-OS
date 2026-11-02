@@ -16,7 +16,6 @@ def authorized(headers, token):
 
 
 def test_tool(files):
-    from gateway.run_scope import runtime_scope
     from tools.terminal_tool import ensure_task_env, _evict_environment_for_task
     if (not isinstance(files, dict) or not files
             or any(not isinstance(k, str) or not isinstance(v, str) for k, v in files.items())
@@ -35,15 +34,14 @@ def test_tool(files):
               ' sys.exit(result.returncode)\n'
               'finally: shutil.rmtree(root)\n')
     task = 'verify-' + uuid.uuid4().hex
-    with runtime_scope('build'):
-        try:
-            environment = ensure_task_env(task)
-            if environment is None:
-                raise RuntimeError('Test sandbox is unavailable')
-            result = environment.execute('python3 -c ' + shlex.quote(script),
-                timeout=50, stdin_data=json.dumps(files), bounded_capture=True)
-        finally:
-            _evict_environment_for_task(task)
+    try:
+        environment = ensure_task_env(task)
+        if environment is None:
+            raise RuntimeError('Test sandbox is unavailable')
+        result = environment.execute('python3 -c ' + shlex.quote(script),
+            timeout=50, stdin_data=json.dumps(files), bounded_capture=True)
+    finally:
+        _evict_environment_for_task(task)
     return {'success': result.get('returncode') == 0 and not result.get('error'), 'result': result}
 
 
@@ -51,7 +49,6 @@ def check_capability(files):
     """Validate portably on the builder, then obtain kernel evidence on the data-free worker."""
     import tempfile
     from hermes_cli.plugin_validate import validate_plugin_dir
-    from gateway.run_scope import runtime_scope
     from tools.terminal_tool import ensure_task_env, _evict_environment_for_task
     if not isinstance(files, dict) or not files or len(files) > 32:
         raise BuilderRefusal('Invalid capability package')
@@ -71,12 +68,11 @@ def check_capability(files):
         if not validate_plugin_dir(Path(directory)).ok:
             raise BuilderRefusal('Hermes plugin validation failed')
     task = 'register-' + uuid.uuid4().hex
-    with runtime_scope('build'):
-        try:
-            result = ensure_task_env(task).execute('python3 /opt/yimi/registration/runner.py --files',
-                timeout=300, stdin_data=json.dumps(files), bounded_capture=True)
-        finally:
-            _evict_environment_for_task(task)
+    try:
+        result = ensure_task_env(task).execute('python3 /opt/yimi/registration/runner.py --files',
+            timeout=300, stdin_data=json.dumps(files), bounded_capture=True)
+    finally:
+        _evict_environment_for_task(task)
     if result.get('returncode') or result.get('error'):
         raise BuilderRefusal('Registration sandbox failed')
     return json.loads(result['output'])
@@ -84,7 +80,6 @@ def check_capability(files):
 
 def invoke_capability(request):
     """Use the registration worker's kernel boundary for every installed-package call."""
-    from gateway.run_scope import runtime_scope
     from tools.terminal_tool import ensure_task_env, _evict_environment_for_task
     if not isinstance(request, dict) or set(request) != {'files', 'call'}:
         raise BuilderRefusal('Invalid capability invocation')
@@ -94,12 +89,11 @@ def invoke_capability(request):
     if request['call'].get('method') not in ('tools/list', 'tools/call'):
         raise BuilderRefusal('Invalid capability method')
     task = 'capability-' + uuid.uuid4().hex
-    with runtime_scope('build'):
-        try:
-            result = ensure_task_env(task).execute('python3 /opt/yimi/registration/runner.py --invoke-files',
-                timeout=120, stdin_data=json.dumps(request), bounded_capture=True)
-        finally:
-            _evict_environment_for_task(task)
+    try:
+        result = ensure_task_env(task).execute('python3 /opt/yimi/registration/runner.py --invoke-files',
+            timeout=120, stdin_data=json.dumps(request), bounded_capture=True)
+    finally:
+        _evict_environment_for_task(task)
     if result.get('returncode') or result.get('error'):
         raise BuilderRefusal('Capability execution sandbox failed')
     return json.loads(result['output'])
@@ -107,6 +101,9 @@ def invoke_capability(request):
 
 
 def prepare_server():
+    from agent.terminal_env_registry import register_provider
+    from .workshop_environment import WorkshopEnvironmentProvider
+    register_provider(WorkshopEnvironmentProvider())
     import importlib.util
     spec = importlib.util.spec_from_file_location('builder_config', '/opt/paios/workshop-builder-init.py')
     config = importlib.util.module_from_spec(spec)

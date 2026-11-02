@@ -52,13 +52,14 @@ struct YimiChatView: View {
     var body: some View {
         let all = conversation.chatItems
         let items = window.rows(all)
+        let rows = YimiChatRow.build(items)
         let activityLayout = YimiActivityLayout(items: all, activities: vm.activities, consumer: vm.centralSnapshot)
         GeometryReader { geometry in
             ScrollViewReader { proxy in
             let viewport = geometry.size.height
             ScrollView {
                 // Historical replies can contain tens of thousands of characters. Keep them out of eager layout.
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 10, pinnedViews: .sectionHeaders) {
                     if items.isEmpty {
                         Text("和依米说点什么吧")
                             .font(.system(size: 14)).foregroundStyle(Yimi.ink3)
@@ -67,20 +68,35 @@ struct YimiChatView: View {
                     ForEach(activityLayout.leading) { activity in
                         YimiActivityCard(activity: activity).padding(.trailing, 24)
                     }
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        VStack(spacing: 10) {
-                            if showsDay(at: index, in: items) {
-                                Text(item.date, format: .dateTime.month().day().hour().minute())
-                                    .font(.system(size: 12)).foregroundStyle(Yimi.ink3).padding(.vertical, 4)
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, entry in
+                        switch entry {
+                        case .message(let item):
+                            VStack(spacing: 10) {
+                                if showsDay(at: index, in: rows) { dayLabel(item.date) }
+                                row(item)
+                                activityCards(for: [item], layout: activityLayout)
+                            }.id(item.id)
+                        case .call(let section):
+                            if showsDay(at: index, in: rows) { dayLabel(section.date) }
+                            Section {
+                                YimiCallSectionBody(section: section, expanded: expanded(section.id)) { line in
+                                    Group {
+                                        if line.kind == .her { assistantContent(line) }
+                                        else { YimiBoundedText(text: line.text) { fullText = YimiFullText(id: line.id, text: line.text) } }
+                                    }.font(.system(size: 16))
+                                }
+                            } header: {
+                                if !section.isFooterOnly {
+                                    YimiCallSectionHeader(section: section, localDevice: "iphone",
+                                        live: vm.call.isActive && vm.call.id == section.callID && !section.continues && section.end == nil,
+                                        start: conversation.items.first { $0.kind == .call && $0.callID == section.callID }?.date)
+                                        .padding(.bottom, -10)
+                                }
+                            } footer: {
+                                activityCards(for: section.members, layout: activityLayout)
                             }
-                            row(item)
-                            ForEach(activityLayout.under[item.id] ?? []) { activity in
-                                YimiActivityCard(activity: activity, collapsed: activity.collapsed(replyProcessedIDs: activityLayout.replyProcessedIDs))
-                                    .padding(.trailing, 24)
-                            }
-                            .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
+                            .id(section.id)
                         }
-                        .id(item.id)
                     }
                     if let outcome = vm.careOutcome { Text(outcome).font(.system(size: 13)).foregroundStyle(Yimi.ink3) }
                     if vm.typedRecoveryNeedsDecision {
@@ -227,7 +243,25 @@ struct YimiChatView: View {
         }
     }
 
-    private func showsDay(at index: Int, in items: [YimiItem]) -> Bool {
+    private func expanded(_ id: String) -> Binding<Bool> {
+        Binding(get: { expandedCalls.contains(id) }, set: { value in
+            if value { expandedCalls.insert(id) } else { expandedCalls.remove(id) }
+        })
+    }
+
+    private func dayLabel(_ date: Date) -> some View {
+        Text(date, format: .dateTime.month().day().hour().minute())
+            .font(.system(size: 12)).foregroundStyle(Yimi.ink3).padding(.vertical, 4)
+    }
+
+    private func activityCards(for items: [YimiItem], layout: YimiActivityLayout) -> some View {
+        ForEach(items.flatMap { layout.under[$0.id] ?? [] }) { activity in
+            YimiActivityCard(activity: activity, collapsed: activity.collapsed(replyProcessedIDs: layout.replyProcessedIDs))
+                .padding(.trailing, 24)
+        }
+    }
+
+    private func showsDay(at index: Int, in items: [YimiChatRow]) -> Bool {
         guard index > 0 else { return true }
         return items[index].date.timeIntervalSince(items[index - 1].date) > 15 * 60
     }
@@ -244,7 +278,13 @@ struct YimiChatView: View {
            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
            let id = String(path.dropFirst()).removingPercentEncoding {
             scroll.readingHistory()
-            proxy.scrollTo(url.host == "care" ? "her-" + id : id, anchor: .center)
+            let target = url.host == "care" ? "her-" + id : id
+            let section = YimiChatRow.build(window.rows(conversation.chatItems)).compactMap { row -> YimiCallSection? in
+                if case .call(let section) = row, section.members.contains(where: { $0.id == target }) { return section }
+                return nil
+            }.first
+            if let section { expandedCalls.insert(section.id) }
+            proxy.scrollTo(section?.id ?? target, anchor: .center)
         } else if let callID = ui.chatCallID {
             let id = "call-" + callID
             expandedCalls.insert(id)
@@ -292,20 +332,7 @@ struct YimiChatView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         case .her:
             VStack(alignment: .leading, spacing: 4) {
-                let content = item.replyContent
-                VStack(alignment: .leading, spacing: 10) {
-                    if let qr = content.qr {
-                        let image = UIImage(cgImage: qr)
-                        Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-                            .frame(maxWidth: 260).accessibilityLabel("依米发来的二维码")
-                        ShareLink(item: Image(uiImage: image), preview: SharePreview("依米的二维码", image: Image(uiImage: image))) {
-                            Label("分享/保存二维码", systemImage: "square.and.arrow.up")
-                        }.font(.system(size: 14)).tint(Yimi.klein)
-                    }
-                    if !content.text.isEmpty {
-                        YimiBoundedText(text: content.text) { fullText = YimiFullText(id: item.id, text: content.text) }
-                    }
-                }
+                assistantContent(item)
                     .font(.system(size: 16)).foregroundStyle(Yimi.ink)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Yimi.surface, in: BubbleShape(mine: false))
@@ -319,13 +346,25 @@ struct YimiChatView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         case .call:
-            // Only the call the session holds right now is live; a record whose call ended unseen (app closed, session
-            // reset, gateway restart) is history, never "通话中".
-            CallRecordCard(item: item, lines: conversation.callLines(String(item.id.dropFirst("call-".count))),
-                live: vm.call.isActive && vm.call.id.map { "call-" + $0 } == item.id,
-                expanded: Binding(get: { expandedCalls.contains(item.id) }, set: { expanded in
-                    if expanded { expandedCalls.insert(item.id) } else { expandedCalls.remove(item.id) }
-                }), openFull: { fullText = YimiFullText(id: $0.id, text: $0.text) })
+            EmptyView() // Call metadata is rendered by the containing section.
+        }
+    }
+
+    @ViewBuilder
+    private func assistantContent(_ item: YimiItem) -> some View {
+        let content = item.replyContent
+        VStack(alignment: .leading, spacing: 10) {
+            if let qr = content.qr {
+                let image = UIImage(cgImage: qr)
+                Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
+                    .frame(maxWidth: 260).accessibilityLabel("依米发来的二维码")
+                ShareLink(item: Image(uiImage: image), preview: SharePreview("依米的二维码", image: Image(uiImage: image))) {
+                    Label("分享/保存二维码", systemImage: "square.and.arrow.up").frame(minHeight: 44)
+                }.font(.system(size: 14)).tint(Yimi.klein)
+            }
+            if !content.text.isEmpty {
+                YimiBoundedText(text: content.text) { fullText = YimiFullText(id: item.id, text: content.text) }
+            }
         }
     }
 
@@ -333,8 +372,8 @@ struct YimiChatView: View {
     /// have arrived, so the resend may duplicate it). A request heard in 随身模式 is marked as such.
     @ViewBuilder
     private func deliveryNote(_ item: YimiItem) -> some View {
-        if item.recordKind == .ambient {
-            Text("来自随身对话").font(.system(size: 12)).foregroundStyle(Yimi.ink3)
+        if let note = item.sourceNote(localDevice: "iphone") {
+            Label(note.text, systemImage: note.icon).font(.system(size: 12)).foregroundStyle(Yimi.ink2)
         }
         switch item.delivery {
         case .unconfirmed, .failed:
@@ -429,7 +468,7 @@ struct YimiBoundedText: View {
         if let preview = YimiLongText.preview(text) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(preview)
-                Button(action: openFull) { Text("查看全文").fontWeight(.semibold).underline() }
+                Button(action: openFull) { Text("查看全文").fontWeight(.semibold).underline().frame(minHeight: 44) }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("yimi.message.fullText")
             }
@@ -488,51 +527,6 @@ struct BubbleShape: Shape {
         UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: mine ? 20 : 6,
                                bottomTrailingRadius: mine ? 6 : 20, topTrailingRadius: 20, style: .continuous)
             .path(in: rect)
-    }
-}
-
-/// One folded manual call; its transcript is read from the shared timeline.
-struct CallRecordCard: View {
-    let item: YimiItem
-    let lines: [YimiItem]
-    /// Whether this is the session's current live call (the one authority on a call being in progress).
-    let live: Bool
-    @Binding var expanded: Bool
-    let openFull: (YimiItem) -> Void
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button { withAnimation(Yimi.Motion.component) { expanded.toggle() } } label: {
-                HStack {
-                    Image(systemName: "phone.fill").font(.system(size: 13)).foregroundStyle(Yimi.klein)
-                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Yimi.ink)
-                    if live { CallClock(start: item.date).font(.system(size: 13).monospacedDigit()).foregroundStyle(Yimi.ink2) }
-                    Spacer()
-                    Image(systemName: "chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Yimi.ink3)
-                        .rotationEffect(.degrees(expanded ? 180 : 0))
-                }.frame(minHeight: 44)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(title + (expanded ? "，收起对话" : "，展开对话"))
-            .accessibilityIdentifier("yimi.call.record." + item.id)
-            .accessibilityValue(live ? "通话中" : "已结束")
-            ForEach(expanded ? lines : Array(lines.suffix(2))) { line in
-                HStack(alignment: .top, spacing: 6) {
-                    Text(line.role == "user" ? "你" : line.role == "main_agent" ? "依米·补充" : "依米")
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(line.kind == .me ? Yimi.ink2 : Yimi.klein)
-                    YimiBoundedText(text: line.text) { openFull(line) }
-                        .font(.system(size: 14)).foregroundStyle(Yimi.ink).textSelection(.enabled)
-                }
-            }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.card, style: .continuous))
-    }
-
-    private var title: String {
-        if live { return "通话中" }
-        guard let end = item.endedAt else { return "通话" } // ended without its end being seen: no duration to show
-        return "通话 " + yimiClock(Int(end.timeIntervalSince(item.date)))
     }
 }
 

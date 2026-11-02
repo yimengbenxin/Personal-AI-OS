@@ -3,6 +3,34 @@ import assert from 'node:assert/strict';
 import {paymentFixture,phone} from './payment-fixture.ts';
 import {paymentMessageBytes,PAYMENT_OUTPUT_LIMIT,PAYMENT_ENVELOPE_ID} from '../src/payment/wire-budget.ts';
 import {recordsProjection} from '../src/payment/projection.ts';
+import {PAYMENT_LIVE_LIMIT} from '../src/payment/wire-budget.ts';
+
+for(const path of ['records','live'] as const)test(`payment ${path} reads stay bounded with a long terminal history`,async t=>{
+  const f=await paymentFixture(t),seed=await f.open();await f.authority.cancel('owner',seed.intent_id);
+  const base=f.authority.store.getPayment(seed.payment_id)!;
+  f.authority.store.tx(()=>{for(let n=0;n<140;n++)f.authority.store.insertPayment({...base,payment_id:`history-${n}`,seq:n+2,created_at_ms:f.now-n});});
+  const reads:{sql:string;count:number}[]=[],db=f.authority.store.db,prepare=db.prepare.bind(db);
+  t.mock.method(db,'prepare',(sql:string)=>{
+    const statement=prepare(sql);
+    if(/SELECT \* FROM payments WHERE principal_id/.test(sql)){
+      const all=statement.all.bind(statement);
+      t.mock.method(statement,'all',(...args:Parameters<typeof all>)=>{const rows=all(...args);reads.push({sql,count:rows.length});return rows;});
+    }
+    return statement;
+  });
+  if(path==='records'){
+    const first=recordsProjection(f.authority.store,'owner',undefined,3),second=recordsProjection(f.authority.store,'owner',String(first.next_before),3);
+    assert.equal((first.items as unknown[]).length,3);assert.equal((second.items as unknown[]).length,3);
+    assert.equal(reads.length,2);assert.ok(reads.every(row=>row.count<=4),JSON.stringify(reads));
+  }else{
+    const card=await f.open();f.authority.store.updatePayment(card.payment_id,{created_at_ms:f.now-10000});
+    const frames:Record<string,unknown>[]=[];const stop=await f.authority.watch(phone,async frame=>{frames.push(frame);});stop();
+    const snapshot=frames.find(frame=>frame.operation==='payment_cards')!;
+    assert.equal(snapshot.complete,true);assert.equal((snapshot.cards as {payment_id:string}[])[0]!.payment_id,card.payment_id);
+    await f.authority.observePayUtterance('owner',f.utterance());
+    assert.ok(reads.every(row=>row.count<=PAYMENT_LIVE_LIMIT+1),JSON.stringify(reads));
+  }
+});
 
 for(const tied of [false,true])test(`real SQLite record pages preserve all 50 ${tied?'equal':'distinct'} timestamps across byte/count boundaries`,async t=>{
   const f=await paymentFixture(t),payee='🧾'.repeat(200),items=Array(5).fill('🧾'.repeat(80)),opened:string[]=[];

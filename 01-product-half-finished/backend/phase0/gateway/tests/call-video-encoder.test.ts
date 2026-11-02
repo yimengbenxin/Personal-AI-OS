@@ -1,7 +1,11 @@
-import test from 'node:test';
+import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, chmod, rm } from 'node:fs/promises';
-import { getPriority, tmpdir } from 'node:os';
+import os, { getPriority, tmpdir } from 'node:os';
+import childProcess, {type ChildProcess} from 'node:child_process';
+import {once} from 'node:events';
+import {syncBuiltinESMExports} from 'node:module';
+import {createCameraTransforms} from '../src/call-camera-transform.ts';
 import { join } from 'node:path';
 import { VideoBufferType, VideoFrame, type VideoFrameEvent } from '@livekit/rtc-node';
 import { ReadableStream, type ReadableStreamDefaultController } from 'node:stream/web';
@@ -27,6 +31,41 @@ async function fixture(run:(binary:string)=>Promise<void>){
   await writeFile(binary,`#!${process.execPath}\nlet count=0;process.stdin.on('data',b=>{count+=b.length;});process.stdin.on('end',()=>{const out=Buffer.alloc(8);out.writeUInt32BE(1);out.writeUInt32BE(count,4);process.stdout.end(out);});\n`);
   await chmod(binary,0o700);
   try{await run(binary);}finally{await rm(dir,{recursive:true,force:true});}
+}
+// Only the OS priority boundary is controlled. Children, pipes, transforms and teardown remain real.
+async function priorityBoundary(t:TestContext, inherited:number, run:(updates:[number,number][])=>Promise<void>){
+  const priorities=new Map<number,number>(),updates:[number,number][]=[],owned:ChildProcess[]=[];
+  const spawn=childProcess.spawn,fork=childProcess.fork;
+  t.mock.method(childProcess,'spawn',(...args:Parameters<typeof spawn>)=>{
+    const child=spawn(...args);
+    owned.push(child);
+    return child;
+  });
+  t.mock.method(childProcess,'fork',(...args:Parameters<typeof fork>)=>{
+    const child=fork(...args);
+    owned.push(child);
+    return child;
+  });
+  t.mock.method(os,'getPriority',(pid=0)=>priorities.get(pid)??inherited);
+  t.mock.method(os,'setPriority',(pid:number,priority?:number)=>{
+    assert.equal(priority,19,'the background target remains19');
+    const current=priorities.get(pid)??inherited;
+    if(priority!<current)throw Object.assign(new Error('uv_os_setpriority EACCES'),{code:'EACCES'});
+    updates.push([pid,priority!]);
+    priorities.set(pid,priority!);
+  });
+  syncBuiltinESMExports();
+  try{await run(updates);}
+  finally{
+    try{
+      await Promise.all(owned.map(async child=>{
+        if(child.exitCode!==null||child.signalCode!==null)return;
+        const exited=once(child,'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }));
+    }finally{t.mock.restoreAll();syncBuiltinESMExports();}
+  }
 }
 test('pipe encoder finalizes each60 frames and each rotation or dimensions boundary without writing raw files',async()=>fixture(async binary=>{
   const segments:CallCameraSegment[]=[];
@@ -56,14 +95,52 @@ test('missing encoder is a visible capture failure',async()=>{
   await assert.rejects(encoder.finish());
   await encoder.discard?.();await encoder.finish();
 });
-test('the archive encoder runs at the lowest CPU priority so live call work wins a busy host',async()=>fixture(async binary=>{
-  const encoder=createCallVideoEncoder('priority',async()=>{},binary);
-  await encoder.write(event(),0);
-  const pids=callVideoResourcesSnapshot().encoder_pids;
-  assert.ok(pids.length>0);
-  for(const pid of pids)assert.equal(getPriority(pid),19);
-  await encoder.finish();
-}));
+test('the archive encoder requests priority19 for a normal-priority child',async t=>{
+  await priorityBoundary(t,0,async updates=>fixture(async binary=>{
+    const encoder=createCallVideoEncoder('priority',async()=>{},binary);
+    try{
+      await encoder.write(event(),0);
+      const pids=callVideoResourcesSnapshot().encoder_pids;
+      assert.ok(pids.length>0);
+      for(const pid of pids)assert.equal(getPriority(pid),19);
+      assert.deepEqual(updates,pids.map(pid=>[pid,19]));
+      await encoder.finish();
+    }finally{await encoder.discard!();}
+  }));
+});
+for(const inherited of [19,20]){
+  test(`archive encoder preserves inherited priority${inherited} without requesting an elevation`,async t=>{
+    await priorityBoundary(t,inherited,async updates=>fixture(async binary=>{
+      const segments:CallCameraSegment[]=[];
+      const encoder=createCallVideoEncoder('inherited-priority',async segment=>{segments.push(segment);},binary);
+      try{
+        await encoder.write(event(),0);
+        const pids=callVideoResourcesSnapshot().encoder_pids;
+        assert.ok(pids.length>0);
+        for(const pid of pids)assert.equal(getPriority(pid),inherited);
+        assert.deepEqual(updates,[]);
+        await encoder.finish();
+      }finally{await encoder.discard!();}
+      assert.equal(segments.length,1);
+      assert.equal(segments[0]!.frameCount,1);
+    }));
+  });
+}
+for(const inherited of [0,19,20]){
+  test(`camera transform honors monotonic priority from${inherited} and retains real projection`,async t=>{
+    await priorityBoundary(t,inherited,async updates=>{
+      const transform=createCameraTransforms();
+      try{
+        const frame=event().frame,projected=await transform.project(frame),pid=transform.snapshot().pid;
+        assert.ok(pid);
+        assert.equal(getPriority(pid),Math.max(19,inherited));
+        assert.deepEqual(updates,inherited<19?[[pid,19]]:[]);
+        assert.equal(projected.frame,frame);
+        assert.equal(projected.grid.length,32*18);
+      }finally{await transform.close();}
+    });
+  });
+}
 test('a burst below the byte budget archives every frame instead of stopping at thirty-two',async()=>{
   let canceled=false;const errors:unknown[]=[];
   const source=new ReadableStream<VideoFrameEvent>({start:c=>{for(let n=0;n<40;n++)c.enqueue(event(0,1280,720));},cancel:()=>{canceled=true;}});

@@ -57,10 +57,6 @@ export async function withTransaction<T>(
   work: TransactionWork<T>,
   options: TransactionOptions = {},
 ): Promise<T> {
-  if (!pool || typeof pool.connect !== "function") {
-    throw new TypeError("pool is required");
-  }
-  if (typeof work !== "function") throw new TypeError("transaction work is required");
   const isolation = options.isolation ?? "READ COMMITTED";
   if (!ISOLATIONS.has(isolation)) throw new TypeError("unsupported transaction isolation");
   const client = await pool.connect();

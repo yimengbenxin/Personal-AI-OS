@@ -4,7 +4,18 @@ import {resolve,relative,isAbsolute} from 'node:path';
 import {check} from '../src/contracts.ts';
 import {verifyModelFile,VAD_POLICY} from '../src/voiceprint/engine.ts';
 import {SpeechWorker} from '../src/voiceprint/worker.ts';
-import type {SpeakerModel} from '../src/voiceprint/registry.ts';
+import {registryOwnerSets,sameSpeakerModel,validVerifiedLines,type RegistryDoc,type SpeakerModel} from '../src/voiceprint/registry.ts';
+
+/** A registry has no active-model pointer. Infer only an unambiguous identity; never use timestamps. */
+export function selectRegistryModel(doc:RegistryDoc,model?:SpeakerModel,sha256?:string):SpeakerModel|undefined {
+  check(validVerifiedLines(doc.verified_lines),'VOICEPRINT_REGISTRY_CORRUPT');
+  const models=[...registryOwnerSets(doc),...(doc.verified_lines??[])].map(s=>s.model)
+    .filter(m=>(sha256===undefined||m.sha256===sha256)&&(model===undefined||sameSpeakerModel(m,model)));
+  const unique=models.filter((m,i)=>models.findIndex(other=>sameSpeakerModel(m,other))===i);
+  check(!(model||sha256)||unique.length>0,'OFFLINE_CURRENT_MODEL_MISMATCH');
+  check(unique.length<=1,'OFFLINE_MODEL_SELECTION_REQUIRED');
+  return unique[0];
+}
 
 export interface OfflineModel {
   id:string;role:'current'|'candidate';runtime:'sherpa'|'synthetic';file:string;sha256:string;

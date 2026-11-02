@@ -89,7 +89,7 @@ test('source/hash/PTS mismatch refuses evidence and decoder contract drift retai
   await assert.rejects(new RawArchive(f.storage,1000000).deriveMedia(f.original,port,new AbortController().signal),/DEMUX_ATTEMPT_UNKNOWN/);
   assert.deepEqual(await f.archive.read(f.original.raw_ref,'owner',f.original.archive_revision),f.bytes);
   const derived=await f.archive.deriveMedia(f.original,f.decoder,new AbortController().signal);
-  const chunk=derived.manifest.chunks[0]!;await fs.writeFile(join(f.directory,'l5','objects',chunk.object_hash),Buffer.from('tampered'));
+  const chunk=derived.manifest.chunks[0]!;await f.storage.replace('objects',chunk.object_hash,Buffer.from('tampered'));
   await assert.rejects(f.archive.readDerivation(f.original,derived.ref),/DERIVATION_OBJECT_INTEGRITY/);
 });
 
@@ -158,9 +158,9 @@ test('derived manifest cannot change PTS or original source while retaining vali
   const manifest=structuredClone(derived.manifest);const chunk=manifest.chunks[0]!;chunk.pts.pts_time+=0.5;
   const {fingerprint:_old,received_at:_received,...detail}=chunk;chunk.fingerprint=digest(detail);
   const key=derived.ref.split(':')[1]!;const path=join(f.directory,'l5','derived-manifests',key);
-  await fs.writeFile(path,canonical(manifest));
+  await f.storage.replace('derived-manifests',key,Buffer.from(canonical(manifest)));
   await assert.rejects(f.archive.readDerivation(f.original,`l5-derived:${key}:${digest(manifest)}`),/DERIVATION_PTS_MISMATCH/);
-  manifest.event.payload_sha256='0'.repeat(64);await fs.writeFile(path,canonical(manifest));
+  manifest.event.payload_sha256='0'.repeat(64);await f.storage.replace('derived-manifests',key,Buffer.from(canonical(manifest)));
   await assert.rejects(f.archive.readDerivation(f.original,`l5-derived:${key}:${digest(manifest)}`),/DERIVATION_SOURCE_MISMATCH/);
 });
 
@@ -204,23 +204,23 @@ test('missing completion record preserves verified manifest effect; conflicting 
   const port:DemuxPort=traceDecoder(f.decoder,f.decoder.decoder_id,()=>{calls++;});
   const derived=await f.archive.deriveMedia(f.original,port,new AbortController().signal);
   assert.equal(derived.settlement_coverage,'complete');const key=derived.ref.split(':')[1]!;
-  const path=join(f.directory,'l5','derivation-settlements',key),saved=JSON.parse(await fs.readFile(path,'utf8'));
-  await fs.unlink(path);
+  const saved=JSON.parse(Buffer.from(await f.storage.read('derivation-settlements',key)).toString());
+  await f.storage.removeOriginals([{namespace:'derivation-settlements',key}]);
   const recovered=await new RawArchive(f.storage,1000000).deriveMedia(f.original,port,new AbortController().signal);
   assert.equal(recovered.ref,derived.ref);assert.equal(recovered.settlement_coverage,'missing');assert.equal(calls,1);
   assert.equal((await f.archive.readDerivation(f.original,derived.ref)).settlement_coverage,'missing');
   for(const changed of [{...saved,outcome:'failed',error_code:'contradiction'}, {...saved,attempt_id:'wrong-attempt'},
     {...saved,manifest_ref:'l5-derived:wrong'}, {...saved,error_code:'contradictory-error'}, {...saved,outcome:'unknown'}]) {
-    await fs.writeFile(path,canonical(changed));
+    await f.storage.replace('derivation-settlements',key,Buffer.from(canonical(changed)));
     await assert.rejects(f.archive.readDerivation(f.original,derived.ref),/DERIVATION_SETTLEMENT_CONFLICT/);
     await assert.rejects(new RawArchive(f.storage,1000000).deriveMedia(f.original,port,new AbortController().signal),/DERIVATION_SETTLEMENT_CONFLICT/);
   }
-  await fs.writeFile(path,canonical(saved));
+  await f.storage.replace('derivation-settlements',key,Buffer.from(canonical(saved)));
   assert.equal((await f.archive.readDerivation(f.original,derived.ref)).settlement_coverage,'complete');assert.equal(calls,1);
-  const manifestPath=join(f.directory,'l5','derived-manifests',key),manifestBytes=await fs.readFile(manifestPath);
-  await fs.unlink(manifestPath);
+  const manifestBytes=await f.storage.read('derived-manifests',key);
+  await f.storage.removeOriginals([{namespace:'derived-manifests',key}]);
   await assert.rejects(new RawArchive(f.storage,1000000).deriveMedia(f.original,port,new AbortController().signal),/DERIVATION_SETTLEMENT_CONFLICT/);
-  assert.equal(calls,1);await fs.writeFile(manifestPath,manifestBytes);
+  assert.equal(calls,1);await f.storage.publish('derived-manifests',key,manifestBytes);
 });
 
 

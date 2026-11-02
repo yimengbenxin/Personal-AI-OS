@@ -10,6 +10,7 @@ import {canonical,check,digest} from '../../contracts.ts';
 /** The live projection of capability_packages. Registration owns evidence; this owner owns enabled CAS and transports. */
 export class EnabledPackages implements EnabledPackageAuthority {
   private tail:Promise<unknown>=Promise.resolve();
+  private readonly uncertain=new Set<string>();
   private storage:StoragePort;private gateway:CapabilityGateway;private native:HermesClient;
   private builtins:PackageVersion[];
   constructor(storage:StoragePort,gateway:CapabilityGateway,native:HermesClient){
@@ -28,6 +29,9 @@ export class EnabledPackages implements EnabledPackageAuthority {
   private async save(principal:string,versions:PackageVersion[]){
     await this.storage.replace!('capability-packages',this.key(principal),Buffer.from(canonical({principal,versions})));
   }
+  private serial<T>(work:()=>Promise<T>):Promise<T>{
+    const result=this.tail.then(work,work);this.tail=result.catch(()=>{});return result;
+  }
   private project(principal:string,versions:PackageVersion[]){
     for(const [name,tool] of this.gateway.tools)if(tool.principal_id===principal)this.gateway.tools.delete(name);
     for(const version of versions){
@@ -40,18 +44,29 @@ export class EnabledPackages implements EnabledPackageAuthority {
     }
   }
   async installed(principal:string){return this.enabled(principal);}
-  async enabled(principal:string){return [...this.builtins,...(await this.state(principal)).versions];}
-  async recover(){
+  enabled(principal:string){return this.serial(async()=>{
+    if(this.uncertain.has(principal))await this.reconcile(principal);
+    return [...this.builtins,...(await this.state(principal)).versions];
+  });}
+  private async reconcile(principal:string){
+    this.uncertain.add(principal);this.project(principal,[]);
+    const state=await this.state(principal);
+    // Readback identifies the selection; a successful directory sync establishes durability after rename.
+    await this.storage.flushNamespace!('capability-packages');
+    for(const version of state.versions)await this.native.capability('package-prepare',{
+      principal_id:principal,version,files:await readPackage(version.root)});
+    await this.native.capability('package-activate',{principal_id:principal,sync:true,versions:state.versions});
+    this.project(principal,state.versions);this.uncertain.delete(principal);
+  }
+  recover(){return this.serial(async()=>{
     for(const key of await this.storage.list('capability-packages')){
       const state=JSON.parse(Buffer.from(await this.storage.read('capability-packages',key)).toString()) as {principal:string;versions:PackageVersion[]};
-      for(const version of state.versions)await this.native.capability('package-prepare',{
-        principal_id:state.principal,version,files:await readPackage(version.root)});
-      await this.native.capability('package-activate',{principal_id:state.principal,sync:true,versions:state.versions});
-      this.project(state.principal,state.versions);
+      await this.reconcile(state.principal);
     }
-  }
+  });}
   replace(context:PackageContext,change:{name:string;expected:string|null;next:PackageVersion|null}):Promise<void>{
-    const work=this.tail.catch(()=>{}).then(async()=>{
+    return this.serial(async()=>{
+      if(this.uncertain.has(context.principal_id))await this.reconcile(context.principal_id);
       const principal=context.principal_id,state=await this.state(principal);
       const current=state.versions.find(row=>row.name===change.name);
       check((current?.digest??null)===change.expected,'ENABLED_PACKAGE_CHANGED',409);
@@ -66,10 +81,8 @@ export class EnabledPackages implements EnabledPackageAuthority {
         await this.save(principal,next);
         this.project(principal,next);
       }catch(error){
-        await this.native.capability('package-activate',{principal_id:principal,sync:true,versions:state.versions});
-        this.project(principal,state.versions);throw error;
+        await this.reconcile(principal);throw error;
       }
     });
-    this.tail=work;return work;
   }
 }

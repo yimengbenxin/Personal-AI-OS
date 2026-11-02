@@ -124,6 +124,7 @@ import UserNotifications
         androidHost = desktop == nil ? DesktopAndroidHost() : nil
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification).sink { [weak self] _ in self?.ownerSSH?.shutdown() }.store(in: &bag)
         pairing = self.pairingController?.pairing
+        restoreConversation()
         YimiAvatarStore.shared.bind(pairing.map(CentralOwnerDataIdentity.pairing))
         YimiAvatarStore.shared.$loadedVersion.dropFirst().sink { [weak self] _ in Task { @MainActor in self?.acknowledgeLoadedAppearance() } }.store(in: &bag)
         YimiAvatarStore.shared.$error.sink { [weak self] error in
@@ -402,6 +403,19 @@ import UserNotifications
                 : "没能完成确认。请重试，或在已配对的手机上打字告诉她。"
         }
     }
+    /// The conversation cache is this model's own durable copy: a launch restores it before anything can save over it
+    /// (RQ-131: connecting first saved the empty in-memory state). Only the current pairing's history is restored; an
+    /// unreadable cache is reported and then replaced, as the server keeps the history.
+    private func restoreConversation() {
+        let url = storeURL.appendingPathComponent("conversation.json")
+        guard let pairing, FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            var restored = CentralTerminalState()
+            try restored.restore(Data(contentsOf: url))
+            restored.bindOwner(CentralOwnerDataIdentity.pairing(pairing))
+            conversation = restored; timeline = restored.timeline.chatItems
+        } catch { self.error = DesktopUserFacingError.message(error) }
+    }
     @discardableResult private func persistConversation() -> Task<Bool, Never> {
         cacheVersion &+= 1
         let snapshot = conversation, version = cacheVersion, url = storeURL.appendingPathComponent("conversation.json")
@@ -635,16 +649,23 @@ import UserNotifications
     var chatEntries: [DesktopChatEntry] {
         let shown = chatWindow.rows(timeline)
         let floor = shown.count < timeline.count ? shown.first?.date : nil
-        let messages = shown.map(DesktopChatEntry.message)
+        let messages = YimiChatRow.build(shown).map { row -> DesktopChatEntry in
+            switch row { case .message(let item): .message(item); case .call(let section): .call(section) }
+        }
         let files = auditEntries.filter { $0.result == "ok" && $0.undoneAt == nil && $0.reveal != nil && ["save_from_workshop", "write_file"].contains($0.tool) && $0.at >= (floor ?? .distantPast) }.map(DesktopChatEntry.file)
-        var entries = (messages + files).sorted { $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date }
+        // Server sequence owns message order, including equal/earlier timestamps on late call answers.
+        var entries = messages
+        for file in files.sorted(by: { $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date }) {
+            let index = entries.firstIndex { $0.date > file.date } ?? entries.endIndex
+            entries.insert(file, at: index)
+        }
         let layout = YimiActivityLayout(items: timeline, activities: activities, consumer: central)
         for activity in activities {
             let collapsed = activity.collapsed(replyProcessedIDs: layout.replyProcessedIDs)
             let entry = DesktopChatEntry.activity(activity, collapsed: collapsed)
             if let anchor = layout.anchor(for: activity) {
                 // An activity anchored above the window is older history and stays hidden with it.
-                if let index = entries.firstIndex(where: { $0.id == "message-" + anchor }) { entries.insert(entry, at: index + 1) }
+                if let index = entries.firstIndex(where: { $0.contains(itemID: anchor) }) { entries.insert(entry, at: index + 1) }
             } else { entries.append(entry) }
         }
         return entries
@@ -786,7 +807,14 @@ private struct DesktopIdentity: DeviceIdentityStoring {
 
 /// Local file outcomes share the conversation's chronology; the audit remains their authority.
 enum DesktopChatEntry: Identifiable {
-    case message(YimiItem), file(AuditEntry), activity(ActivityPresentation, collapsed: Bool)
-    var id: String { switch self { case .message(let item): "message-" + item.id; case .file(let entry): "file-" + entry.id; case .activity(let activity, _): "activity-" + activity.id } }
-    var date: Date { switch self { case .message(let item): item.date; case .file(let entry): entry.at; case .activity(let activity, _): activity.arrivedAt } }
+    case message(YimiItem), call(YimiCallSection), file(AuditEntry), activity(ActivityPresentation, collapsed: Bool)
+    var id: String { switch self { case .message(let item): "message-" + item.id; case .call(let section): section.id; case .file(let entry): "file-" + entry.id; case .activity(let activity, _): "activity-" + activity.id } }
+    var date: Date { switch self { case .message(let item): item.date; case .call(let section): section.date; case .file(let entry): entry.at; case .activity(let activity, _): activity.arrivedAt } }
+    func contains(itemID: String) -> Bool {
+        switch self {
+        case .message(let item): item.id == itemID
+        case .call(let section): section.members.contains { $0.id == itemID }
+        default: false
+        }
+    }
 }

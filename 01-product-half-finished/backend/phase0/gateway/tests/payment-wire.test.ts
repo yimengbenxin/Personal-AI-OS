@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,existsSync} from 'node:fs';
-import {createHash} from 'node:crypto';
 import {Ajv} from 'ajv';
 import addFormats from 'ajv-formats';
-import {paymentWire,PAYMENT_WIRE_SHA256,mergePaymentWire,dispatchPayment} from '../src/personal-aios-payment-wire.ts';
+import {paymentWire,mergePaymentWire,dispatchPayment} from '../src/personal-aios-payment-wire.ts';
 import type {RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import {utc} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {errandNotice} from '../src/errand-spool.ts';
@@ -15,8 +14,7 @@ const compile=(schema:object)=>ajv.compile({$defs:paymentWire.$defs,...schema});
 const inputs=Object.fromEntries(Object.entries(paymentWire.inputs).map(([op,value])=>[op,compile(value.definition as object)]));
 const outputs=Object.fromEntries(Object.entries(paymentWire.outputs).map(([op,value])=>[op,compile(value)]));
 
-test('payment wire pins published v1 and validates all 80 examples across 15 inputs and 9 outputs',()=>{
-  assert.equal(PAYMENT_WIRE_SHA256,'02468dc5412c932565d76ebe26fcb9e0f68b165ce178f0af24e657883f07de70');
+test('payment wire validates all 80 examples across 15 inputs and 9 outputs',()=>{
   assert.equal(Object.keys(inputs).length,15);assert.equal(Object.keys(outputs).length,9);
   let count=0;
   for(const [operation,examples] of Object.entries(paymentWire.examples)){
@@ -63,7 +61,7 @@ test('D13 locked notice is redacted by schema, including voice hint, amount, pay
 test('iPhone payment contract has byte-identical parity with the shared contract',t=>{
   const app=new URL('../../../../../01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Contracts/payment-message.v1.json',import.meta.url);
   if(!existsSync(app)){t.skip('Integration gap: iPhone payment-message.v1.json copy is absent');return;}
-  assert.equal(createHash('sha256').update(readFileSync(app)).digest('hex'),PAYMENT_WIRE_SHA256);
+  assert.deepEqual(readFileSync(app),readFileSync(new URL('../../../../../integrations/contracts/payment-message.v1.json',import.meta.url)));
 });
 test('payment input routing permits only its declared terminal and preserves authority receipt',async()=>{
   const device=(device_type:string)=>({device_type}) as RegisteredDevice;

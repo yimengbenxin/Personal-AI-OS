@@ -1,6 +1,5 @@
 import {performance} from 'node:perf_hooks';
 import {setTimeout as delay} from 'node:timers/promises';
-import {NATIVE_STREAM_RECONNECT_MIN_MS} from '../src/admission.ts';
 import type {NativeRun} from '../src/hermes-client.ts';
 
 // Model native SSE snapshots and updates without depending on the EOF reconciliation timer.
@@ -25,12 +24,13 @@ export function nativeRunStreamFixture(read:(runId:string)=>NativeRun) {
   };
 }
 
-// Bound one reconnect wait and one existing native HTTP request while observing the business condition.
-export async function waitForNativeCondition(predicate:()=>boolean|Promise<boolean>,requestTimeoutMs:number):Promise<void> {
-  const deadline=performance.now()+NATIVE_STREAM_RECONNECT_MIN_MS+requestTimeoutMs;
+// Hang detection for asynchronous fixture conditions, not a product latency budget.
+export const TEST_HANG_TIMEOUT_MS=60_000;
+export async function waitForCondition(predicate:()=>boolean|Promise<boolean>):Promise<void> {
+  const deadline=performance.now()+TEST_HANG_TIMEOUT_MS;
   while(true){
     if(await predicate())return;
-    if(performance.now()>=deadline)throw new Error('NATIVE_CONDITION_TIMEOUT');
+    if(performance.now()>=deadline)throw new Error('TEST_CONDITION_HANG_TIMEOUT');
     await delay(5);
   }
 }

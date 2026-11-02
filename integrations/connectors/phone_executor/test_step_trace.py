@@ -3,12 +3,14 @@ import asyncio
 import json
 import tempfile
 import unittest
+from unittest.mock import patch as patch_settings
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import server
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 from llama_index.core.base.llms.types import ChatMessage, ChatResponse
 from llama_index.core.llms.callbacks import llm_chat_callback
 from mobilerun.agent.fast_agent.events import FastAgentInputEvent
@@ -30,6 +32,8 @@ class ReasoningModel:
         return tokens()
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class TraceRegression(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

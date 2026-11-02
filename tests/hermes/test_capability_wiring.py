@@ -62,7 +62,9 @@ def test_dynamic_package_cannot_select_the_native_messaging_alias_with_server_me
 
 def test_all_families_share_transports_without_rewriting_module_arguments(tmp_path):
     product = {'capability_packages': {'enabled': NAMES, 'gateway': NAMES}}
-    servers, skills, tools = load_packages(ROOT, product, tmp_path, environ={'PAIOS_INTEGRATION_PORT': '19661'})
+    servers, skills, tools = load_packages(ROOT, product, tmp_path, environ={
+        'PAIOS_INTEGRATION_PORT': '19661', 'PAIOS_MODEL_SETTINGS_SERVICE_URL': 'http://127.0.0.1:19661',
+        'PAIOS_MODEL_SETTINGS_TOKEN_FILE': str(tmp_path / 'model-settings-service.key')})
     assert set(servers) == {'mijia', 'phone', 'yimi_shared', 'platform_ts', 'desktop', 'owner_mac'}
     assert servers['yimi_shared']['args'] == ['-m', 'capability.hosts.python',
         'messaging=capability.packages.messaging.server.server', 'wechat-mac=capability.packages.wechat-mac.server.server']
@@ -76,6 +78,7 @@ def test_all_families_share_transports_without_rewriting_module_arguments(tmp_pa
     legacy = {'command': '/provider/python', 'args': ['old.py'], 'env': {
         'PROVIDER': 'same', 'PAIOS_PHONE_PROVIDER': 'mac-android', 'PAIOS_INTEGRATION_PORT': '19661',
         'PAIOS_DEEPSEEK_KEY_FILE': str(tmp_path / 'fast.key'), 'PAIOS_SILICONFLOW_KEY_FILE': str(tmp_path / 'vision.key'),
+        'PAIOS_OPENCODE_KEY_FILE': str(tmp_path / 'thorough.key'),
         'PAIOS_MOBILERUN_CONFIG': str(tmp_path / 'mobilerun.yaml'), 'PAIOS_ERRAND_SPOOL': str(tmp_path / 'spool'),
         'PAIOS_PAYMENT_URL': 'http://127.0.0.1:19661', 'PAIOS_PAYMENT_KEY_FILE': str(tmp_path / 'payment.key')}, 'timeout': 660}
     phone = select_transport(product['capability_packages'], legacy, servers['phone'])
@@ -97,14 +100,39 @@ def test_per_family_gateway_rollback_removes_only_its_new_transport_and_skills(t
         assert select_transport(product['capability_packages'], legacy, None) is legacy
 
 
+def test_shared_host_carries_each_members_declared_runtime_env_through_the_native_stdio_filter(tmp_path):
+    """RQ-142: Hermes starts a stdio server with only its configured env, so the WeChat package's owner_mac transport
+    in the shared host never saw PAIOS_INTEGRATION_PORT and every read/send ended in a masked KeyError."""
+    import shutil
+    from tools.mcp_tool_config import _build_safe_env
+    product = {'capability_packages': {'enabled': ['messaging', 'wechat-mac'], 'gateway': ['messaging', 'wechat-mac']}}
+    servers, _, _ = load_packages(ROOT, product, tmp_path / 'home', environ={'PAIOS_INTEGRATION_PORT': '19661'})
+    env = servers['yimi_shared']['env']
+    assert env['PAIOS_INTEGRATION_PORT'] == '19661'
+    assert not {'PLUGIN_ROOT', 'PLUGIN_DATA'} & env.keys(), 'per-package paths must not leak into the shared process'
+    assert _build_safe_env(env)['PAIOS_INTEGRATION_PORT'] == '19661'
+    # Two members that bind the same name differently cannot share one process.
+    root = tmp_path / 'root'
+    shutil.copytree(ROOT / 'capability/contracts', root / 'capability/contracts')
+    for name in ('messaging', 'wechat-mac'):
+        shutil.copytree(ROOT / 'capability/packages' / name, root / 'capability/packages' / name)
+    manifest = root / 'capability/packages/messaging/mcp.json'
+    definition = json.loads(manifest.read_text())
+    definition['mcpServers']['messaging']['env'] = {'PAIOS_INTEGRATION_PORT': '1'}
+    manifest.write_text(json.dumps(definition))
+    with pytest.raises(ValueError, match='capability_server_conflict'):
+        load_packages(root, product, tmp_path / 'home', environ={'PAIOS_INTEGRATION_PORT': '19661'})
+
+
 def test_shared_host_keeps_declared_names_distinct_and_uses_the_same_receipt_contract(tmp_path):
     host = Host()
     for package, kwargs in [('messaging', {'sender': lambda args: {'success': True}}), ('wechat-mac', {'transport': lambda args: {}})]:
         module = importlib.import_module('capability.packages.' + package + '.server.server')
         host.namespace = package + '__'
         module.register(host, directory=tmp_path / package, **kwargs)
-    assert len(host.tools) == 6
-    assert {'messaging__send_message', 'wechat-mac__wechat_send_text'} <= host.tools.keys()
+    assert len(host.tools) == 8
+    assert {'messaging__send_message', 'wechat-mac__wechat_send_text', 'wechat-mac__wechat_release_attachment',
+            'wechat-mac__wechat_release_settled_attachment'} <= host.tools.keys()
     for _, tool in host.tools.values():
         assert tool.output_schema['$id'] == 'urn:yimi:capability:receipt:1'
 

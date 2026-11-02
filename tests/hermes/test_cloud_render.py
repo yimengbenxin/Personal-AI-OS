@@ -96,7 +96,9 @@ class CloudRenderTests(unittest.TestCase):
                     f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv)+'\\n')\n" + code)
                 target.chmod(0o755)
             result = subprocess.run(["sh", str(cloud / "build.sh"), "--up", "--env-file", str(env)],
-                env={**os.environ, "PATH": str(bin_dir) + ":" + os.environ["PATH"]}, capture_output=True)
+                # Exercise the admitted child; host admission has its own real-process regressions.
+                env={**os.environ, "PAIOS_BUILD_DISK_GUARDED": "1",
+                     "PATH": str(bin_dir) + ":" + os.environ["PATH"]}, capture_output=True)
             self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
             rows = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertEqual(rows[-1][1:], ["migrate.py", "prepare-workshop", "--compose", "compose.yaml",
@@ -110,6 +112,38 @@ class CloudRenderTests(unittest.TestCase):
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, target)
+
+    def test_candidate_render_keeps_folding_off_without_a_formal_gate(self):
+        for gate in ('', 'NOT_PASSED', 'PASS'):
+            with self.subTest(gate=gate), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.copy_renderer(root)
+                script = root / 'deploy/cloud/prepare-build.py'
+                config = script.parent / 'cloud.json'
+                product = json.loads(config.read_text())
+                product['session_folding'] = True
+                config.write_text(json.dumps(product))
+                environment = dict(os.environ, PAIOS_PUBLIC_API_URL=CANONICAL,
+                    PAIOS_LEGACY_PUBLIC_API_URLS='', PAIOS_SESSION_FOLDING='true',
+                    PAIOS_FOLD_GATE=gate)
+                subprocess.run([sys.executable, str(script), '--config-only'], env=environment,
+                               check=True, capture_output=True)
+                for name in ('production.json', 'staging.json'):
+                    self.assertIs(json.loads((script.parent / '.build' / name).read_text())['session_folding'], False)
+
+    def test_release_refuses_folding_before_any_candidate_service_starts(self):
+        from types import SimpleNamespace
+        sys.path.insert(0, str(ROOT / 'deploy/cloud'))
+        import release
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            build = root / 'deploy/cloud/.build'
+            build.mkdir(parents=True)
+            (build / 'production.json').write_text(json.dumps({'storage_layout': 'files', 'session_folding': True}))
+            def run(*args, **kwargs):
+                self.fail('candidate service started before folding guard')
+            with self.assertRaisesRegex(ValueError, 'N16_FOLDING_GATE_NOT_PASSED'):
+                release.start(SimpleNamespace(config={}, suffix=''), root, run, {})
 
     def test_time_zone_default_override_private_config_and_staging(self):
         for zone in ('America/Los_Angeles', 'UTC', 'Asia/Taipei'):

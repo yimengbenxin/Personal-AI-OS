@@ -275,8 +275,13 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
   try {
   check(args.has('--output')||args.has('--restore-archive'),'TURN_EVAL_OUTPUT_REQUIRED');
   if(args.has('--restore-archive')) {
+    check(args.has('--deletions-from'),'ARCHIVE_SNAPSHOT_DELETION_AUTHORITY_REQUIRED');
+    const deletionRoot=resolve(args.get('--deletions-from')!),stat=await lstat(deletionRoot);
+    check(stat.isDirectory()&&!stat.isSymbolicLink(),'ARCHIVE_SNAPSHOT_DELETION_AUTHORITY_REQUIRED');
     await configure(args.get('--restore-archive')!);
-    console.log(JSON.stringify(await archive!.restoreSnapshot()));
+    const deletionDisk=new PosixStorage(deletionRoot,{read_only:true}),deletions=new RawArchive(deletionDisk,1);
+    try{console.log(JSON.stringify(await archive!.restoreSnapshot(deletions)));}
+    finally{await deletions.close();await deletionDisk.close();}
   } else if(args.has('--render-thinking')) {
     const asset=await renderThinking(args.get('--render-thinking')!,resolve(args.get('--output')!));
     console.log(JSON.stringify({path:asset.path,bytes:asset.bytes,duration_ms:asset.duration_ms,model:asset.model,voice:asset.voice,sha256:asset.sha256}));

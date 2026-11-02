@@ -19,7 +19,7 @@ async function fixture(t: test.TestContext) {
   const config = {mode:'isolated_fixture',port:18899,storage_root:join(root,'storage'),lock_file:join(root,'lock'),
     hermes_key_file:join(root,'key'),internal_key_file:join(root,'key'),skill_file:join(root,'skill'),hermes_base_url:'http://127.0.0.1:1',
     native_request_timeout_ms:1000,http_request_timeout_ms:1000,max_request_bytes:1000,max_event_bytes:1000,max_read_bytes:1000,
-    admission:{},devices:[],fixture_database:{url:'postgresql://l3test@127.0.0.1:55439/postgres',schema:'paios_fixture_owner',migration_file:join(root,'migration')},
+    admission:{max_pending_events:32,max_pending_bytes:65536,max_event_age_ms:1000,poll_interval_ms:1000,native_idempotency_retention_ms:86400000,policy_version:'fixture'},devices:[],fixture_database:{url:'postgresql://l3test@127.0.0.1:55439/postgres',schema:'paios_fixture_owner',migration_file:join(root,'migration')},
     local_note_actions:{local_notes_root:join(root,'notes')},media_replay:{fixture_only:true,
       stream_budget:{max_chunk_bytes:1000,max_total_bytes:10000,max_chunks:10,max_revisions:10,max_seq:10},
       alignment:{max_chunks:10,max_visual_refs:10,max_frame_gap_ms:100,max_uncertainty_ms:2},
@@ -75,7 +75,7 @@ test('startup original cause survives join and database cleanup failures; lock r
     initializeActionSchema:async()=>{},createPersonalAIOSAssembly:()=>{throw primary;}} as unknown as Dependencies;
   const previous=process.argv;process.argv=[process.execPath,'test','--config',join(f.root,'config')];
   const result=main(dependencies).catch(error=>error);
-  try {await entered.promise;assert.ok(await fs.stat(f.config.lock_file));assert.deepEqual(events,['join']);gate.resolve();
+  try {await Promise.race([entered.promise,result.then(error=>{throw error;})]);assert.ok(await fs.stat(f.config.lock_file));assert.deepEqual(events,['join']);gate.resolve();
     const error=await result;assert.ok(error instanceof AggregateError);assert.equal(error.cause,primary);assert.equal(error.errors[0],primary);
     assert.deepEqual(error.errors[1].errors,[joinFailure,dbFailure]);assert.deepEqual(events,['join','db']);
     await assert.rejects(fs.stat(f.config.lock_file),{code:'ENOENT'});
@@ -182,7 +182,7 @@ test('tracked Mac product snapshot passes the real central startup checks before
 });
 
 test('central native binding uses the Hermes home independently of the generated profile volume', async t => {
-  const f=await fixture(t), view=join(f.root,'generated'), nativeHome=join(f.root,'native');
+  const f=await fixture(t), root=await fs.realpath(f.root), view=join(root,'generated'), nativeHome=join(root,'native');
   await fs.mkdir(view);await fs.mkdir(nativeHome);
   const originalFetch=globalThis.fetch;
   let responseHome=nativeHome;

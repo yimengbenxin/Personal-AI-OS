@@ -16,7 +16,7 @@ const raw=(payload:Buffer):RawEvent=>({schema_version:'paios.event.v1',event_id:
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'audio',seq,modality:'audio',format:'pcm_s16le:16000:1',
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'audio',start_ms:seq*100,end_ms:(seq+1)*100}});
 async function fixture(t:test.TestContext){
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-rollback-')),storage=new PosixStorage(root),archive=new StreamArchive(storage,budget);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-rollback-')),storage=new PosixStorage(root,{layout:'files'}),archive=new StreamArchive(storage,budget);
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
   const payloads=[Buffer.alloc(3200,1),Buffer.alloc(3200,2)],receipts=[];
   receipts.push(await archive.append(raw(payloads[0]!),trusted,at,chunk(0)));
@@ -46,7 +46,7 @@ test('rollback restores every pinned revision for a loose-only pre-fold reader a
   await assert.rejects(restoreSessionLayout(f.root,{apply:true}),/APPLY_REQUIRES_GATEWAY_STOPPED/);
   const result=await restoreSessionLayout(f.root,{apply:true,gatewayStopped:true});assert.equal(result.already_present,1);
   assert.equal(result.restored_files,result.files-result.already_present);assert.ok(result.restored_bytes>6400);
-  const physical=new PosixStorage(f.root);
+  const physical=new PosixStorage(f.root,{layout:'files'});
   t.after(()=>physical.close());
   const loose:StoragePort={read:(namespace,key)=>physical.readHot(namespace,key),publish:(namespace,key,bytes)=>physical.publish(namespace,key,bytes),
     list:namespace=>physical.listHot(namespace),removePending:key=>physical.removePending(key)};
@@ -61,7 +61,7 @@ test('rollback restores every pinned revision for a loose-only pre-fold reader a
 });
 
 test('an interrupted partial physical restoration resumes and completed reruns write no new keys',async t=>{
-  const f=await fixture(t),partial=new PosixStorage(f.root),record=f.final.records[0]!,object=f.final.objects[0]!;
+  const f=await fixture(t),partial=new PosixStorage(f.root,{layout:'files'}),record=f.final.records[0]!,object=f.final.objects[0]!;
   await partial.publishRestored(record.namespace,record.key,Buffer.from(record.bytes,'base64'));
   await partial.publishRestored('objects',object.key,await partial.read('objects',object.key));await partial.close();
   const result=await restoreSessionLayout(f.root,{apply:true,gatewayStopped:true});assert.equal(result.already_present,3);assert.equal(result.restored_files,result.files-3);
@@ -79,7 +79,7 @@ test('rollback cannot report complete when a retained visual original is absent'
   await assert.rejects(restoreSessionLayout(f.root,{apply:true,gatewayStopped:true}),{code:'ENOENT'});
 });
 test('rollback requires the consolidated payload even for a singleton with no range mappings',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-singleton-rollback-')),storage=new PosixStorage(root),archive=new StreamArchive(storage,budget);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-singleton-rollback-')),storage=new PosixStorage(root,{layout:'files'}),archive=new StreamArchive(storage,budget);
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
   const receipt=await archive.append(raw(Buffer.alloc(3200,7)),trusted,at,chunk(0));
   const final=await finalizeSession(storage,archive,receipt.event.raw_ref,'fixture_end');await storage.close();assert.ok(final);

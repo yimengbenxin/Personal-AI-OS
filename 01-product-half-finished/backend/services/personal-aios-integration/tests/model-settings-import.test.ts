@@ -17,8 +17,12 @@ test('explicit import keeps approved routes and complete source role registratio
   assert.deepEqual(snapshot.roles.find(role=>role.profile==='builder'&&role.id==='auxiliary.compression'),{
     id:'auxiliary.compression',profile:'builder',provider_ref:'paios-builder',model_id:'deepseek-v4.1-flash',
     parameters:{},ordered_fallbacks:[],activation_boundary:'build_idle'});
-  assert.equal(snapshot.roles.filter(role=>role.profile==='executor').length,6);
-  assert.ok(snapshot.roles.filter(role=>role.profile==='executor'||role.profile==='local').every(role=>role.read_only));
+  const executor=snapshot.roles.filter(role=>role.profile==='executor');
+  assert.equal(executor.filter(role=>!role.id.startsWith('executor.ocr.')).length,6);
+  assert.deepEqual(executor.filter(role=>role.id.startsWith('executor.ocr.')).map(role=>role.id),
+    ['executor.ocr.det','executor.ocr.cls','executor.ocr.rec']);
+  assert.ok(snapshot.roles.filter(role=>role.profile==='executor').every(role=>!role.read_only&&role.activation_boundary==='brain_idle'));
+  assert.ok(snapshot.roles.filter(role=>role.profile==='local').every(role=>role.read_only));
   assert.notEqual(snapshot.roles.find(role=>role.profile==='executor'&&role.id==='executor.fast.manager')?.provider_ref,
     snapshot.roles.find(role=>role.profile==='owner'&&role.id==='brain')?.provider_ref);
 });
@@ -46,11 +50,13 @@ test('operator import CLI reads keys only from stdin and exports redacted projec
     const result=spawnSync(process.execPath,[cli.pathname,'--directory',join(directory,'db'),'--master',master,
       '--environment','staging-fixture','--output',join(directory,'output'),'--profile','owner','--revision','1',
       '--group','brain','--import',fixture.pathname,'--keys-stdin'],{encoding:'utf8',
-      input:JSON.stringify({deepseek:'fake-deepseek-key',opencode:'fake-opencode-key',siliconflow:'fake-siliconflow-key'})});
+      input:JSON.stringify({deepseek:'fake-deepseek-key',opencode:'fake-opencode-key',siliconflow:'fake-siliconflow-key',dashscope:'fake-dashscope-key'})});
     assert.equal(result.status,0,result.stderr);
     assert.ok(!result.stdout.includes('fake-')&&!result.stderr.includes('fake-'));
     assert.equal(JSON.parse(result.stdout).published,false);
-    const revision=join(directory,'output/revisions/1/owner.json');
+    const revision=join(directory,'output/revisions-v2/1/owner.json');
+    assert.throws(()=>statSync(join(directory,'output/revisions/1/owner.json')),
+      'N16 leaves the N15 immutable namespace for the actual N15 reader');
     assert.equal(statSync(revision).mode&0o777,0o400);
     assert.ok(!readFileSync(revision,'utf8').includes('fake-'));
   }finally{rmSync(directory,{recursive:true,force:true});}
@@ -60,7 +66,7 @@ test('authority projections preserve imported native facts and prepare immutable
   const authority=ModelSettingsAuthority.open(directory,{environment_id:'production',master_key:Buffer.alloc(32,7)});
   try{
     const snapshot=loadModelSettingsImport(fixture);
-    authority.bootstrap(snapshot,{'deepseek':'fake-deepseek-key','opencode':'fake-opencode-key','siliconflow':'fake-siliconflow-key'});
+    authority.bootstrap(snapshot,{'deepseek':'fake-deepseek-key','opencode':'fake-opencode-key','siliconflow':'fake-siliconflow-key','dashscope':'fake-dashscope-key'});
     const expected=JSON.parse(readFileSync(new URL('./fixtures/model-settings-native-import.json',import.meta.url),'utf8'));
     for(const [profile,group] of [['owner','brain'],['workshop','build'],['builder','build']] as const){
       const projection=projectModelSettings(authority,profile,1,group);
@@ -89,5 +95,24 @@ test('authority projections preserve imported native facts and prepare immutable
     assert.equal(authority.getDraft(actor,draft.draft_id).snapshot.providers.find(provider=>provider.id===changed.id)?.base_url,
       'https://edited.example/v1');
     assert.equal(authority.resolve('production','executor','executor.fast.manager',1).provider?.base_url,'https://api.deepseek.com');
+  }finally{authority.close();rmSync(directory,{recursive:true,force:true});}
+});
+
+for(const [profile,group] of [['owner','brain'],['workshop','build'],['builder','build']] as const)
+for(const review of ['absent','enabled','disabled'] as const)test(`complete managed policy: ${profile}/${review}`,()=>{
+  const directory=mkdtempSync(join(tmpdir(),'model-policy-'));
+  const authority=ModelSettingsAuthority.open(directory,{environment_id:'test',master_key:Buffer.alloc(32,7)});
+  try{
+    const main={id:group==='brain'?'brain':'build.workshop',profile,provider_ref:'local',model_id:'fixture',
+      parameters:{context_limit:262144,max_output_tokens:16},ordered_fallbacks:[],activation_boundary:group==='brain'?'brain_idle' as const:'build_idle' as const};
+    authority.bootstrap({providers:[{id:'local',display_name:'Fixture',wire_protocol:'chat_completions',base_url:'https://fixture.invalid/v1',credential_ref:null}],
+      roles:[main,...(review==='absent'?[]:[{...main,id:'auxiliary.background_review',disabled:review==='disabled'}])]});
+    const config=projectModelSettings(authority,profile,1,group).config as Record<string,any>;
+    assert.deepEqual(config.cron.failure_delivery,{personal_aios:'raw_always'});
+    assert.equal(config.cron.wrap_response,false);
+    assert.deepEqual(config.cron.allowed_scripts,['personal-aios-reminder.py','personal-aios-task.py']);
+    assert.equal(config.auxiliary.background_review.include_delegated,true);
+    assert.equal(config.auxiliary.background_review.enabled===false,review!=='enabled');
+    if(review==='enabled')assert.equal(config.auxiliary.background_review.model,'fixture');
   }finally{authority.close();rmSync(directory,{recursive:true,force:true});}
 });

@@ -8,6 +8,9 @@
         "capability.hosts.python",
         "capability.packages.wechat-mac.server.server"
       ],
+      "env": {
+        "PAIOS_INTEGRATION_PORT": "${PAIOS_INTEGRATION_PORT}"
+      },
       "type": "stdio"
     }
   }

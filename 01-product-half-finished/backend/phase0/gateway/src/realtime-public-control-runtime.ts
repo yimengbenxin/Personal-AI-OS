@@ -1011,22 +1011,19 @@ export class RealtimePublicControlRuntime {
     const value = record(request, 'REALTIME_WATCH_BINDING_REQUEST_INVALID');
     if (value.operation !== 'watch_binding') fail('REALTIME_OPERATION_ROUTE_MISMATCH', 422);
     const action = value.action as 'register' | 'replace' | 'revoke';
-    const keys = ['operation', 'realtime_session_ref', 'iphone_device_lease_ref', ...(read ? [] : ['action', 'request_id', 'idempotency_key', 'expected_pair_version', ...(action === 'revoke' ? [] : ['installation_id', 'ttl_seconds'])])].sort();
+    const keys = ['operation', ...(read ? [] : ['action', 'request_id', 'idempotency_key', 'expected_pair_version', ...(action === 'revoke' ? [] : ['installation_id'])])].sort();
     if (Object.keys(value).sort().join(',') !== keys.join(',')) fail('REALTIME_WATCH_BINDING_REQUEST_INVALID', 422);
     let binding;
     try {
       if (read) {
-        const { pairState, binding } = await this.#watchBinding.readFormal({
-          realtimeSessionRef: value.realtime_session_ref as never, iphoneDeviceLeaseRef: value.iphone_device_lease_ref as never,
-        }, bearer);
+        const { pairState, binding } = await this.#watchBinding.readFormal({}, bearer);
         return { operation: 'watch_binding', pair_state: { pair_version: pairState.pairVersion, status: pairState.status, requires_rebind: pairState.requiresRebind },
           binding: binding === undefined ? null : assertAppleFormalWatchBindingReceipt(binding) };
       }
       binding = await this.#watchBinding.mutateFormal({ action,
       requestId: value.request_id as string, idempotencyKey: value.idempotency_key as string,
-      realtimeSessionRef: value.realtime_session_ref as never, iphoneDeviceLeaseRef: value.iphone_device_lease_ref as never,
       expectedPairVersion: value.expected_pair_version as string,
-      ...(action === 'revoke' ? {} : { installationId: value.installation_id as string, ttlSeconds: value.ttl_seconds as number }),
+      ...(action === 'revoke' ? {} : { installationId: value.installation_id as string }),
     }, bearer);
     } catch (error) {
       if (error instanceof ApplePhysicalCanaryBindingPostgresError) {

@@ -1,5 +1,7 @@
 """Product main-agent backlog registration through the unchanged native Kanban owner."""
 import json
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -22,27 +24,35 @@ def native_board(home, monkeypatch):
     from hermes_cli.profiles import list_profiles
     from model_tools import get_tool_definitions
     from tools import kanban_tools  # noqa: F401 - native registration
-    from gateway.run_scope import restrict_agent
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     profiles = list_profiles()
     assert any(profile.name == 'default' for profile in profiles)
     tools = get_tool_definitions(enabled_toolsets=['kanban'], quiet_mode=True)
-    agent = SimpleNamespace(platform='api_server', tools=tools)
-    restrict_agent(agent, 'owner')
+    gateway = Path(__file__).parents[2] / '01-product-half-finished/backend/services/personal-aios-integration/src/capability/gateway.ts'
+    selected = subprocess.run(['node', '--input-type=module', '-e', '''
+      import {readFileSync} from 'node:fs';
+      const {CapabilityGateway}=await import(process.argv[1]);
+      const gateway=new CapabilityGateway({},async()=>({action:'allow'}),new Map());
+      const tools=gateway.modelTools({principal_id:'owner',scope:'owner',native:{conversation:true,grant_toolsets:[]}},
+        JSON.parse(readFileSync(0,'utf8')));
+      process.stdout.write(JSON.stringify(tools));
+    ''', gateway.as_uri()], input=json.dumps(tools), text=True, capture_output=True, check=True)
+    tools = json.loads(selected.stdout)
+    agent = SimpleNamespace(platform='api_server', tools=tools, enabled_toolsets=config['platform_toolsets']['api_server'],
+        valid_tool_names={tool['function']['name'] for tool in tools})
     return config, agent, kb, kbc
 
 
 def test_initialized_main_can_record_unrepairable_issue_and_read_receipt(native_board):
     config, main, kb, kbc = native_board
-    from gateway.run_scope import tool_block
     from tools.registry import registry
     assert config['kanban']['dispatch_in_gateway'] is False
     for platform in ('api_server', 'api_server_background', 'cron'):
         assert 'kanban' in config['platform_toolsets'][platform]
-    assert 'kanban' in main._paios_delegate_toolsets
+    assert 'kanban' in main.enabled_toolsets
     assert main.valid_tool_names == {'kanban_create', 'kanban_list', 'kanban_show'}
-    assert tool_block(main, 'kanban_create') is None
+    assert 'kanban_create' in main.valid_tool_names
     receipt = json.loads(registry.dispatch('kanban_create', {
         'title': 'Cannot repair: fixture endpoint contract mismatch',
         'body': 'Observed failure: schema version mismatch. Tried local retry; needs owner repair.',
@@ -60,24 +70,13 @@ def test_initialized_main_can_record_unrepairable_issue_and_read_receipt(native_
         assert kb.latest_run(conn, tid) is None
     finally:
         conn.close()
-    assert tool_block(main, 'kanban_list') is None
+    assert 'kanban_list' in main.valid_tool_names
     listed = json.loads(registry.dispatch('kanban_list', {'status': 'blocked'}))
     assert tid in {task['id'] for task in listed['tasks']}
-    assert tool_block(main, 'kanban_show') is None
+    assert 'kanban_show' in main.valid_tool_names
     shown = json.loads(registry.dispatch('kanban_show', {'task_id': tid}))
     assert shown['task']['id'] == tid
-    for name in ('kanban_complete', 'kanban_unblock', 'kanban_request_review', 'terminal'):
-        assert tool_block(main, name)
-
-
-@pytest.mark.parametrize('scope', ['guest', 'owner_uncertain'])
-def test_restricted_main_cannot_write_or_query_backlog(native_board, scope):
-    _, main, _, _ = native_board
-    from gateway.run_scope import restrict_agent, tool_block
-    restrict_agent(main, scope)
-    assert not main.valid_tool_names
-    for name in ('kanban_create', 'kanban_list', 'kanban_show'):
-        assert tool_block(main, name)
+    assert not {'kanban_complete', 'kanban_unblock', 'kanban_request_review', 'terminal'} & main.valid_tool_names
 
 
 @pytest.mark.parametrize('product_catalog', [False, True])

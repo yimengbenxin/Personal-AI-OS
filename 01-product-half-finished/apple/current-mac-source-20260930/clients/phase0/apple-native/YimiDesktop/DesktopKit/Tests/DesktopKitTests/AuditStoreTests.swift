@@ -116,7 +116,7 @@ final class AuditStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("audit.sqlite").path))
     }
 
-    func testRetentionClearsUndoAndDeletesOldAuditReturningOnlyOwnedBackupDirectories() throws {
+    func testRetentionRemovesOnlyOwnedBackupsBeforeClearingUndoAndDeletingOldAudit() throws {
         let store = try AuditStore(store: directory)
         func old(_ days: Int, id: String, backup: String) -> AuditRecord {
             AuditRecord(id: id, at: Date().addingTimeInterval(-Double(days) * 86400), deviceID: "mac", requestID: id,
@@ -125,6 +125,10 @@ final class AuditStoreTests: XCTestCase {
         }
         let expiredUndo = directory.appendingPathComponent("undo/undo-expired")
         let expiredAudit = directory.appendingPathComponent("undo/audit-expired")
+        for backup in [expiredUndo, expiredAudit] {
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+            try Data("backup".utf8).write(to: backup.appendingPathComponent("file"))
+        }
         try store.append(old(31, id: "undo-expired", backup: expiredUndo.appendingPathComponent("file").path))
         try store.append(old(366, id: "audit-expired", backup: expiredAudit.appendingPathComponent("file").path))
         try store.append(old(31, id: "unowned", backup: "/unowned/file"))
@@ -132,10 +136,66 @@ final class AuditStoreTests: XCTestCase {
         try store.append(fresh)
         let cleanup = try store.prune(auditDays: 365, undoDays: 30)
         XCTAssertEqual(Set(cleanup.map(\.path)), Set([expiredUndo.path, expiredAudit.path]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expiredUndo.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expiredAudit.path))
         XCTAssertNil(try store.record("audit-expired"))
         XCTAssertNil(try XCTUnwrap(store.record("undo-expired")).undo)
         XCTAssertNotNil(try store.record(fresh.id))
         XCTAssertTrue(try store.prune(auditDays: 365, undoDays: 30).isEmpty)
+    }
+
+    func testFailedRetentionDeletionKeepsDurableReferencesForRestartRetry() throws {
+        let fm = FileManager.default
+        let undoRoot = directory.appendingPathComponent("undo")
+        var store: AuditStore? = try AuditStore(store: directory)
+        for (id, days) in [("expired-undo", 31), ("expired-audit", 366)] {
+            let backup = undoRoot.appendingPathComponent(id)
+            try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+            try Data("retained backup".utf8).write(to: backup.appendingPathComponent("file"))
+            try store!.append(AuditRecord(id: id, at: Date(timeIntervalSinceNow: -Double(days) * 86400),
+                deviceID: "mac", requestID: id, tool: "edit_file", toolClass: "write", result: "ok",
+                undo: UndoRecord(kind: "overwrite", originalPath: "/authorized/file",
+                                 backupPath: backup.appendingPathComponent("file").path)))
+        }
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: undoRoot.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: undoRoot.path) }
+        XCTAssertThrowsError(try store!.prune(auditDays: 365, undoDays: 30))
+        store = nil
+        let reopened = try AuditStore(store: directory)
+        for id in ["expired-undo", "expired-audit"] {
+            XCTAssertNotNil(try reopened.record(id)?.undo?.backupPath,
+                            "A failed filesystem deletion must retain the durable retry reference")
+        }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: undoRoot.path)
+        _ = try reopened.prune(auditDays: 365, undoDays: 30)
+        XCTAssertFalse(fm.fileExists(atPath: undoRoot.appendingPathComponent("expired-undo").path))
+        XCTAssertFalse(fm.fileExists(atPath: undoRoot.appendingPathComponent("expired-audit").path))
+        XCTAssertNil(try reopened.record("expired-undo")?.undo)
+        XCTAssertNil(try reopened.record("expired-audit"))
+    }
+
+    func testRetentionRetriesAlreadyDeletedBackupAfterAuditRollback() throws {
+        let fm = FileManager.default
+        let backup = directory.appendingPathComponent("undo/rollback")
+        var store: AuditStore? = try AuditStore(store: directory)
+        try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+        try Data("backup".utf8).write(to: backup.appendingPathComponent("file"))
+        try store!.append(AuditRecord(id: "rollback", at: Date(timeIntervalSinceNow: -31 * 86400),
+            deviceID: "mac", requestID: "rollback", tool: "edit_file", toolClass: "write", result: "ok",
+            undo: UndoRecord(kind: "overwrite", originalPath: "/authorized/file",
+                             backupPath: backup.appendingPathComponent("file").path)))
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(directory.appendingPathComponent("audit.sqlite").path, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TRIGGER fail_prune BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'prune unavailable'); END", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try store!.prune(auditDays: 365, undoDays: 30))
+        XCTAssertFalse(fm.fileExists(atPath: backup.path))
+        store = nil
+        let reopened = try AuditStore(store: directory)
+        XCTAssertEqual(try reopened.record("rollback")?.undo?.backupPath, backup.appendingPathComponent("file").path)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER fail_prune", nil, nil, nil), SQLITE_OK)
+        _ = try reopened.prune(auditDays: 365, undoDays: 30)
+        XCTAssertNil(try reopened.record("rollback")?.undo)
     }
 
     func testSchemaWALPrivatePermissionsAndContentFreeArgumentSummary() throws {

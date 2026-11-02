@@ -14,14 +14,18 @@ export async function handleModelSettingsHttp(request:IncomingMessage,response:S
     const supplied=Buffer.from(request.headers.authorization??''),expected=Buffer.from(`Bearer ${serviceToken}`);
     check(serviceToken.length>=24&&supplied.length===expected.length&&timingSafeEqual(supplied,expected),'MODEL_SETTINGS_SERVICE_AUTH_REQUIRED',401);
     check(request.method==='POST','METHOD_NOT_ALLOWED',405);
-    check(['credential','usage','admission'].some(name=>path===`/internal/model-settings/${name}`),'ROUTE_NOT_FOUND',404);
+    check(['credential','usage','admission','executor'].some(name=>path===`/internal/model-settings/${name}`),'ROUTE_NOT_FOUND',404);
     let body:unknown;
     try{body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await readBody(request,maxBytes)));}
     catch(error){if(error instanceof ContractError)throw error;throw new ContractError('INVALID_REQUEST_JSON');}
     check(body&&typeof body==='object'&&!Array.isArray(body),'REQUEST_OBJECT_REQUIRED');
     const value=body as Record<string,unknown>,authority=runtime.modelSettingsAuthority;
     check(authority,'MODEL_SETTINGS_UNAVAILABLE',503);
-    if(path.endsWith('/usage')){await runtime.recordModelWireAttempt(value);result={recorded:true};}
+    if(path.endsWith('/executor')){
+      check(Object.keys(value).length===1&&(value.tier==='fast'||value.tier==='thorough'),'MODEL_SETTINGS_EXECUTOR_TIER_INVALID');
+      result=authority.executorModels(value.tier);
+    }
+    else if(path.endsWith('/usage')){await runtime.recordModelWireAttempt(value);result={recorded:true};}
     else if(path.endsWith('/admission'))result=await runtime.modelUsageAdmission(value);
     else{
       const fields=['environment_id','profile','revision','handle'];

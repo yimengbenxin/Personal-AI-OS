@@ -1,3 +1,4 @@
+import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -42,11 +43,11 @@ test('release order: central is healthy before Hermes, then pending admission an
     const record:Admission={principal_id:'owner',session_id:session,processed_event_id:d.processed_event_id,
       payload_sha256:digest({d,session_id:session,skill_sha256:digest('fixture')}),arrival_seq:1,state:'pending',
       idempotency_key:`paios:${key}`,created_at_ms:Date.now(),deadline_ms:Date.now()+600000,policy_version:'startup'};
-    return {key,d,record,skill:'fixture',bytes:0};
+    return {native_binding:{...nativeExecutionBinding(d,session,key,'fixture',['desktop','terminal','file']),profile_home:'/fixture'},key,d,record,skill:'fixture',bytes:0};
   };
   const pending=await seed('pending-admission','session-pending');
   await save('d-session-bindings',digest({principal_id:'owner',processed_event_id:pending.d.processed_event_id}),{session_id:pending.record.session_id});
-  await save('admission-inputs',pending.key,{d:pending.d,skill:'fixture'});await save('admissions',pending.key,pending.record);
+  await save('admission-inputs',pending.key,{native_binding:pending.native_binding,d:pending.d,skill:'fixture'});await save('admissions',pending.key,pending.record);
   const original=await seed('consent-original','session-consent');
   const call:FrozenCall={tool_name:'mcp__messaging__send_message',task_id:'synthetic-task',package:'messaging',invocation:'interactive',
     args:{target:'fixture@example.invalid',message:'Synthetic'},idempotency_key:'synthetic-effect',check_with:'message_status',
@@ -70,8 +71,7 @@ test('release order: central is healthy before Hermes, then pending admission an
         const key=String(req.headers['idempotency-key']),body=JSON.parse(Buffer.concat(parts).toString());
         assert.ok(!runs.has(key),'a recovered admission must not be submitted twice');
         const run={schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',
-          run_id:`synthetic-${runs.size}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running',
-          granted_toolsets:body.grant_toolsets??[]};runs.set(key,run);return json(run);
+          run_id:`synthetic-${runs.size}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};runs.set(key,run);return json(run);
       }
       return json([...runs.values()].find(run=>path.endsWith('/'+run.run_id)));
     });
@@ -79,7 +79,7 @@ test('release order: central is healthy before Hermes, then pending admission an
   await new Promise<void>(resolve=>hermes.listen(0,'127.0.0.1',resolve));
   const address=hermes.address();assert.ok(address&&typeof address!=='string');
   await new Promise<void>((resolve,reject)=>hermes.close(error=>error?reject(error):resolve()));
-  const native=new HermesClient(`http://127.0.0.1:${address.port}`,'synthetic-native-key-abcdefghijklmnop',1000,65536,undefined,
+  const native=new HermesClient(`http://127.0.0.1:${address.port}`,'synthetic-native-key-abcdefghijklmnop',1000,65536,'/fixture',
     async(input,init)=>{if(String(input).endsWith('/health/detailed'))probes++;else if(!hermes.listening)earlyRequests++;return fetch(input,init);});
   const assemblies:ReturnType<typeof createPersonalAIOSAssembly>[]=[];
   const make=()=>{
@@ -122,4 +122,23 @@ for(const busy of [false,true])test(`health remains available during pending/rej
   const health=()=>fetch(`http://127.0.0.1:${address.port}/health`,{signal:AbortSignal.timeout(1000)});
   assert.equal((await health()).status,200);wiring.reject(Error('synthetic wiring failure'));
   await new Promise(r=>setImmediate(r));assert.equal((await health()).status,200);assert.equal(a.server.listening,true);
+});
+
+test('a call that opens while native readiness is awaited defers durable recovery to an idle tick',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'startup-busy-')),storage=new PosixStorage(root);let busy=false;
+  const native=new HermesClient('http://127.0.0.1:1','synthetic-native-key-abcdefghijklmnop',100,8192);
+  const a=createPersonalAIOSAssembly({storage,realtime_busy:()=>busy,native,
+    admission:{max_pending_events:1,max_pending_bytes:8192,max_event_age_ms:1000,poll_interval_ms:50,native_idempotency_retention_ms:1000,policy_version:'busy'},
+    skill:'fixture',max_event_bytes:8192,max_read_bytes:8192,http:{internal_token:'synthetic-internal-key-abcdefghijklmnop',max_request_bytes:8192,request_timeout_ms:1000}});
+  const ready=Promise.withResolvers<boolean>(),asked=Promise.withResolvers<void>(),paused:unknown[][]=[];
+  t.mock.method(a.runtime,'wireCapabilities',async()=>{});t.mock.method(native,'ready',()=>{asked.resolve();return ready.promise;});
+  const runtime=a.runtime as unknown as {admission:{recover():Promise<void>}};
+  const admissions=t.mock.method(runtime.admission,'recover',async()=>{});
+  const activities=t.mock.method(a.runtime,'reconcileActivities',async()=>{});
+  t.mock.method(console,'info',(...args:unknown[])=>{paused.push(args);});t.mock.method(console,'error',()=>{});
+  t.after(async()=>{await a.close();await storage.close();await rm(root,{recursive:true,force:true});});
+  await new Promise<void>(resolve=>a.server.listen(0,'127.0.0.1',resolve));
+  await asked.promise;busy=true;ready.resolve(true);await sleep(50);
+  assert.equal(admissions.mock.callCount()+activities.mock.callCount(),0);
+  assert.ok(paused.some(args=>args[0]==='L5_TIERING_PAUSED'&&args[1]==='realtime_busy'));
 });

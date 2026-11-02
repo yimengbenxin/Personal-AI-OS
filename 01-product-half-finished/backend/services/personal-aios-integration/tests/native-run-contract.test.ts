@@ -11,26 +11,28 @@ test('actual native version producers share one profile/fixed scope/transcript b
  assert.notEqual(memory.session_id,memory.conversation_session_id);
 });
 test('legacy/future version, foreign authenticated profile and invalid permission do not become acceptance',()=>{
- for(const wire of [{...finalWire,schema:undefined},{...finalWire,schema:'hermes.run.v3'},{...finalWire,memory_write:'true'},null,[]]){
+ for(const wire of [{...finalWire,schema:undefined},{...finalWire,schema:'hermes.run.v3'},null,[]]){
   assert.throws(()=>decodeNativeRun(wire,finalWire.profile_home),/HERMES/);
  }
  assert.throws(()=>decodeNativeRun(finalWire,'/foreign-profile'),/HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID/);
 });
-test('retired native write and receipt fields are rejected at the wire boundary',()=>{
+test('retired native write and receipt fields are dropped at the wire boundary',()=>{
  for(const key of ['memory_write','memory_receipt_source','native_memory_receipt_error'])
-  assert.throws(()=>decodeNativeRun({...finalWire,[key]:{}}),/HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID/);
+  assert.equal(key in decodeNativeRun({...finalWire,[key]:{}}),false);
  const changed=structuredClone(finalWire);changed.native_final_response!.sha256='0'.repeat(64);
  assert.equal(decodeNativeRun(changed).native_final_response_error,'NATIVE_FINAL_RESPONSE_BINDING_MISMATCH');
 });
 test('one NativeRun wire boundary rejects status or stop identity drift',()=>{assert.throws(()=>decodeNativeRun(finalWire,undefined,'foreign'),/HERMES_NATIVE_RUN_BINDING_INVALID/);});
 
 
-test('care acceptance preserves rotated native identity and rejects an unisolated or obsolete producer',async()=>{
- const body={input:'care',instructions:'skill',session_id:'owner',care_decision:true as const};
- for(const [session_id,accepted] of [['rotated-tip',true],['owner',false]] as const){
-  const run={run_id:'care-run',session_id,conversation_session_id:'owner',status:'running'};
-  const client=sourceClient({create:async()=>run,status:async()=>run,cancel:async()=>({...run,status:'cancelled'})});
-  if(accepted)assert.equal((await client.create(body,'care-key')).session_id,'rotated-tip');
-  else await assert.rejects(client.create(body,'care-key'),/HERMES_RUN_SCOPE_NOT_ENFORCED/);
+test('named care acceptance uses the already selected transcript and preserves actual native identity',async()=>{
+ const body={input:'care',instructions:'skill',session_id:'isolated-care'};
+ for(const session_id of ['native-tip','isolated-care']){
+  let submitted:unknown;
+  const run={run_id:'care-run',session_id,conversation_session_id:body.session_id,status:'running'};
+  const client=sourceClient({create:async (input:{input:string;instructions:string;session_id:string})=>{submitted=input;return run;},status:async()=>run,cancel:async()=>({...run,status:'cancelled'})});
+  const accepted=await client.create(body,'care-key',undefined,{profile:'yimi-care',profile_home:'/fixture/profiles/yimi-care',conversation_session_id:body.session_id});
+  assert.deepEqual(submitted,body);assert.equal(accepted.session_id,session_id);
+  assert.equal(accepted.conversation_session_id,'isolated-care');assert.equal(accepted.profile_home,'/fixture/profiles/yimi-care');
  }
 });

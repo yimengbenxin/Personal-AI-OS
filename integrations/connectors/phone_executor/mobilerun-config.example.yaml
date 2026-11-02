@@ -66,112 +66,14 @@ agent:
     # Number of server retry attempts
     server_max_retries: 2
 
-# === LLM Profiles ===
-# Define LLM configurations for each agent type
+# Runtime model routes and credentials come only from the model settings service.
+# Non-selecting placeholders prevent Mobilerun from injecting its own default profiles.
 llm_profiles:
-  # Manager: Plans and reasons about task progress
-  manager:
-    provider: DeepSeek
-    model: deepseek-flash
-    base_url: https://api.deepseek.com  # official DeepSeek API; key from PAIOS_DEEPSEEK_KEY_FILE
-    temperature: 0.2
-    kwargs:
-      is_function_calling_model: true  # Mobilerun only infers this for its own DeepSeek model names
-      additional_kwargs:
-        extra_body:
-          thinking:
-            type: disabled
-    # api_key_source: auto  # auto = saved env file first, then shell env; env = shell only; file = saved env file
-    # kwargs: # optional kwargs, add api_key in kwargs if not already in .env
-    #   max_tokens: 8192
-    #
-    # Ollama example — max_tokens is translated to Ollama's num_predict, and
-    # context_window controls num_ctx (defaults to 32768; -1 = model maximum,
-    # which preallocates the full KV cache and can spill to CPU):
-    # provider: Ollama
-    # model: qwen3:8b
-    # base_url: http://localhost:11434
-    # kwargs:
-    #   max_tokens: 2048
-    #   context_window: 32768
-      
-  # Executor: Selects and executes atomic actions
-  executor:
-    provider: DeepSeek
-    model: deepseek-flash
-    base_url: https://api.deepseek.com  # official DeepSeek API; key from PAIOS_DEEPSEEK_KEY_FILE
-    temperature: 0.1
-    kwargs:
-      is_function_calling_model: true  # Mobilerun only infers this for its own DeepSeek model names
-      additional_kwargs:
-        extra_body:
-          thinking:
-            type: disabled
-    # api_key_source: auto
-    # kwargs:
-    #   max_tokens: 4096
-      
-  # Fast Agent: Direct execution agent (XML tool-calling or code generation)
-  fast_agent:
-    provider: DeepSeek
-    model: deepseek-flash
-    base_url: https://api.deepseek.com  # official DeepSeek API; key from PAIOS_DEEPSEEK_KEY_FILE
-    temperature: 0.2
-    kwargs:
-      is_function_calling_model: true  # Mobilerun only infers this for its own DeepSeek model names
-      additional_kwargs:
-        extra_body:
-          thinking:
-            type: disabled
-    # api_key_source: auto
-    # kwargs:
-    #   max_tokens: 8192
-      
-  # App Opener: Opens apps by name/description
-  app_opener:
-    provider: DeepSeek
-    model: deepseek-flash
-    base_url: https://api.deepseek.com  # official DeepSeek API; key from PAIOS_DEEPSEEK_KEY_FILE
-    temperature: 0.0
-    kwargs:
-      is_function_calling_model: true  # Mobilerun only infers this for its own DeepSeek model names
-      additional_kwargs:
-        extra_body:
-          thinking:
-            type: disabled
-    # api_key_source: auto
-    # kwargs:
-    #   max_tokens: 512
-
-  # Structured Output: Extracts structured data from final answers
-  structured_output:
-    provider: DeepSeek
-    model: deepseek-flash
-    base_url: https://api.deepseek.com  # official DeepSeek API; key from PAIOS_DEEPSEEK_KEY_FILE
-    temperature: 0.0
-    kwargs:
-      is_function_calling_model: true  # Mobilerun only infers this for its own DeepSeek model names
-      additional_kwargs:
-        extra_body:
-          thinking:
-            type: disabled
-    # api_key_source: auto
-    # kwargs:
-    #   max_tokens: 2048
-
-  # Thorough tier (PAIOS executor): every role runs this profile with screenshots. It always thinks on SiliconFlow.
-  thorough:
-    provider: OpenAILike
-    model: zai-org/GLM-5.3-Flash
-    base_url: https://api.siliconflow.cn/v1
-    temperature: 0.2
-    kwargs:
-      is_chat_model: true
-      api_key_file_env: PAIOS_SILICONFLOW_KEY_FILE  # variable holding the key file's path, set by the deployment
-      additional_kwargs:
-        extra_body:
-          # Bound thinking to keep the first action responsive.
-          thinking_budget: 1024
+  manager: {provider: "", model: ""}
+  executor: {provider: "", model: ""}
+  fast_agent: {provider: "", model: ""}
+  app_opener: {provider: "", model: ""}
+  structured_output: {provider: "", model: ""}
 
 # === Device Settings ===
 device:

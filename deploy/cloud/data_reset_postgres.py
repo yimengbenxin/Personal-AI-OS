@@ -1,4 +1,4 @@
-"""PostgreSQL reset engine: one partition policy, durable cut and atomic rollback."""
+"""PostgreSQL reset engine: one partition policy, the clear archive and one locked clear transaction."""
 from graphlib import TopologicalSorter
 from pathlib import Path
 import hashlib
@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 
-from data_reset_policy import PG_CLEAR, PG_KEEP, GUARD, require, sync_directory
+from data_reset_policy import PG_CLEAR, PG_KEEP, GUARD, Unreachable, require, sync_directory
 
 PINNED_LEASE = 'lease_ref_id IN (SELECT iphone_lease_ref_id FROM public.apple_physical_canary_bindings UNION SELECT watch_lease_ref_id FROM public.apple_physical_canary_bindings)'
 MIXED = {'public.device_leases': PINNED_LEASE,
@@ -42,12 +42,13 @@ class Postgres:
 
     @classmethod
     def local(cls, prefix, arguments):
-        return cls({'query': prefix + ['psql', '-XAt', '--set', 'ON_ERROR_STOP=1'] + arguments,
-                    'decode': prefix + ['pg_restore', '--data-only', '--no-owner', '--no-acl', '--file=-']})
+        return cls({'query': prefix + ['psql', '-XAt', '--set', 'ON_ERROR_STOP=1'] + arguments})
 
     def query(self, sql):
         result = subprocess.run(self.commands['query'] + ['-q'], input=TEXT_SETTINGS + sql, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode == 2 or result.returncode and 'is not running' in result.stderr:
+            raise Unreachable('RESET_POSTGRES_UNREACHABLE')  # psql's connection exit, or Compose's stopped service
         if result.returncode:
             failure = re.search(r'\bRESET_POSTGRES_(?:WRITER_ACTIVE|CHANGED_SINCE_PLAN|CLEAR_VERIFY_FAILED)\b', result.stderr)
             raise ValueError(failure.group(0) if failure else 'RESET_POSTGRES_QUERY_FAILED')
@@ -111,8 +112,9 @@ class Postgres:
         body += self.clear_sql(before, fresh)
         body += 'IF NOT (' + verified + ") THEN RAISE EXCEPTION 'RESET_POSTGRES_CLEAR_VERIFY_FAILED'; END IF;"
         body += "EXCEPTION WHEN lock_not_available THEN RAISE EXCEPTION 'RESET_POSTGRES_WRITER_ACTIVE'; END;"
-        # No CASCADE and no disabled FKs: any failure rolls back clear and releases all locks.
-        self.query("BEGIN; SET LOCAL temp_file_limit='512MB'; DO " + literal(body) + '; COMMIT;')
+        # No CASCADE and no disabled FKs: any failure rolls back clear and releases all locks. TRUNCATE
+        # RESTART IDENTITY also locks owned sequences; a bounded wait reports WRITER_ACTIVE instead of hanging.
+        self.query("BEGIN; SET LOCAL temp_file_limit='512MB'; SET LOCAL lock_timeout='30s'; DO " + literal(body) + '; COMMIT;')
 
     def order(self, declarations):
         graph = {table: set() for table, _, _, _ in declarations}
@@ -126,13 +128,14 @@ class Postgres:
         order = list(TopologicalSorter(graph).static_order())
         return sorted(declarations, key=lambda declaration: order.index(declaration[0]))
 
-    def dump(self, before=None):
+    def dump(self, before=None, keep=False):
+        """The cleared rows (the offsite copy), or with `keep` the kept rows (the owner-declined keep snapshot)."""
         statements = [TEXT_SETTINGS, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;',
                       'SELECT json_build_object(\'format\',' + literal(FORMAT) + ');']
         declarations = self.declarations() if before is None else planned_tables(before)
         for table, action, predicate, relation in self.order(declarations):
-            if action != 'keep':
-                statements.append(export_rows(table, relation, predicate))
+            if keep or action != 'keep':
+                statements.append(export_rows(table, relation, predicate if keep else 'NOT (' + predicate + ')'))
         sequences = json.loads(self.query("SELECT coalesce(json_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname)),'[]') "
             "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='S' AND n.nspname NOT LIKE 'pg_%';"))
         for sequence in sequences:
@@ -142,11 +145,11 @@ class Postgres:
         return subprocess.Popen(self.commands['query'] + ['-q', '-c', ''.join(statements)],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    def write_dump(self, target, before=None):
+    def write_dump(self, target, before=None, keep=False):
         target = Path(target)
         temporary = target.with_suffix('.partial')
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        process = self.dump(before)
+        process = self.dump(before, keep)
         digest = hashlib.sha256()
         try:
             with temporary.open('wb') as stream:
@@ -175,14 +178,70 @@ class Postgres:
                                      "'cluster',(SELECT system_identifier::text FROM pg_control_system()));"))
 
     def verify_dump(self, path, before):
-        archive = self.prepare_restore(path, before)
-        expected = {row['table']:{'clear_rows':row['clear_rows'], 'clear_sha256':row.get('clear_sha256', row['sha256'])}
+        expected = {row['table']:{'clear_rows':row['clear_rows'], 'clear_sha256':row['clear_sha256']}
                     for row in before if row['action'] != 'keep'}
-        require(self.archive_inventory(archive, before) == expected, 'RESET_POSTGRES_DUMP_PLAN_CHANGED')
+        require(self.archive_inventory(path, before) == expected, 'RESET_POSTGRES_DUMP_PLAN_CHANGED')
 
-    def archive_inventory(self, path, before=None):
+    def restore_keep(self, path, before, log):
+        """Back to the cut point by primary key, parents before children, in one transaction: a kept row that is
+        missing is inserted, one whose row digest differs gets the cut's values. The prior values of every row it
+        replaces go to `log` (root-only) first. A table without a primary key only gets its missing rows back."""
+        rows = {}
+        with Path(path).open('rb') as stream:
+            require(json.loads(stream.readline()) == {'format': FORMAT}, 'RESET_POSTGRES_ARCHIVE_FORMAT')
+            for line in stream:
+                row = json.loads(line)
+                if 'table' in row:
+                    rows.setdefault(row['table'], []).append(row)
+        order = [(table, relation) for table, _, _, relation in self.order(planned_tables(before)) if rows.get(table)]
+        shape = json.loads(self.query(
+            "SELECT coalesce(json_object_agg(n.nspname||'.'||c.relname, json_build_object("
+            "'key',(SELECT json_agg(a.attname ORDER BY array_position(i.indkey::int2[],a.attnum)) FROM pg_index i "
+            "JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey) WHERE i.indrelid=c.oid AND i.indisprimary),"
+            "'columns',(SELECT json_agg(a.attname ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 "
+            "AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity<>'a'))),'{}') FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname||'.'||c.relname=ANY(ARRAY[" +
+            ','.join(literal(table) for table, _ in order) + "]::text[]);") if order else '{}')
+        name = lambda column: '"' + column.replace('"', '""') + '"'
+        prior, statements = [], ['BEGIN;']
+        for table, relation in order:
+            key = shape[table]['key']
+            if key:
+                pairs = ','.join('(' + literal(row['row']) + ',' + literal(row['hash']) + ')' for row in rows[table])
+                matched = ('(' + ','.join('t.' + name(c) for c in key) + ')=(' +
+                           ','.join('(k.r::' + relation + ').' + name(c) for c in key) + ')')
+                prior.append("WITH k(r,h) AS (VALUES " + pairs + ") SELECT json_build_object('table'," + literal(table)
+                             + ",'row'," + ROW_TEXT + ",'hash'," + row_digest() + ') FROM ' + relation + ' t JOIN k ON '
+                             + matched + ' WHERE ' + row_digest() + '<>k.h;')
+                values = [c for c in shape[table]['columns'] if c not in key]
+                change = ('DO UPDATE SET (' + ','.join(map(name, values)) + ')=ROW(' +
+                          ','.join('EXCLUDED.' + name(c) for c in values) + ') WHERE ' + row_digest() + '<>'
+                          if values else 'DO NOTHING')
+                statements += ['INSERT INTO ' + relation + ' AS t SELECT (' + literal(row['row']) + '::' + relation
+                               + ').* ON CONFLICT (' + ','.join(map(name, key)) + ') ' + change
+                               + (literal(row['hash']) if values else '') + ' RETURNING (xmax=0)::text;'
+                               for row in rows[table]]
+            else:
+                statements += ['INSERT INTO ' + relation + ' SELECT (' + literal(row['row']) + '::' + relation + ').* WHERE NOT '
+                               'EXISTS(SELECT 1 FROM ' + relation + ' t WHERE ' + row_digest() + '=' + literal(row['hash'])
+                               + ') RETURNING true::text;' for row in rows[table]]
+        replaced = [line for line in self.query(''.join(prior)).splitlines() if line] if prior else []
+        log = Path(log); log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as stream:
+            stream.write(''.join(line + '\n' for line in replaced)); stream.flush(); os.fsync(stream.fileno())
+        answers = self.query(''.join(statements) + 'COMMIT;').split()
+        return {'kept_rows': sum(map(len, rows.values())), 'inserted': answers.count('true'),
+                'updated': answers.count('false'), 'replaced_log': str(log),
+                'without_primary_key': [table for table, _ in order if not shape[table]['key']]}
+
+    def verify_keep_dump(self, path, before):
+        expected = {row['table']: {'clear_rows': row['keep_rows'], 'clear_sha256': row['keep_sha256']} for row in before}
+        require(self.archive_inventory(path, before, keep=True) == expected, 'RESET_KEEP_SNAPSHOT_UNVERIFIED')
+
+    def archive_inventory(self, path, before=None, keep=False):
         declarations = self.declarations() if before is None else planned_tables(before)
-        result = {table: {'clear_rows': 0, 'hash': hashlib.sha256()} for table, action, _, _ in declarations if action != 'keep'}
+        result = {table: {'clear_rows': 0, 'hash': hashlib.sha256()} for table, action, _, _ in declarations
+                  if keep or action != 'keep'}
         with Path(path).open('rb') as stream:
             require(json.loads(stream.readline()) == {'format': FORMAT}, 'RESET_POSTGRES_ARCHIVE_FORMAT')
             for line in stream:
@@ -192,200 +251,6 @@ class Postgres:
                     current['hash'].update((b'\n' if current['clear_rows'] else b'') + row['hash'].encode())
                     current['clear_rows'] += 1
         return {table: {'clear_rows': row['clear_rows'], 'clear_sha256': row['hash'].hexdigest()} for table, row in result.items()}
-
-    def prepare_restore(self, path, before):
-        """Convert this engine's old custom archive without modifying live rows."""
-        path = Path(path)
-        with path.open('rb') as stream:
-            if stream.read(5) != b'PGDMP':
-                return path
-        declarations = self.order(self.declarations())
-        stages = {table: 'pg_temp.rq102_' + str(index) for index, (table, action, _, _) in enumerate(declarations) if action != 'keep'}
-        actions = {table: action for table, action, _, _ in declarations}
-        predicates = {table: predicate.replace('public.device_leases', stages['public.device_leases'])
-                      for table, _, predicate, _ in declarations}
-        sql = TEXT_SETTINGS + 'BEGIN ISOLATION LEVEL REPEATABLE READ;'
-        for table, stage in stages.items():
-            sql += 'CREATE TEMP TABLE ' + stage + ' (LIKE ' + quoted(table) + ') ON COMMIT DROP;'
-        process = subprocess.Popen(self.commands['query'] + ['-q'], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        decode = self.commands.get('decode')
-        if decode is None:
-            command = self.commands['restore']
-            index = next(i for i, arg in enumerate(command) if Path(arg).name == 'pg_restore')
-            decode = command[:index + 1] + ['--data-only', '--no-owner', '--no-acl', '--file=-']
-        target = path.with_name(path.name + '.clear-v2')
-        temporary = target.with_suffix('.partial')
-        sequences = []
-        try:
-            process.stdin.write(sql.encode())
-            with path.open('rb') as archive:
-                decoder = subprocess.Popen(decode, stdin=archive, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                try:
-                    for statement in sql_statements(decoder.stdout):
-                        if statement.startswith('INSERT INTO '):
-                            match = re.match(r'INSERT INTO ((?:"[^"]+"|[\w]+)\.(?:"[^"]+"|[\w]+))(?=\s)', statement)
-                            require(match is not None, 'RESET_POSTGRES_LEGACY_INSERT')
-                            table = match[1].replace('"', '')
-                            require(table in stages, 'RESET_POSTGRES_LEGACY_TABLE')
-                            tail = statement[match.end():]
-                            require(tail.endswith(' ON CONFLICT DO NOTHING;'), 'RESET_POSTGRES_LEGACY_INSERT')
-                            statement = 'INSERT INTO ' + stages[table] + tail[:-len(' ON CONFLICT DO NOTHING;')] + ';'
-                            process.stdin.write(guarded(actions[table], table, statement).encode())
-                        elif statement.startswith('SELECT pg_catalog.setval('):
-                            match = re.fullmatch(r"SELECT pg_catalog.setval\('([\w.]+)', (\d+), (true|false)\);", statement)
-                            require(match is not None, 'RESET_POSTGRES_LEGACY_SEQUENCE')
-                            sequences.append({'sequence': quoted(match[1]), 'value': int(match[2]), 'called': match[3] == 'true'})
-                        else:
-                            require(statement.startswith('SET ') or statement.startswith('SELECT pg_catalog.set_config('), 'RESET_POSTGRES_LEGACY_STATEMENT')
-                    require(decoder.wait() == 0, 'RESET_POSTGRES_LEGACY_DECODE')
-                finally:
-                    decoder.stdout.close()
-                    if decoder.poll() is None:
-                        decoder.kill()
-                        decoder.wait()
-            # pg_dump includes owned sequence state for the selected outbox table.
-            # Row maxima cannot prove allocated-but-unused cursors from the cut.
-            cursor_sequence = self.query("SELECT pg_get_serial_sequence('public.outbox_events','accepted_activity_cursor');")
-            require(any(row['sequence'] == quoted(cursor_sequence) for row in sequences),
-                    'RESET_POSTGRES_LEGACY_CURSOR_SEQUENCE_REQUIRED')
-            expected = {row['table']: row for row in before}
-            # Only 78d receipts lack clear_sha256. Preserve their existing
-            # custom-dump proof in its original session/JSON digest convention.
-            legacy_receipt = all('clear_sha256' not in row for row in before)
-            sql = 'RESET ALL;' if legacy_receipt else ''
-            proof_text = 'to_jsonb(t)::text' if legacy_receipt else ROW_TEXT
-            for table in MIXED:
-                # The old receipt proves this candidate, including retained refs on revoked bindings.
-                sql += guarded('mixed', table, 'IF ' + fingerprint(stages[table], predicates[table], proof_text) + ' <> '
-                    + literal(expected[table]['keep_sha256']) + ' OR (SELECT count(*) FROM ' + stages[table]
-                    + ' WHERE ' + predicates[table] + ') <> ' + str(expected[table]['keep_rows'])
-                    + " THEN RAISE EXCEPTION 'RESET_POSTGRES_LEGACY_PARTITION_UNRECOVERABLE'; END IF;")
-            sql += TEXT_SETTINGS + 'SELECT json_build_object(\'format\',' + literal(FORMAT) + ');'
-            for table, _, _, _ in declarations:
-                if table in stages:
-                    sql += export_rows(table, stages[table], predicates[table])
-            sql += 'ROLLBACK;'
-            process.stdin.write(sql.encode())
-            process.stdin.close()
-            with temporary.open('wb') as stream:
-                os.chmod(temporary, 0o600)
-                while chunk := process.stdout.read(1 << 20):
-                    require(shutil.disk_usage(target.parent).free > GUARD + len(chunk), 'RESET_POSTGRES_DUMP_CAPACITY')
-                    stream.write(chunk)
-                error = process.stderr.read().decode(errors='replace')
-                if process.wait() != 0:
-                    raise restore_failure(error)
-                for row in sequences:
-                    stream.write((json.dumps(row) + '\n').encode())
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(target)
-            sync_directory(target.parent)
-            return target
-        except BrokenPipeError:
-            try:
-                process.stdin.close()
-            except BrokenPipeError:
-                pass
-            error = process.stderr.read().decode(errors='replace')
-            process.wait()
-            raise restore_failure(error) from None
-        finally:
-            process.stdout.close()
-            process.stderr.close()
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-            temporary.unlink(missing_ok=True)
-
-    def validate_restore(self, path):
-        self.restore(path, commit=False)
-
-    def restore(self, path, commit=True):
-        declarations = self.order(self.declarations())
-        stages = {table: 'pg_temp.rq102_' + str(index) for index, (table, action, _, _) in enumerate(declarations) if action != 'keep'}
-        actions = {table: action for table, action, _, _ in declarations}
-        sql = TEXT_SETTINGS + 'BEGIN; SET CONSTRAINTS ALL IMMEDIATE; LOCK TABLE '
-        sql += ','.join(relation for _, _, _, relation in declarations) + ' IN ACCESS EXCLUSIVE MODE;'
-        # The checkpoint is captured under the same locks as the merge.
-        sql += 'CREATE TEMP TABLE rq102_keep(table_name text PRIMARY KEY, fingerprint text) ON COMMIT DROP;'
-        for table, _, predicate, relation in declarations:
-            sql += 'INSERT INTO rq102_keep VALUES(' + literal(table) + ',' + fingerprint(relation, predicate) + ');'
-            if table in stages:
-                sql += 'CREATE TEMP TABLE ' + stages[table] + ' (LIKE ' + relation + ') ON COMMIT DROP;'
-        sql += "CREATE TEMP TABLE rq102_trigger AS SELECT tgname,tgenabled FROM pg_trigger WHERE tgrelid='public.outbox_events'::regclass "
-        sql += "AND tgname IN ('outbox_events_accepted_activity_cursor_allocator','outbox_events_accepted_activity_notify');"
-        sql += "DO $rq$ DECLARE t record; BEGIN FOR t IN SELECT * FROM rq102_trigger LOOP EXECUTE format('ALTER TABLE public.outbox_events DISABLE TRIGGER %I',t.tgname); END LOOP; END $rq$;"
-        process = subprocess.Popen(self.commands['query'] + ['-q'], stdin=subprocess.PIPE,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        try:
-            process.stdin.write(sql.encode())
-            with Path(path).open('rb') as stream:
-                require(stream.read(5) != b'PGDMP', 'RESET_POSTGRES_LEGACY_PARTITION_REQUIRED')
-                stream.seek(0)
-                require(json.loads(stream.readline()) == {'format': FORMAT}, 'RESET_POSTGRES_ARCHIVE_FORMAT')
-                sequences = []
-                for line in stream:
-                    row = json.loads(line)
-                    if 'sequence' in row:
-                        sequences.append(row)
-                    else:
-                        require(row['table'] in stages, 'RESET_POSTGRES_ARCHIVE_TABLE')
-                        relation = stages[row['table']]
-                        statement = 'INSERT INTO ' + relation + ' SELECT (' + literal(row['row']) + '::' + quoted(row['table']) + ').*;'
-                        process.stdin.write(guarded(actions[row['table']], row['table'], statement).encode())
-            sql = self.clear_sql([{'table': table, 'action': action} for table, action, _, _ in declarations], False)
-            for table, action, _, relation in declarations:
-                if table in stages:
-                    sql += guarded(action, table, 'INSERT INTO ' + relation + ' SELECT * FROM ' + stages[table] + ';')
-            for table, action, predicate, relation in declarations:
-                sql += guarded(action, table, 'IF ' + fingerprint(relation, predicate)
-                    + ' IS DISTINCT FROM (SELECT fingerprint FROM rq102_keep WHERE table_name=' + literal(table)
-                    + ") THEN RAISE EXCEPTION 'RESET_POSTGRES_KEEP_CHANGED'; END IF;")
-                if table in stages:
-                    actual = 'SELECT ' + ROW_TEXT + ' FROM ' + relation + ' t WHERE NOT (' + predicate + ')'
-                    archived = 'SELECT ' + ROW_TEXT + ' FROM ' + stages[table] + ' t'
-                    difference = '((' + actual + ' EXCEPT ALL ' + archived + ') UNION ALL (' + archived + ' EXCEPT ALL ' + actual + '))'
-                    sql += guarded(action, table, 'IF EXISTS' + difference + " THEN RAISE EXCEPTION 'RESET_POSTGRES_CLEAR_CHANGED'; END IF;")
-            for sequence in sequences if commit else []:
-                name = sequence['sequence']
-                value, called = int(sequence['value']), 'true' if sequence['called'] else 'false'
-                sql += 'SELECT setval(' + literal(name) + ',GREATEST(last_value,' + str(value) + '),is_called OR '
-                sql += called + ') FROM ' + name + ';'
-            sql += "DO $rq$ DECLARE t record; BEGIN FOR t IN SELECT * FROM rq102_trigger LOOP EXECUTE format('ALTER TABLE public.outbox_events %s TRIGGER %I',"
-            sql += "CASE t.tgenabled WHEN 'O' THEN 'ENABLE' WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' END,t.tgname); END LOOP; END $rq$;"
-            sql += 'COMMIT;' if commit else 'ROLLBACK;'
-            process.stdin.write(sql.encode())
-            process.stdin.close()
-            error = process.stderr.read().decode(errors='replace')
-            if process.wait() != 0:
-                raise restore_failure(error)
-        except BrokenPipeError:
-            # ON_ERROR_STOP can close stdin before the remaining merge SQL is sent.
-            try:
-                process.stdin.close()
-            except BrokenPipeError:
-                pass
-            error = process.stderr.read().decode(errors='replace')
-            process.wait()
-            raise restore_failure(error) from None
-        finally:
-            process.stderr.close()
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-
-
-def guarded(action, table, statement):
-    code = 'RESET_POSTGRES_CONFLICT_'+action.upper()+'_'+table.replace('.', '_').upper()
-    body = 'BEGIN ' + statement + " EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION '" + code + "_%',SQLSTATE; END;"
-    return 'DO ' + literal(body) + ';'
-
-
-def restore_failure(error):
-    failure = re.search(r'RESET_POSTGRES_CONFLICT_(?:KEEP|MIXED|CLEAR)_[A-Z0-9_]+_[0-9A-Z]{5}', error)
-    return ValueError(failure.group(0) if failure else 'RESET_RESTORE_POSTGRES_FAILED')
 
 
 def fingerprint(relation, predicate, row_text=ROW_TEXT):
@@ -397,10 +262,10 @@ def row_digest(row_text=ROW_TEXT):
     return "encode(sha256(convert_to(" + row_text + ",'UTF8')),'hex')"
 
 
-def export_rows(table, relation, predicate):
+def export_rows(table, relation, where):
     hashed = row_digest()
     return "SELECT json_build_object('table'," + literal(table) + ",'row'," + ROW_TEXT + ",'hash'," + hashed \
-        + ') FROM ' + relation + ' t WHERE NOT (' + predicate + ') ORDER BY ' + hashed + ';'
+        + ') FROM ' + relation + ' t WHERE ' + where + ' ORDER BY ' + hashed + ';'
 
 
 def scan(command, declarations):
@@ -445,71 +310,3 @@ def scan(command, declarations):
         process.stdout.close()
         if process.poll() is None:
             process.kill(); process.wait()
-
-
-def sql_statements(lines):
-    """Split pg_restore INSERT output; quoted row bytes can contain newlines and SQL."""
-    buffer, quote, dollar, block, escaped = [], None, None, 0, False
-    for line in lines:
-        if not buffer and line.startswith(('\\restrict ', '\\unrestrict ')):
-            continue
-        index = 0
-        while index < len(line):
-            char = line[index]
-            pair = line[index:index + 2]
-            if block:
-                if pair in ('/*', '*/'):
-                    block += 1 if pair == '/*' else -1
-                    index += 2
-                else:
-                    index += 1
-                continue
-            if dollar:
-                if line.startswith(dollar, index):
-                    buffer.append(dollar)
-                    index += len(dollar)
-                    dollar = None
-                else:
-                    buffer.append(char)
-                    index += 1
-                continue
-            if quote:
-                buffer.append(char)
-                if escaped and char == '\\':
-                    index += 1
-                    require(index < len(line), 'RESET_POSTGRES_LEGACY_STRING')
-                    buffer.append(line[index])
-                elif char == quote:
-                    if index + 1 < len(line) and line[index + 1] == quote:
-                        index += 1
-                        buffer.append(quote)
-                    else:
-                        quote = None
-                index += 1
-                continue
-            if pair == '--':
-                if buffer:
-                    buffer.append('\n')
-                break
-            if pair == '/*':
-                block = 1
-                index += 2
-                continue
-            if char in ("'", '"'):
-                quote = char
-                escaped = char == "'" and bool(buffer) and buffer[-1] in ('E', 'e')
-            elif char == '$':
-                match = re.match(r'\$(?:[A-Za-z_]\w*)?\$', line[index:])
-                if match:
-                    dollar = match[0]
-                    buffer.append(dollar)
-                    index += len(dollar)
-                    continue
-            buffer.append(char)
-            index += 1
-            if char == ';':
-                yield ''.join(buffer).strip()
-                buffer = []
-        if not quote and not dollar and not block and not ''.join(buffer).strip():
-            buffer = []
-    require(not quote and not dollar and not block and not ''.join(buffer).strip(), 'RESET_POSTGRES_LEGACY_SQL_INCOMPLETE')

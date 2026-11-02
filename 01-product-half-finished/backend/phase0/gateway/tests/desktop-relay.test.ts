@@ -34,7 +34,7 @@ const errorCode=(result:unknown)=>(result as {structuredContent?:{error?:{code?:
 const settle=async()=>{for(let n=0;n<20;n++)await new Promise<void>(resolve=>setImmediate(resolve));};
 async function eventually(check:()=>boolean){for(let n=0;n<400;n++){if(check())return;await new Promise<void>(resolve=>setTimeout(resolve,5));}assert.fail('desktop condition did not arrive');}
 type MacHandler=(request:CallToolRequest,extra:{requestId:string|number;signal:AbortSignal},server:Server)=>Promise<CallToolResult>;
-async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVision?:HermesClient['analyzeVision'];owner?:boolean;onManifest?:()=>void;runtime?:Pick<PersonalAIOSRuntime,'terminals'|'desktopReady'|'time_zone'>;mismatch?:boolean;config?:unknown;capability?:boolean;handler?:MacHandler;prepareDownload?:Awaited<ReturnType<typeof createDesktopFiles>>['prepareDownload']}={}) {
+async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVision?:HermesClient['analyzeVision'];owner?:boolean;onManifest?:()=>void;runtime?:Parameters<typeof createDesktopRelay>[0]['runtime'];meeting?:boolean;presentationContext?:()=>unknown;mismatch?:boolean;config?:unknown;capability?:boolean;handler?:MacHandler;prepareDownload?:Awaited<ReturnType<typeof createDesktopFiles>>['prepareDownload']}={}) {
   const root=await fs.mkdtemp(join(tmpdir(),'desktop-relay-')),errors:unknown[]=[],clients:Client[]=[],stops:(()=>void)[]=[],macServers:Server[]=[];
   const rows=['phone','mac','mac-two'].map(id=>({device_id:id,user_id:'owner',device_class:id==='phone'?'iphone':'mac',status:'active',paired_at:at,label:id,
     recipient_public_key:'pk',device_credential_ref:{},media:['data'],governance:{terminal_capabilities:id==='phone'?PHONE_CAPABILITIES:MAC_CAPABILITIES}}));
@@ -53,7 +53,7 @@ async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVis
     readCurrentBinding:async()=>undefined,deviceId:'phone',participant:{roomPort:new Room()} as never,onError:error=>errors.push(error)}):undefined;
   const files=await createDesktopFiles({...config.files,inbox:join(root,'inbox'),workshop:join(root,'workshop'),onError:error=>errors.push(error)});
   // Register the real relay after the owner has built its HTTP server, with isolated transfer directories.
-  const relay=(await createDesktopRelay({config:settings.config??{},...(settings.capability?{capabilityCatalog:new Set(['mcp__desktop__list_allowed_directories'])}:{}),analyzeVision:settings.analyzeVision??(async()=>assert.fail('Unexpected vision call')),runtime,sources:{revalidate:async device=>{if(rows.find(row=>row.device_id===device.device_id)?.status!=='active')throw Object.assign(new Error('PAIRED_DEVICE_REVOKED'),{status:403});return device;}},pool:pool as never,http,onError:error=>errors.push(error),files:settings.prepareDownload?{...files,prepareDownload:settings.prepareDownload}:files}))!;
+  const relay=(await createDesktopRelay({config:settings.config??{},...(settings.capability||settings.meeting?{capabilityCatalog:new Set([...(settings.capability?['mcp__desktop__list_allowed_directories']:[]),...(settings.meeting?['mcp__meeting_assistant__read_deck']:[])])}:{}),analyzeVision:settings.analyzeVision??(async()=>assert.fail('Unexpected vision call')),runtime,sources:{revalidate:async device=>{if(rows.find(row=>row.device_id===device.device_id)?.status!=='active')throw Object.assign(new Error('PAIRED_DEVICE_REVOKED'),{status:403});return device;}},pool:pool as never,http,onError:error=>errors.push(error),files:settings.prepareDownload?{...files,prepareDownload:settings.prepareDownload}:files}))!;
   const listener=owner?.assembly.server??createPersonalAIOSServer(runtime as never,http);await new Promise<void>(resolve=>listener.listen(0,'127.0.0.1',resolve));
   const address=listener.address();assert.ok(address&&typeof address!=='string');const url=new URL(`http://127.0.0.1:${address.port}/internal/desktop/mcp`);
   const connect=async()=>{const client=new Client({name:'hermes-fixture',version:'1'},{capabilities:{elicitation:{form:{}}}}),transport=new StreamableHTTPClientTransport(url,{requestInit:{headers:{authorization:`Bearer ${token}`}}});
@@ -67,8 +67,8 @@ async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVis
       room.handleStreamHeader({streamId,topic:DESKTOP_MCP_TOPIC,mimeType:'application/json',totalLength:BigInt(declared??bytes.length),timestamp:0n,attributes:{v:'1'},contentHeader:{case:'byteHeader',value:{name:'frame'}}},identity);
       if(declared===undefined){room.handleStreamChunk({streamId,content:bytes,chunkIndex:0n});room.handleStreamTrailer({streamId});}return streamId;};
     const macTransport:Transport={start:async()=>{},close:async()=>{},send:async message=>{if('id' in message&&'result' in message&&Array.isArray(message.result.tools))listed=true;receive(message);if('id' in message&&'result' in message&&Array.isArray(message.result.tools))settings.onManifest?.();}};
-    const server=new Server({name:'fake-mac',version:'1'},{capabilities:{tools:{listChanged:false}}});macServers.push(server);
-    server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:mismatch?manifest.tools.map((tool:any,index:number)=>index===0?{...tool,description:'wrong version'}:tool):presentation?[...manifest.tools,...presentationTools]:manifest.tools}));
+    const server=new Server({name:'fake-mac',version:'1'},{capabilities:{tools:{listChanged:true}}});macServers.push(server);
+    server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:mismatch?manifest.tools.map((tool:any,index:number)=>index===0?{...tool,description:'wrong version'}:tool):presentation?[...manifest.tools,...presentationTools]:manifest.tools,...(settings.presentationContext?{_meta:{'ai.yimi.presentation':settings.presentationContext()}}:{})}));
     server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{calls.push({request,id:extra.requestId,signal:extra.signal});return handler(request,extra,server);});
     await server.connect(macTransport);
     // Fixture models departure dropping undelivered streams; this is not an SDK close guarantee.
@@ -185,7 +185,7 @@ test('production owner assembly attaches a shared Mac, initializes its Swift-sha
   assert.deepEqual((await f.client.callTool({name:'list_allowed_directories',arguments:{}})).structuredContent,{directories:[]});
   assert.equal(f.requests.filter(message=>message.method==='initialize').length,2);
   assert.deepEqual(f.transitions.map(row=>row.transition),['attached','ready','stopped','attached','ready']);
-  assert.equal(f.transitions[2].reason,'detached');assert.notEqual(f.transitions[3].peer_id,firstPeer);
+  assert.equal(f.transitions[2].reason,'detached');assert.equal(f.transitions[2].code,'DESKTOP_CANCELLED','our own close is not a timeout');assert.notEqual(f.transitions[3].peer_id,firstPeer);
   assert.deepEqual(f.errors,[]);
 });
 
@@ -683,4 +683,61 @@ test('invalid execution binding and cancelled requests deliver zero bytes to eit
   const abort=new AbortController();abort.abort();const result=await f.relay.invokePresentation(p.binding,'presentation_apply_text',p.apply,abort.signal);
   assert.equal((result.structuredContent as any).status.reason_code,'DESKTOP_CANCELLED');
   assert.equal(active.calls.length,0);assert.equal(target.calls.length,0);assert.deepEqual(f.errors,[]);
+});
+
+
+test('optional presentation metadata follows relay selection, pause, resume, revoke and teardown',{timeout:10000},async t=>{
+  const p=presentationFixture(),contexts:any[]=[],ended:string[]=[];
+  let value:any={target:p.target,shared_window_id:42,origin_processed_event_id:'d:owner',session_id:'conversation',attachment_grant_id:'grant:demo'};
+  let pending:ReturnType<typeof Promise.withResolvers<void>>|undefined,entered=false,denySelection=false;
+  let pendingEnd:ReturnType<typeof Promise.withResolvers<void>>|undefined,ending=false,pauseEnds=0;
+  const runtime={time_zone:'UTC',terminals:()=>[],desktopReady:async()=>{},
+    meetingDesktopContext:async(device:RegisteredDevice,selection:any)=>{entered=true;await pending?.promise;
+      if(denySelection)throw Object.assign(new Error('MEETING_FILE_GRANT_MISMATCH'),{status:403});contexts.push({device:device.device_id,selection});},
+    meetingDesktopDisconnected:async(_device:RegisteredDevice,reason:string)=>{if(reason==='DESKTOP_PAUSED'&&++pauseEnds===3){ending=true;await pendingEnd?.promise;}ended.push(reason);}};
+  const disabled=await fixture(t,{runtime,presentationContext:()=>value});
+  const disabledMac=await disabled.attachMac('mac-two',p.handler,false,true);await settle();
+  assert.equal(contexts.length,0,'default-off catalog must not start presentation context');disabledMac.stop();await settle();ended.length=0;
+  const staleRoom=new Room(),removed:string[]=[];let leaves=0;
+  const unregister=staleRoom.unregisterByteStreamHandler.bind(staleRoom);
+  t.mock.method(staleRoom,'unregisterByteStreamHandler',(topic:string)=>{removed.push(topic);unregister(topic);});
+  const staleStops=disabled.relay.extensions.map(extension=>extension.attach?.({device:disabled.source('mac'),room:staleRoom as never,identity:'credential-mac',current:()=>false,leave:async()=>{leaves++;},publish:async()=>{}}));
+  t.after(()=>{for(const stop of staleStops)stop?.();});
+  await settle();assert.equal(leaves,1,'stale default-off attachment leaves once');
+  assert.equal(disabled.relay.paused('mac'),undefined,'stale default-off attachment removes its peer');
+  assert.deepEqual(removed.sort(),[DESKTOP_FILE_TOPIC,DESKTOP_MCP_TOPIC].sort(),'stale attachment closes both stream handlers');
+  assert.deepEqual(ended,['DESKTOP_TIMEOUT']);assert.equal(contexts.length,0);ended.length=0;
+  const f=await fixture(t,{runtime,meeting:true,presentationContext:()=>value});
+  const legacy=await f.attachMac();await settle();assert.equal(contexts.length,0,'ordinary desktop tool list cannot select');legacy.stop();await settle();ended.length=0;
+  pending=Promise.withResolvers<void>();entered=false;const first=value;
+  const mac=await f.attachMac('mac-two',p.handler,false,true);await eventually(()=>entered);
+  value={...value,shared_window_id:43};await mac.server.sendToolListChanged();await settle();
+  pending.resolve();pending=undefined;await eventually(()=>contexts.length===2);
+  assert.deepEqual(contexts[0],{device:'mac-two',selection:first});assert.equal(contexts[1].selection.shared_window_id,43,'initial in-flight notification is consumed without waiting for polling');
+  const selected=value;value=null;await mac.server.sendToolListChanged();
+  await eventually(()=>contexts.length===3);assert.equal(contexts[2].selection,null);
+  denySelection=true;value=selected;await mac.server.sendToolListChanged();await eventually(()=>f.errors.length===1);
+  assert.match(String(f.errors[0]),/MEETING_FILE_GRANT_MISMATCH/);assert.equal(ended.length,0,'selection denial does not revoke a paired Mac');
+  assert.equal((await f.relay.invokePresentation(p.binding,'presentation_snapshot',{target:p.target,shared_window_id:null})).structuredContent.status.state,'succeeded');denySelection=false;
+  pending=Promise.withResolvers<void>();entered=false;value=selected;await mac.server.sendToolListChanged();await eventually(()=>entered);
+  const pausing=f.relay.pause('owner','mac-two',true);await settle();assert.equal(ended.length,0,'pause cleanup waits for an admitted selection');
+  pending.resolve();await pausing;pending=undefined;await eventually(()=>ended.includes('DESKTOP_PAUSED'));
+  let count=contexts.length;value={...selected,shared_window_id:44};await mac.server.sendToolListChanged();await settle();assert.equal(contexts.length,count);
+  await f.relay.pause('owner','mac-two',false);await eventually(()=>contexts.length===count+1);
+  assert.equal(contexts.at(-1).selection.shared_window_id,44,'resume fetches current metadata');
+  pendingEnd=Promise.withResolvers<void>();value={...selected,shared_window_id:45};
+  const toggles=[true,false,true,false].map(paused=>f.relay.pause('owner','mac-two',paused));
+  try{await eventually(()=>ending);await settle();assert.equal(contexts.length,count+1,'superseded resume cannot start during later pause teardown');}finally{pendingEnd.resolve();}
+  await Promise.all(toggles);pendingEnd=undefined;await eventually(()=>contexts.length===count+2);
+  assert.equal(contexts.at(-1).selection.shared_window_id,45);count++;
+  f.relay.revoked('owner','mac-two');await eventually(()=>ended.includes('DESKTOP_REVOKED'));
+  await mac.server.sendToolListChanged();await settle();assert.equal(contexts.length,count+1);
+  const reconnected=await f.attachMac('mac-two',p.handler,false,true);await eventually(()=>contexts.length===count+2);
+  pending=Promise.withResolvers<void>();entered=false;await reconnected.server.sendToolListChanged();await eventually(()=>entered);
+  const replacing=f.attachMac('mac-two',p.handler,false,true);await settle();
+  assert.equal(contexts.length,count+2,'replacement waits for old selection and teardown');
+  pending.resolve();pending=undefined;const replacement=await replacing;await eventually(()=>contexts.length===count+4);
+  const disconnected=ended.length;replacement.stop();await eventually(()=>ended.length===disconnected+1);
+  await replacement.server.sendToolListChanged();await settle();assert.equal(contexts.length,count+4);
+  assert.equal(f.errors.length,1);assert.deepEqual(disabled.errors,[]);
 });

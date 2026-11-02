@@ -99,25 +99,23 @@ class Stores:
         write(root('errands'), 'job.done', b'{"result":"history"}')
         write(root('owner'), 'central-storage/effect-consents/'+'c'*64, encoded({'kind':'send','recipient':'synthetic owner','confirmed_at':'2026-10-25'}))
         write(root('owner'), 'central-storage/effect-consents/'+'d'*64, encoded({'kind':'delete','run_id':'synthetic history'}))
-        for folder, filename, source in [('timeline','timeline.sqlite','timeline.ts'),('care','care.sqlite','care/authority.ts')]:
-            target = root('owner') / 'central-storage' / folder / filename
-            target.parent.mkdir()
-            with sqlite3.connect(target) as db:
-                code=(ROOT/'01-product-half-finished/backend/services/personal-aios-integration/src'/source).read_text()
-                db.executescript(code.split('const DDL=',1)[1].split('`',1)[1].split('`;',1)[0])
-                for principal in ('owner','guest'):
-                    if folder == 'timeline':
-                        db.execute("INSERT INTO items(principal_id,item_id,kind,via,text,at_ms,source_class) VALUES(?,?,'owner','text',?,1,'iphone')",
-                                   (principal,principal,'synthetic-private-history-marker'))
-                    else:
-                        db.execute('INSERT INTO events(care_id,principal_id,device_id,at_ms) VALUES(?,?,?,1)',(principal,principal,'phone'))
-                        db.execute('INSERT INTO timeline VALUES(?,1,?)',(principal,'synthetic-private-history-marker'))
+        care = root('owner') / 'central-storage/care/care.sqlite'
+        care.parent.mkdir()
+        with sqlite3.connect(care) as db:
+            code=(ROOT/'01-product-half-finished/backend/services/personal-aios-integration/src/care/authority.ts').read_text()
+            db.executescript(code.split('const DDL=',1)[1].split('`',1)[1].split('`;',1)[0])
+            for principal in ('owner','guest'):
+                db.execute('INSERT INTO events(care_id,principal_id,device_id,at_ms) VALUES(?,?,?,1)',(principal,principal,'phone'))
+                db.execute('INSERT INTO timeline VALUES(?,1,?)',(principal,'synthetic-private-history-marker'))
         payment = root('owner') / 'central-storage/payment/payment.sqlite'
         payment.parent.mkdir()
-        ddl = (ROOT / '01-product-half-finished/backend/services/personal-aios-integration/src/payment/store.ts').read_text().split('const DDL=`',1)[1].split('`;',1)[0]
+        payment_module = ROOT / '01-product-half-finished/backend/services/personal-aios-integration/src/payment/store.ts'
+        prepared = subprocess.run(['node', '--input-type=module', '-e',
+            'import {PaymentStore} from ' + json.dumps(str(payment_module)) + ';PaymentStore.open(process.argv[1]).close();',
+            str(payment.parent)], capture_output=True)
+        assert prepared.returncode == 0, 'synthetic payment preparation failed'
         with sqlite3.connect(payment) as db:
-            db.executescript(ddl)
-            db.execute("INSERT INTO meta VALUES('schema','paios.payment-store.v1')")
+            db.execute('PRAGMA journal_mode=DELETE')
             db.execute("INSERT INTO meta VALUES('environment','production')")
             db.execute("INSERT INTO meta VALUES('payment-context:old','synthetic-private-history-marker')")
             db.execute("INSERT INTO policy VALUES('owner',1,1,0,'{}',NULL,1)")
@@ -146,3 +144,13 @@ class Stores:
                                 capture_output=True,text=True)
         assert result.returncode == 0, 'synthetic registry/model settings worker failed: ' + result.stderr[-1200:]
         return json.loads(result.stdout)
+
+
+def kit(directory, mutation=''):
+    """An executable backup command (the kit's role) that copies into directory/K and writes the receipt."""
+    directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
+    wrapper = directory / ('backup-command' + ('-' + mutation if mutation else ''))
+    wrapper.write_text('#!/bin/sh\nexec ' + sys.executable + ' ' + str(ROOT / 'tests/hermes/data_reset_kit_fixture.py')
+                       + ' --dest ' + str(directory / 'K') + (' --mutation ' + mutation if mutation else '') + ' "$@"\n')
+    wrapper.chmod(0o700)
+    return str(wrapper)

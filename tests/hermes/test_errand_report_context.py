@@ -1,46 +1,61 @@
-"""Cross-conversation reports enter the native completion from the existing OUT source."""
+"""Receipt context comes from the platform model RPC, never a child/job transcript parser."""
+import copy
 import json
-from types import SimpleNamespace
 
-from gateway.platforms.api_run_delegation import RunDelegation
-from integrations.hermes.personal_aios import PersonalAIOSProvider
+import pytest
+
+from integrations.hermes.yimi_gateway import Gateway
 
 
-def test_native_completion_reads_job_bound_out_report_from_another_conversation(monkeypatch):
-    from agent.memory_manager import MemoryManager
-    from gateway.session_context import set_session_vars, clear_session_vars
-    provider = PersonalAIOSProvider.__new__(PersonalAIOSProvider)
-    reports = [{'job_id': 'job-a', 'source': {'session_id': 'conversation-a', 'run_id': 'run-a',
-                'processed_event_id': 'd:a'}, 'status': 'sealed', 'reply_text': 'Exact earlier reply.',
-                'generated': True, 'publication': {'published_text_through_seq': 1}, 'delivery_status': 'unknown'}]
+IDS = {'session_id': 'native-conversation-b', 'task_id': 'native-child', 'turn_id': 'native-turn',
+       'tool_call_id': 'model-read', 'api_request_id': 'native-attempt'}
+
+
+def test_model_context_uses_exact_admitted_receipt_membership_without_promoting_child_claims(monkeypatch):
+    gateway = Gateway({'capability_tools': []})
+    report = {'model_view': '样本尚不清楚：服务未确认。', 'deferred_count': 2,
+              'refs': [{'receipt_ref': 'immutable-receipt-a', 'origin_run': 'run-a',
+                        'job_id': 'opaque-job', 'job_revision': 3}]}
+    request = {'messages': [{'role': 'user', 'content': 'Read the result'},
+        {'role': 'assistant', 'content': 'A misleading child claims every operation completed.'}], 'tools': []}
+    before = copy.deepcopy(request)
     calls = []
-    def request(path, body):
-        calls.append((path, body))
-        return {'prior_reports': reports}
-    monkeypatch.setattr(provider, '_request', request)
-    manager = MemoryManager.__new__(MemoryManager)
-    manager._providers = [provider]
-    agent = SimpleNamespace(session_id='transcript-b', _paios_tool_conversation='conversation-b',
-        _paios_principal_id='owner', _memory_manager=manager, _interrupt_requested=False)
-    bridge = RunDelegation(agent, lambda _: None)
-    bridge.results.put({'delegation_id': 'delegate-b', 'goal': 'Report job-a', 'status': 'completed',
-        'results': [{'status': 'completed', 'summary': 'A misleading child summary.', 'task_records': [
-            {'tool': 'phone_status', 'request': {'job_id': 'job-a'}, 'result': {'job_id': 'job-a', 'status': 'completed'}}]}]})
-    received = []
-    token = set_session_vars(platform='api_server', session_id='transcript-b', session_key='run-b')
-    try:
-        bridge.resume({'messages': []}, lambda text, history: received.append(json.loads(text.split('\n', 1)[1])) or {'messages': history})
-    finally:
-        clear_session_vars(token)
-    assert calls == [('/internal/hermes/errand-report-context', {
-        'context': {'run_id': 'run-b', 'session_id': 'conversation-b'}, 'job_ids': ['job-a']})]
-    assert received[0]['prior_reports'] == reports
-    assert received[0]['prior_reports'][0]['delivery_status'] == 'unknown'
+
+    def rpc(operation, body):
+        calls.append((operation, body))
+        return {'tools': [], 'report': report}
+
+    monkeypatch.setattr(gateway, 'rpc', rpc)
+    wire = gateway.model(request, api_mode='chat_completions', **IDS)['request']
+    assert request == before
+    assert wire['messages'][:-1] == before['messages']
+    assert json.loads(wire['messages'][-1]['content'].split('\n', 1)[1]) == report
+    assert calls == [('model', {**IDS, 'api_mode': 'chat_completions', 'tools': []})]
+    assert 'messages' not in calls[0][1]
+    assert 'task_records' not in calls[0][1]
+    assert 'job_ids' not in calls[0][1]
+    assert 'misleading' not in wire['messages'][-1]['content']
 
 
-def test_generic_hermes_completion_does_not_require_personal_aios():
-    bridge = RunDelegation(SimpleNamespace(_interrupt_requested=False), lambda _: None)
-    bridge.results.put({'delegation_id': 'generic', 'goal': 'Generic', 'status': 'completed'})
-    received = []
-    bridge.resume({'messages': []}, lambda text, history: received.append(text) or {'messages': history})
-    assert json.loads(received[0].split('\n', 1)[1])['prior_reports'] == []
+def test_generic_model_context_without_receipts_keeps_native_messages_unchanged(monkeypatch):
+    gateway = Gateway({'capability_tools': []})
+    request = {'messages': [{'role': 'assistant', 'content': 'Native completion claim.'}], 'tools': []}
+    monkeypatch.setattr(gateway, 'rpc', lambda operation, body:
+                        {'tools': [], 'report': {'refs': [], 'deferred_count': 0, 'model_view': ''}})
+    assert gateway.model(request, api_mode='chat_completions', **IDS)['request'] == request
+
+
+@pytest.mark.parametrize('failure,passes', [(OSError('receipt source unreachable'), True),
+                                             (ValueError('malformed model context'), False)])
+def test_model_context_transport_failure_passes_the_request_and_other_errors_raise(monkeypatch, failure, passes):
+    gateway = Gateway({'capability_tools': []})
+    request = {'messages': [{'role': 'user', 'content': 'fixture'}], 'tools': [{'name': 'paios_l5_read'}]}
+    before = copy.deepcopy(request)
+    monkeypatch.setattr(gateway, 'rpc', lambda operation, body: (_ for _ in ()).throw(failure))
+    if passes:
+        assert gateway.model(request, api_mode='chat_completions', **IDS) is None
+    else:
+        with pytest.raises(ValueError) as caught:
+            gateway.model(request, api_mode='chat_completions', **IDS)
+        assert caught.value is failure
+    assert request == before

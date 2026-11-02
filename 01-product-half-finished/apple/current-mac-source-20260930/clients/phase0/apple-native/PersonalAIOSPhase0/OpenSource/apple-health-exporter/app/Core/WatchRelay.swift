@@ -18,7 +18,7 @@ struct WatchRelaySources {
     func state(revision: UInt64, scope: WatchBindingScope?, currentOwner: (String?, String?) -> Bool) -> WatchYimiState {
         let link: WatchYimiLink = scope == nil ? .watch_unregistered : serverReachable ? .ok : .server_unreachable
         let current = scope != nil && currentOwner(ownerIdentity, ownerPairingIdentity)
-        let item = current ? items.last(where: { $0.kind == .her }) : nil
+        let item = current ? items.last(where: { $0.kind == .her && $0.callDuration == nil }) : nil
         let latest = item.map { item in
             let message = AssistantNotificationMessage.assistantReply(identifier: item.id, text: item.text,
                 privacy: item.privacy, locked: true, active: false)

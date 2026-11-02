@@ -73,6 +73,20 @@
         "long_running": {
           "type": "boolean"
         },
+        "prepared_resource_release": {
+          "type": "object",
+          "properties": {
+            "reference": {"type": "string", "minLength": 1},
+            "original_tool": {"type": "string", "minLength": 1},
+            "outcomes": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {"type": "string", "minLength": 1}
+            }
+          },
+          "required": ["reference", "original_tool", "outcomes"],
+          "additionalProperties": false
+        },
         "send_consent": {
           "type": "object",
           "properties": {

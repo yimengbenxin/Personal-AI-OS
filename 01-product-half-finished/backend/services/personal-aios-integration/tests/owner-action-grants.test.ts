@@ -24,16 +24,16 @@ test('I17 action grants distinguish explicit owner requests, trusted continuatio
   }
   for(const kind of ['scheduled_task','build_task'])assert.deepEqual(await ownerActionGrant(event({origin:'device_observation',user_identity:'unknown',media_type:'app_event',source:{channel:'background_scheduled'},content:{app_event:{kind}}})),[]);
 });
-test('I17 native acceptance must echo the exact grant set; dropped/different acknowledgement stops the accepted run',async()=>{
-  for(const ack of [undefined,[],['desktop'],grants]){
-    let stops=0;
-    const client=new HermesClient('http://127.0.0.1:1','synthetic-grant-key-abcdefghijkl',10000,1048576,undefined,async(input)=>{
-      if(String(input).endsWith('/stop'))stops++;
-      return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'grant-run',session_id:'s',conversation_session_id:'s',status:'running',...(ack===undefined?{}:{granted_toolsets:ack})});
-    });
-    const result=client.create({input:'owner request',instructions:'test',session_id:'s',grant_toolsets:grants},'key');
-    if(ack===grants){await result;assert.equal(stops,0);}else{await assert.rejects(result,/HERMES_RUN_SCOPE_NOT_ENFORCED/u);assert.equal(stops,1);}
-  }
+test('native acceptance uses the primitive wire contract while action grants stay platform-owned',async()=>{
+  let submitted:unknown;
+  const client=new HermesClient('http://127.0.0.1:1','synthetic-grant-key-abcdefghijkl',10000,1048576,undefined,async(_input,init)=>{
+    submitted=JSON.parse(String(init?.body));
+    return Response.json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'grant-run',session_id:'s',conversation_session_id:'s',status:'running'});
+  });
+  const result=await client.create({input:'owner request',instructions:'test',session_id:'s'},'key');
+  assert.deepEqual(submitted,{input:'owner request',instructions:'test',session_id:'s'});
+  assert.equal(result.session_id,'s');assert.equal(Object.hasOwn(result,'granted_toolsets'),false);
+  assert.deepEqual(await ownerActionGrant(event()),grants);
 });
 
 test('payment eligibility helper cannot attest paired PTT identity or grant native action toolsets',async()=>{

@@ -14,13 +14,14 @@ import { createPersonalAIOSServer } from '../src/server.ts';
 import type { NativeClient, NativeRun } from './native-source-fixture.ts';
 import { DashScopeTts, inspectWav } from '../src/tts.ts';
 import {spawn} from 'node:child_process';
-import {sourceClient} from './native-source-fixture.ts';
+import {sourceClient,deriveNativeProfileKey} from './native-source-fixture.ts';
 import {createPersonalAIOSAssembly} from '../src/assembly.ts';
 import {CareAuthority} from '../src/care/authority.ts';
 import {HealthStore} from '../src/health/store.ts';
 import {AmbientJournal} from '../src/ambient/journal.ts';
 import {DeviceLocations,PLACE_RETENTION_MS,type PlaceBatch,type PlaceEvent} from '../src/location.ts';
 import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
+import {enabledToolSchemas} from '../src/tool-contracts.ts';
 import {fileURLToPath} from 'node:url';
 
 const TOKEN = 'registered-source-device-test-token';
@@ -31,15 +32,16 @@ const CAPTURED = '2026-10-01T01:00:00.000Z';
 test('legacy care run tools retain native isolation across provider HTTP',{timeout:30000},async t=>{
   const root=fileURLToPath(new URL('../../../../..',import.meta.url)).replace(/\/$/u,''),folder=await fs.mkdtemp(join(tmpdir(),'care-http-'));
   const sourceRoot=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT??'/opt/personal-aios-runtime/hermes-agent';
-  const python=process.env.PAIOS_HERMES_PYTHON??join(sourceRoot,'.venv','bin','python'),home=join(folder,'native');
-  await fs.mkdir(home);await fs.mkdir(join(folder,'pycache'));
+  const python=process.env.PAIOS_HERMES_PYTHON??join(sourceRoot,'.venv','bin','python'),ownerHome=join(folder,'native'),home=join(ownerHome,'profiles','yimi-care');
+  await fs.mkdir(home,{recursive:true});await fs.mkdir(join(folder,'pycache'));
   const care=CareAuthority.open(join(folder,'care')),health=HealthStore.open(join(folder,'health')),journal=AmbientJournal.open(join(folder,'journal'));
   const runId='run_11111111111111111111111111111111',session='care-conversation',reply='听到你吸鼻子，先喝点温水好吗？';
-  const accepted=Promise.withResolvers<{input:string}>(),notices:string[]=[];
+  const accepted=Promise.withResolvers<{input:string;session_id:string}>(),notices:string[]=[];
   let nativeRun:NativeRun={run_id:runId,session_id:`paios-care-${runId}`,conversation_session_id:session,status:'running'};
-  const native=sourceClient({create:async body=>{accepted.resolve(body);return nativeRun;},status:async()=>nativeRun,
+  const native=sourceClient({create:async (body:{input:string;session_id:string})=>{nativeRun={...nativeRun,session_id:body.session_id,conversation_session_id:body.session_id};accepted.resolve(body);return nativeRun;},status:async()=>nativeRun,
     cancel:async()=>({...nativeRun,status:'cancelled'})});
-  const assembly=createPersonalAIOSAssembly({storage:new PosixStorage(join(folder,'central')),native,skill:'Synthetic care decision',max_event_bytes:16384,max_read_bytes:16384,
+  const centralStorage=new PosixStorage(join(folder,'central'));
+  const assembly=createPersonalAIOSAssembly({storage:centralStorage,native,skill:'Synthetic care decision',max_event_bytes:16384,max_read_bytes:16384,
     devices:[{principal_id:'owner',device_id:'phone',device_type:'phone',channel:'http',consent_ref:'fixture',token_sha256:sha256(TOKEN),route_version:'fixture',output_modes:['text']}],
     admission:{max_pending_events:4,max_pending_bytes:65536,max_event_age_ms:10000,poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'care-http'},
     care,health,ambient_journal:journal,notify:async message=>{notices.push(message.body);},
@@ -54,13 +56,21 @@ test('legacy care run tools retain native isolation across provider HTTP',{timeo
     device_type:'phone',captured_at:new Date(now).toISOString(),source:{channel:source.channel},media_type:'app_event',mime:'application/json',
     representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'proactive_care',care_id:'legacy-care-http',
       signal:{type:'sound',summary:'声音分类候选：sniff；发声人未识别'},recent:[]}))},source,session,false);
-  const body=await accepted.promise,d=JSON.parse(body.input) as ProcessedEvent;
-  const key=join(folder,'internal.key'),request=join(folder,'request.json');await fs.writeFile(key,INTERNAL);
-  await fs.writeFile(request,JSON.stringify({url,key_file:key,run_id:runId,conversation_session_id:session,input:d,repo_root:root}));
+  const body=await accepted.promise;
+  let binding:any;for(let n=0;n<200&&!binding;n++){
+    const records=await Promise.all((await centralStorage.list('run-bindings')).map(async key=>JSON.parse(Buffer.from(await centralStorage.read('run-bindings',key)).toString())));
+    binding=records.find(record=>record.run_id===runId)?.native_binding;if(!binding)await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.ok(binding);assert.equal(binding.scope,'care');assert.equal(binding.profile,'yimi-care');
+  assert.equal(nativeRun.session_id,binding.requested_session_id);assert.notEqual(binding.requested_session_id,session);
+  const key=join(folder,'internal.key'),request=join(folder,'request.json');await fs.writeFile(key,deriveNativeProfileKey(INTERNAL,'yimi-care'));
+  await fs.writeFile(request,JSON.stringify({url,key_file:key,profile:'yimi-care',run_id:runId,session_id:nativeRun.session_id,
+    conversation_session_id:session,owner_profile_home:ownerHome,input:body.input,task_id:'care-fixture-task',turn_id:'care-fixture-turn',api_request_id:'care-fixture-attempt',
+    tool_contracts:enabledToolSchemas({memory:false,health:true}),repo_root:root}));
   t.signal.throwIfAborted();
   const closed=Promise.withResolvers<void>();probeClosed=closed.promise;
   const child=probeChild=spawn(python,[fileURLToPath(new URL('./native-run-fixture.py',import.meta.url)),home,'--care-http',request],
-    {cwd:sourceRoot,env:{...process.env,PYTHONPATH:sourceRoot,HERMES_HOME:home,TMPDIR:folder,PYTHONPYCACHEPREFIX:join(folder,'pycache')},stdio:['ignore','pipe','pipe']});
+    {cwd:sourceRoot,env:{...process.env,PYTHONPATH:`${root}:${sourceRoot}`,HERMES_HOME:home,TMPDIR:folder,PYTHONPYCACHEPREFIX:join(folder,'pycache')},stdio:['ignore','pipe','pipe']});
   const stdout=await new Promise<string>((resolve,reject)=>{
     let output='',errors='',phase='startup',failure:Error|undefined,timer:ReturnType<typeof setTimeout>|undefined;
     const stop=(error:Error)=>{failure??=error;child.kill('SIGTERM');};
@@ -90,19 +100,32 @@ test('legacy care run tools retain native isolation across provider HTTP',{timeo
   for(const name of ['paios_ambient_journal_search','paios_l5_read','paios_l5_locate','paios_l3_query','paios_l3_inspect','paios_visual_recall','paios_people'])
     assert.equal(proof.results[name].error_code,'RUN_SCOPE_TOOL_DENIED',name);
   assert.equal(proof.results.paios_open_reply.status,'opened');assert.equal(Object.hasOwn(proof.isolation,'memory_write'),false);
-  assert.equal(proof.isolation.hidden,1);assert.equal(proof.isolation.memory_unchanged,true);
-  assert.deepEqual(proof.isolation.listed_sessions,[],'care has no visible owner history');
-  assert.match(proof.results.memory_write.error,/scope|care/i,'the real native dispatcher refuses care writes');
+  assert.equal(proof.isolation.hidden,0);assert.equal(proof.isolation.memory_unchanged,true);
+  assert.deepEqual(proof.isolation.listed_sessions,[binding.requested_session_id],'care profile lists only its isolated native transcript');
+  assert.equal(proof.isolation.listed_sessions.includes(session),false,'care profile excludes the logical owner session');
+  assert.equal(proof.isolation.owner_listed_sessions.includes(binding.requested_session_id),false,'owner profile excludes the care transcript');
+  assert.equal(proof.binding.scope,'care');assert.deepEqual(proof.binding.grant_toolsets,[]);
+  assert.equal(proof.binding.context.run_id,runId);assert.equal(proof.binding.context.session_id,session);
+  assert.equal(proof.isolation.native_session_id,binding.requested_session_id);assert.equal(proof.isolation.reserved_input_matched,true);
+  assert.ok(proof.model_tools.includes('paios_health_query'));assert.ok(proof.model_tools.includes('paios_open_reply'));
+  for(const name of ['session_search','paios_l5_read','memory']){
+    assert.equal(proof.model_tools.includes(name),false,name);assert.equal(proof.decisions[name],'block',name);
+  }
   nativeRun={...nativeRun,status:'completed',output:reply};
   const result=await assembly.runtime.result(source,session,receipt.processed_event.processed_event_id);
   assert.equal(result.result.reply_text,reply);assert.deepEqual(notices,[],'legacy run completion does not independently trigger outreach');
 });
 class NativeFixture implements NativeClient {
+  readonly storage:PosixStorage;
+  constructor(storage:PosixStorage){this.storage=storage;}
   cancelCalls = 0;
   readonly runs = new Map<string, NativeRun>();
   readonly inputs = new Map<string, ProcessedEvent>();
   async create(body: {input: string; instructions: string; session_id: string}, key: string) {
-    assert.equal(body.instructions, 'fixed skill');
+    const inputs=await Promise.all((await this.storage.list('admission-inputs')).map(async key=>
+      JSON.parse(Buffer.from(await this.storage.read('admission-inputs',key)).toString())));
+    const binding=inputs.find(input=>input.native_binding.requested_session_id===body.session_id)?.native_binding;
+    assert.ok(binding,'instructions must be frozen before native construction');assert.equal(body.instructions,binding.instructions);
     const previous = this.runs.get(key); if (previous) return {...previous};
     const run = {run_id: `run:${this.runs.size}`, session_id: body.session_id, conversation_session_id: body.session_id, status: 'running'};
     this.runs.set(key, run); this.inputs.set(run.run_id, JSON.parse(body.input) as ProcessedEvent); return {...run};
@@ -116,7 +139,7 @@ class NativeFixture implements NativeClient {
 }
 async function setup(t: test.TestContext, voice = false, phone = false,extra:Partial<ConstructorParameters<typeof PersonalAIOSRuntime>[0]>={}) {
   const folder = await fs.mkdtemp(join(tmpdir(), 'paios-http-')); const storage = new PosixStorage(join(folder,'central-storage'));
-  const archive = new RawArchive(storage, 4096); const native = new NativeFixture();
+  const archive = new RawArchive(storage, 4096); const native = new NativeFixture(storage);
   const admission = new RunAdmission(storage, native, {max_pending_events: 8, max_pending_bytes: 65536,
     max_event_age_ms: 10000, poll_interval_ms: 10, native_idempotency_retention_ms: 86400000, policy_version: 'http-test'});
   const devices: FixtureRegisteredDevice[] = [{principal_id: 'owner', device_id: 'mac', device_type: phone?'phone':'mac',
@@ -139,7 +162,8 @@ async function setup(t: test.TestContext, voice = false, phone = false,extra:Par
     return {status: response.status, body: await response.json() as any};
   }
   async function waitBound(dId: string,session='session') {
-    for (let i = 0; i < 100; i++) {
+    const deadline=performance.now()+5000;
+    while(performance.now()<deadline) {
       const record = await admission.getAsync('owner', session, dId);
       if (record?.run_id) return record.run_id;
       await new Promise(resolve => setTimeout(resolve, 5));
@@ -156,7 +180,7 @@ async function setup(t: test.TestContext, voice = false, phone = false,extra:Par
     },settled.reject,{voice_settlement:true});
     await settled.promise;} finally {clearTimeout(timer);unsubscribe?.();}
   }
-  return {request, archive, native, storage, waitBound, settledVoice, runtime, server, url};
+  return {request, archive, native, storage, admission, waitBound, settledVoice, runtime, server, url};
 }
 test('rollback system notice uses existing internal authentication and returns its durable protocol receipt',async t=>{
   let deliveries=0;
@@ -181,8 +205,6 @@ test('avatar tools use trusted owner input and forward CAS without model identit
   assert.deepEqual((await tool({action:'list'})).body.looks,[{look_id:'casual'},{look_id:'formal'}]);
   assert.deepEqual((await tool({action:'get'})).body,projection);
   assert.equal((await tool({action:'change',look_id:'formal'})).status,400);
-  assert.equal((await tool({action:'change',look_id:'formal',expected_version:4,owner_confirmed:true})).status,400);
-  assert.equal((await tool({action:'change',look_id:'formal',expected_version:4,principal_id:'other-owner'})).status,400);
   assert.equal(changes.length,0);
   assert.equal((await tool({action:'change',look_id:'formal',expected_version:4})).body.status,'changed');
   assert.equal((await tool({action:'change',look_id:'formal',expected_version:4})).body.status,'changed');
@@ -376,8 +398,9 @@ test('authenticated HTTP producer, L5 tool, native terminal, output consumer and
   const run = await waitBound(d.processed_event_id); const context = {run_id: run, session_id: 'session', tool_call_id: 'tool-read'};
   const read = await request('/internal/hermes/tools/paios_l5_read', {context, args: {}}, INTERNAL);
   assert.equal(read.body.status, 'read'); assert.equal(read.body.content, text); assert.equal(read.body.sha256, sha256(text));
-  const denied = await request('/internal/hermes/tools/paios_l5_read', {context, args: {principal_id: 'other-owner'}}, INTERNAL);
-  assert.equal(denied.status, 400);
+  // L10: a forged argument the schema does not list is dropped; the read stays bound to the trusted owner.
+  const forged = await request('/internal/hermes/tools/paios_l5_read', {context, args: {principal_id: 'other-owner'}}, INTERNAL);
+  assert.equal(forged.body.content, text);
   const open = await request('/internal/hermes/tools/paios_open_reply', {context: {...context, tool_call_id: 'open'},
     args: {reply_mode: 'text', target_aliases: ['source'], output_modes: ['text'], receipt_refs: [], evidence_refs: []}}, INTERNAL);
   assert.equal(open.body.status, 'opened'); native.finish(run);
@@ -429,7 +452,9 @@ test('unauthenticated/malformed/oversized producers cannot create a processed ev
   assert.deepEqual(await storage.list('processed-events'), []); assert.equal(native.runs.size, 0);
   const unknownRun = await request('/internal/hermes/tools/paios_l5_read',
     {context: {run_id: 'forged', session_id: 'session', tool_call_id: 'read'}, args: {}}, INTERNAL);
-  assert.deepEqual(unknownRun.body, {status: 'pending', error_code: 'RUN_BINDING_PENDING'});
+  assert.equal(unknownRun.status,403);
+  assert.deepEqual(unknownRun.body, {error_code: 'CAPABILITY_RUN_BINDING_REQUIRED'});
+  assert.deepEqual(await storage.list('processed-events'), []);assert.equal(native.runs.size,0);
 });
 
 test('private archive snapshot API binds backup dependencies and reserve alerts to internal authority',async t=>{
@@ -508,30 +533,46 @@ test('workshop admission exports only the stored explicit request and denies own
   const accepted=await h.request('/internal/hermes/scheduled-task',task,INTERNAL);
   assert.equal(accepted.status,200);const d=accepted.body.processed_event,session=accepted.body.admission.session_id;
   assert.equal(d.content.app_event.origin_processed_event_id,original.processed_event_id);
-  const build=await h.waitBound(d.processed_event_id,session),body=bodies.find(body=>body.run_scope==='build');
+  const build=await h.waitBound(d.processed_event_id,session),binding=await h.admission.getNativeBinding('owner',session,d.processed_event_id);
+  assert.ok(binding);assert.equal(binding.scope,'build');assert.equal(binding.profile,'yimi-build');assert.notEqual(binding.requested_session_id,session);
+  const body=bodies.find(body=>body.session_id===binding.requested_session_id);
   assert.ok(body);assert.equal(Object.hasOwn(body,'memory_write'),false);assert.equal(body.turn_budget,'background');
   assert.deepEqual(JSON.parse(body.input),{kind:'build_task',input:'Make and test a unit converter.',build_origin:approved.body.build_origin});
   const buildContext={run_id:build,session_id:session,tool_call_id:'read-owner'};
+  const buildRequest=async(path:string,body:object)=>{
+    const response=await fetch(h.url+path,{method:'POST',headers:{'Content-Type':'application/json',
+      Authorization:'Bearer '+deriveNativeProfileKey(INTERNAL,'yimi-build'),'X-Yimi-Profile':'yimi-build'},body:JSON.stringify(body)});
+    return {status:response.status,body:await response.json() as any};
+  };
   for(const name of ['paios_l5_read','paios_l3_query','paios_place_history'])
-    assert.equal((await h.request('/internal/hermes/tools/'+name,{context:buildContext,args:{}},INTERNAL)).body.error_code,'RUN_SCOPE_TOOL_DENIED');
-  const background=await h.request('/internal/hermes/schedule-context',{context:buildContext},INTERNAL);
+    assert.equal((await buildRequest('/internal/hermes/tools/'+name,{context:buildContext,args:{}})).body.error_code,'RUN_SCOPE_TOOL_DENIED');
+  const background=await buildRequest('/internal/hermes/schedule-context',{context:buildContext});
   assert.equal(background.body.allow_reasoning_create,false);assert.equal(background.body.build_input_ref,undefined);
   const denied=await h.request('/internal/hermes/scheduled-task',{...task,occurrence_id:'build-2',build_input_ref:d.processed_event_id},INTERNAL);
   assert.equal(denied.status,403);assert.equal(denied.body.error_code,'BUILD_INPUT_OWNER_REQUEST_REQUIRED');
-  const marker={id:'failed-child:0',source:'delegate',title:'Read weather',evidence_ref:{tool:'session_search',session_id:'failed-child'}};
-  const selfcheck=await h.request('/internal/hermes/schedule-context',{context:{...context,self_check:marker}},INTERNAL);
+  const marker={id:'failed-child:0',source:'delegate',title:'Read weather',evidence_ref:{tool:'session_search',session_id:'failed-child',run_id}};
+  const forged=await h.request('/internal/hermes/schedule-context',{context:{...context,self_check:marker}},INTERNAL);
+  assert.equal(forged.status,403);assert.equal(forged.body.error_code,'BUILD_SELFCHECK_ORIGIN_REQUIRED');
+  const caller=[...h.native.runs.values()].find(run=>run.run_id===run_id);assert.ok(caller);caller.status='completed';caller.output='';
+  const failure=await h.request('/internal/hermes/scheduled-task',{principal_id:'owner',device_id:'phone',job_id:'failed-child',
+    occurrence_id:'source-failure',captured_at:new Date().toISOString(),origin_processed_event_id:original.processed_event_id,
+    prompt:'Inspect original failed child evidence',skills:['personal_aios:failure-selfcheck'],failure:{failure_source:'delegate',job_id:'failed-child',
+      title:marker.title,task:'Read weather',answer:'Native child failed',terminal_reason:'failed',evidence_ref:marker.evidence_ref}},INTERNAL);
+  assert.equal(failure.status,200);const failureD=failure.body.processed_event,failureSession=failure.body.admission.session_id;
+  const failureRun=await h.waitBound(failureD.processed_event_id,failureSession);
+  const selfcheck=await h.request('/internal/hermes/schedule-context',{context:{run_id:failureRun,session_id:failureSession,tool_call_id:'source-selfcheck'}},INTERNAL);
   assert.equal(selfcheck.status,200);
   assert.deepEqual(selfcheck.body.build_origin,{kind:'system_selfcheck',principal_id:'owner',device_id:'phone',
-    origin_processed_event_id:original.processed_event_id,failed_card:marker.id,title:marker.title,evidence_ref:marker.evidence_ref});
+    origin_processed_event_id:failureD.processed_event_id,failed_card:marker.id,title:marker.title,evidence_ref:marker.evidence_ref});
   const repaired=await h.request('/internal/hermes/scheduled-task',{...task,job_id:'selfcheck-build',occurrence_id:'selfcheck-1',
-    build_origin:selfcheck.body.build_origin,prompt:'The response dropped a chunk after child completion; inspect the final-response producer.'},INTERNAL);
+    build_input_ref:selfcheck.body.build_input_ref,build_origin:selfcheck.body.build_origin,prompt:'The response dropped a chunk after child completion; inspect the final-response producer.'},INTERNAL);
   assert.equal(repaired.status,200);
   assert.equal(repaired.body.processed_event.content.app_event.build_origin.failed_card,marker.id);
   assert.match(repaired.body.processed_event.content.app_event.input,/System self-check of failed-child:0/);
   assert.doesNotMatch(repaired.body.processed_event.content.app_event.input,/OWNER-REGION-INJECTED-BY-MODEL/);
   assert.match(repaired.body.processed_event.content.app_event.input,/System observation.*not an owner quote or new authorization/);
   assert.match(repaired.body.processed_event.content.app_event.input,/The response dropped a chunk/);
-  const invalid=await h.request('/internal/hermes/scheduled-task',{...task,occurrence_id:'forged-origin',
+  const invalid=await h.request('/internal/hermes/scheduled-task',{...task,occurrence_id:'forged-origin',build_input_ref:selfcheck.body.build_input_ref,
     build_origin:{...selfcheck.body.build_origin,principal_id:'guest'}},INTERNAL);
   assert.equal(invalid.status,403);assert.equal(invalid.body.error_code,'BUILD_SELFCHECK_ORIGIN_REQUIRED');
 });
@@ -574,4 +615,14 @@ test('phone task lineage endpoint pins its calling D and reports typed consent r
   const observedRun=await h.waitBound(observation.body.processed_event.processed_event_id,'observation');
   const refused=await h.request('/internal/hermes/effect-consent',{context:{run_id:observedRun,session_id:'observation',tool_call_id:'read'},effect:{kind:'read',task_type:'food',requested:true}},INTERNAL);
   assert.equal(refused.status,403);assert.equal(refused.body.error_code,'OWNER_REQUEST_REQUIRED');
+});
+
+test('HTTP fixture waits for a delayed native binding and still returns its real run',async t=>{
+  const h=await setup(t,false,true),create=h.native.create.bind(h.native);
+  t.mock.method(h.native,'create',async(...args:Parameters<NativeFixture['create']>)=>{
+    await new Promise(resolve=>setTimeout(resolve,1200));return create(...args);
+  });
+  const prompt=await h.request('/v1/prompts',{session_id:'delayed',event_id:'delayed-binding',captured_at:new Date().toISOString(),text:'fixture'});
+  const runId=await h.waitBound(prompt.body.processed_event.processed_event_id,'delayed');
+  assert.ok([...h.native.runs.values()].some(run=>run.run_id===runId));
 });

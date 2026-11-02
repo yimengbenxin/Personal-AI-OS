@@ -5,7 +5,7 @@ import FoundationNetworking
 
 // HTTP conversion only. Turn state and resend decisions belong to WatchTalkState.
 enum WatchTalkHTTP {
-    enum Reply: Equatable { case heard(String), working, replied(String), failed(WatchTalkFailure) }
+    enum Reply: Equatable { case heard(String), working, replied(String), failed(WatchTalkFailure), unrecognized }
     enum WireError: Error { case invalidCredential, invalidAudio, invalidResponse }
 
     static func request(_ action: WatchTalkState.Request, credential: WatchCredential) throws -> URLRequest {
@@ -54,10 +54,12 @@ enum WatchTalkHTTP {
         if let value = fields["turn_id"] {
             guard let text = value as? String, UUID(uuidString: text) == id else { throw WireError.invalidResponse }
         } else if status != "failed" { throw WireError.invalidResponse }
-        let keys = Set(fields.keys)
         if status == "failed" {
-            guard keys == ["status", "reason"] || keys == ["status", "reason", "turn_id"],
-                  let raw = fields["reason"] as? String, let reason = WatchTalkFailure(rawValue: raw) else { throw WireError.invalidResponse }
+            guard let raw = fields["reason"] as? String else { throw WireError.invalidResponse }
+            guard let reason = WatchTalkFailure(rawValue: raw) else {
+                guard (400...599).contains(statusCode) else { throw WireError.invalidResponse }
+                return .unrecognized
+            }
             let codes: [WatchTalkFailure: Int] = [.invalid_request: 400, .credential_missing: 401, .credential_invalid: 401,
                 .credential_expired: 401, .credential_revoked: 403, .watch_unregistered: 403, .watch_scope_denied: 403,
                 .audio_too_large: 413, .audio_too_long: 413, .audio_invalid: 422, .codec_unsupported: 415,
@@ -67,9 +69,10 @@ enum WatchTalkHTTP {
             return .failed(reason)
         }
         guard statusCode == 200 else { throw WireError.invalidResponse }
-        if polling && status == "working" && keys == ["status", "turn_id"] { return .working }
+        if !["heard", "working", "replied"].contains(status) { return .unrecognized }
+        if polling && status == "working" { return .working }
         let key = polling ? "text" : "heard"
-        guard status == (polling ? "replied" : "heard"), keys == ["status", "turn_id", key],
+        guard status == (polling ? "replied" : "heard"),
               let text = fields[key] as? String, !text.isEmpty else { throw WireError.invalidResponse }
         return polling ? .replied(text) : .heard(text)
     }

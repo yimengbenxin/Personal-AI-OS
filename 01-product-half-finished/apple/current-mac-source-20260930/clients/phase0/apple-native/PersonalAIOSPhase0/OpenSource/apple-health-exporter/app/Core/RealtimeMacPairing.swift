@@ -12,21 +12,21 @@ struct RealtimeMacPairingQR: Sendable {
     let data: Data
 
     static func decode(_ data: Data, origin: String, now: Date = Date()) throws -> Self {
+        struct Wire: Decodable { let schema, origin, nonce, expires_at, public_key_sha256: String; let poll_token: String? }
         guard data.count <= 4096,
-              let object = try JSONSerialization.jsonObject(with: data) as? [String: String],
-              Set(object.keys) == ["schema", "origin", "nonce", "expires_at", "public_key_sha256"],
-              object["schema"] == schema, object["origin"] == origin,
+              let object = try? JSONDecoder().decode(Wire.self, from: data),
+              object.poll_token == nil,
+              object.schema == schema, object.origin == origin,
               try EndpointResolver.canonicalRealtimeOrigin(from: origin) == origin,
-              let nonce = object["nonce"], nonce.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
-              let digest = object["public_key_sha256"], digest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
-              let timestamp = object["expires_at"] else { throw RealtimeDevicePairingError.invalidPairing }
+              object.nonce.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
+              object.public_key_sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { throw RealtimeDevicePairingError.invalidPairing }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let fractional = formatter.date(from: timestamp)
+        let fractional = formatter.date(from: object.expires_at)
         formatter.formatOptions = [.withInternetDateTime]
-        guard let expiry = fractional ?? formatter.date(from: timestamp) else { throw RealtimeDevicePairingError.invalidPairing }
+        guard let expiry = fractional ?? formatter.date(from: object.expires_at) else { throw RealtimeDevicePairingError.invalidPairing }
         guard expiry > now else { throw RealtimeMacPairingError.expired }
-        return Self(origin: origin, nonce: nonce, publicKeySHA256: digest, expiresAt: expiry, data: data)
+        return Self(origin: origin, nonce: object.nonce, publicKeySHA256: object.public_key_sha256, expiresAt: expiry, data: data)
     }
 }
 
@@ -61,8 +61,8 @@ struct RealtimeMacPairingPreview: Decodable, Sendable {
 enum RealtimeMacPairingAPI {
     static func create(origin: String, registration: [String: Any], session: URLSession) async throws -> RealtimeMacPairingRequest {
         let data = try await post(origin: origin, action: "request", body: ["registration": registration], session: session)
-        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: String],
-              let token = object.removeValue(forKey: "poll_token"),
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = object.removeValue(forKey: "poll_token") as? String,
               token.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil else {
             throw RealtimeDevicePairingError.invalidPairing
         }
@@ -75,10 +75,7 @@ enum RealtimeMacPairingAPI {
     static func exchange(_ request: RealtimeMacPairingRequest, session: URLSession) async throws -> Data? {
         let data = try await post(origin: request.qr.origin, action: "exchange",
                                   body: ["nonce": request.qr.nonce, "poll_token": request.pollToken], session: session)
-        if let object = try JSONSerialization.jsonObject(with: data) as? [String: String], object["status"] == "pending" {
-            guard Set(object.keys) == ["status", "expires_at"] else { throw RealtimeDevicePairingError.invalidPairing }
-            return nil
-        }
+        if (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["status"] as? String == "pending" { return nil }
         return data
     }
 
@@ -99,8 +96,7 @@ enum RealtimeMacPairingAPI {
         defer { if session == nil { transport.finishTasksAndInvalidate() } }
         let data = try await post(origin: pairing.origin, action: "approve", body: ["nonce": qr.nonce, "owner_proof": ownerProof],
                            token: pairing.token, session: transport)
-        guard let receipt = try JSONSerialization.jsonObject(with: data) as? [String: String],
-              receipt == ["status": "approved"] else { throw RealtimeDevicePairingError.invalidPairing }
+        guard (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["status"] as? String == "approved" else { throw RealtimeDevicePairingError.invalidPairing }
     }
 
     private static func post(origin: String, action: String, body: [String: Any], token: String? = nil, session: URLSession) async throws -> Data {

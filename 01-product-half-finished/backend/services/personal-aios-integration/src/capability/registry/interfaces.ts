@@ -3,10 +3,13 @@ export interface PackageVersion {
   name: string; version: string; digest: string; root: string;
   manifest: Record<string, any>;
 }
-export interface PackageContext {principal_id: string; run_id: string; scope: string; tool_call_id?: string}
+export interface PackageContext {principal_id: string; run_id: string; scope: string; tool_call_id?: string;
+  receipt?:(source:string,body:import('../../../../../../../capability/sdk/ts/receipt.ts').Receipt)=>Promise<void>}
+
 /** P1 owns capability_packages, persistence, CAS and live host replacement. No registry copy.
- * replace preloads the checked version, keeps the old host on failure, then commits the one
- * enabled selection, unloads the old version and emits notifications/tools/list_changed.
+ * replace preloads the checked version and commits the one enabled selection. On uncertain
+ * persistence it durably reconciles the host and projection from that selection before exposing it.
+ * Unresolved storage/host recovery blocks the principal's packages until synchronization succeeds.
  * The catalog/skills projection and notification retry stay with that same authority.
  */
 export interface EnabledPackageAuthority {

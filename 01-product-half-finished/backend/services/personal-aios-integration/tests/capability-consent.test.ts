@@ -1,3 +1,4 @@
+import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
@@ -8,11 +9,11 @@ import {effectConsent,confirmFrozenEffect} from '../src/effect-consent.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {ContractError,type ProcessedEvent} from '../src/contracts.ts';
 import {VoiceConfirmations,nativeApprovalId} from '../src/voiceprint/confirmation.ts';
-import {decideConsent,type ConsentCall,type ConsentPorts} from '../src/capability/consent/decision.ts';
+import {decideConsent,type ConsentApproval,type ConsentCall,type ConsentPorts} from '../src/capability/consent/decision.ts';
 import {CapabilityConfirmations,type ConfirmationPorts} from '../src/capability/consent/confirmation.ts';
 import type {FrozenCall} from '../src/capability/consent/call.ts';
 import type {AdmissionEntry} from '../src/admission.ts';
-import {succeeded,type EffectKind,type Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
+import {succeeded,failed,unknown,type EffectKind,type Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
 
 const root=resolve(import.meta.dirname,'../../../../..');
 // The oracle imports the composed native under test, never whatever Hermes the interpreter happens to have installed.
@@ -26,7 +27,7 @@ function entry(scope='owner',principal='owner'):AdmissionEntry {
   if(scope==='owner_observation')Object.assign(d,{origin:'device_observation',media_type:'app_event',user_identity:'unknown',
     content:{app_event:{kind:'health_update'}}});
   if(scope==='care')Object.assign(d,{origin:'device_observation',media_type:'app_event',content:{app_event:{kind:'proactive_care'}}});
-  return {d,skill:'fixture',bytes:0,record:{principal_id:principal,session_id:'session',run_id:'run',processed_event_id:d.processed_event_id,
+  return {native_binding:{...nativeExecutionBinding(d,'session','fixture','fixture',['desktop','terminal','file']),profile_home:'/fixture'},d,skill:'fixture',bytes:0,record:{principal_id:principal,session_id:'session',run_id:'run',processed_event_id:d.processed_event_id,
     payload_sha256:'0'.repeat(64),arrival_seq:1,state:'running',idempotency_key:'run-key',created_at_ms:Date.now(),deadline_ms:Date.now()+60000,policy_version:'fixture'}};
 }
 async function fixture(t:test.TestContext,scope='owner',principal='owner'){
@@ -56,15 +57,17 @@ test('generated legacy effects.py + effectConsent table is 100% equivalent acros
       const f=await fixture(t,row.scope,`owner-${cases.length}`),kind=classes[effect].legacy_effect_kind;
       const value={kind,task_type:row.tool==='send_message'?'send_message:email:send':'fixture',requested,
         ...(effect==='send'?{recipient:'email:fixture@example.com'}:{})};
+      // Both phases share one synthetic frozen request; cross-task isolation uses the real HTTP regression.
+      const requestId='table-request',perSend=effect==='send'&&!requested;
       let legacy:Awaited<ReturnType<typeof effectConsent>>|undefined,error:string|undefined;
       try{
-        if(remembered){const requestId='previous';await effectConsent(f.ports,f.context,value,true,false,requestId,{
+        if(remembered){await effectConsent(f.ports,f.context,value,true,false,requestId,{
           confirmation_id:nativeApprovalId(f.bound.d.principal_id,'run',requestId),confirmed_by:f.bound.d.principal_id,
-          surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});}
-        legacy=await effectConsent(f.ports,f.context,value);
+          surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()},perSend);}
+        legacy=await effectConsent(f.ports,f.context,value,false,false,requestId,undefined,perSend);
       }catch(e){error=(e as ContractError).code;}
       actual.push((await decideConsent(f.gates,{...f.consent,effect,task_type:value.task_type,owner_requested:requested,
-        scope_allowed:row.allowed,invocation:row.scope==='cron'?'cron':'interactive'})).action);
+        scope_allowed:row.allowed,invocation:row.scope==='cron'?'cron':'interactive'},undefined,requestId)).action);
       cases.push({tool:row.tool,scope:row.scope,scope_allowed:row.allowed,effect:value,legacy,error,context:f.context});
     }
   const oracle=spawnSync(python,[script,'decisions'],{input:JSON.stringify(cases),encoding:'utf8',maxBuffer:4<<20,env:nativeEnv});
@@ -83,6 +86,10 @@ test('manifest exemptions and protected authorities remain separate from effect 
   assert.equal((await decideConsent(f.gates,{...f.consent,effect:'physical',consent_required:false})).action,'allow');
   assert.equal((await decideConsent(f.gates,{...f.consent,effect:'spend'})).action,'block');
   assert.equal((await decideConsent(f.gates,{...f.consent,effect:'self_change'})).action,'block');
+  assert.deepEqual(await decideConsent(f.gates,{...f.consent,force_once:true}),
+    {action:'block',message:'SEND_CONFIRMATION_BINDING_REQUIRED'});
+  assert.deepEqual(await decideConsent(f.gates,{...f.consent,owner_requested:false}),
+    {action:'block',message:'SEND_CONFIRMATION_BINDING_REQUIRED'});
   assert.equal((await decideConsent({...f.gates,effectConsent:async()=>{throw Error('private secret');}},f.consent)).action,'block');
 });
 
@@ -243,4 +250,58 @@ test('a decide retry replays the frozen result after the originating admission c
   const retry=await f.service.decide(f.frozen);assert.equal(retry.action,'block');
   assert.equal(JSON.parse((retry as {message:string}).message).structuredContent.status.state,'succeeded');
   assert.equal(f.executed.length,1);
+});
+
+test('prepared attachment ownership is finalized for denial cancellation failure and unknown, including recovery',async t=>{
+  for(const outcome of ['deny','cancel','failed','unknown'] as const){
+    const f=await deferred(t,{execute:async()=>outcome==='failed'?failed():unknown()});
+    f.frozen.preparation={input:structuredClone(f.frozen.args),resource:{snapshot:'synthetic-owned-copy'}};
+    const finalized:{call:FrozenCall;body:Receipt}[]=[];
+    f.ports.finalize=async(call,body)=>{finalized.push({call:structuredClone(call),body:structuredClone(body)});};
+    await f.service.decide(f.frozen);const card=await f.card();
+    if(outcome==='cancel')await f.cards.cancelCalls('owner',f.bound.d.processed_event_id);
+    else await f.service.answer(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},outcome==='deny'?'deny':'approve');
+    await f.service.settle(card);
+    assert.ok(finalized.length>0,`${outcome}: preparing owner never received the final outcome`);
+    assert.deepEqual(finalized[0]!.call.preparation!.resource,{snapshot:'synthetic-owned-copy'});
+    assert.equal(finalized[0]!.body.status.state,['deny','cancel'].includes(outcome)?'cancelled':outcome);
+    assert.equal(f.executed.length,['deny','cancel'].includes(outcome)?0:1);
+  }
+  const f=await deferred(t);f.frozen.preparation={input:structuredClone(f.frozen.args),resource:{snapshot:'recovery-copy'}};
+  let attempts=0;
+  f.ports.finalize=async()=>{if(++attempts===1)throw Error('synthetic release disconnected');};
+  await f.service.decide(f.frozen);const card=await f.card();
+  await f.cards.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'deny');
+  await assert.rejects(f.service.settle(card),/release disconnected/);
+  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  await restored.recover();assert.equal(attempts,2);assert.equal(f.executed.length,0);
+  assert.equal(f.followups.size,1);
+});
+
+test('resource disposal requires a fresh owner confirmation even for an explicit owner request',async t=>{
+  const f=await fixture(t),call={...f.consent,effect:'delete' as const,task_type:'attachment_release',force_once:true};
+  assert.equal((await decideConsent(f.gates,call,undefined,'original-bound-release')).action,'approve');
+});
+
+test('an owner-confirmed workspace action uses the file-edit gate once; plain workspace stays ungated; protected effects are unchanged',async t=>{
+  const f=await fixture(t),release={...f.consent,effect:'workspace' as const,task_type:'attachment_release',force_once:true,target:'ref-1,ref-2'};
+  const seen:Record<string,unknown>[]=[];
+  const gates:ConsentPorts={...f.gates,effectConsent:(context,effect,...rest)=>{seen.push(effect);return f.gates.effectConsent(context,effect,...rest);}};
+  assert.equal((await decideConsent(gates,{...f.consent,effect:'workspace'})).action,'allow');
+  assert.equal(seen.length,0);
+  assert.equal((await decideConsent(gates,{...release,owner_requested:false})).action,'approve');
+  const asked=await decideConsent(gates,release,undefined,'release-request');
+  assert.equal(asked.action,'approve');
+  assert.equal(seen.at(-1)?.kind,'file_edit');
+  const confirmation={confirmation_id:nativeApprovalId('owner','run','release-request'),confirmed_by:'owner',
+    surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()};
+  const approval={request_id:'release-request',confirmation} as ConsentApproval;
+  assert.equal((await decideConsent(gates,release,approval)).action,'allow');
+  // The approval is per call: another tool call needs its own card, so no standing rule is created.
+  const next={...release,context:{...release.context,tool_call_id:'call-2'}};
+  assert.equal((await decideConsent(gates,next,undefined,'release-request-2')).action,'approve');
+  assert.equal((await decideConsent(gates,{...f.consent,effect:'spend'})).action,'block');
+  assert.equal((await decideConsent(gates,{...f.consent,effect:'self_change'})).action,'block');
+  assert.equal((await decideConsent(gates,{...f.consent,effect:'delete',force_once:true,task_type:'attachment_release'},undefined,'delete-request')).action,'approve');
+  assert.equal(seen.at(-1)?.kind,'delete');
 });

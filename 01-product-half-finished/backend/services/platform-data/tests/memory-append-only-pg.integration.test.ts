@@ -11,7 +11,6 @@ import {
 import { assertSha256, canonicalRefKey, createCanonicalObjectVersionRef } from "../../../services/memory-os/src/canonical-ref.ts";
 import { createPostgresPool, closePostgresPool, isPostgresConfigured } from "../src/postgres-pool.ts";
 import { createMemoryAuthorityRepository } from "../src/memory-authority-repository.ts";
-import { createMemoryDeletionRebuildRepository } from "../src/memory-deletion-rebuild-repository.ts";
 import type { MemoryCanonicalReceiptCodec } from "../src/memory-persistence-primitives.ts";
 
 const RUN_REQUESTED = process.env.PAIOS_RUN_PG_INTEGRATION === "1";
@@ -83,14 +82,11 @@ test("real PG append-only lifecycle preserves exact bytes, head CAS, and replay"
     status: "deleted",
     context: { systemTime: "2026-08-23T00:00:00.000000Z", createdAt: "2026-08-23T00:00:00.000Z", updatedAt: "2026-08-23T00:00:02.000Z", deletedAt: "2026-08-23T00:00:02.000Z" },
   });
-  const legacyTargetRef = createCanonicalObjectVersionRef({ refType: "PreferenceMemory", refId: "01900000-0000-7000-8000-000000009997", objectVersion: "1", canonicalPayloadSha256: assertSha256(HASH) });
   const repository = createMemoryAuthorityRepository(pool, { canonicalCodec: t05Codec });
   try {
     await pool.query("DELETE FROM memory_slot_heads WHERE user_id = $1", [USER]);
     await pool.query("DELETE FROM memory_candidate_heads WHERE candidate_ref_id = $1", [candidateCreate.candidateRef!.refId]);
     await pool.query("DELETE FROM idempotency_ledger WHERE scope = 'memory.canonical_append' AND idempotency_key LIKE $1", [`append-pg-%`]);
-    await pool.query("DELETE FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key LIKE $1", [`append-pg-%`]);
-    await pool.query("DELETE FROM memory_deletion_mutations WHERE idempotency_key LIKE $1", [`append-pg-deletion-%`]);
     await pool.query("DELETE FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key LIKE $1", [`append-pg-%`]);
 
     const candidateResult = await repository.appendCanonical({ idempotencyKey: "append-pg-candidate", fingerprint: assertSha256(createHash("sha256").update("append-pg-candidate").digest("hex")), receipt: candidateCreate });
@@ -137,46 +133,9 @@ test("real PG append-only lifecycle preserves exact bytes, head CAS, and replay"
     assert.equal(memoryLedger.rows[0]?.count, "1");
     const memoryOutbox = await pool.query("SELECT count(*)::text AS count FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1", ["append-pg-memory"]);
     assert.equal(memoryOutbox.rows[0]?.count, "1");
-
-    const deletionRepository = createMemoryDeletionRebuildRepository(pool, { canonicalCodec: t05Codec });
-    const legacyDeletionJobRef = createCanonicalObjectVersionRef({ refType: "DeletionJob", refId: "01900000-0000-7000-8000-000000009996", objectVersion: "1", canonicalPayloadSha256: assertSha256(HASH) });
-    await pool.query("DELETE FROM memory_versions WHERE memory_ref_id = $1", [legacyTargetRef.refId]);
-    await pool.query("INSERT INTO memory_versions (memory_ref, memory_ref_type, memory_ref_id, memory_object_version, memory_payload_sha256, user_id, kind, slot, value, resolved_content, status, current, source_class, evidence_refs, confidence_ppm, allowed_purpose_scopes, sensitivity, validity) VALUES ($1::jsonb, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, 'current', TRUE, 'explicit_user_preference', $11::jsonb, 950000, $12::jsonb, $13::jsonb, $14::jsonb)", [JSON.stringify(legacyTargetRef), legacyTargetRef.refType, legacyTargetRef.refId, legacyTargetRef.objectVersion, HASH, USER, "preference_memory", "append.pg.legacy.slot", JSON.stringify({ text: "legacy" }), "legacy", JSON.stringify([]), JSON.stringify(["conversation"]), JSON.stringify({ classification: "normal", userConfirmed: true }), JSON.stringify({ observedAt: "2026-08-23T00:00:00.000Z" })]);
-    const legacyDeletion = await deletionRepository.applyDeletionMutations({
-      idempotencyKey: "append-pg-deletion-legacy",
-      fingerprint: assertSha256(createHash("sha256").update("append-pg-deletion-legacy").digest("hex")),
-      projections: [{ deletionJobRef: legacyDeletionJobRef, targetRef: legacyTargetRef, targetStatus: "deleted", targetCurrent: false, deleted: true, suppressed: true, tombstone: true, nonResurrection: true, authorityWatermark: { authority_seq: "1" } }],
-    });
-    assert.equal(legacyDeletion.ok, true);
-    const legacyRow = await pool.query("SELECT canonical_payload_jcs, status, current, stale FROM memory_versions WHERE memory_ref_id = $1", [legacyTargetRef.refId]);
-    assert.equal(legacyRow.rows[0]?.canonical_payload_jcs, null);
-    assert.equal(legacyRow.rows[0]?.status, "deleted");
-    assert.equal(legacyRow.rows[0]?.current, false);
-    assert.equal(legacyRow.rows[0]?.stale, true);
-    const deletionJobRef = createCanonicalObjectVersionRef({ refType: "DeletionJob", refId: "01900000-0000-7000-8000-000000009998", objectVersion: "1", canonicalPayloadSha256: assertSha256(HASH) });
-    const deletionInput = {
-      idempotencyKey: "append-pg-deletion-composite",
-      fingerprint: assertSha256(createHash("sha256").update("append-pg-deletion-composite").digest("hex")),
-      projections: [{ deletionJobRef, targetRef: memoryCreate.memoryRef!, targetStatus: "deleted" as const, targetCurrent: false, deleted: true, suppressed: true, tombstone: true, nonResurrection: true, authorityWatermark: { authority_seq: "1" } }],
-      successors: [{ targetRef: memoryCreate.memoryRef!, receipt: deletionMemorySuccessor }],
-    };
-    const deletionResult = await deletionRepository.applyDeletionMutations(deletionInput);
-    assert.equal(deletionResult.ok, true);
-    const deletionReplay = await deletionRepository.applyDeletionMutations(deletionInput);
-    assert.equal(deletionReplay.ok, true);
-    if (deletionResult.ok && deletionReplay.ok) assert.deepEqual(deletionReplay, deletionResult);
-    const deletionHead = await pool.query("SELECT memory_ref_id, memory_object_version, memory_payload_sha256 FROM memory_slot_heads WHERE user_id = $1 AND slot = $2", [USER, "append.pg.slot"]);
-    assert.deepEqual(deletionHead.rows.map((row) => `${row.memory_ref_id}:${row.memory_object_version}:${row.memory_payload_sha256}`), [`${deletionMemorySuccessor.memoryRef!.refId}:${deletionMemorySuccessor.memoryRef!.objectVersion}:${deletionMemorySuccessor.memoryRef!.canonicalPayloadSha256}`]);
-    const deletionLedger = await pool.query("SELECT count(*)::text AS count FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key = $1", [deletionInput.idempotencyKey]);
-    assert.equal(deletionLedger.rows[0]?.count, "1");
-    const deletionOutbox = await pool.query("SELECT count(*)::text AS count FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1", [deletionInput.idempotencyKey]);
-    assert.equal(deletionOutbox.rows[0]?.count, "1");
   } finally {
     await pool.query("DELETE FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key LIKE $1", [`append-pg-%`]);
     await pool.query("DELETE FROM idempotency_ledger WHERE scope = 'memory.canonical_append' AND idempotency_key LIKE $1", [`append-pg-%`]);
-    await pool.query("DELETE FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key LIKE $1", [`append-pg-%`]);
-    await pool.query("DELETE FROM memory_deletion_mutations WHERE idempotency_key LIKE $1", [`append-pg-deletion-%`]);
-    await pool.query("DELETE FROM memory_versions WHERE memory_ref_id = $1", [legacyTargetRef.refId]);
     await pool.query("DELETE FROM memory_slot_heads WHERE user_id = $1", [USER]);
     await pool.query("DELETE FROM memory_candidate_heads WHERE candidate_ref_id = $1", [candidateCreate.candidateRef!.refId]);
     await closePostgresPool(pool);

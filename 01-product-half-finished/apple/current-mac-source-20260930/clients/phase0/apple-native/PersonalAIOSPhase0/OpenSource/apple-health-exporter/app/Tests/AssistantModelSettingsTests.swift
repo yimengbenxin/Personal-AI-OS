@@ -5,6 +5,63 @@ import XCTest
 
 @MainActor
 final class AssistantModelSettingsTests: XCTestCase {
+    func testQuarantinedSettingsExposeAnExplicitOwnerState() {
+        let group = ModelSettingsGroup(desired: 3, effective: 2, status: "failed", error: "MODEL_SETTINGS_QUARANTINED")
+        let snapshot = ModelSettingsSnapshot(environment_id: "fixture", revision: 3, desired: 3, groups: ["brain": group])
+        XCTAssertEqual(snapshot.activationText, "设置已隔离，请检查存储审计后重新配置")
+        XCTAssertEqual(group.failureText, "设置已隔离，请检查存储审计后重新配置")
+    }
+
+    func testHistoricalQuarantineIsVisibleOnReadAndWatchWhileCurrentSettingsStayUsable() async throws {
+        let f = ModelSettingsFixture(); f.quarantinedHistory = true; await f.load()
+        XCTAssertEqual(f.model.snapshot?.activationText, "已生效")
+        XCTAssertEqual(f.model.snapshot?.integrity?.object_count, 1)
+        XCTAssertEqual(f.model.snapshot?.integrity?.objects.first?.paths, "[\"/providers/0/region\"]")
+        XCTAssertTrue(f.model.snapshot?.integrity?.notice.contains("部分存储记录已隔离") == true)
+        f.model.receive(.output(try f.state(desired: 1)))
+        XCTAssertNil(f.model.snapshot?.integrity)
+    }
+
+    func testInstalledOCRRolesRemainEditableWithoutClientStartupSemantics() {
+        for part in ["det", "cls", "rec"] {
+            let role = ModelSettingsRole(id: "executor.ocr.\(part)", profile: "executor", provider_ref: "local-runtime", model_id: "installed.onnx", activation_boundary: "brain_idle")
+            XCTAssertTrue(role.editable)
+            XCTAssertTrue(role.isInstalledOCR)
+            XCTAssertTrue(role.isInstalledArtifactModel)
+            XCTAssertFalse(role.isClientStartupModel)
+            XCTAssertEqual(role.activationDescription, "brain_idle")
+        }
+        let text = ModelSettingsRole(id: "brain", profile: "owner", activation_boundary: "brain_idle")
+        XCTAssertTrue(text.editable)
+        XCTAssertFalse(text.isInstalledArtifactModel)
+        XCTAssertFalse(text.isClientStartupModel)
+    }
+
+    func testClientStartupSnapshotComesFromInitialWatchWithoutOpeningEditor() async throws {
+        let f = ModelSettingsFixture()
+        var received: AssistantModelSettingsWire.ClientModels?
+        f.model.clientModelsObserver = { state, _ in received = state.client_models }
+        await f.load()
+        XCTAssertEqual(received?.semantics, .committed_startup_snapshot)
+        XCTAssertEqual(received?.revision, 1)
+        XCTAssertEqual(received?.roles.first?.role, "client.apple.wakeword")
+        XCTAssertEqual(received?.roles.first?.model_id, "fixture-installed-bundle")
+    }
+    func testProviderParametersSurviveEditsAndRejectInvalidJSON() throws {
+        var parameters = ModelSettingsParameters()
+        try parameters.setExtraBodyJSON(#"{"thinking_budget":4096,"options":{"enabled":true,"items":[null,"vendor"]}}"#)
+        let extras = parameters.extra_body
+        parameters.max_output_tokens = 2048
+        parameters.dimensions = 1024
+        let decoded = try JSONDecoder().decode(ModelSettingsParameters.self, from: JSONEncoder().encode(parameters))
+        XCTAssertEqual(decoded.extra_body, extras)
+        XCTAssertEqual(decoded.dimensions, 1024)
+        XCTAssertThrowsError(try parameters.setExtraBodyJSON("[]"))
+        XCTAssertEqual(parameters.extra_body, extras)
+        try parameters.setExtraBodyJSON("")
+        XCTAssertNil(parameters.extra_body)
+    }
+
     func testFrozenReviewPinsEveryPageAndSignsExactlyTheReviewedDraft() async throws {
         let f = ModelSettingsFixture(); await f.load()
         await f.model.prepareRoutes(roles: [f.role(model: "new-model")], summary: "更换主脑")
@@ -23,6 +80,60 @@ final class AssistantModelSettingsTests: XCTestCase {
         XCTAssertEqual(f.model.snapshot?.desired, 2)
         XCTAssertEqual(f.model.snapshot?.activationText, "已保存，当前任务结束后生效")
         XCTAssertNil(f.model.review)
+    }
+
+    func testLiveVoiceAndEgressProxySurviveWireEncodingAndFrozenReview() async throws {
+        let f = ModelSettingsFixture(); await f.load()
+        let provider = ModelSettingsProvider(id: "openai-live", display_name: "OpenAI Live",
+            wire_protocol: "openai_live", base_url: "https://api.openai.com/v1", credential_ref: "live-key",
+            egress_proxy: "https://relay.example:18443")
+        let role = ModelSettingsRole(id: "call.voice", profile: "owner", provider_ref: "openai-live",
+            model_id: "gpt-live-1", parameters: ModelSettingsParameters(voice: "cedar"),
+            ordered_fallbacks: [], activation_boundary: "brain_idle")
+        await f.model.prepareRoutes(providers: [provider], roles: [role], summary: "启用实时通话语音")
+
+        let review = try XCTUnwrap(f.model.review)
+        XCTAssertEqual(review.after.providers.first?.wire_protocol, "openai_live")
+        XCTAssertEqual(review.after.providers.first?.egress_proxy, "https://relay.example:18443")
+        XCTAssertEqual(review.after.roles.first?.id, "call.voice")
+        XCTAssertEqual(review.after.roles.first?.model_id, "gpt-live-1")
+        XCTAssertEqual(review.after.roles.first?.parameters.voice, "cedar")
+        XCTAssertTrue(review.payloadText.contains("https://relay.example:18443"))
+        XCTAssertTrue(review.payloadText.contains("gpt-live-1"))
+        XCTAssertTrue(review.payloadText.contains("cedar"))
+
+        let providers = try XCTUnwrap(f.draftRequest["providers"] as? [[String: Any]])
+        XCTAssertEqual(providers.first?["wire_protocol"] as? String, "openai_live")
+        XCTAssertEqual(providers.first?["egress_proxy"] as? String, "https://relay.example:18443")
+        let roles = try XCTUnwrap(f.draftRequest["roles"] as? [[String: Any]])
+        XCTAssertEqual(roles.first?["id"] as? String, "call.voice")
+        XCTAssertEqual(roles.first?["model_id"] as? String, "gpt-live-1")
+        XCTAssertEqual((roles.first?["parameters"] as? [String: Any])?["voice"] as? String, "cedar")
+
+        await f.model.confirm()
+        let statement = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(f.signed)) as? [String: Any])
+        XCTAssertEqual(statement["draft_id"] as? String, review.draft.draft_id)
+        XCTAssertEqual(statement["change_sha256"] as? String, review.draft.change_sha256)
+    }
+
+    func testOptionalCallVoiceIsDisabledWithoutImplicitRouteAndOffersUniqueLiveVoices() throws {
+        let role = ModelSettingsRole.optionalCallVoice
+        XCTAssertEqual(role.id, "call.voice")
+        XCTAssertEqual(role.profile, "owner")
+        XCTAssertEqual(role.disabled, true)
+        XCTAssertNil(role.provider_ref)
+        XCTAssertNil(role.model_id)
+        XCTAssertNil(role.parameters.voice)
+        XCTAssertTrue(role.ordered_fallbacks.isEmpty)
+        XCTAssertEqual(ModelSettingsParameters.liveVoices.count, 23)
+        XCTAssertEqual(Set(ModelSettingsParameters.liveVoices).count, 23)
+
+        let encoded = try XCTUnwrap(AssistantModelSettingsWire.object(role) as? [String: Any])
+        XCTAssertEqual(encoded["disabled"] as? Bool, true)
+        XCTAssertNil(encoded["provider_ref"])
+        XCTAssertNil(encoded["model_id"])
+        let parameters = try XCTUnwrap(encoded["parameters"] as? [String: Any])
+        XCTAssertNil(parameters["voice"])
     }
 
     func testIncompleteDraftCannotBeConfirmedAndCASRequiresFreshReview() async throws {
@@ -235,7 +346,7 @@ final class AssistantModelSettingsTests: XCTestCase {
 
     func testPublishedContractExamplesPassProductionCodec() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Contracts/model-settings.v1.json")
+            .appendingPathComponent("Contracts/model-settings.v2.json")
         let contract = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         let examples = try XCTUnwrap(contract["examples"] as? [String: [[String: Any]]])
         for (operation, values) in examples {
@@ -280,6 +391,12 @@ private final class ModelSettingsFixture {
     var failedActivation = false, failSecondPage = false, conflict = false, undoNeedsKey = false, loseReceipt = false
     var catalogStatus = "available", deviceClass: String
     var changeOnWatch = false
+    var quarantinedHistory = false
+    var quarantine: [String: Any] {
+        ["status": "quarantined", "blocked": false, "object_count": 1,
+         "objects": [["kind": "revision", "object_id": "0", "revision": 0,
+                      "code": "MODEL_SETTINGS_PROVIDER_INVALID", "paths": "[\"/providers/0/region\"]"]]]
+    }
     var operations: [String] = []
     var beforeReply: ((String) throws -> Void)?
     var signed: Data?
@@ -322,8 +439,10 @@ private final class ModelSettingsFixture {
         case "model_settings_read":
             let frozen = request["draft_id"] != nil, offset = request["offset"] as? Int ?? 0
             if frozen && offset == 1 && failSecondPage { error = "MODEL_SETTINGS_DRAFT_UNKNOWN"; break }
-            let provider: [String: Any] = ["id": "provider", "display_name": "Fixture", "wire_protocol": "chat_completions",
+            let defaultProvider: [String: Any] = ["id": "provider", "display_name": "Fixture", "wire_protocol": "chat_completions",
                 "base_url": "https://fixture.example/v1", "credential_ref": "credential"]
+            let requestedProviders = draftRequest["providers"] as? [[String: Any]]
+            let provider = frozen ? requestedProviders?.first ?? defaultProvider : defaultProvider
             let requestedRoles = draftRequest["roles"] as? [[String: Any]]
             let role = try AssistantModelSettingsWire.object(self.role(model: "original-model"))
             result = ["environment_id": "fixture", "revision": frozen ? revision + 1 : request["revision"] as? Int ?? revision, "desired": revision,
@@ -334,6 +453,7 @@ private final class ModelSettingsFixture {
                 "items": offset == 0 ? [["kind": "provider", "value": provider]] : [["kind": "role", "value": frozen ? requestedRoles?.first ?? role : role]],
                 "next_offset": offset == 0 ? 1 : NSNull()]
             if frozen { result["draft"] = ["draft_id": "draft", "action": draftRequest["action"] ?? "commit", "payload": draftRequest] }
+            if quarantinedHistory { result["integrity"] = quarantine }
         case "model_settings_draft", "model_settings_set_key":
             if operation == "model_settings_set_key", request["draft_id"] != nil { mutations += 1; revision += 1; break }
             if request["action"] as? String == "undo" && undoNeedsKey { error = "MODEL_SETTINGS_KEY_REENTRY_REQUIRED"; break }
@@ -348,6 +468,9 @@ private final class ModelSettingsFixture {
             if changeOnWatch { revision = 2; changeOnWatch = false }
             result = ["environment_id": "fixture", "desired": revision,
                 "groups": ["brain": ["desired": revision, "effective": 1, "status": failedActivation ? "failed" : revision == 1 ? "effective" : "pending", "error": NSNull()]]]
+            result["client_models"] = ["semantics": "committed_startup_snapshot", "revision": revision,
+                "roles": [["role": "client.apple.wakeword", "model_id": "fixture-installed-bundle", "enabled": true]]]
+            if quarantinedHistory { result["integrity"] = quarantine }
         case "model_settings_catalog":
             let offset = request["offset"] as? Int ?? 0
             result = ["draft_id": "draft", "change_sha256": hash, "provider_ref": "provider", "credential_ref": "credential",

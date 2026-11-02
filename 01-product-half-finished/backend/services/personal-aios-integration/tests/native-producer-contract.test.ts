@@ -17,8 +17,12 @@ import type {AddressInfo} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {HermesClient, NATIVE_RUN_SHAPE_SHA256, type NativeRun} from '../src/hermes-client.ts';
-import {sha256} from '../src/contracts.ts';
+import {HermesClient, deriveNativeProfileKey, NATIVE_RUN_SHAPE_SHA256, type NativeRun} from '../src/hermes-client.ts';
+import {sha256,EVENT_SCHEMA} from '../src/contracts.ts';
+import {RunAdmission} from '../src/admission.ts';
+import {UnifiedIngress} from '../src/ingress.ts';
+import {RawArchive} from '../src/archive.ts';
+import {PosixStorage} from '../src/storage.ts';
 import {enabledToolSchemas} from '../src/tool-contracts.ts';
 import {auxiliaryModelRoles} from '../src/model-settings-contract.ts';
 
@@ -29,6 +33,8 @@ const skip=!rebuilt ? 'set PAIOS_HERMES_REBUILD_DIR to a verify-producer.mjs --k
   !existsSync(python) ? `Hermes python ${python} unavailable (PAIOS_HERMES_PYTHON)` : false;
 const REPLY='stub reply for producer contract';
 const serviceToken='producer-contract-private-service-token';
+const turnContext='producer timeline context';
+const turnContextSessions:string[]=[];
 
 const modelRequests:{messages?:{role:string;content:unknown}[];tools?:{function?:{name?:string}}[]}[]=[];
 function stubModel(internalKey:string):Server {
@@ -41,6 +47,12 @@ function stubModel(internalKey:string):Server {
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(enabledToolSchemas({memory:false})));return;
     }
     let raw=''; for await (const chunk of req) raw+=String(chunk);
+    if(req.url==='/internal/hermes/gateway/default/prefetch'){
+      assert.equal(req.method,'POST');assert.equal(req.headers.authorization,'Bearer '+internalKey);
+      const body=JSON.parse(raw);assert.equal(typeof body.session_id,'string');
+      turnContextSessions.push(body.session_id);
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({context:turnContext+'\nproducer fact true'}));return;
+    }
     if(req.url?.startsWith('/internal/model-settings/')){
       assert.equal(req.headers.authorization,'Bearer '+serviceToken);
       const body=JSON.parse(raw);
@@ -83,9 +95,11 @@ const terminal=(run:NativeRun)=>['completed','failed','cancelled','interrupted']
 test('real rebuilt producer satisfies HermesClient create/status/replay/read-only-memory/stop',{skip,timeout:600000},async t=>{
   const dir=await realpath(rebuilt!);
   const gate=spawnSync(process.execPath,[join(repoRoot,'integrations/hermes/verify-producer.mjs'),'--check-running',dir],{encoding:'utf8'});
+  process.stdout.write(gate.stdout); process.stderr.write(gate.stderr);
   assert.equal(gate.status,0,`the tree under test must be the locked producer:\n${gate.stderr}`);
-  const parent=await mkdtemp(join(tmpdir(),'paios-producer-live-')); t.after(()=>rm(parent,{recursive:true,force:true}));
+  const parent=await mkdtemp(join(tmpdir(),'paios-producer-live-'));
   const home=join(parent,'hermes-home'); await mkdir(home,{mode:0o700}); const profile=await realpath(home);
+  const key='producer-contract-'+sha256(parent).slice(0,24);
   await mkdir(join(home,'plugins'),{mode:0o700});
   await symlink(join(repoRoot,'integrations/hermes/personal_aios'),join(home,'plugins/personal_aios'));
   const internalKey='producer-contract-internal-fixture-key';await writeFile(join(home,'internal.key'),internalKey,{mode:0o600});
@@ -100,17 +114,26 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   await writeFile(projectionPath,JSON.stringify({environment_id:'producer-contract',profile:'owner',revision:1,
     group:'brain',configured:true,config:transport,credentials:[{name:'PAIOS_STUB_MODEL_KEY',handle:'stub-key-v1'}]}));
   await writeFile(join(home,'service.key'),serviceToken,{mode:0o600});
-  await writeFile(join(home,'config.yaml'),JSON.stringify({...transport,
+  const nativeConfig={...transport,gateway:{multiplex_profiles:true},kanban:{dispatch_in_gateway:false},
     model_settings:{environment_id:'producer-contract',profile:'owner',revision:1,group:'brain'},
     secrets:{environment:'profile',personal_aios:{enabled:true,projection:projectionPath}},
-    agent:{max_turns:3,api_max_retries:0,auto_recovery_cycles:0},platform_toolsets:{api_server:['memory']},
+    agent:{max_turns:3,api_max_retries:0,auto_recovery_cycles:0},tools:{tool_search:{enabled:false}},platform_toolsets:{api_server:['memory','personal_aios']},
     memory:{provider:'personal_aios',memory_enabled:false,user_profile_enabled:false},plugins:{entries:{personal_aios:{allow_tool_override:true}}},
     personal_aios:{internal_base_url:`http://127.0.0.1:${modelPort}`,internal_key_file:join(home,'internal.key')},
-    compression:{enabled:false},platforms:{api_server:{enabled:true},personal_aios:{enabled:true}}}));
+    compression:{enabled:false},platforms:{api_server:{enabled:true},personal_aios:{enabled:true}}};
+  await writeFile(join(home,'config.yaml'),JSON.stringify(nativeConfig));
+  for(const selected of ['yimi-guest','yimi-uncertain']){
+    const target=join(home,'profiles',selected);await mkdir(join(target,'plugins'),{recursive:true,mode:0o700});
+    await symlink(join(repoRoot,'integrations/hermes/personal_aios'),join(target,'plugins/personal_aios'));
+    await writeFile(join(target,'config.yaml'),JSON.stringify({...nativeConfig,platform_toolsets:{api_server:['web']},
+      memory:{provider:'none',memory_enabled:false,user_profile_enabled:false},
+      personal_aios:{...nativeConfig.personal_aios,profile:selected}}));
+    await writeFile(join(target,'.env'),'API_SERVER_KEY='+deriveNativeProfileKey(key,selected)+'\n',{mode:0o600});
+  }
   await mkdir(join(home,'memories'));
   await writeFile(join(home,'memories','MEMORY.md'),'producer fact true');
   await writeFile(join(home,'memories','USER.md'),'');
-  const port=await freePort(), key='producer-contract-'+sha256(parent).slice(0,24);
+  const port=await freePort();
   const env={PATH:'/usr/bin:/bin',LANG:'en_US.UTF-8',PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:dir,HERMES_HOME:home,
     API_SERVER_HOST:'127.0.0.1',API_SERVER_PORT:String(port),API_SERVER_KEY:key,PAIOS_MODEL_SETTINGS_PROJECTION:projectionPath,
     PAIOS_MODEL_SETTINGS_SERVICE_URL:`http://127.0.0.1:${modelPort}`,PAIOS_MODEL_SETTINGS_TOKEN_FILE:join(home,'service.key'),NO_PROXY:'127.0.0.1,localhost'};
@@ -120,15 +143,29 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   assert.equal(origin.status,0,origin.stderr);
   for(const file of origin.stdout.trim().split('\n'))assert.ok(file.startsWith(dir+'/'),`${file} not imported from ${dir}`);
   const child=spawn(python,[join(repoRoot,'integrations/hermes/personal_aios/run_api.py')],{cwd:dir,env,stdio:['ignore','pipe','pipe']});
-  let log=''; child.stdout.on('data',d=>{log+=String(d);}); child.stderr.on('data',d=>{log+=String(d);});
-  t.after(async()=>{if(child.exitCode===null){child.kill('SIGTERM'); await new Promise(r=>{const k=setTimeout(()=>child.kill('SIGKILL'),10000); child.once('exit',()=>{clearTimeout(k);r(null);});});}});
-  await new Promise<void>((resolve,reject)=>{
-    const timer=setTimeout(()=>reject(new Error('Hermes did not start:\n'+log)),180000);
-    child.stdout.on('data',()=>{if(log.includes('Hermes native API ready')){clearTimeout(timer);resolve();}});
-    child.once('exit',code=>{clearTimeout(timer);reject(new Error(`Hermes exited ${code}:\n${log}`));});
-  });
+  let log=''; child.stdout.on('data',d=>{log+=String(d);process.stdout.write(d);}); child.stderr.on('data',d=>{log+=String(d);process.stderr.write(d);});
+  t.after(async()=>{if(child.exitCode===null){child.kill('SIGINT'); await new Promise(r=>{const k=setTimeout(()=>child.kill('SIGKILL'),10000); child.once('exit',()=>{clearTimeout(k);r(null);});});}assert.equal(child.exitCode,0,'planned native shutdown must finish before deleting its home');});
+  t.after(()=>rm(parent,{recursive:true,force:true}));
+  const startupDeadline=Date.now()+180000;
+  while(true){
+    if(child.exitCode!==null)throw new Error(`Hermes exited ${child.exitCode}:\n${log}`);
+    let response;
+    try{response=await fetch(`http://127.0.0.1:${port}/health/detailed`,{headers:{Authorization:'Bearer '+key}});}
+    catch(error){
+      if(!(error instanceof TypeError&&(error.cause as {code?:string})?.code==='ECONNREFUSED'))throw error;
+    }
+    if(response?.ok){const health=await response.json(); if(['running','degraded'].includes(health.gateway_state))break;}
+    if(Date.now()>startupDeadline)throw new Error('Hermes did not start:\n'+log);
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
   const client=new HermesClient(`http://127.0.0.1:${port}`,key,60000,1<<20,profile);
   assert.equal(await client.ready(1<<16),true);
+  for(const selected of ['yimi-guest','yimi-uncertain'] as const){
+    const target=client.routeTarget(selected);
+    const response=await fetch(`http://127.0.0.1:${port}${target.prefix}/api/sessions?limit=1`,
+      {headers:{Authorization:'Bearer '+target.api_key}});
+    assert.equal(response.status,200,`${selected} fixture must provision its own native API credential`);
+  }
   const body=(session_id:string,input:string,_legacyPermission:boolean)=>({input,instructions:'Reply briefly.',session_id});
   const scope=(conversation_session_id:string)=>({conversation_session_id,profile_home:profile});
 
@@ -139,6 +176,9 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   assert.equal(done.status,'completed',log); assert.equal(done.output,REPLY);
   assert.equal(done.native_final_response_error,undefined); assert.equal(done.native_final_response?.sha256,sha256(REPLY));
   assert.equal(done.native_final_response?.run_id,created.run_id);
+  assert.ok(turnContextSessions.includes(created.session_id!));
+  assert.ok(modelRequests.some(request=>request.messages?.some(message=>message.role==='user'&&String(message.content).includes(turnContext))));
+  assert.ok(modelRequests.every(request=>request.messages?.every(message=>message.role!=='system'||!String(message.content).includes(turnContext))));
   const replay=await client.create(body('conv-plain','producer contract probe',false),'contract-plain');
   assert.equal(replay.replayed,true); assert.equal(replay.run_id,created.run_id);
 
@@ -150,25 +190,41 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   assert.equal((await client.status(limited.run_id,scope('conv-budget'))).native_final_response?.message_id,handoff.native_final_response?.message_id);
 
   assert.ok(modelRequests.every(request=>(request.tools??[]).every(tool=>tool.function?.name!=='memory')));
-  // Speaker run scope: a guest on the owner's conversation runs in its own transcript, sees neither the owner's history nor
-  // MEMORY.md, is offered no memory tool and cannot write; an uncertain owner gets a fresh transcript with the same binding.
+  // Platform admission freezes the profile and isolated transcript before native construction.
+  const storage=new PosixStorage(join(parent,'central')),ingress=new UnifiedIngress(new RawArchive(storage,16384));
+  const admission=new RunAdmission(storage,client,{max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:180000,
+    poll_interval_ms:25,native_idempotency_retention_ms:180000,policy_version:'producer-public-profile'});
+  t.after(async()=>{await admission.close();await storage.close();});
+  async function restricted(speaker:string,text:string,id:string){
+    const d=await ingress.accept({schema_version:EVENT_SCHEMA,event_id:id,device_id:'glasses',device_type:'glasses',
+      captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:'app_event',mime:'application/json',
+      representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'voice_turn',speaker,user:text}))},
+      {principal_id:'owner',device_id:'glasses',device_type:'glasses',consent_ref:'fixture',channel:'fixture',submission:'observation'});
+    let record=await admission.admit(d,'conv-memory-true','Reply briefly.');const deadline=Date.now()+180000;
+    while(!record.run_id){assert.ok(Date.now()<deadline,'isolated profile submission did not settle');
+      await new Promise(resolve=>setTimeout(resolve,25));record=(await admission.getAsync('owner','conv-memory-true',d.processed_event_id))!;}
+    const binding=await admission.getNativeBinding('owner','conv-memory-true',d.processed_event_id);assert.ok(binding);
+    assert.equal(record.session_id,'conv-memory-true');assert.notEqual(binding.requested_session_id,record.session_id);
+    const result=await until(()=>client.status(record.run_id!,client.consumerScope(binding)),terminal);
+    assert.equal(result.status,'completed',log);assert.equal(result.session_id,binding.requested_session_id);
+    assert.equal(result.conversation_session_id,binding.requested_session_id);
+    return {binding,result};
+  }
   const seen=modelRequests.length;
-  const guest=await client.create({...body('conv-memory-true','remember: guest fact',false),run_scope:'guest',guest_key:'speaker:3:2026-10-09'},'contract-guest');
-  assert.deepEqual([guest.run_scope,guest.conversation_session_id],['guest','conv-memory-true']);
-  assert.match(guest.session_id!,/^paios-guest-[0-9a-f]{40}$/u);
-  assert.equal((await until(()=>client.status(guest.run_id,scope('conv-memory-true')),terminal)).status,'completed',log);
+  const guest=await restricted('speaker:3','remember: guest fact','contract-guest');
+  assert.equal(guest.binding.scope,'guest');assert.equal(guest.binding.profile,'yimi-guest');
   const guestRequests=modelRequests.slice(seen);
-  assert.ok(guestRequests.length>0 && guestRequests.every(request=>!JSON.stringify(request.messages).includes('producer fact true')),'owner history or memory reached a guest');
-  assert.ok(guestRequests.every(request=>(request.tools??[]).every(tool=>['web_search','web_extract','paios_open_reply'].includes(tool.function?.name ?? ''))));
+  assert.ok(guestRequests.length>0&&guestRequests.every(request=>!JSON.stringify(request.messages).includes('producer fact true')),'owner history or memory reached a guest');
+  assert.ok(guestRequests.every(request=>!JSON.stringify(request.messages).includes(turnContext)),'owner timeline reached a guest');
+  assert.ok(guestRequests.every(request=>(request.tools??[]).every(tool=>['web_search','web_extract','paios_open_reply'].includes(tool.function?.name??''))));
   assert.ok(guestRequests.some(request=>JSON.stringify(request.messages).includes('访客模式')));
   const uncertainStart=modelRequests.length;
-  const uncertain=await client.create({...body('conv-memory-true','remember: uncertain fact',false),run_scope:'owner_uncertain'},'contract-uncertain');
-  assert.deepEqual([uncertain.run_scope,uncertain.conversation_session_id],['owner_uncertain','conv-memory-true']);
-  assert.equal(uncertain.session_id,`paios-uncertain-${uncertain.run_id}`);
-  assert.equal((await until(()=>client.status(uncertain.run_id,scope('conv-memory-true')),terminal)).status,'completed',log);
+  const uncertain=await restricted('owner_uncertain','remember: uncertain fact','contract-uncertain');
+  assert.equal(uncertain.binding.scope,'owner_uncertain');assert.equal(uncertain.binding.profile,'yimi-uncertain');
   const uncertainRequests=modelRequests.slice(uncertainStart);
-  assert.ok(uncertainRequests.length>0 && uncertainRequests.every(request=>!JSON.stringify(request.messages).includes('producer fact true')),
+  assert.ok(uncertainRequests.length>0&&uncertainRequests.every(request=>!JSON.stringify(request.messages).includes('producer fact true')),
     'owner history or memory reached an uncertain voice');
+  assert.ok(uncertainRequests.every(request=>!JSON.stringify(request.messages).includes(turnContext)),'owner timeline reached an uncertain voice');
   const ownerStart=modelRequests.length;
   const owner=await client.create(body('conv-memory-true','confirmed request',true),'contract-confirmed');
   assert.equal((await until(()=>client.status(owner.run_id,scope('conv-memory-true')),terminal)).status,'completed',log);
@@ -176,8 +232,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   assert.ok(ownerRequests.some(request=>JSON.stringify(request.messages).includes('producer fact true')));
   assert.ok(ownerRequests.every(request=>!JSON.stringify(request.messages).includes('uncertain fact')),'uncertain transcript reached owner history');
   assert.doesNotMatch(readFileSync(join(home,'memories','MEMORY.md'),'utf8'),/guest fact|uncertain fact/u);
-  await assert.rejects(client.create({...body('conv-scope-bad','x',true),run_scope:'guest',guest_key:'bad key' },'contract-scope-bad'),
-    (error:Error&{code?:string})=>error.code==='HERMES_HTTP_400');
+  assert.throws(()=>client.consumerScope({...guest.binding,profile_home:profile}),/NATIVE_PROFILE_BINDING_CONFLICT/);
 
   const slow=await client.create(body('conv-stop','slow contract probe',false),'contract-stop');
   await until(()=>client.status(slow.run_id,scope('conv-stop')),run=>run.status==='running');

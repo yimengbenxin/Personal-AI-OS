@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 up=0
 env_file=.env
+parents=${PAIOS_BUILD_PARENTS:-}
+builder=${PAIOS_BUILD_BUILDER:-paios-build}
 docker_build() {
     if [ "$up" = 1 ]; then
         docker build --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
@@ -12,11 +14,16 @@ docker_build() {
         docker build "$@"
     fi
 }
-if [ "${1:-}" = --up ]; then
-    up=1
-    shift
-    if [ "${1:-}" = --env-file ]; then env_file=$2; shift 2; fi
-    [ "$#" = 0 ] || { echo "Usage: build.sh [--up [--env-file PATH]]" >&2; exit 2; }
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --up) up=1; shift ;;
+        --env-file) env_file=$2; shift 2 ;;
+        --parents) parents=$(realpath "$2"); shift 2 ;;
+        --builder) builder=$2; shift 2 ;;
+        *) echo "Usage: build.sh [--up [--env-file PATH]] [--parents PATH] [--builder NAME]" >&2; exit 2 ;;
+    esac
+done
+if [ "$up" = 1 ]; then
     set -a
     . "$(realpath "$env_file")"
     set +a
@@ -44,6 +51,15 @@ if [ "${1:-}" = --up ]; then
         exit 2
     fi
     export COMPOSE_PROFILES
+fi
+# All official callers share the product guard; the internal child inherits admission.
+if [ "${PAIOS_BUILD_DISK_GUARDED:-0}" != 1 ]; then
+    set -- --builder "$builder"
+    [ -z "$parents" ] || set -- "$@" --parents "$parents"
+    [ "$up" = 0 ] || set -- "$@" --up --env-file "$env_file"
+    exec python3 release_build.py "$(pwd)/build.sh" "$@"
+fi
+if [ "$up" = 1 ]; then
     root=$(cd ../.. && pwd)
     docker_build -f Dockerfile.prepare -t paios-prepare:local ../..
     prepare() {
@@ -72,21 +88,11 @@ if [ "$up" = 1 ]; then
 else
     python3 prepare-build.py
 fi
-started=$(date +%s)
-docker_build --build-arg PAIOS_BUILD_MAINLAND_MIRRORS="$mirror" -f .build/hermes-base.Dockerfile -t paios-hermes-base:locked "$(readlink -f .build/hermes)"
-printf 'build_wall_seconds image=%s seconds=%s\n' paios-hermes-base:locked "$(($(date +%s) - started))"
-started=$(date +%s)
-docker_build --build-arg PAIOS_BUILD_MAINLAND_MIRRORS="$mirror" -f Dockerfile.gateway -t "$PAIOS_GATEWAY_IMAGE" ../..
-printf 'build_wall_seconds image=%s seconds=%s\n' "$PAIOS_GATEWAY_IMAGE" "$(($(date +%s) - started))"
-started=$(date +%s)
-docker_build --build-arg PAIOS_BUILD_MAINLAND_MIRRORS="$mirror" -f Dockerfile.hermes -t "$PAIOS_HERMES_IMAGE" ../..
-printf 'build_wall_seconds image=%s seconds=%s\n' "$PAIOS_HERMES_IMAGE" "$(($(date +%s) - started))"
-started=$(date +%s)
-docker_build -f Dockerfile.front -t "$PAIOS_FRONT_IMAGE" ../..
-printf 'build_wall_seconds image=%s seconds=%s\n' "$PAIOS_FRONT_IMAGE" "$(($(date +%s) - started))"
-started=$(date +%s)
-docker_build --build-arg PAIOS_BUILD_MAINLAND_MIRRORS="$mirror" --build-context "gateway_runtime=docker-image://$PAIOS_GATEWAY_IMAGE" -f Dockerfile.workshop -t "$PAIOS_WORKSHOP_IMAGE" ../..
-printf 'build_wall_seconds image=%s seconds=%s\n' "$PAIOS_WORKSHOP_IMAGE" "$(($(date +%s) - started))"
+if [ -n "$parents" ]; then
+    python3 build_images.py --builder "$builder" --parents "$parents"
+else
+    python3 build_images.py --builder "$builder"
+fi
 typescript=$(docker run --rm --entrypoint node "$PAIOS_GATEWAY_IMAGE" -p 'require("/opt/paios/01-product-half-finished/backend/phase0/gateway/package.json").devDependencies.typescript')
 docker run --rm --network none --read-only --user 10001:10001 --memory 512m --memory-swap 512m --cpus 1 \
     --tmpfs /workshop:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=0700 \

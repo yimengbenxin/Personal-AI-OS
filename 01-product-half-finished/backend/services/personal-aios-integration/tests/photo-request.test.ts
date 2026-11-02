@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {PhotoRequests} from '../src/photo-request.ts';
+import {PhotoRequests,PHOTO_REQUEST_TIMEOUT_MS} from '../src/photo-request.ts';
 import {PersonalAIOSRuntime,RunAdmission,sourceClient} from './native-source-fixture.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
@@ -19,7 +19,7 @@ test('photo correlation releases on timeout, publication failure and close',asyn
   const timed=requests.capture('glasses',async id=>{frame=id;}),failed=assert.rejects(timed,/CAMERA_REQUEST_TIMEOUT/);
   assert.equal(requests.expects('other',frame),false);requests.observed('other',frame,{status:'wrong'});
   await assert.rejects(requests.capture('glasses',async()=>{}),/CAMERA_REQUEST_BUSY/);
-  t.mock.timers.tick(20000);await failed;assert.equal(requests.expects('glasses',frame),false);
+  t.mock.timers.tick(PHOTO_REQUEST_TIMEOUT_MS);await failed;assert.equal(requests.expects('glasses',frame),false);
   await assert.rejects(requests.capture('glasses',async()=>{throw new Error('disconnect');}),/disconnect/);
   const local=requests.capture('glasses',async id=>{frame=id;}),denied=assert.rejects(local,/CAMERA_CAPTURE_UNAVAILABLE/);
   requests.failed('other',frame,new Error('wrong device'));assert.equal(requests.expects('glasses',frame),true);
@@ -56,7 +56,7 @@ test('photo tool waits for requested upload and archived bytes; privacy pause pr
     image,trigger:'user_request',worn:true,private_paused:false},'camera');
   await upload('unrelated');assert.equal(settled,false);
   slow=true;const indexing=upload(frame);await embeddingStarted.promise;
-  t.mock.timers.tick(20001);await new Promise(r=>setImmediate(r));assert.equal(settled,false,'archived photo uses the existing model deadline instead of the acquisition timeout');
+  t.mock.timers.tick(PHOTO_REQUEST_TIMEOUT_MS+1);await new Promise(r=>setImmediate(r));assert.equal(settled,false,'archived photo uses the existing model deadline instead of the acquisition timeout');
   releaseEmbedding.resolve();assert.equal((await indexing).status,'kept');
   const observed=await result as {status:string;frame_id:string;visual_frame_id:string;raw_ref:string;archive_revision:string};t.mock.timers.reset();
   assert.equal(observed.status,'observed');assert.equal(observed.frame_id,frame);
@@ -79,6 +79,20 @@ test('photo tool waits for requested upload and archived bytes; privacy pause pr
 });
 
 
+for(const delay of [45000,65000])test(`phone photo returned at ${delay/1000} seconds ${delay<60000?'completes':'has the typed timeout'}`,async t=>{
+  const started=Date.now();t.mock.timers.enable({apis:['Date','setTimeout'],now:started});
+  const requests=new PhotoRequests();t.after(()=>requests.close());let frame='',expires=0;
+  const capture=requests.capture('phone',async(id,deadline)=>{frame=id;expires=deadline;});
+  if(delay<60000){
+    t.mock.timers.tick(delay);await requests.observed('phone',frame,{status:'observed',frame_id:frame});
+    assert.deepEqual(await capture,{status:'observed',frame_id:frame});assert.equal(expires-started,60000);
+  }else{
+    const expired=assert.rejects(capture,error=>error instanceof ContractError&&error.code==='CAMERA_REQUEST_TIMEOUT'&&error.status===504);
+    t.mock.timers.tick(delay);await expired;assert.equal(requests.expects('phone',frame),false);
+    await requests.resume('phone');await requests.observed('phone',frame,{status:'late'});
+  }
+});
+
 test('inactive photo retains correlation until resumed capture or expiry',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const requests=new PhotoRequests();let frame='',published=0,completed:Record<string,unknown>|undefined;
@@ -91,7 +105,7 @@ test('inactive photo retains correlation until resumed capture or expiry',async 
   await requests.observed('phone',frame,{status:'observed',frame_id:frame});
   assert.deepEqual(completed,{status:'observed',frame_id:frame});assert.equal(requests.expects('phone',frame),false);
   const expiring=requests.capture('phone',async id=>{frame=id;published++;});requests.inactive('phone',frame);await expiring;
-  t.mock.timers.tick(20000);assert.equal(requests.expects('phone',frame),false);
+  t.mock.timers.tick(65000);assert.equal(requests.expects('phone',frame),false);
   await requests.observed('phone',frame,{status:'late'});assert.equal(completed?.status,'observed');
   await requests.resume('phone');assert.equal(published,3);assert.equal(requests.expects('phone',frame),false);requests.close();
 });
@@ -129,6 +143,8 @@ for(const initial of ['inactive','offline','unseen'])test(`${initial} phone came
   }
   const pending=await runtime.tool('paios_senses',{context,args:{sense:'phone_camera'}});
   const requested=(pending as {frame_id:string}).frame_id,originalExpiry=expires;
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  t.mock.timers.tick(45000);
   assert.deepEqual(pending,{status:'unavailable',error_code:initial==='inactive'?'CAMERA_APP_INACTIVE':'PHONE_CAMERA_NOT_CONNECTED',frame_id:requested,pending:true});
   if(initial!=='inactive')assert.equal(frame,'');
   if(initial==='unseen'){assert.equal(inventoryReads,1);phone=await runtime.authenticate('phone');}
@@ -137,6 +153,8 @@ for(const initial of ['inactive','offline','unseen'])test(`${initial} phone came
   await runtime.cameraReady(phone);
   assert.equal(frame,requested);assert.equal(camera,'back');assert.ok(expires!>Date.now());
   if(originalExpiry!==undefined)assert.equal(expires,originalExpiry);
+  t.mock.timers.reset();
+  assert.match(runtime.toolSchemas().find(tool=>tool.name==='paios_senses')!.description,/within 60 seconds/);
   runs.get(run.run_id)!.status='completed';
   for(let n=0;admission.find(run.run_id)&&n<200;n++)await new Promise(r=>setTimeout(r,5));
   assert.equal(admission.find(run.run_id),undefined,'the original run is retired before the camera result arrives');

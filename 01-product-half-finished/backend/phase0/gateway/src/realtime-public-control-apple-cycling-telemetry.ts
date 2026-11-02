@@ -2,10 +2,10 @@ import { assertAppleFormalWatchBindingReceipt } from '../../../services/platform
 import { createHash } from 'node:crypto';
 
 import type {
-  ApplePhysicalCanaryBindingPostgresPort,
+  AppleFormalWatchBindingReceipt,
   ApplePhysicalCanaryBindingReceipt,
 } from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
-import type { OpaqueCanonicalRef } from '../../../services/realtime-core/src/types.ts';
+import type { CurrentBindingLookup, RealtimeCurrentBindingProjection, OpaqueCanonicalRef } from '../../../services/realtime-core/src/types.ts';
 
 const SHA256 = /^[0-9a-f]{64}$/u;
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -23,6 +23,7 @@ const REQUIRED_CHANNELS = Object.freeze([
 ] as const);
 
 type JsonRecord = Record<string, unknown>;
+type CyclingBinding = ApplePhysicalCanaryBindingReceipt | AppleFormalWatchBindingReceipt;
 
 export interface AppleCyclingTelemetryEndpointProjection {
   readonly deviceId: string;
@@ -55,7 +56,7 @@ export interface RayneoCyclingTelemetryConsumerAck {
 
 export interface RayneoCyclingTelemetryConsumerPort {
   deliver(input: Readonly<{
-    readonly currentBinding: ApplePhysicalCanaryBindingReceipt;
+    readonly currentBinding: CyclingBinding;
     readonly format: typeof FORMAT;
     readonly channels: typeof REQUIRED_CHANNELS;
     readonly payload: Uint8Array;
@@ -80,7 +81,8 @@ export interface AppleCyclingTelemetryReceipt {
 
 export interface RealtimePublicControlAppleCyclingTelemetryOptions<TInput> {
   readonly bindingSource?: "formal" | "canary";
-  readonly binding: ApplePhysicalCanaryBindingPostgresPort;
+  readonly readCurrentBinding?: (lookup: CurrentBindingLookup) => Promise<RealtimeCurrentBindingProjection | undefined>;
+  readonly binding: { read(bindingId: string): Promise<CyclingBinding | undefined> };
   readonly input: AppleCyclingTelemetryInputPort<TInput>;
   readonly consumer: RayneoCyclingTelemetryConsumerPort;
   readonly now?: () => number;
@@ -220,11 +222,12 @@ function transferredPayload(value: unknown): Uint8Array | undefined {
 
 function assertCurrentBinding(
   value: AppleCyclingTelemetryProjection,
-  binding: ApplePhysicalCanaryBindingReceipt,
+  binding: CyclingBinding,
   now: number,
   maximumAge: number,
 ): void {
-  if (binding.bindingId !== value.bindingId || !same(binding.realtimeSessionRef, value.realtimeSessionRef) ||
+  if (binding.bindingId !== value.bindingId ||
+      (binding.kind === 't02.apple.physical-canary-binding.v1' && !same(binding.realtimeSessionRef, value.realtimeSessionRef)) ||
       binding.iphone.deviceId !== value.iphone.deviceId ||
       binding.iphone.clientInstanceId !== value.iphone.clientInstanceId ||
       binding.watch.deviceId !== value.watch.deviceId ||
@@ -232,11 +235,11 @@ function assertCurrentBinding(
     fail('CYCLING_CURRENT_BINDING_MISMATCH');
   }
   const issuedAt = Date.parse(binding.issuedAt);
-  const expiresAt = Date.parse(binding.expiresAt);
+  const expiresAt = binding.kind === 't02.apple.physical-canary-binding.v1' ? Date.parse(binding.expiresAt) : undefined;
   const iphoneAt = Date.parse(value.iphone.observedAt);
   const watchAt = Date.parse(value.watch.observedAt);
-  if (now < issuedAt || now >= expiresAt || iphoneAt < issuedAt || iphoneAt >= expiresAt ||
-      watchAt < issuedAt || watchAt >= expiresAt || iphoneAt > now || watchAt > now ||
+  if (now < issuedAt || iphoneAt < issuedAt || watchAt < issuedAt ||
+      (expiresAt !== undefined && (now >= expiresAt || iphoneAt >= expiresAt || watchAt >= expiresAt)) || iphoneAt > now || watchAt > now ||
       now - iphoneAt > maximumAge || now - watchAt > maximumAge || Math.abs(iphoneAt - watchAt) > maximumAge) {
     fail('CYCLING_OBSERVATION_WINDOW_INVALID');
   }
@@ -256,14 +259,14 @@ function ack(value: unknown, payloadSha256: string): RayneoCyclingTelemetryConsu
 
 function receipt(
   value: AppleCyclingTelemetryProjection,
-  binding: ApplePhysicalCanaryBindingReceipt,
+  binding: CyclingBinding,
   consumerAck: RayneoCyclingTelemetryConsumerAck,
 ): AppleCyclingTelemetryReceipt {
   const body = Object.freeze({
     kind: RECEIPT_KIND,
     objectVersion: '1' as const,
     bindingId: binding.bindingId,
-    realtimeSessionRef: binding.realtimeSessionRef,
+    realtimeSessionRef: value.realtimeSessionRef,
     payloadSha256: value.payloadSha256,
     iphoneObservedAt: value.iphone.observedAt,
     watchObservedAt: value.watch.observedAt,
@@ -297,7 +300,7 @@ export function createRealtimePublicControlAppleCyclingTelemetry<TInput>(
       try {
         transferred = await options.input.take(input);
         taken = projection(transferred);
-        let current: ApplePhysicalCanaryBindingReceipt | undefined;
+        let current: CyclingBinding | undefined;
         try {
           current = await options.binding.read(taken.bindingId);
         } catch {
@@ -311,6 +314,21 @@ export function createRealtimePublicControlAppleCyclingTelemetry<TInput>(
         const observedNow = now();
         if (!Number.isSafeInteger(observedNow)) fail('CYCLING_CLOCK_INVALID');
         assertCurrentBinding(taken, current, observedNow, maximumAge);
+        if (current.kind === 't02.apple.watch-binding.v2') {
+          if (!options.readCurrentBinding) fail('CYCLING_PRIMARY_AUTHORITY_REQUIRED');
+          const primary = await options.readCurrentBinding({realtimeSessionRef:taken.realtimeSessionRef});
+          if (!primary) fail('CYCLING_PRIMARY_BINDING_MISSING');
+          const {session,lease} = primary;
+          if (!same(session.realtimeSessionRef,taken.realtimeSessionRef) ||
+              !same(session.activeDeviceLeaseRef,lease.deviceLeaseRef) ||
+              !same(lease.realtimeSessionRef,session.realtimeSessionRef) ||
+              session.userId !== current.userId || lease.userId !== current.userId ||
+              session.activeDeviceId !== current.iphone.deviceId || lease.deviceId !== current.iphone.deviceId ||
+              session.state !== 'active' || session.continuityState !== 'active' ||
+              lease.state !== 'active' || Date.parse(session.continuityExpiresAt) <= observedNow || Date.parse(lease.expiresAt) <= observedNow) {
+            fail('CYCLING_PRIMARY_BINDING_MISMATCH');
+          }
+        }
         const delivered = ack(await options.consumer.deliver(Object.freeze({
           currentBinding: current,
           format: FORMAT,

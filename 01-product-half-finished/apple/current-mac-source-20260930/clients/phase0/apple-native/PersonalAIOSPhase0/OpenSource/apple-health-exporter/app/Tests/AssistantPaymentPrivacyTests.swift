@@ -41,6 +41,9 @@ final class AssistantPaymentPrivacyTests: XCTestCase {
 
     func testPrivateHeaderOrChunkSurvivesFormalConsumerPresentation() throws {
         let fixture = try CentralTextTestFixture()
+        var unknown = try XCTUnwrap(fixture.values["result_header"] as? [String: Any])
+        unknown["private"] = "payment"; unknown["voice_transport"] = "future_transport"
+        XCTAssertThrowsError(try packet(unknown))
         for markHeader in [false, true] {
             var header = try XCTUnwrap(fixture.values["result_header"] as? [String: Any])
             if markHeader { header["private"] = "payment" }

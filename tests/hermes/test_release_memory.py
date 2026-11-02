@@ -29,6 +29,10 @@ def stack(tmp_path, monkeypatch):
     old, candidate = host.releases / 'old', host.releases / 'candidate'
     (candidate / 'deploy/cloud').mkdir(parents=True)
     (candidate / 'deploy/cloud/release-hooks.json').write_bytes((ROOT / 'deploy/cloud/release-hooks.json').read_bytes())
+    for target in (old, candidate):
+        build = target / 'deploy/cloud/.build'
+        build.mkdir(parents=True)
+        (build / 'production.json').write_text('{}')  # legacy lifecycle fixture, without records activation
     point(tmp_path, 'current', old)
     images = {role: 'sha256:' + str(index) * 64 for index, role in enumerate(('gateway', 'hermes', 'workshop', 'watchdog'), 1)}
     release_build.write(candidate / '.release/accepted.json', {'commit': 'a' * 40, 'images': images})
@@ -154,8 +158,9 @@ def test_watchdog_stops_writers_and_uses_the_same_declared_projection_before_any
     monkeypatch.setattr(release.subprocess, 'run', compose)
     monkeypatch.setattr(release.os, 'execvpe', lambda *args: executed.append(args))
     record = {'root': str(tmp_path), 'candidate_release': str(stack.candidate), 'previous_release': str(stack.old),
-              'project': 'fictional', 'profile': 'production', 'profiles': ['production', 'edge-forward'],
+              'release_id': 'watchdog-memory', 'project': 'fictional', 'profile': 'production', 'profiles': ['production', 'edge-forward'],
               'previous_compose': str(stack.old / '.release/prepared.json'), 'services': [{'service': 'gateway'}]}
+    (tmp_path / 'release.json').write_text(json.dumps(record))
     platform = Platform(tmp_path)
     with (tmp_path / 'lock').open('a') as lock:
         platform.lock = lock

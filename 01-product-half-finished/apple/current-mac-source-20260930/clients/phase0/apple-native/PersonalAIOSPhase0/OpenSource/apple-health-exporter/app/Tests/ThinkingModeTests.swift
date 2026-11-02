@@ -150,10 +150,19 @@ final class ThinkingModeTests: XCTestCase {
         XCTAssertThrowsError(try value.resendCallConversationMode())
     }
 
+    func testFutureCallDisplayValuesCannotBlockClosureOrEnableControls() throws {
+        var value = try consumer()
+        try value.accept(packet("state", ["conversation_mode": "future_mode", "extra": true,
+            "thinking_status": ["state": "future_status", "text": "working", "actions": ["future_action"]]]))
+        XCTAssertTrue(value.call.isActive); XCTAssertFalse(value.call.avatarAllowed)
+        XCTAssertNil(value.call.thinkingStatus)
+        XCTAssertThrowsError(try value.setCallConversationMode(.chat, controlID: "mode-new"))
+        try value.accept(packet("state", ["state": "closed", "reason": "future_reason", "conversation_mode": "future_mode"]))
+        XCTAssertFalse(value.call.isActive)
+    }
     func testMalformedExternalModesStatusesAndControlsAreRejected() throws {
-        XCTAssertThrowsError(try packet("state", ["conversation_mode": "unknown"]))
-        XCTAssertThrowsError(try packet("state", ["thinking_status": ["state": "done", "text": "done"]]))
-        XCTAssertThrowsError(try packet("state", ["thinking_status": ["state": "failed", "text": "failed", "actions": ["cancel_generation"]]]))
+        XCTAssertThrowsError(try packet("state", ["conversation_mode": 42]))
+        XCTAssertThrowsError(try packet("state", ["thinking_status": ["state": "waiting"]]))
         XCTAssertThrowsError(try packet("modeReceipt", ["receipt": ["state": "ok"]]))
         XCTAssertThrowsError(try AssistantCentralTextWire.encode("call_set_conversation_mode", fields: ["call_id": "call-1", "control_id": "mode-1", "conversation_mode": "unknown"]))
         XCTAssertThrowsError(try AssistantCentralTextWire.encode("call_retry", fields: ["call_id": "call-1", "control_id": "retry-1"]))

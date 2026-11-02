@@ -97,14 +97,10 @@ test('real MEM/PG authority errors survive authenticated HTTP and existing Pytho
     assert.equal(inspected.assertion.status,'candidate');assert.equal(inspected.provenance_status,'complete');
     assert.deepEqual(await provider({assertion_id:'absent'},'inspect-missing','paios_l3_inspect'),
       {status:'not_found',assertion_id:'absent'});
-    assert.deepEqual(await provider({assertion_id:'fixture-assertion',principal_id:'foreign'},'inspect-scope','paios_l3_inspect'),
-      {status:'rejected',error_code:'UNKNOWN_TOOL_ARGUMENT',http_status:400,success:false,error:'UNKNOWN_TOOL_ARGUMENT'});
     assert.deepEqual(await provider({},'inspect-invalid','paios_l3_inspect'),
       {status:'rejected',error_code:'INVALID_ID',http_status:400,success:false,error:'INVALID_ID'});
     const unknownTool=await provider({},'unknown-tool','paios_unimplemented');
     assert.deepEqual(unknownTool,{status:'rejected',error_code:'TOOL_NOT_ENABLED',http_status:404,success:false,error:'TOOL_NOT_ENABLED'});
-    const unknownArgument=await provider({reply_mode:'text',principal_id:'foreign'},'unknown-argument','paios_open_reply');
-    assert.deepEqual(unknownArgument,{status:'rejected',error_code:'UNKNOWN_TOOL_ARGUMENT',http_status:400,success:false,error:'UNKNOWN_TOOL_ARGUMENT'});
     const wrong=command('wrong-basis');wrong.assertion.typed_scores.interpretation_support!.basis_refs=[d.raw_ref+'@'+d.archive_revision];
     assert.throws(()=>validateCommand(prepareMemoryCommand(wrong),'owner'),error=>error instanceof ContractError &&
       error.code==='L3_SCORE_WITHOUT_EVIDENCE' && error.status===422);

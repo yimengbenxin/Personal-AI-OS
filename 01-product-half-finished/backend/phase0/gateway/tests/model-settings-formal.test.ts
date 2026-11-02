@@ -12,7 +12,7 @@ test('model settings uses paired formal ingress, typed receipt and a connection-
     on:(event:string,fn:(...args:unknown[])=>void)=>handlers.set(event,fn),off:(event:string)=>handlers.delete(event),
     localParticipant:{publishData:async(bytes:Uint8Array)=>{const body=JSON.parse(Buffer.from(bytes).toString());published.push(body);waiters.get(String(body.control_id??body.operation))?.();},sendText:async()=>{}}};
   const snapshot={providers:[],roles:Array.from({length:52},(_,index)=>({id:`role-${index}`,profile:'owner',parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}))};
-  const authority={read:()=>({environment_id:'fixture',desired:1,groups:{},credentials:{},...snapshot}),readRevision:(revision:number)=>({revision,snapshot,versions:{}})};
+  const authority={notices:()=>[],read:()=>({environment_id:'fixture',desired:1,groups:{},credentials:{},...snapshot}),readRevision:(revision:number)=>({revision,snapshot,versions:{}})};
   const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>source,ownerControl:async()=>{},
     modelSettingsControl:async(s:unknown,body:Record<string,unknown>)=>{assert.equal(s,source);received.push(body);
       if(body.operation==='model_settings_commit')throw new ContractError('MODEL_SETTINGS_CAS',409);

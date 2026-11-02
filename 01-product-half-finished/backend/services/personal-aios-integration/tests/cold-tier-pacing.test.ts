@@ -21,9 +21,9 @@ test('tier upload rate is a positive integer in kbps, validated before resources
   await assert.rejects(provisionCentralResources({port:0,archive_tiering:{cold,paused:'true'}} as unknown as CentralProvisionConfiguration),/INVALID_ARCHIVE_TIERING/);
   await assert.rejects(provisionCentralResources({port:0,archive_tiering:{cold,paused:true}} as CentralProvisionConfiguration),/INVALID_SERVICE_PORT/);
 });
-async function fixture(t:test.TestContext){
+async function fixture(t:test.TestContext,layout?:'files'|'records'){
   const root=await fs.mkdtemp(join(tmpdir(),'l5-pacing-')),dav=await webdav(t,root);
-  const storage=new PosixStorage(join(root,'hot'),{cold:dav.config}),archive=new RawArchive(storage,8*MiB);
+  const storage=new PosixStorage(join(root,'hot'),{cold:dav.config,...(layout?{layout}:{})}),archive=new RawArchive(storage,8*MiB);
   const notices:string[]=[];archive.setAlert(async reason=>{notices.push(reason);});
   t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
   const publish=async(n:number,size:number)=>{const bytes=randomBytes(size);
@@ -33,18 +33,19 @@ async function fixture(t:test.TestContext){
   return {dav,storage,archive,notices,publish};
 }
 
-test('busy defers uploads but still verifies and evicts old hot copies; idle resumes',async t=>{
+test('busy defers uploads and eviction; idle resumes and evicts verified old hot copies',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
-  const {storage,archive,publish}=await fixture(t),old=await publish(1,1024);
-  await archive.moveCold();const age=new Date(Date.now()-49*3600000);
-  await fs.utimes(join(storage.root,namespace,old.key),age,age);
+  const {storage,archive,publish}=await fixture(t,'files'),old=await publish(1,1024);
+  await archive.moveCold();const future=Date.now()+49*3600000;
   const fresh=await publish(2,1024);let busy=true;
   const policy={busy:()=>busy,max_upload_kbps:2000};
-  assert.equal((await archive.moveCold(2,Date.now(),policy)).segments,0);
-  await assert.rejects(storage.readHot(namespace,old.key),{code:'ENOENT'});
+  assert.equal((await archive.moveCold(2,future,policy)).segments,0);
+  assert.deepEqual(await storage.readHot(namespace,old.key),old.bytes,'busy work keeps the old hot copy available');
   assert.deepEqual(await storage.read(namespace,old.key),old.bytes);
   assert.equal(await storage.cold!.contains(namespace,fresh.key),false);
-  busy=false;assert.equal((await archive.moveCold(2,Date.now(),policy)).segments,1);
+  busy=false;assert.ok((await archive.moveCold(2,future,policy)).segments>0);
+  await assert.rejects(storage.readHot(namespace,old.key),{code:'ENOENT'});
+  assert.deepEqual(await storage.read(namespace,old.key),old.bytes);
   assert.deepEqual(await storage.cold!.read(namespace,fresh.key),fresh.bytes);
 });
 
@@ -56,7 +57,8 @@ test('the upload stream respects decimal kbps within a pack, rather than delayin
     batches.push(args[0].reduce((sum,r)=>sum+r.bytes.length,0));return move(...args);
   });
   const policy={max_upload_kbps:2000},started=performance.now(),first=await archive.moveCold(2,Date.now(),policy);
-  assert.equal(first.segments,1);assert.equal(batches.length,1);assert.ok(batches[0]!>=256*1024&&batches[0]!<=16*MiB);
+  assert.ok(first.segments>0);assert.equal(batches.length,first.segments);
+  assert.ok(batches.some(bytes=>bytes>=256*1024));assert.ok(batches.every(bytes=>bytes<=2*MiB));
   assert.ok(performance.now()-started>=first.cold_bytes*8/2000,'even the first PUT must obey the bandwidth cap');
   assert.equal((await archive.moveCold(2,Date.now(),policy)).segments,0);
 });
@@ -71,7 +73,8 @@ test('a call starting mid-PUT stops the stream and idle retries without evicting
   assert.equal(await storage.cold!.contains(namespace,record.key),false);
   assert.deepEqual(await storage.readHot(namespace,record.key),record.bytes);assert.deepEqual(notices,[]);
   busy=false;dav.state.onUpload=undefined;
-  assert.equal((await archive.moveCold(1,Date.now(),policy)).segments,1);
+  for(let tick=0;tick<6&&!await storage.cold!.contains(namespace,record.key);tick++)await archive.moveCold(1,Date.now(),policy);
+  assert.ok(await storage.cold!.contains(namespace,record.key),'the interrupted original must eventually finish');
   assert.deepEqual(await storage.cold!.read(namespace,record.key),record.bytes);
 });
 
@@ -96,6 +99,62 @@ test('a call beginning during packing blocks PUT without a failure alert or a lo
   assert.equal((await archive.moveCold(2,Date.now(),policy)).segments,0);
   assert.deepEqual(await fs.readdir(dav.directory),[]);assert.deepEqual(notices,[]);
   assert.equal(await storage.cold!.contains(namespace,record.key),false);
-  busy=false;assert.equal((await archive.moveCold(2,Date.now(),policy)).segments,1);
+  busy=false;assert.ok((await archive.moveCold(2,Date.now(),policy)).segments>0);
   assert.deepEqual(await storage.cold!.read(namespace,record.key),record.bytes);
+});
+
+test('a batch that repeatedly exceeds the tick deadline shrinks and preserves all originals',async t=>{
+  const {storage,archive,publish}=await fixture(t),records=[];
+  for(let n=0;n<8;n++)records.push(await publish(n,256*1024));
+  let clock=0;const attempts:number[]=[],move=storage.moveCold.bind(storage);
+  t.mock.method(performance,'now',()=>clock);
+  t.mock.method(storage,'moveCold',async(...args:Parameters<PosixStorage['moveCold']>)=>{
+    const bytes=args[0].reduce((sum,record)=>sum+record.bytes.length,0);attempts.push(bytes);
+    if(bytes>512*1024){clock+=1001;args[1]?.(bytes);}
+    return move(...args);
+  });
+  await archive.moveCold(2,Date.now(),{budget_ms:1000});
+  assert.equal((await storage.cold!.locations()).length,0,'a timed-out batch cannot publish unverified locations');
+  for(let tick=0;tick<12;tick++){
+    if((await Promise.all(records.map(record=>storage.cold!.contains(namespace,record.key)))).every(Boolean))break;
+    await archive.moveCold(2,Date.now(),{budget_ms:1000});
+  }
+  assert.ok(attempts[1]!<attempts[0]!,'the next tick must not repeat the same oversized transaction');
+  for(const record of records){assert.ok(await storage.cold!.contains(namespace,record.key));
+    assert.deepEqual(await storage.cold!.read(namespace,record.key),record.bytes);}
+});
+
+test('a deadline after completed packs does not shrink the next tick',async t=>{
+  const {storage,archive,publish}=await fixture(t,'records'),records=[];
+  for(let n=0;n<16;n++)records.push(await publish(n,256*1024));
+  let clock=0;const attempts:number[]=[],move=storage.moveCold.bind(storage);
+  t.mock.method(performance,'now',()=>clock);
+  t.mock.method(storage,'moveCold',async(...args:Parameters<PosixStorage['moveCold']>)=>{
+    const bytes=args[0].reduce((sum,record)=>sum+record.bytes.length,0);attempts.push(bytes);
+    if(attempts.length===2){clock+=101;args[1]?.(bytes);}
+    const receipt=await move(...args);if(attempts.length===1)clock+=900;return receipt;
+  });
+  const first=await archive.moveCold(2,Date.now(),{budget_ms:1000});
+  assert.ok(first.segments>0,'the first pack must be verified before the later timeout');
+  assert.equal(attempts.length,2,'the deadline must interrupt the next pack');
+  for(let tick=0;tick<12;tick++){
+    if((await Promise.all(records.map(record=>storage.cold!.contains(namespace,record.key)))).every(Boolean))break;
+    await archive.moveCold(2,Date.now(),{budget_ms:1000});
+  }
+  assert.equal(attempts[2],attempts[1],'a full next tick must retry the same batch size');
+  for(const record of records)assert.deepEqual(await storage.cold!.read(namespace,record.key),record.bytes);
+});
+
+test('a call interrupt does not reduce the next idle upload batch',async t=>{
+  const {storage,archive,publish}=await fixture(t);for(let n=0;n<4;n++)await publish(n,128*1024);
+  let busy=false,interrupt=true;const attempts:number[]=[],move=storage.moveCold.bind(storage);
+  t.mock.method(storage,'moveCold',async(...args:Parameters<PosixStorage['moveCold']>)=>{
+    const bytes=args[0].reduce((sum,record)=>sum+record.bytes.length,0);attempts.push(bytes);
+    if(interrupt){interrupt=false;busy=true;args[1]?.(bytes);}
+    return move(...args);
+  });
+  await archive.moveCold(2,Date.now(),{budget_ms:5000,busy:()=>busy});busy=false;
+  await archive.moveCold(2,Date.now(),{budget_ms:5000,busy:()=>busy});
+  assert.equal(attempts[1],attempts[0],'only an expired upload deadline changes the batch limit');
+  assert.ok((await storage.cold!.locations()).length>=4);
 });

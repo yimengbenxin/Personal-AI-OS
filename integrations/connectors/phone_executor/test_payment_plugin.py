@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, os.environ.get("PAIOS_NATIVE_SOURCE_TEST_ROOT", str(ROOT / ".scratch/hermes-source")))
-from gateway.session_context import clear_session_vars, set_session_vars
+from integrations.hermes import yimi_call_context
 
 SOURCE = ROOT / "integrations/hermes/personal_aios/__init__.py"
 SPEC = importlib.util.spec_from_file_location("payment_plugin_test", SOURCE,
@@ -23,23 +23,42 @@ SPEC = importlib.util.spec_from_file_location("payment_plugin_test", SOURCE,
 plugin = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
+model_transport = importlib.import_module('payment_plugin_test.model_transport')
+skill_registry = importlib.import_module('payment_plugin_test.skill_registry')
+spillover = importlib.import_module('payment_plugin_test.spillover')
+effects_module = importlib.import_module('payment_plugin_test.effects')
 NAMES = ("phone_task", "mcp__phone__phone_task")
 LINEAGE = {"principal_id": "owner", "job_id": "server-job", "origin_processed_event_id": "server-origin"}
 
 
 class PaymentPlugin(unittest.TestCase):
     def setUp(self):
-        self.provider = SimpleNamespace(owner_mac_enabled=False, capability_enabled=lambda _: False, _request=mock.Mock(return_value={**LINEAGE, "allowed": True, "ride_allowed": True}))
+        public_ids = {'session_id': 'session-host', 'task_id': 'task-owner',
+                      'turn_id': 'turn-owner', 'tool_call_id': 'tool-owner', 'api_request_id': 'request-owner'}
+        native_context = {'run_id': 'trusted-run', 'session_id': 'session-host', 'tool_call_id': 'tool-owner'}
+        current_call = mock.patch.object(yimi_call_context, 'current_call', return_value=public_ids)
+        current_call.start()
+        self.addCleanup(current_call.stop)
+        self.provider = SimpleNamespace(owner_mac_enabled=False, capability_enabled=lambda _: False,
+            get_tool_schemas=lambda: [], _gateway_request=lambda *_: {'context': native_context},
+            _request=mock.Mock(return_value={**LINEAGE, "allowed": True, "ride_allowed": True}))
         hooks, gates = {}, []
         sections = mock.Mock()
-        ctx = SimpleNamespace(register_memory_provider=lambda _: None,
+        ctx = SimpleNamespace(register_terminal_environment_provider=lambda _: None,
+                              register_memory_provider=lambda _: None,
                               register_hook=lambda name, hook: hooks.__setitem__(name, hook),
                               register_system_prompt_section=sections)
         with mock.patch.object(plugin, "PersonalAIOSProvider", return_value=self.provider), \
-                mock.patch.dict(sys.modules, {"payment_plugin_test.cron": SimpleNamespace(register=lambda *_: None),
-                    "payment_plugin_test.self_tools": SimpleNamespace(register=lambda *_: None),
-                    "payment_plugin_test.effects": SimpleNamespace(register=lambda *_: None, check_effect=lambda *_: None,
-                        register_execution_gate=lambda ctx, gate: gates.append(gate))}), \
+                mock.patch.object(plugin, "cron", SimpleNamespace(register=lambda *_: None)), \
+                mock.patch.object(plugin, "kanban", SimpleNamespace(register=lambda *_: None)), \
+                mock.patch.object(plugin, "owner_mac_tools", SimpleNamespace(register=lambda *_: None)), \
+                mock.patch.object(plugin, "self_tools", SimpleNamespace(register=lambda *_: None)), \
+                mock.patch.object(model_transport, "register_source", lambda: None), \
+                mock.patch.object(skill_registry, "register", lambda _: None), \
+                mock.patch.object(spillover, "register", lambda *_: None), \
+                mock.patch.object(effects_module, "register", lambda *_: None), \
+                mock.patch.object(effects_module, "check_effect", lambda *_: None), \
+                mock.patch.object(effects_module, "register_execution_gate", lambda _ctx, gate: gates.append(gate)), \
                 mock.patch.dict("os.environ", {"PAIOS_WORKSHOP_HOST": ""}):
             plugin.register(ctx)
         reporting = [call for call in sections.call_args_list if call.args[0] == 'personal-aios.reporting']
@@ -49,11 +68,9 @@ class PaymentPlugin(unittest.TestCase):
         self.assertLessEqual(len(content), reporting[0].kwargs['max_chars'])
         # This matrix tests payment/source directives; Hermes tests exercise the real dispatch middleware.
         self.hook = gates[0]
-        effect_patch = mock.patch.dict(sys.modules, {"payment_plugin_test.effects": SimpleNamespace(check_effect=lambda *_: None)})
-        effect_patch.start()
-        self.addCleanup(effect_patch.stop)
-        tokens = set_session_vars(platform="api_server", session_id="session-host", session_key="trusted-run")
-        self.addCleanup(clear_session_vars, tokens)
+        check_effect_patch = mock.patch.object(effects_module, "check_effect", lambda *_: None)
+        check_effect_patch.start()
+        self.addCleanup(check_effect_patch.stop)
 
     def call(self, name, args):
         return self.hook(name, args, session_id="session-host", run_id="forged-kwargs")
@@ -87,12 +104,9 @@ class PaymentPlugin(unittest.TestCase):
                 self.assertEqual(self.call(NAMES[0], {"payment_intent": "pi-order"})["action"], "block")
 
     def test_missing_session_binding_blocks_without_request(self):
-        tokens = set_session_vars(platform="api_server", session_id="session-host", session_key="")
-        try:
+        with mock.patch.object(yimi_call_context, 'current_call', side_effect=RuntimeError('native_tool_context_required')):
             self.assertEqual(self.call(NAMES[0], {"payment_intent": "pi-order"})["action"], "block")
             self.provider._request.assert_not_called()
-        finally:
-            clear_session_vars(tokens)
 
     def test_ride_semantics_remain_independent_and_combined_request_needs_both(self):
         for name in NAMES:
@@ -111,7 +125,7 @@ class PaymentPlugin(unittest.TestCase):
             self.provider._request.reset_mock()
             self.assertEqual(self.call(name, args), {"action": "modify", "args": LINEAGE})
             self.provider._request.assert_called_once_with("/internal/hermes/phone-task-context", {"context": {
-                "run_id": "trusted-run", "session_id": "session-host", "tool_call_id": ""}})
+                "run_id": "trusted-run", "session_id": "session-host", "tool_call_id": "tool-owner"}})
         self.provider._request.reset_mock()
         self.assertIsNone(self.call("foreign_tool", {"pay_limit_yuan": 30, "payment_intent": "pi-order", "ride_ok": True}))
         self.provider._request.assert_not_called()
@@ -121,10 +135,12 @@ class PaymentPlugin(unittest.TestCase):
             self.provider._request.reset_mock()
             self.assertEqual(self.call(name, {"principal_id": "model-said"}), {"action": "modify", "args": LINEAGE})
             self.provider._request.assert_called_once_with("/internal/hermes/phone-task-context", {"context": {
-                "run_id": "trusted-run", "session_id": "session-host", "tool_call_id": ""}})
+                "run_id": "trusted-run", "session_id": "session-host", "tool_call_id": "tool-owner"}})
 
     def test_capacity_409_codes_remain_distinct_in_model_tool_results(self):
         provider = plugin.PersonalAIOSProvider.__new__(plugin.PersonalAIOSProvider)
+        provider._gateway_request = mock.Mock(return_value={'context': {
+            'run_id': 'trusted-run', 'session_id': 'session-host', 'tool_call_id': 'tool-owner'}})
         for code in ("PAYMENT_CHECKPOINT_ACTIVE", "APPROVAL_BUSY"):
             with self.subTest(code=code):
                 error = HTTPError("http://127.0.0.1/fixture", 409, "capacity", {},

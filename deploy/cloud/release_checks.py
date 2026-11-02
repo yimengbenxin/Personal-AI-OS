@@ -113,9 +113,9 @@ def postcheck(run, suffix='', expected=None, core_only=False, edge_forward=False
 
 
 def notice(run, suffix, body):
-    """Deliver one owner system notice; only the gateway's delivered receipt for this exact id counts."""
+    """Accept the gateway's delivered acknowledgement; system events also bind its exact event id."""
     out = run(['exec', '-T', 'gateway' + suffix, 'python3', '-c', NOTICE], input=json.dumps(body), capture_output=True, text=True).stdout
     receipt = json.loads(out.strip().splitlines()[-1])
-    if receipt.get('status') != 'delivered' or receipt.get('system_event_id') != body['id']:
+    if receipt.get('status') != 'delivered' or ('system_event' in body and receipt.get('system_event_id') != body['id']):
         raise ValueError('NOTICE_NOT_ACCEPTED')
     return receipt

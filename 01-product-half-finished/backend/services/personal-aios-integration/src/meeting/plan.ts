@@ -8,13 +8,36 @@ export interface MeetingSuggestion {
   id:string;scope_session_id:string;utterance_id:string;snapshot_ref?:string;page_ref?:string;slide_id:string;element_id:string;
   agreement:'agreed';op:'replace_text'|'append_paragraph';after_text:string;basis_refs:string[];
 }
+// Derived scope indexes are recovered once. Storage remains the only durable record authority.
+const indexes=new WeakMap<StoragePort,Map<string,Promise<Map<string,Set<string>>>>>();
+function meetingIndex(storage:StoragePort,space:string){
+  let spaces=indexes.get(storage);if(!spaces){spaces=new Map();indexes.set(storage,spaces);}
+  let index=spaces.get(space);if(!index){index=(async()=>{
+    const scopes=new Map<string,Set<string>>();
+    for(const key of await storage.list(space)){
+      const row=JSON.parse(Buffer.from(await storage.read(space,key)).toString()) as {scope_session_id:string};
+      const keys=scopes.get(row.scope_session_id)??new Set<string>();keys.add(key);scopes.set(row.scope_session_id,keys);
+    }return scopes;
+  })();spaces.set(space,index);}return index;
+}
+export async function meetingRows<T>(storage:StoragePort,space:string,scope:string):Promise<Map<string,T>>{
+  const keys=(await meetingIndex(storage,space)).get(scope)??[];
+  return new Map(await Promise.all([...keys].map(async key=>[key,JSON.parse(Buffer.from(await storage.read(space,key)).toString()) as T] as const)));
+}
+export async function removeMeeting(storage:StoragePort,space:string,scope:string,key:string){
+  check(storage.removeOriginals,'MEETING_STORAGE_REQUIRED');await storage.removeOriginals([{namespace:space,key}]);
+  const index=await meetingIndex(storage,space),keys=index.get(scope);keys?.delete(key);if(!keys?.size)index.delete(scope);
+}
 export async function readMeeting<T>(storage:StoragePort,space:string,principal:string,id:string):Promise<T>{
   try{return JSON.parse(Buffer.from(await storage.read(space,digest([principal,id]))).toString()) as T;}
   catch(error){if((error as {code?:string}).code==='ENOENT')throw Object.assign(Error('MEETING_REFERENCE_NOT_FOUND'),{code:'MEETING_REFERENCE_NOT_FOUND'});throw error;}
 }
 export async function publishMeeting<T>(storage:StoragePort,space:string,principal:string,id:string,value:T):Promise<T>{
   const saved=JSON.parse(Buffer.from(await storage.publish(space,digest([principal,id]),Buffer.from(canonical(value)))).toString()) as T;
-  check(canonical(saved)===canonical(value),'MEETING_IMMUTABLE_CONFLICT',409);return saved;
+  check(canonical(saved)===canonical(value),'MEETING_IMMUTABLE_CONFLICT',409);
+  const index=await indexes.get(storage)?.get(space);
+  if(index){const scope=(saved as {scope_session_id:string}).scope_session_id,keys=index.get(scope)??new Set<string>();
+    keys.add(digest([principal,id]));index.set(scope,keys);}return saved;
 }
 /** Pure text only, using each suggestion's original page and before-image, never the latest page. */
 export async function meetingPlan(storage:StoragePort,workspace:MeetingWorkspace,ids:string[],baseRef:string):Promise<TextPlan>{

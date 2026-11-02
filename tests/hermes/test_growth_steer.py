@@ -5,7 +5,6 @@ import weakref
 
 import pytest
 
-from gateway.run_scope import tool_block
 from run_agent import AIAgent
 from tools.delegate_tool_child_run import _build_result_entry, _merge_late_steer, _SchemaOutcome
 from tools.delegate_tool_registry import _handle_control_action, _register_subagent, _unregister_subagent
@@ -27,6 +26,7 @@ def test_main_guidance_names_available_steer_and_its_receipt_limits(path):
 def test_native_main_steer_delivered_at_boundary_or_returned_as_missed(finishes_first):
     main, child = AIAgent.__new__(AIAgent), AIAgent.__new__(AIAgent)
     main._paios_delegate_toolsets, main._delegate_depth = ['skills'], 0
+    main.valid_tool_names = {'delegate_task'}
     main.session_id = 'growth-main'
     child._delegate_parent_ref = weakref.ref(main)
     child.session_id, child.model, child._delegate_role = 'growth-child', 'fixture', 'leaf'
@@ -34,8 +34,8 @@ def test_native_main_steer_delivered_at_boundary_or_returned_as_missed(finishes_
     sid, addition = 'growth-steer-fixture', '补充：保留原来的 Sheet1 和 Sheet2。'
     _register_subagent({'subagent_id': sid, 'agent': child, 'goal': 'edit sheet', 'status': 'running'})
     try:
-        assert tool_block(main, 'paios_task_amend') is not None
-        assert tool_block(main, 'delegate_task') is None
+        assert 'paios_task_amend' not in main.valid_tool_names
+        assert 'delegate_task' in main.valid_tool_names
         listing = json.loads(_handle_control_action('list', None, None, main))
         assert sid in {entry['subagent_id'] for entry in listing['subagents']}
         receipt = json.loads(_handle_control_action('steer', sid, addition, main))

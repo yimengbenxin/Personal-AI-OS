@@ -367,7 +367,7 @@ test('interval v2 cold reader rejects missing canonical blob behind a surviving 
  const f=await fixture(t,{interval:true}),values=await intervalAppend(f,[0,1]);await f.runtime.continuousMedia().drain();
  const keys=await f.storage.list('audio-consumer-results');let blob:string|undefined;
  for(const key of keys){const bytes=await f.storage.read('audio-consumer-results',key);if(sha256(bytes)===key)blob=key;}
- assert(blob);await fs.unlink(join(f.storage.root,'audio-consumer-results',blob));
+ assert(blob);await f.storage.removeOriginals([{namespace:'audio-consumer-results',key:blob}]);
  const owner=new AudioConsumption(f.storage,1000000),claims=values.map((a,n)=>({event:a.event,identity:{track_id:'mic',stream_epoch:'source-epoch',source_range:intervalChunk(n).source_range},payloadHash:a.chunk.object_hash}));let runs=0;
  await assert.rejects(owner.interval(claims,async()=>{runs++;return [];}),/AUDIO_FACT_BUNDLE_INTEGRITY/);assert.equal(runs,0);
 });

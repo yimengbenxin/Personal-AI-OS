@@ -11,7 +11,7 @@ import type { MediaService } from './media/service.ts';
 
 export interface PersonalAIOSAssemblyResources {
   time_zone?:string;
-  model_settings?:{attach:(runtime:PersonalAIOSRuntime)=>void};
+  model_settings?:{attach:(runtime:PersonalAIOSRuntime)=>void;authority?:import('./model-settings.ts').ModelSettingsAuthority};
   storage: StoragePort; native: NativeClient; admission: AdmissionPolicy; skill: string;
   max_event_bytes: number; max_read_bytes: number; archive?: RawArchive;
   session_folding?:boolean;
@@ -105,6 +105,8 @@ export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResour
     admission.setNativeReady(false);
     if(!await resources.native.ready(resources.http.max_request_bytes)||closing)return;
     admission.setNativeReady(true);
+    // A call that opened while readiness was awaited keeps the event loop; the next idle tick recovers.
+    if(resources.realtime_busy?.()){console.info('L5_TIERING_PAUSED','realtime_busy');return;}
     const results=await Promise.allSettled([admission.recover(),runtime.capabilityConsent!.recover(),runtime.reconcileActivities()]);
     results.forEach((result,index)=>{if(result.status==='rejected')console.error(
       ['ADMISSION_RECOVERY_FAILED','CAPABILITY_RECOVERY_FAILED','ACTIVITY_RECOVERY_FAILED'][index],result.reason instanceof Error?result.reason.message:'unknown');});

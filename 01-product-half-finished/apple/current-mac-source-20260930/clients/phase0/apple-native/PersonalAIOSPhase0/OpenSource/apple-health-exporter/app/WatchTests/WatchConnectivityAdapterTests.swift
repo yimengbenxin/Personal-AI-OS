@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import WatchConnectivity
 import WatchKit
@@ -391,10 +392,11 @@ final class WatchConnectivityAdapterTests: XCTestCase {
 
     private func makeMetric(
         observedAt: Date = Date(timeIntervalSince1970: 1_700_000_000),
-        elapsedS: Double = 10
+        elapsedS: Double = 10,
+        workoutID: String = "cycling-workout"
     ) -> PersonalAIOSWatch.WatchCyclingMetricSnapshot {
         PersonalAIOSWatch.WatchCyclingMetricSnapshot(
-            workoutID: "cycling-workout",
+            workoutID: workoutID,
             observedAt: observedAt,
             heartRateBPM: 142,
             activeEnergyKcal: 3.5,
@@ -511,6 +513,93 @@ final class WatchConnectivityAdapterTests: XCTestCase {
     }
 
     @MainActor
+    func testCyclingMetricBurstPublishesOnlyLatestValueAtNextInterval() async throws {
+        let sender = TestWatchSender()
+        sender.receivedApplicationContext = try scopedWorkoutContext()
+        let adapter = WatchConnectivityAdapter(sender: sender, hapticPlayer: TestHapticPlayer(),
+            sequenceDefaults: nil, sequenceClock: nil)
+        _ = adapter.sendCyclingMetrics(makeMetric(), workoutState: .started)
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 1))
+        for elapsed in 2...100 {
+            XCTAssertNil(adapter.sendCyclingMetrics(makeMetric(elapsedS: Double(elapsed))))
+        }
+        XCTAssertEqual(sender.sentMessages.count, 1)
+        XCTAssertEqual(sender.applicationContexts.count, 2)
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(sender.sentMessages.count, 2)
+        XCTAssertEqual(sender.applicationContexts.count, 3)
+        let metric = try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(
+            XCTUnwrap(sender.lastMessage?["payload"] as? Data))
+        XCTAssertEqual(metric.elapsedS, 100)
+        XCTAssertEqual(metric.sequence, 3, "Coalesced inputs do not allocate persistent sequences")
+        let current = try WatchCyclingWorkoutSnapshot.decodeStrict(XCTUnwrap(
+            sender.applicationContext[WatchCyclingWorkoutSnapshot.contextKey] as? Data))
+        XCTAssertEqual(current.metric.elapsedS, 100)
+        XCTAssertEqual(current.metric.sequence, metric.sequence)
+        XCTAssertEqual(current.metric.workoutState, .started)
+    }
+
+    @MainActor
+    func testNewMetricAfterBlockedDeadlineSupersedesPendingDelivery() async throws {
+        let sender = TestWatchSender()
+        let adapter = WatchConnectivityAdapter(sender: sender, hapticPlayer: TestHapticPlayer(),
+            sequenceDefaults: nil, sequenceClock: nil)
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 1))
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 2))
+        // Model a busy/suspended MainActor without letting its delivery task resume.
+        usleep(1_100_000)
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 3))
+        for _ in 0..<4 { await Task.yield() }
+        let metrics = try sender.sentMessages.map {
+            try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(XCTUnwrap($0["payload"] as? Data))
+        }
+        XCTAssertEqual(metrics.map(\.elapsedS), [1, 3])
+    }
+
+    @MainActor
+    func testTerminalWorkoutCancelsPendingMetricsAndAllowsNextStart() async throws {
+        let sender = TestWatchSender()
+        sender.receivedApplicationContext = try scopedWorkoutContext()
+        let adapter = WatchConnectivityAdapter(sender: sender, hapticPlayer: TestHapticPlayer(),
+            sequenceDefaults: nil, sequenceClock: nil)
+        _ = adapter.sendCyclingMetrics(makeMetric(), workoutState: .started)
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 1))
+        XCTAssertNil(adapter.sendCyclingMetrics(makeMetric(elapsedS: 2)))
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 3), workoutState: .ended)
+        XCTAssertNil(adapter.sendCyclingMetrics(makeMetric(elapsedS: 4)))
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(sender.sentMessages.count, 1)
+        let edges = try sender.queuedUserInfo.map {
+            try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(XCTUnwrap($0["payload"] as? Data))
+        }
+        XCTAssertEqual(edges.map(\.workoutState), [.started, .ended])
+        XCTAssertEqual(edges.last?.elapsedS, 3)
+        let ended = try WatchCyclingWorkoutSnapshot.decodeStrict(XCTUnwrap(
+            sender.applicationContext[WatchCyclingWorkoutSnapshot.contextKey] as? Data))
+        XCTAssertEqual(ended.metric.workoutState, .ended)
+        XCTAssertEqual(ended.metric.elapsedS, 3)
+        _ = adapter.sendCyclingMetrics(makeMetric(), workoutState: .started)
+        XCTAssertNotNil(adapter.sendCyclingMetrics(makeMetric(elapsedS: 1)))
+        XCTAssertEqual(sender.sentMessages.count, 2)
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 2))
+        _ = adapter.sendCyclingMetrics(makeMetric(workoutID: "rejected-second-start"), workoutState: .failed)
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(sender.sentMessages.count, 3, "A failed second start must preserve pending active-ride metrics")
+        let continuing = try WatchCyclingWorkoutSnapshot.decodeStrict(XCTUnwrap(
+            sender.applicationContext[WatchCyclingWorkoutSnapshot.contextKey] as? Data))
+        XCTAssertEqual(continuing.metric.workoutState, .started)
+        XCTAssertEqual(continuing.metric.elapsedS, 2)
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 3))
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(sender.sentMessages.count, 4, "The active ride must continue after the failed attempt")
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 4))
+        _ = adapter.sendCyclingMetrics(makeMetric(elapsedS: 5), workoutState: .failed)
+        XCTAssertNil(adapter.sendCyclingMetrics(makeMetric(elapsedS: 6)))
+        try await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertEqual(sender.sentMessages.count, 4, "Failure of the matching ride must cancel pending delivery")
+    }
+
+    @MainActor
     func testCyclingMetricsUseLatestApplicationContextWhenUnreachable()
         throws {
         let sender = TestWatchSender()
@@ -583,6 +672,7 @@ final class WatchConnectivityAdapterTests: XCTestCase {
         sender.applicationContextError = nil
         _ = adapter.sendCyclingMetrics(makeMetric(observedAt: start.addingTimeInterval(20)), workoutState: .started)
         _ = adapter.sendCyclingMetrics(makeMetric(observedAt: start.addingTimeInterval(21)), workoutState: .failed)
+        XCTAssertNil(adapter.sendCyclingMetrics(makeMetric(observedAt: start.addingTimeInterval(22))))
         let failed: [String: Any] = await withCheckedContinuation { continuation in
             adapter.session(.default, didReceiveMessage: query) { continuation.resume(returning: $0) }
         }
@@ -663,6 +753,7 @@ final class WatchConnectivityAdapterTests: XCTestCase {
         }
         XCTAssertTrue(sender.applicationContexts.isEmpty)
 
+        try await Task.sleep(for: .milliseconds(1_100))
         sender.errorHandlers[1]?(TestNetworkError())
         for _ in 0..<3 {
             await Task.yield()

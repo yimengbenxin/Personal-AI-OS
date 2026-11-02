@@ -10,18 +10,18 @@ import {OutputAuthority} from '../../../services/personal-aios-integration/src/o
 import type {RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import type {StoragePort} from '../../../services/personal-aios-integration/src/storage.ts';
 import {promises as fs} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {RoomEvent, DataPacketKind} from '@livekit/rtc-node';
 import {configuredPcm, startConfiguredHermesProduct, startRayneoPersistentProduction, type HermesProductConfiguration,
   type RayneoPersistentProductionHandoff, type WholeProductExecutionSelection} from '../src/rayneo-persistent-production-entrypoint.ts';
 import {createPersistentPublicExecutionOwner} from '../src/persistent-public-execution-owner.ts';
-import {Phase0SharedSessionOwner} from '../src/phase0-shared-session-owner.ts';
 import {FORMAL_TEXT_INPUT_TOPIC} from '../src/personal-aios-formal-text.ts';
 import {makeMacProductResourceFixture} from './mac-product-resource-fixture.ts';
 import {makePublicControl} from './whole-product-public-owner-fixture.ts';
 import type {RealtimeBootstrapConnectedInput} from '../src/realtime-public-control-runtime.ts';
 import {loadHostConfiguration} from '../../../services/personal-aios-integration/src/host-configuration.ts';
+import {fixtureVoiceSettings} from '../../../services/personal-aios-integration/tests/model-settings-voice-fixture.ts';
 
 const KEY='controlled-provisioning-key-not-real-123456';
 const SKILL='controlled fixed skill: actual receipt required';
@@ -82,6 +82,21 @@ test('expand renders guarded FRP loopback and contract preserves direct TLS rout
   assert.equal((loopback.match(/js_access paios_roaming_guard.enforceLegacy;/g)||[]).length,
     (contract.match(/proxy_pass http:\/\/127.0.0.1:8787;/g)||[]).length);
 });
+// The source configuration keeps the opening line off so subsequent release renders preserve the setting.
+test('the rendered production config keeps the call greeting off',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'cloud-greeting-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  for(const path of ['prepare-build.py','staging_config.py','cloud.json','front.conf.in','paios_roaming_guard.js.in','paios-staging-snapshot.timer']){
+    await fs.mkdir(join(root,'deploy/cloud'),{recursive:true});
+    await fs.copyFile(new URL('../../../../../deploy/cloud/'+path,import.meta.url),join(root,'deploy/cloud',path));
+  }
+  const rendered=spawnSync('python3',[join(root,'deploy/cloud/prepare-build.py'),'--config-only'],{
+    env:{...process.env,PAIOS_PUBLIC_API_URL:'https://bj.example:9443',PAIOS_LEGACY_PUBLIC_API_URLS:'',
+      PAIOS_GATEWAY_PORT:'8787',PAIOS_LIVEKIT_SIGNAL_PORT:'7880',PAIOS_LIVEKIT_URL:''},encoding:'utf8'});
+  assert.equal(rendered.status,0,rendered.stderr);
+  const production=JSON.parse(await fs.readFile(join(root,'deploy/cloud/.build/production.json'),'utf8'));
+  assert.deepEqual(production.voice_frontend.call.greeting,{enabled:false});
+});
 test('rendered cloud production and staging reach formal provisioning with optional visual and reject unknown keys',async t=>{
   const scratch=new URL('../../../../../.scratch/',import.meta.url);
   await fs.mkdir(scratch,{recursive:true});
@@ -91,10 +106,7 @@ test('rendered cloud production and staging reach formal provisioning with optio
     await fs.mkdir(join(root,path,'..'),{recursive:true});
     await fs.copyFile(new URL('../../../../../'+path,import.meta.url),join(root,path));
   }
-  // Supply the optional cleanup credential explicitly; public defaults have no avatar instance.
   const cloudFile=join(root,'deploy/cloud/cloud.json'),cloudFixture=JSON.parse(await fs.readFile(cloudFile,'utf8'));
-  cloudFixture.product_resources.vidu_cleanup_key_file='${PAIOS_SECRET_ROOT}/vidu.key';
-  await fs.writeFile(cloudFile,JSON.stringify(cloudFixture));
   const rendered=spawnSync('python3',[join(root,'deploy/cloud/prepare-build.py'),'--config-only'],{
     env:{...process.env,PAIOS_PUBLIC_HOST:'entry.example',PAIOS_AVATAR_URL:''},encoding:'utf8'});
   assert.equal(rendered.status,0,rendered.stderr);
@@ -116,7 +128,8 @@ test('rendered cloud production and staging reach formal provisioning with optio
     PAIOS_LIVEKIT_API_URL:'http://127.0.0.1:7880',
     PAIOS_INTEGRATION_PORT:'18091',PAIOS_HERMES_PORT:'18191',PAIOS_DASHSCOPE_ENDPOINT:'wss://voice.invalid/realtime',PAIOS_MODEL_SETTINGS_ENVIRONMENT:'test'};
   await fs.mkdir(environment.PAIOS_SECRET_ROOT,{recursive:true,mode:0o700});
-  await fs.writeFile(join(environment.PAIOS_SECRET_ROOT,'vidu.key'),KEY,{mode:0o600});
+  // prepare-secrets supplies this before startup; an empty cleanup journal needs no provider key.
+  await fs.writeFile(join(environment.PAIOS_SECRET_ROOT,'model-settings-master.key'),Buffer.alloc(32,7),{mode:0o600});
   const previous=Object.fromEntries([...Object.keys(environment),'PAIOS_STAGE'].map(key=>[key,process.env[key]]));
   Object.assign(process.env,environment);
   t.after(()=>{for(const [key,value] of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;});
@@ -127,7 +140,7 @@ test('rendered cloud production and staging reach formal provisioning with optio
     process.env.PAIOS_STAGE=stage;
     const config=await loadHostConfiguration(join(root,'deploy/cloud/.build',stage+'.json')) as HermesProductConfiguration;
     assert.ok(config.visual?.faces);
-    assert.equal(config.product_resources.vidu_cleanup_key_file,stage==='production'?join(root,'secrets','vidu.key'):undefined);
+    assert.equal(config.model_settings?.master_key_file,join(root,'secrets','model-settings-master.key'));
     assert.equal(config.shutdown_drain_ms,105000);
     assert.deepEqual(config.capability_packages,cloudFixture.capability_packages);
     assert.equal(config.product_resources.call_rejoin_window_s,120);
@@ -177,7 +190,7 @@ async function fixture(t:test.TestContext,memoryProfile?:string) {
     }
     const session=requests[0]?.body.session_id??'continuity';
     res.writeHead(200,{'Content-Type':'application/json'});
-    res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:memoryProfile??'/fixture',granted_toolsets:requests[0]?.body.grant_toolsets??[],run_id:'native-controlled',session_id:session,conversation_session_id:session,status:completed&&req.method==='GET'?'completed':'running',
+    res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:memoryProfile??'/fixture',run_id:'native-controlled',session_id:session,conversation_session_id:session,status:completed&&req.method==='GET'?'completed':'running',
       ...(completed&&req.method==='GET'?{output:'controlled native final 原文。'}:{})}));
   });
   const nativePort=await listen(native);
@@ -217,9 +230,7 @@ async function fixture(t:test.TestContext,memoryProfile?:string) {
     assert.equal(result.executionOwner,'hermes_text');if(result.executionOwner!=='hermes_text')throw new Error('OWNER');owned=result;
     const publicControl={...publicFixture.handoff,centralTextAssembly:owned.assembly,
       composition:{...publicFixture.handoff.composition,assistantBridge:owned.bridge}};
-    return {publicControl,launcherInput:{executionOwner:'hermes_text',owner:new Phase0SharedSessionOwner(),pool:{end:async()=>{ends++;}} as never,
-      pairingRegistry:undefined as never,environment:{PAIOS_DEMO_ROAMING:'1',PAIOS_GATE_A_LOCAL_DEVICE:'1',
-        PAIOS_RAYNEO_LIVEKIT_URL:'ws://127.0.0.1:7880',PAIOS_RAYNEO_PROXY_ATTESTATION_SECRET:Buffer.alloc(32,1).toString('base64url')},inputReadiness:selection.inputReadiness}} as RayneoPersistentProductionHandoff;
+    return {publicControl,launcherInput:{executionOwner:'hermes_text',pool:{end:async()=>{ends++;}} as never,inputReadiness:selection.inputReadiness}} as RayneoPersistentProductionHandoff;
   }};
   async function submit() {
     assert.ok(owned);
@@ -279,8 +290,8 @@ test('configured production start uses actual HermesClient, one source assembly,
   assert.equal(journal.open.status,'opened');assert.match(journal.open.receipt_ref,/^out:/);
   assert.equal(journal.operation,'open:open');assert.equal(journal.open.phase,'final_buffer');
   assert.equal((await f.http('/internal/hermes/tool-contracts',undefined,'wrong')).status,401);
-  assert.equal((await f.http('/internal/hermes/tools/paios_l5_read',{context:{...context,run_id:'forged'},args:{}})).body.error_code,'RUN_BINDING_PENDING');
-  assert.equal((await f.http('/internal/hermes/tools/paios_l5_read',{context:{...context,session_id:'other'},args:{}})).body.error_code,'RUN_BINDING_PENDING');
+  assert.equal((await f.http('/internal/hermes/tools/paios_l5_read',{context:{...context,run_id:'forged'},args:{}})).body.error_code,'CAPABILITY_RUN_BINDING_REQUIRED');
+  assert.equal((await f.http('/internal/hermes/tools/paios_l5_read',{context:{...context,session_id:'other'},args:{}})).body.error_code,'CAPABILITY_RUN_BINDING_REQUIRED');
   assert.equal((await f.http('/internal/hermes/tools/paios_l5_read',{context,args:{extra:'x'.repeat(20000)}})).status,413);
   await Promise.all([handle.close(),handle.close()]);assert.equal(f.ends,1);await assert.rejects(fs.stat(f.config.lock_file),{code:'ENOENT'});
 });
@@ -333,6 +344,7 @@ test('optional TTS rejects invalid config and constructor errors without leaking
 });
 test('configured TTS resource follows existing listener-failure cleanup without synthesis or native rerun',async t=>{
   const f=await fixture(t);f.config.tts={provider:'dashscope',model:'qwen-audio-3.0-tts-plus',voice:'longanlingxin',sample_rate:22050};f.config.voice_frontend={provider:'dashscope',model:'qwen3.8-omni-flash-realtime',region:'cn-beijing',endpoint:'wss://synthetic.invalid/realtime',key_file:f.config.hermes_key_file,voice:'Tina',instructions:'candidate'};f.config.pcm={media:{fixture_only:true},producer:{device_type:'phone',channel:'rtc_pcm_and_text'},receipt_clock:{uncertainty_ms:1000},budget:{max_frame_samples:1600,max_pending_frames:64,max_pending_bytes:262144,max_samples:9600000,archive_batch:{max_delay_ms:500,max_frames:20,max_bytes:65536}}};let calls=0;
+  f.config.model_settings=await fixtureVoiceSettings(dirname(f.config.storage_root),f.config,KEY);
   t.mock.method(DashScopeTts.prototype,'stream',async function*(){calls++;throw new Error('MUST_NOT_SYNTHESIZE');});
   const busy=createServer();await new Promise<void>(resolve=>busy.listen(f.config.port,'127.0.0.1',resolve));t.after(()=>new Promise<void>(resolve=>busy.close(()=>resolve())));
   await assert.rejects(f.start(f.config,f.ports),{code:'EADDRINUSE'});assert.equal(calls,0);assert.equal(f.ends,1);assert.equal(f.requests.length,0);
@@ -355,6 +367,7 @@ test('lower source owner rejects arbitrary central.output and structural TtsPort
 
 test('concrete provisioned TTS reaches same product OUT while formal route and bootstrap stay text-only',async t=>{
   const f=await fixture(t);f.config.tts={provider:'dashscope',model:'qwen-audio-3.0-tts-plus',voice:'longanlingxin',sample_rate:22050};f.config.voice_frontend={provider:'dashscope',model:'qwen3.8-omni-flash-realtime',region:'cn-beijing',endpoint:'wss://synthetic.invalid/realtime',key_file:f.config.hermes_key_file,voice:'Tina',instructions:'candidate'};f.config.pcm={media:{fixture_only:true},producer:{device_type:'phone',channel:'rtc_pcm_and_text'},receipt_clock:{uncertainty_ms:1000},budget:{max_frame_samples:1600,max_pending_frames:64,max_pending_bytes:262144,max_samples:9600000,archive_batch:{max_delay_ms:500,max_frames:20,max_bytes:65536}}};let synthesis=0;
+  f.config.model_settings=await fixtureVoiceSettings(dirname(f.config.storage_root),f.config,KEY);
   t.mock.method(DashScopeTts.prototype,'stream',async function*(){synthesis++;throw new Error('MUST_NOT_SYNTHESIZE_TEXT_ONLY');});
   const handle=await f.start(f.config,f.ports);const d=await f.submit();
   assert.ok(f.ttsResource instanceof DashScopeTts);

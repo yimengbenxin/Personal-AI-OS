@@ -208,7 +208,7 @@ for(const scenario of scenarios)test(`fake package → plugin → authenticated 
     ...('native' in scenario?{model_key_file:process.env.PAIOS_CAPABILITY_TEST_KEY_FILE}:{}),
     config:{internal_base_url:base,internal_key_file:key,capability_tools:runtime.capabilityGateway.catalog().tools}}));
   const child=spawn(process.env.PAIOS_HERMES_PYTHON!,[join(root,'tests/hermes', 'native' in scenario?'capability_native_probe.py':'capability_probe.py'),request],
-    {env:{...process.env,PYTHONPATH:process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT},stdio:['ignore','pipe','pipe']});
+    {env:{...process.env,PYTHONPATH:`${root}:${process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT}`},stdio:['ignore','pipe','pipe']});
   t.after(()=>{if(child.exitCode===null)child.kill('SIGTERM');});
   const result=await new Promise<{receipt:ReturnType<typeof receipt>;view:string}>((resolve,reject)=>{
     let output='',errors='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>errors+=data);
@@ -248,4 +248,109 @@ for(const scenario of scenarios)test(`fake package → plugin → authenticated 
   const followup=checkReport(renderFacts(facts,'text')+'\n我会继续留意。',records.map(record=>record.receipt),'',[],'text',facts);
   assert.equal(followup.text,'我会继续留意。');
   assert.equal((await fetch(base+'/internal/hermes/gateway/catalog')).status,401);
+});
+
+async function publicationFixture(t:test.TestContext,chunkChars=1024){
+  const {storage,gateway}=await storageFixture(t),run='publication-source';
+  const record=await gateway.ledger.admit({principal_id:'owner',run_id:run},
+    {task_id:'source-child',tool_call_id:'source-call',tool_name:'opaque',args:{}},
+    succeeded({job:{id:'same-publication-job',revision:1},content:[{key:'detail',text:'ABCDEFGHIJ',provenance:'observed'}]}));
+  const facts=recordFacts([record],run);
+  const d=await new UnifiedIngress(new RawArchive(storage,4096)).accept({schema_version:'paios.event.v1',event_id:'publication-event',
+    device_id:'mac',device_type:'mac',captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:'text',
+    mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('核对结果')},
+    {principal_id:'owner',device_id:'mac',device_type:'mac',consent_ref:'fixture',channel:'fixture',submission:'explicit_text'});
+  const ctx={principal_id:'owner',run_id:run,session_id:'session',tool_call_id:'publication',d,
+    target:{device_id:'mac',device_type:'mac' as const,route_version:'route',output_modes:['text']}};
+  const out=new OutputAuthority(storage,{capability:gateway,chunkChars});t.after(()=>out.close());
+  const native={run_id:run,session_id:'session',conversation_session_id:'session',status:'completed' as const,output:'好的。'};
+  await out.open(ctx,{reply_mode:'text'});
+  const sealed=await out.seal(ctx,native),chunks=(await out.readFinalized(ctx)).chunks;
+  return {storage,gateway,out,ctx,native,record,facts,sealed,chunks};
+}
+
+test('published facts suppress same-source follow-up without inventing a device ACK, including restart',async t=>{
+  const f=await publicationFixture(t);
+  assert.deepEqual(await f.gateway.ledger.novel('owner',f.facts),f.facts,'generation alone is not publication');
+  assert.equal(f.chunks.length,1);
+  await assert.rejects(f.out.textPublished(f.ctx,{...f.chunks[0]!,seq:2}),/OUTPUT_CHUNK_NOT_FOUND/u);
+  assert.deepEqual(await f.gateway.ledger.novel('owner',f.facts),f.facts);
+  await f.out.textPublished(f.ctx,f.chunks[0]!);
+  await f.out.textPublished(f.ctx,f.chunks[0]!);
+  assert.deepEqual((await f.out.readFinalized(f.ctx)).result.reply_text,f.sealed.reply_text,'same run stays frozen');
+  const restored=new CapabilityGateway(f.storage,consent,new Map()),next={principal_id:'owner',run_id:'publication-followup'};
+  await restored.ledger.carry(next,[f.record]);
+  assert.deepEqual(await restored.report(next),{refs:[],deferred_count:0,model_view:''});
+  assert.deepEqual(await restored.ledger.novel('other',f.facts),f.facts);
+  const resumed=new OutputAuthority(f.storage,{capability:restored});t.after(()=>resumed.close());
+  const ctx={...f.ctx,run_id:next.run_id};await resumed.open(ctx,{reply_mode:'text'});
+  const followup=await resumed.seal(ctx,{...f.native,run_id:next.run_id});
+  assert.equal(followup.reply_text,'好的。','OUT must not restore facts the model already omitted');
+  const publication=await resumed.textPublication(f.ctx);
+  assert.equal(publication.rendered_text_through_seq,0);
+  assert.equal(publication.accepted_text_through_seq,0);
+  assert.equal((await resumed.readFinalized(f.ctx)).result.delivery_status,'unknown');
+  const first=f.chunks[0]!;
+  await resumed.ack(f.ctx,{output_id:first.output_id,reply_id:first.reply_id,reply_epoch:first.reply_epoch,
+    target_device_id:'mac',route_version:'route',highest_contiguous_seq:1,observed_at:new Date().toISOString(),status:'rendered'});
+  assert.equal((await resumed.readFinalized(f.ctx)).result.delivery_status,'rendered');
+  const newer=await restored.ledger.admit(next,{task_id:'source-child',tool_call_id:'new-revision',tool_name:'opaque',args:{}},
+    succeeded({job:{id:'same-publication-job',revision:2},content:[{key:'detail',text:'NEW DETAIL',provenance:'observed'}]}));
+  const changed=await restored.report(next);
+  assert.match(changed.model_view,/NEW DETAIL/u);assert.doesNotMatch(changed.model_view,/ABCDEFGHIJ/u);
+  assert.equal(changed.refs[0]!.receipt_ref,newer.id);
+  const fresh=await restored.ledger.admit(next,{task_id:'fresh-child',tool_call_id:'fresh-call',tool_name:'opaque',args:{}},
+    succeeded({job:{id:'different-publication-job',revision:1},content:[{key:'detail',text:'ABCDEFGHIJ',provenance:'observed'}]}));
+  assert.deepEqual(await restored.ledger.novel('owner',recordFacts([fresh],next.run_id)),recordFacts([fresh],next.run_id));
+  const ordinary={principal_id:'owner',run_id:'ordinary-observation'},body=succeeded({content:[
+    {key:'detail',text:'SAME OBSERVATION',provenance:'observed'},
+    {key:'deferred',text:'X'.repeat(200),provenance:'observed'}]});
+  const observed=await restored.ledger.admit(ordinary,{task_id:'observer',tool_call_id:'first-read',tool_name:'opaque',args:{}},body);
+  const observer=new OutputAuthority(f.storage,{capability:restored});t.after(()=>observer.close());
+  const observationCtx={...f.ctx,run_id:ordinary.run_id};await observer.open(observationCtx,{reply_mode:'text'});
+  await observer.seal(observationCtx,{...f.native,run_id:ordinary.run_id});
+  for(const chunk of (await observer.readFinalized(observationCtx)).chunks)await observer.textPublished(observationCtx,chunk);
+  const observationFacts=recordFacts([observed],ordinary.run_id),unpublished=observationFacts.filter(fact=>fact.text.includes('X'.repeat(200)));
+  assert.equal(unpublished.length,1);
+  assert.deepEqual(await restored.ledger.novel('owner',observationFacts),unpublished,'deferred detail was not actually published');
+  assert.equal((await restored.report(ordinary)).deferred_count,1);
+  const repeated=await restored.ledger.admit(ordinary,{task_id:'observer',tool_call_id:'fresh-read',tool_name:'opaque',args:{}},body);
+  const repeatedFacts=recordFacts([repeated],ordinary.run_id);
+  assert.deepEqual(await restored.ledger.novel('owner',repeatedFacts),repeatedFacts,'fresh invocation remains new despite identical source/body');
+});
+
+test('publication uses actual contiguous chunks, never the highest seq or concatenation across gaps',async t=>{
+  const f=await publicationFixture(t,1),detail=f.facts.find(fact=>fact.kind==='content')!;
+  const gap=f.chunks.find(chunk=>chunk.text==='E')!;
+  await f.out.textPublished(f.ctx,f.chunks.at(-1)!);
+  assert.equal((await f.gateway.ledger.novel('owner',[detail])).length,1);
+  for(const chunk of f.chunks)if(chunk.seq!==gap.seq)await f.out.textPublished(f.ctx,chunk);
+  assert.equal((await f.gateway.ledger.novel('owner',[detail])).length,1,'an unsent middle chunk keeps the fact novel');
+  await f.out.textPublished(f.ctx,gap);
+  assert.equal((await f.gateway.ledger.novel('owner',[detail])).length,0);
+  assert.equal((await f.out.readFinalized(f.ctx)).result.delivery_status,'unknown');
+});
+
+test('post-send publication survives journal write failure, while ledger write failure propagates before journalling',async t=>{
+  const f=await publicationFixture(t),publish=f.storage.publish.bind(f.storage),replace=f.storage.replace!.bind(f.storage);
+  f.storage.replace=async(namespace,key,bytes)=>{
+    if(namespace==='capability-ledger')throw new Error('controlled publication ledger failure');
+    return replace(namespace,key,bytes);
+  };
+  await assert.rejects(f.out.textPublished(f.ctx,f.chunks[0]!),/controlled publication ledger failure/u);
+  assert.equal((await f.out.textPublication(f.ctx)).published_text_through_seq,0);
+  assert.deepEqual(await f.gateway.ledger.novel('owner',f.facts),f.facts);
+  f.storage.replace=replace;
+  f.storage.publish=async(namespace,key,bytes)=>{
+    if(namespace==='output-journal')throw new Error('controlled publication journal failure');
+    return publish(namespace,key,bytes);
+  };
+  await assert.rejects(f.out.textPublished(f.ctx,f.chunks[0]!),/controlled publication journal failure/u);
+  const restored=new CapabilityGateway(f.storage,consent,new Map());
+  assert.equal((await restored.ledger.novel('owner',f.facts)).length,0,'actual-send evidence precedes journal completion');
+  assert.equal((await f.out.textPublication(f.ctx)).published_text_through_seq,0);
+  assert.equal((await f.out.readFinalized(f.ctx)).result.delivery_status,'unknown');
+  f.storage.publish=publish;
+  await f.out.textPublished(f.ctx,f.chunks[0]!);
+  assert.equal((await f.out.textPublication(f.ctx)).published_text_through_seq,1);
 });

@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2] / 'integrations/hermes'))
 from personal_aios import cron
+from native_tool_fixture import register_cron
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ def test_five_native_build_creates_from_one_owner_request_replay_one_job(isolate
         return True
     ctx = SimpleNamespace(register_tool=register, register_platform=lambda *a, **kw: None,
                           register_platform_handler=lambda *a, **kw: None)
-    cron.register(ctx, SimpleNamespace(_request=lambda path, body: owner))
+    register_cron(ctx, SimpleNamespace(_request=lambda path, body: owner))
     def create(index):
         return json.loads(handlers['cronjob_manage'](
             {'action': 'create', 'build': True, 'schedule': 'in 1m', 'name': names[index],
@@ -81,77 +82,69 @@ def test_native_create_request_key_is_atomic_and_survives_process_restart(isolat
     assert len(list_jobs(include_disabled=True)) == 1
 
 
-def test_selfcheck_build_origin_comes_from_runtime_not_tool_parameters(isolated_cron):
+def test_selfcheck_build_origin_comes_from_platform_not_tool_parameters(isolated_cron, monkeypatch):
     from cron.jobs import get_job
-    from tools.personal_aios_dispatch import current_tool_call
-    marker = {'id': 'failed:0', 'source': 'workshop'}
+    ids = {'session_id': 'session', 'task_id': 'task-a', 'turn_id': 'turn-a',
+           'tool_call_id': 'call-a', 'api_request_id': 'request-a'}
+    context = {'run_id': 'run-a', 'session_id': 'session', 'tool_call_id': 'call-a'}
     origin = {'kind': 'system_selfcheck', 'principal_id': 'owner', 'device_id': 'phone',
-              'origin_processed_event_id': 'd:owner', 'failed_card': marker['id'],
+              'origin_processed_event_id': 'd:owner', 'failed_card': 'failed:0',
               'title': 'Read weather', 'evidence_ref': {'tool': 'session_search', 'session_id': 'failed'}}
     owner = {'principal_id': 'owner', 'device_id': 'phone', 'allow_owner_mutation': True,
              'allow_reasoning_create': True, 'origin_processed_event_id': 'd:owner',
              'build_input_ref': 'd:owner', 'build_origin': origin}
-    calls, handlers = [], {}
+    gateway_calls, owner_calls, handlers = [], [], {}
+    from integrations.hermes import yimi_call_context as yimi_gateway
+    monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
+    def gateway_request(path, body, **kwargs):
+        gateway_calls.append((path, body))
+        return {'context': dict(context), 'origin': origin}
     def request(path, body):
-        calls.append((path, body))
+        owner_calls.append((path, body))
         return owner
     ctx = SimpleNamespace(register_tool=lambda name, toolset, schema, handler, **kw: (handlers.update({name: handler}) or True),
                           register_platform=lambda *a, **kw: None, register_platform_handler=lambda *a, **kw: None)
-    cron.register(ctx, SimpleNamespace(_request=request))
+    cron.register(ctx, SimpleNamespace(_gateway_request=gateway_request, _request=request))
     forged = {'id': 'forged', 'evidence_ref': {'secret': 'never authoritative'}}
-    from gateway.run_scope import current_selfcheck_origin, runtime_scope
-    forged_binding = current_tool_call.set((SimpleNamespace(_self_check_of=marker['id']), 'call', 'cronjob_manage'))
-    try:
-        with pytest.raises(ValueError, match='native delegation record'):
-            current_selfcheck_origin()
-    finally:
-        current_tool_call.reset(forged_binding)
-    from tools.async_delegation import _transaction
-    with _transaction() as conn:
-        conn.execute("INSERT INTO async_delegations (delegation_id,origin_session,state,dispatched_at,updated_at,task_json) VALUES (?,?,?,?,?,?)",
-                     ('selfcheck', 'session', 'running', 1, 1, json.dumps({'self_check_of': marker})))
-    binding = current_tool_call.set((SimpleNamespace(_self_check_of=marker['id']), 'call', 'cronjob_manage'))
-    try:
-        for scope in ('guest', 'owner_uncertain'):
-            with runtime_scope(scope), pytest.raises(ValueError, match='confirmed owner scope'):
-                current_selfcheck_origin()
-        result = json.loads(handlers['cronjob_manage']({'action': 'create', 'build': True,
-            'schedule': 'in 1m', 'name': 'Repair observed failure', 'prompt': 'diagnose',
-            'build_origin': forged, 'self_check': forged}, session_id='session'))
-    finally:
-        current_tool_call.reset(binding)
+    result = json.loads(handlers['cronjob_manage']({'action': 'create', 'build': True,
+        'schedule': 'in 1m', 'name': 'Repair observed failure', 'prompt': 'diagnose',
+        'build_origin': forged, 'self_check': forged}, session_id='session'))
     assert result['success'], result
-    assert calls[0][1]['context']['self_check'] == marker
+    assert gateway_calls == [('tool-context', ids)]
+    assert owner_calls == [('/internal/hermes/schedule-context', {'context': context}),
+                           ('/internal/hermes/reminders-changed', {'principal_id': 'owner'})]
     assert cron.job_owner(get_job(result['job_id']))['build_origin'] == origin
-    next_marker = {**marker, 'id': 'second-failed:0'}
-    owner['build_origin'] = {**origin, 'failed_card': next_marker['id']}
-    with _transaction() as conn:
-        conn.execute("UPDATE async_delegations SET task_json=? WHERE delegation_id='selfcheck'",
-                     (json.dumps({'self_check_of': next_marker}),))
-    binding = current_tool_call.set((SimpleNamespace(_self_check_of=next_marker['id']), 'call-next', 'cronjob_manage'))
-    try:
-        next_result = json.loads(handlers['cronjob_manage']({'action': 'create', 'build': True,
-            'schedule': 'in 1m', 'name': 'Second failure', 'prompt': 'diagnose'}, session_id='session'))
-    finally:
-        current_tool_call.reset(binding)
-    assert next_result['success'] and next_result['job_id'] != result['job_id']
 
 
-def test_existing_native_selfcheck_marker_recovers_failed_child_evidence(isolated_cron):
-    from gateway.run_scope import current_selfcheck_origin
-    from tools.async_delegation import _transaction
-    from tools.personal_aios_dispatch import current_tool_call
+def test_admitted_selfcheck_origin_keeps_failed_child_identity_in_build_job(isolated_cron, monkeypatch):
+    from cron.jobs import get_job
     marker = {'source': 'delegate', 'id': 'failed-child:1'}
-    with _transaction() as conn:
-        for delegation_id, task, result in (
-            ('selfcheck', {'self_check_of': marker}, {}),
-            ('failed-child', {'goals': ['First', 'Read weather']},
-             {'results': [{'task_index': 1, 'session_id': 'actual-failed-session', 'status': 'failed'}]})):
-            conn.execute("INSERT INTO async_delegations (delegation_id,origin_session,state,dispatched_at,updated_at,task_json,result_json) VALUES (?,?,?,?,?,?,?)",
-                         (delegation_id, 'owner-session', 'running', 1, 1, json.dumps(task), json.dumps(result)))
-    token = current_tool_call.set((SimpleNamespace(_self_check_of=marker['id']), 'call', 'cronjob_manage'))
-    try:
-        assert current_selfcheck_origin() == {**marker, 'title': 'Read weather',
-            'evidence_ref': {'tool': 'session_search', 'session_id': 'actual-failed-session'}}
-    finally:
-        current_tool_call.reset(token)
+    origin = {'kind': 'system_selfcheck', 'principal_id': 'owner', 'device_id': 'phone',
+              'origin_processed_event_id': 'd:owner', 'failed_card': marker['id'],
+              'title': 'Read weather', 'evidence_ref': {'tool': 'session_search',
+                                                        'session_id': 'actual-failed-session'}}
+    ids = {'session_id': 'owner-session', 'task_id': 'task-a', 'turn_id': 'turn-a',
+           'tool_call_id': 'call-a', 'api_request_id': 'request-a'}
+    context = {'run_id': 'run-owner', 'session_id': 'owner-session', 'tool_call_id': 'call-a'}
+    owner = {'principal_id': 'owner', 'device_id': 'phone', 'allow_owner_mutation': True,
+             'allow_reasoning_create': True, 'origin_processed_event_id': 'd:owner',
+             'build_input_ref': 'd:owner', 'build_origin': origin}
+    gateway_calls, owner_calls, handlers = [], [], {}
+    from integrations.hermes import yimi_call_context as yimi_gateway
+    monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
+    def gateway_request(path, body, **kwargs):
+        gateway_calls.append((path, body))
+        return {'context': dict(context), 'origin': origin}
+    def request(path, body):
+        owner_calls.append((path, body))
+        return owner
+    ctx = SimpleNamespace(register_tool=lambda name, toolset, schema, handler, **kw: (handlers.update({name: handler}) or True),
+                          register_platform=lambda *a, **kw: None, register_platform_handler=lambda *a, **kw: None)
+    cron.register(ctx, SimpleNamespace(_gateway_request=gateway_request, _request=request))
+    result = json.loads(handlers['cronjob_manage']({'action': 'create', 'build': True,
+        'schedule': 'in 1m', 'name': 'Repair failed child', 'prompt': 'diagnose'}, session_id='owner-session'))
+    assert result['success'], result
+    assert gateway_calls == [('tool-context', ids)]
+    assert owner_calls == [('/internal/hermes/schedule-context', {'context': context}),
+                           ('/internal/hermes/reminders-changed', {'principal_id': 'owner'})]
+    assert cron.job_owner(get_job(result['job_id']))['build_origin'] == origin

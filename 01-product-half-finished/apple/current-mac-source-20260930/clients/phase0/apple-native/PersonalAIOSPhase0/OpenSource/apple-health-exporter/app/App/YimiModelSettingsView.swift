@@ -24,9 +24,23 @@ struct YimiModelSettingsView: View {
                         }
                     }
                 }
+                if let integrity = snapshot.integrity {
+                    Section("存储审计") {
+                        Text(integrity.notice).foregroundStyle(Yimi.danger)
+                        Text("共隔离 \(integrity.object_count) 项，显示 \(integrity.objects.count) 项").font(.caption)
+                        ForEach(integrity.objects) { object in
+                            Text("\(object.kind) \(object.object_id) · \(object.code) · \(object.paths)").font(.caption).textSelection(.enabled)
+                        }
+                    }
+                }
                 Section("日常角色") {
                     ForEach(snapshot.roles.filter { isDaily($0) }, id: \.key) { role in
                         roleLink(role, snapshot: snapshot)
+                    }
+                    if !snapshot.roles.contains(where: \.isCallVoice) {
+                        NavigationLink("添加通话语音角色") {
+                            YimiModelRoleView(model: model, role: .optionalCallVoice, providers: snapshot.providers)
+                        }.disabled(!model.canWrite || model.busy)
                     }
                     NavigationLink("更多角色") {
                         List {
@@ -42,6 +56,9 @@ struct YimiModelSettingsView: View {
                     NavigationLink("改回去") { YimiModelUndoView(model: model) }
                 }
                 Section("服务商与密钥") {
+                    NavigationLink("添加服务商") {
+                        YimiModelProviderView(model: model, provider: ModelSettingsProvider(id: "", display_name: "", wire_protocol: "chat_completions", base_url: "", credential_ref: nil))
+                    }.disabled(!model.canWrite || model.busy)
                     ForEach(snapshot.providers, id: \.id) { provider in
                         NavigationLink {
                             YimiModelProviderView(model: model, provider: provider)

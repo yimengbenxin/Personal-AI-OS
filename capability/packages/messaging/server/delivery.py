@@ -10,8 +10,8 @@ from .receipt import mapped, uncertain
 
 
 class Delivery:
-    def __init__(self, path, sender):
-        self.path, self.sender = Path(path), sender
+    def __init__(self, path, sender, mapper=mapped):
+        self.path, self.sender, self.mapper = Path(path), sender, mapper
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT)')
@@ -25,7 +25,7 @@ class Delivery:
     def invoke(self, idempotency_key='', **args):
         if args.get('action') == 'list':
             try:
-                return mapped(self.sender(args), args)
+                return self.mapper(self.sender(args), args)
             except Exception:
                 return uncertain('directory', 'TRANSPORT_DISCONNECTED')
         if not idempotency_key:
@@ -40,7 +40,7 @@ class Delivery:
         if not inserted:
             return json.loads(saved) if saved else uncertain(args['target'], 'EXECUTION_RECOVERY_CHECK_REQUIRED')
         try:
-            result = mapped(self.sender(args), args)
+            result = self.mapper(self.sender(args), args)
         except Exception:
             result = uncertain(args['target'], 'TRANSPORT_DISCONNECTED')
         with self.db() as db:

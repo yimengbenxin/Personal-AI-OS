@@ -31,6 +31,9 @@ public final class WakeListeningController: @unchecked Sendable {
     private var wakePending = false
     private var detectorEpoch: UInt64 = .max
     private var detector: WakeDetecting?
+    private var pendingFactory: (() throws -> WakeDetecting)?
+    private var modelVersion: UInt64 = 0
+    private var modelSelection: String?
     private let now: @Sendable () -> TimeInterval
     private let captureTimeout: TimeInterval
     private var lastAudioAt: TimeInterval?
@@ -44,9 +47,47 @@ public final class WakeListeningController: @unchecked Sendable {
         locked { epoch == generation && currentPhase == .localReady }
     }
 
-    public convenience init(onWake: @escaping @Sendable (UInt64) -> Void,
+    public convenience init(modelID: String?, onWake: @escaping @Sendable (UInt64) -> Void,
                             onState: @escaping @Sendable (WakeListeningPhase, String?) -> Void) {
-        self.init(factory: { try WakeWordDetector() }, onWake: onWake, onState: onState)
+        self.init(factory: {
+            guard let modelID else { throw WakeWordError.missingAsset("authority startup snapshot") }
+            return try WakeWordDetector(modelID: modelID)
+        }, onWake: onWake, onState: onState)
+    }
+    public func selectModel(_ modelID: String?) {
+        let changed = locked { () -> Bool in
+            let key = modelID ?? ""
+            guard modelSelection != key else { return false }
+            modelSelection = key; return true
+        }
+        if changed { replaceDetector {
+            guard let modelID else { throw WakeWordError.missingAsset("authority startup snapshot") }
+            return try WakeWordDetector(modelID: modelID)
+        } }
+    }
+    func replaceDetector(factory: @escaping () throws -> WakeDetecting) {
+        locked { modelVersion &+= 1; pendingFactory = factory; loaded = false; error = nil; invalidate(resetAudio: true) }
+        notify()
+        loadPendingDetector()
+    }
+    private func loadPendingDetector() {
+        worker.async { [weak self] in
+            guard let self else { return }
+            let work = self.locked { () -> (UInt64, () throws -> WakeDetecting)? in
+                guard self.call == .closed, let factory = self.pendingFactory else { return nil }
+                self.pendingFactory = nil; return (self.modelVersion, factory)
+            }
+            guard let (version, factory) = work else { return }
+            do {
+                let candidate = try factory()
+                self.locked {
+                    guard self.modelVersion == version else { return }
+                    if self.call == .closed { self.detector = candidate; self.loaded = true; self.error = nil }
+                    else { self.pendingFactory = factory }
+                }
+            } catch { self.locked { if self.modelVersion == version { self.error = error.localizedDescription } } }
+            self.notify()
+        }
     }
 
     init(factory: @escaping () throws -> WakeDetecting,
@@ -88,6 +129,7 @@ public final class WakeListeningController: @unchecked Sendable {
             updateCaptureTimer()
         }
         notify()
+        if phase == .closed { loadPendingDetector() }
     }
 
     /// A capture owner may decline a candidate while a press/enrollment owns the microphone.

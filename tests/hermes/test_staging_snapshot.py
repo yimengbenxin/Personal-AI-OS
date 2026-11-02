@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -17,7 +18,7 @@ import staging_snapshot as snapshot
 import staging_snapshot_data as data
 import staging_snapshot_restore as restore
 import staging_snapshot_transfer as transport
-from staging_snapshot_stack import Stack
+from staging_snapshot_stack import IDLE_PROBE, Stack, call_idle
 
 
 @pytest.fixture(autouse=True)
@@ -151,6 +152,70 @@ def test_gateway_authority_between_calls_is_idle(call):
     stack.run = lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps({
         'schema': 'paios.gateway.resources.v1', 'terminals': [{'resources': {'call': call}}]}))
     stack.idle()
+
+
+def timed_out():
+    return subprocess.CalledProcessError(75, ['docker', 'compose', 'exec'])
+
+
+def probe(outcomes):
+    """A gateway whose probe answers with each outcome in turn: an exception is raised, a call is the authority's answer."""
+    runs, slept = [], []
+    def run(*args, **kwargs):
+        runs.append(args)
+        outcome = outcomes[min(len(runs), len(outcomes)) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return SimpleNamespace(stdout=json.dumps({'schema': 'paios.gateway.resources.v1', 'terminals': [{'resources': {'call': outcome}}]}))
+    return run, runs, slept
+
+
+# A gateway stall can outlast a 5 s probe; a timed-out probe must be retried before release failure.
+def test_gateway_probe_that_times_out_is_asked_again_and_then_answers():
+    run, runs, slept = probe([timed_out(), timed_out(), timed_out(), None])
+    call_idle(run, sleep=slept.append)
+    assert len(runs) == 4 and slept == [10, 10, 10]
+
+
+def test_gateway_that_never_answers_is_unresponsive_not_busy():
+    run, runs, slept = probe([timed_out()])
+    with pytest.raises(ValueError, match='GATEWAY_UNRESPONSIVE') as refused:
+        call_idle(run, sleep=slept.append)
+    assert 'BUSY' not in str(refused.value)
+    assert len(runs) == 5 and slept == [10, 10, 10, 10], 'the first probe and at most four more, ten seconds apart'
+
+
+@pytest.mark.parametrize('answer', [{'call_id': 'live'}, {'call_id': 'preparing'}])
+def test_a_busy_answer_returns_at_once_and_is_never_retried(answer):
+    run, runs, slept = probe([timed_out(), answer])
+    with pytest.raises(ValueError, match='BUSY'):
+        call_idle(run, sleep=slept.append)
+    assert len(runs) == 2 and slept == [10], 'only the timeout was retried'
+    run, runs, slept = probe([answer])
+    with pytest.raises(ValueError, match='BUSY'):
+        call_idle(run, sleep=slept.append)
+    assert len(runs) == 1 and slept == []
+
+
+def test_any_other_probe_failure_is_not_retried():
+    run, runs, slept = probe([subprocess.CalledProcessError(1, ['docker', 'compose', 'exec'])])
+    with pytest.raises(subprocess.CalledProcessError):
+        call_idle(run, sleep=slept.append)
+    assert len(runs) == 1 and slept == []
+
+
+def test_the_probe_inside_the_container_exits_75_when_the_gateway_does_not_answer(tmp_path):
+    # A socket that accepts and never replies stands in for the frozen gateway; the probe's own 5 s limit is shortened for the test.
+    import socket
+    key = tmp_path / 'hermes-internal.key'
+    key.write_text('fixture-key\n')
+    with socket.socket() as frozen:
+        frozen.bind(('127.0.0.1', 0))
+        frozen.listen(1)
+        script = IDLE_PROBE.replace('/run/secrets/hermes-internal.key', str(key)).replace('timeout=5', 'timeout=0.3')
+        done = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,
+                              env={**os.environ, 'PAIOS_INTEGRATION_PORT': str(frozen.getsockname()[1])})
+    assert done.returncode == 75 and json.loads(done.stdout) == {'probe': 'timeout'}
 
 
 def test_busy_capture_never_stops_writers_or_creates_snapshot(tmp_path, monkeypatch):

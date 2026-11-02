@@ -3,6 +3,21 @@ import XCTest
 @testable import HealthKitExporter
 
 final class AssistantActivityTests: XCTestCase {
+    func testFutureActivityDisplayValuesKeepTheCardVisible() throws {
+        var value = try XCTUnwrap(fixtures()["single_running"])
+        var card = try XCTUnwrap(value["card"] as? [String: Any])
+        var items = try XCTUnwrap(card["items"] as? [[String: Any]])
+        card["state"] = "future_state"; card["summary_source"] = "future_source"; card["extra"] = true
+        items[0]["kind"] = "future_kind"; items[0]["state"] = "future_state"; card["items"] = items
+        value["card"] = card
+        var consumer = AssistantCentralTextConsumer()
+        try consumer.reset(binding: binding(), generation: 1, ownerPairingIdentity: "owner")
+        try consumer.accept(packet(value))
+        let shown = try XCTUnwrap(consumer.activities.cards.first)
+        XCTAssertEqual(shown.heading, "结果待核对")
+        XCTAssertEqual(shown.card.items.first?.statusLabel, "结果待核对")
+        XCTAssertEqual(shown.card.summary, card["summary"] as? String)
+    }
     func testCapabilityUnknownAndWaitingDecodeAndDisplay() throws {
         for state in ["unknown", "waiting"] {
             var value = try XCTUnwrap(fixtures()["single_running"])
@@ -239,7 +254,7 @@ final class AssistantActivityTests: XCTestCase {
         let rows: [(YimiItem, String?)] = [
             (YimiItem(id: "her-d-one", kind: .her, text: "回复", date: date), "d-one"),
             (YimiItem(id: "me-ambient-d-one", kind: .me, text: "语音", date: date), "d-one"),
-            (YimiItem(id: "call-d-one", kind: .her, text: "回复", date: date), "d-one"),
+            (YimiItem(id: "call-d-one", kind: .her, text: "回复", date: date, seq: 1), "d-one"),
             (YimiItem(id: "task-d-one", kind: .me, text: "任务", date: date), "d-one"),
             (YimiItem(id: "me-input-event", kind: .me, text: "输入", date: date), nil),
             (YimiItem(id: "call-call-id", kind: .call, text: "通话", date: date), nil),
@@ -265,13 +280,12 @@ final class AssistantActivityTests: XCTestCase {
         let original = try XCTUnwrap(fixtures()["single_running"])
         let originalCard = try XCTUnwrap(original["card"] as? [String: Any])
         let mutations: [(String, Any)] = [
-            ("revision", -1), ("revision", true), ("state", "slow"),
+            ("revision", -1), ("revision", true), ("state", true),
             ("elapsed_ms", -1), ("summary", String(repeating: "字", count: 49)),
             ("progress", ["version": 1, "value": 0, "total": 0]),
             ("progress", ["version": 2, "value": 1, "total": 2]),
             ("progress", ["version": 1, "value": -1, "total": 2]),
-            ("summary", "第一行\n第二行"), ("observed_at", "2026-10-19T16:28:18+08:00"),
-            ("tool_args", ["secret": "synthetic"])
+            ("summary", "第一行\n第二行"), ("observed_at", "2026-10-19T16:28:18+08:00")
         ]
         for (field, invalid) in mutations {
             var value = original, card = originalCard

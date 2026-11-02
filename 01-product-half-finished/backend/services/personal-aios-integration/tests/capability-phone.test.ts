@@ -5,14 +5,14 @@ import {succeeded} from '../../../../../capability/sdk/ts/receipt.ts';
 
 function fixture(){
   let enabled=true;const records:unknown[]=[],calls:unknown[]=[],checks=new Map<string,SelfCheckRequest>();
-  const gateway:PhoneGatewayPort={enabled:()=>enabled,record:async(context,receipt)=>{records.push({context,receipt});},
-    pending:async(context,jobIds)=>{calls.push({context,jobIds});return {receipts:[],fact_ids:[],text:'',voice:''};}};
+  const gateway:PhoneGatewayPort={enabled:()=>enabled,record:async(context,receipt)=>{records.push({context,receipt});return 'receipt:exact';},
+    carry:async(context,jobIds)=>{calls.push({context,jobIds});}};
   const policy=new PhoneReceiptLifecycle(gateway,{ensure:async request=>{checks.set(request.id,request);}});
   return {policy,records,calls,checks,disable:()=>{enabled=false;}};
 }
-test('phone follow-up reads novelty from the gateway authority, without previous report text',async()=>{
+test('phone follow-up carries admitted identities without projecting report facts',async()=>{
   const f=fixture(),context={principal_id:'owner',run_id:'run'};
-  assert.deepEqual(await f.policy.context(context,['job-a','job-a']),{receipt_facts:{receipts:[],fact_ids:[],text:'',voice:''}});
+  assert.equal(await f.policy.carry(context,['job-a','job-a']),undefined);
   assert.deepEqual(f.calls,[{context,jobIds:['job-a']}]);
 });
 test('phone source identity and origin bind the receipt; failed card schedules one source-keyed system check',async()=>{
@@ -22,7 +22,7 @@ test('phone source identity and origin bind the receipt; failed card schedules o
   assert.equal(f.records.length,2,'the ledger owns duplicate receipt admission');
   assert.equal(f.checks.size,1,'the existing scheduler owns durable source deduplication');
   assert.deepEqual(f.checks.get('job-a:0'),{id:'job-a:0',principal_id:'owner',source:'errand',failed_card:'job-a',
-    title:'检查未完成的任务',origin_processed_event_id:'d:owner',evidence_ref:{tool:'phone_status',job_id:'job-a'},
+    title:'检查未完成的任务',origin_processed_event_id:'d:owner',evidence_ref:{tool:'phone_status',job_id:'job-a',receipt_ref:'receipt:exact'},
     message_role:'system',owner_requested:false});
 });
 test('self-check outcomes and user cancellations cannot recursively schedule another check',async()=>{

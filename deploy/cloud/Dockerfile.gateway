@@ -20,6 +20,12 @@ COPY --chmod=a+rX,go-w integrations integrations
 COPY --chmod=a+rX,go-w capability capability
 COPY --chmod=a+rX,go-w deploy/cloud/model-settings-project.ts deploy/cloud/model-settings-project.ts
 COPY --chmod=a+rX,go-w deploy/cloud/model-settings-call-intent.ts deploy/cloud/model-settings-call-intent.ts
+COPY --chmod=a+rX,go-w deploy/cloud/model-settings-route.ts deploy/cloud/model-settings-route.ts
+COPY --chmod=a+rX,go-w deploy/cloud/model-settings-adopt.ts deploy/cloud/model-settings-adopt.ts
+COPY --chmod=a+rX,go-w deploy/cloud/model-settings-migrate.ts deploy/cloud/model-settings-n16-approval.json deploy/cloud/
+# Migration binds client wake roles to the manifests bundled into the clients built from this same source.
+COPY --chmod=a+rX,go-w 01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/VoiceWake/Sources/VoiceWake/Resources/kws/manifest.json 01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/VoiceWake/Sources/VoiceWake/Resources/kws/manifest.json
+COPY --chmod=a+rX,go-w 01-product-half-finished/glasses-android/app/src/main/assets/kws/manifest.json 01-product-half-finished/glasses-android/app/src/main/assets/kws/manifest.json
 # The terminal simulator reads the same endpoint contract as the native clients.
 COPY --chmod=a+rX,go-w 01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Contracts/client-endpoints.json 01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Contracts/client-endpoints.json
 COPY --chmod=a+rX,go-w scripts/call-handoff-eval scripts/call-handoff-eval

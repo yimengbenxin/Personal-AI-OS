@@ -55,13 +55,13 @@ test('real models: a multi-voice day lands in the journal; the owner\'s 依米 t
   const [owner,guest]=bodies.map(body=>({...body,d:JSON.parse(body.input) as ProcessedEvent}));
   const ownerWake=owner!.d.content.wake_request as unknown as WakeRequest,guestWake=guest!.d.content.wake_request as unknown as WakeRequest;
   // The request's identity comes from its own speech only: the owner, verified — no "确认是我" for a paused request.
-  assert.deepEqual([runScope(owner!.d),owner!.run_scope,owner!.session_id],['owner',undefined,'continuity']);
+  assert.deepEqual([runScope(owner!.d),owner!.native_binding!.scope,owner!.session_id],['owner','owner','continuity']);
   assert.match(ownerWake.text,/天气.*下雨/u);assert.doesNotMatch(ownerWake.text,/^(依|一|伊|衣)米|^意味/u);
   assert.equal(ownerWake.wake_processed_event_id,entries[2]!.processed_event_id);
   assert.deepEqual(ownerWake.context!.entries.map(e=>e.speaker),['说话人#'+entries[0]!.speaker!.slice(8),'主人']);
   assert.match(ownerWake.context!.entries.map(e=>e.text).join(''),/爬山.*香山/u);
   // The guest's request audio is cut where the wake word ends.
-  assert.deepEqual([runScope(guest!.d),guest!.run_scope],['owner_uncertain','owner_uncertain']);assert.equal(guest!.guest_key,undefined);
+  assert.deepEqual([runScope(guest!.d),guest!.native_binding!.scope],['owner_uncertain','owner_uncertain']);assert.deepEqual(guest!.native_binding!.grant_toolsets,[]);
   assert.equal(JSON.parse(guest!.input).voice_confirmation,null,'a measured guest voice never receives an identity-confirmation card');
   assert.match(guestWake.text,/几号/u);assert.doesNotMatch(guestWake.text,/^(依|一|伊|衣)米|^意味/u);assert.equal(guestWake.context,undefined);
   assert.equal(guest!.input.includes('香山'),false,'the guest run carries nothing of the owner\'s conversation');

@@ -15,12 +15,8 @@ def register(ctx, provider=None):
                 os.environ.get('PAIOS_PHONE_PROVIDER') == 'mac-android' and tool_name.removeprefix('mcp__phone__') in phone):
             return None
         try:
-            from gateway.run_scope import current_scope
-            from gateway.session_context import get_api_run_id
-            context = {'run_id': get_api_run_id(session_id), 'session_id': session_id,
-                       'tool_call_id': kwargs.get('tool_call_id', '')}
-            if current_scope() != 'owner' or not all(context.values()):
-                return {'action': 'block', 'message': 'OWNER_MAC_RUN_BINDING_REQUIRED'}
+            from .call_context import tool_context
+            context = tool_context(provider, {'session_id': session_id, **kwargs})['context']
             return {'action': 'modify', 'args': {**args, 'context': context}}
         except Exception as error:
             # Native hook failures otherwise continue dispatch with untrusted arguments.

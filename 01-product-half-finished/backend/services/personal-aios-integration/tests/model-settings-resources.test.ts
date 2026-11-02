@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import {openModelSettingsResources} from '../src/model-settings-resources.ts';
+import {modelSettingsPage} from '../src/model-settings-view.ts';
 import type {ModelSnapshot} from '../src/model-settings-contract.ts';
 
 const actor={principal_id:'owner',device_id:'phone'};
@@ -23,6 +24,22 @@ function fixture(seeded=true){
   return {directory,config,snapshot,current:(group='brain')=>JSON.parse(readFileSync(join(config.projection_dir,group==='brain'?'current.json':'build-current.json'),'utf8')),
     close:()=>rmSync(directory,{recursive:true,force:true})};
 }
+test('quarantined startup stays owner-visible and runs degraded without the stored credential (N16-DELTA-D-RR6-P1-02)',async t=>{
+  const f=fixture();let resources=openModelSettingsResources(f.directory,f.config,'http://127.0.0.1:9999','fake-service-key-at-least24');
+  const secret=['synthetic','legacy','metadata'].join('-');
+  try{
+    const revision=resources.authority.readRevision(1);
+    revision.snapshot.providers[0]!.region={azure_api_key:secret} as never;
+    resources.authority.db.prepare('UPDATE model_revisions SET body=? WHERE revision=1').run(JSON.stringify(revision));
+    await resources.close();
+    resources=openModelSettingsResources(f.directory,f.config,'http://127.0.0.1:9999','fake-service-key-at-least24');
+    const page=modelSettingsPage(resources.authority,actor as never);
+    assert.equal(page.integrity!.object_count,1);assert.ok(page.items.length>0,'the owner can still see and edit settings');
+    assert.ok(!JSON.stringify(page).includes(secret));
+    assert.equal(resources.authority.read().groups.brain.error,null);
+    assert.ok(!JSON.stringify(f.current()).includes(secret));assert.equal(f.current().quarantined,undefined);
+  }finally{await resources.close();f.close();}
+});
 test('empty authority publishes inert startup groups and first live brain setup waits for native acknowledgement',async t=>{
   const f=fixture(false);let resources=openModelSettingsResources(f.directory,f.config,'http://127.0.0.1:9999','fake-service-key-at-least24');
   const entered=Promise.withResolvers<void>(),ack=Promise.withResolvers<void>();
@@ -39,10 +56,11 @@ test('empty authority publishes inert startup groups and first live brain setup 
     assert.equal(f.current().revision,0);assert.equal(f.current('build').revision,0);
     t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>{
       const body=JSON.parse(String(init.body));assert.equal(body.revision,2);assert.equal(body.projections[0].configured,true);
-      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions/2/owner.json'),'utf8')).revision,2);
+      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions-v2/2/owner.json'),'utf8')).revision,2);
       entered.resolve();await ack.promise;return Response.json({status:'effective',revision:2});
     });
-    const activation=resources.authority.activateIdle('brain',true);await entered.promise;
+    // If activation settles before fetch, continue to the same final-state assertions below.
+    const activation=resources.authority.activateIdle('brain',true);await Promise.race([entered.promise,activation]);
     assert.equal(resources.authority.read().groups.brain.effective,0);assert.equal(f.current().revision,0);
     ack.resolve();assert.equal((await activation).effective,2);assert.equal(f.current().revision,2);assert.equal(f.current().configured,true);
     assert.equal(f.current('build').revision,0);assert.equal(f.current('build').configured,false);
@@ -58,7 +76,7 @@ test('composition prepares an immutable projection, retains busy effective, then
       const body=JSON.parse(String(init.body));calls++;
       assert.equal(body.projections[0].config.model.default,'new-brain');assert.equal(body.projections[0].revision,2);
       assert.equal(f.current().revision,1);
-      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions/2/owner.json'),'utf8')).revision,2);
+      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions-v2/2/owner.json'),'utf8')).revision,2);
       assert.ok(!String(init.body).includes('fake-key-1234'));
       return Response.json({status:busy?'pending':'effective',revision:2},{status:busy?409:200});
     });

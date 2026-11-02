@@ -32,8 +32,8 @@ async function fixture(t:test.TestContext,realPayment=false,enabled=true,pollInt
   const requests:{input:Record<string,unknown>;eligible:boolean}[]=[];
   const nativeInputs:Parameters<NativeClient['create']>[0][]=[];
   const completed=new Map<string,string>(),events=new Map<string,string>(),privacy=new Set<string>(),detached=new Set<string>();
-  const native:NativeClient={create:async body=>{nativeInputs.push(body);return {run_id:`run-${++count}`,session_id:`native-${count}`,conversation_session_id:'session',status:'running'};},
-    status:async run_id=>({run_id,session_id:`native-${run_id.slice(4)}`,conversation_session_id:'session',status:completed.has(run_id)?'completed':'running',...(detached.has(run_id)?{turn_exit_reason:'delegation_waiting'}:{}),...(completed.has(run_id)?{output:completed.get(run_id)!}:{})}),cancel:async()=>{throw Error('not used');}};
+  const native:NativeClient={create:async body=>{nativeInputs.push(body);return {run_id:`run-${++count}`,session_id:`native-${count}`,conversation_session_id:body.session_id,status:'running'};},
+    status:async run_id=>({run_id,session_id:`native-${run_id.slice(4)}`,conversation_session_id:nativeInputs[Number(run_id.slice(4))-1]!.session_id,status:completed.has(run_id)?'completed':'running',...(detached.has(run_id)?{turn_exit_reason:'delegation_waiting'}:{}),...(completed.has(run_id)?{output:completed.get(run_id)!}:{})}),cancel:async()=>{throw Error('not used');}};
   const admission=new RunAdmission(storage,native,{max_pending_events:10,max_pending_bytes:100000,max_event_age_ms:10000,
     poll_interval_ms:pollInterval,native_idempotency_retention_ms:10000,policy_version:'payment-test'});
   const mockPayment={recordReplySource:(_p:string,session:string)=>{privacy.add(session);},replyPrivacy:(_p:string,session:string)=>privacy.has(session)?{private:'payment'}:{},paymentErrand:()=>false,config:{...DEFAULT_PAYMENT_CONFIG,enabled},setTerminals:()=>{},attach:(value:PaymentPorts)=>{ports=value;},close:()=>{},
@@ -66,7 +66,7 @@ async function fixture(t:test.TestContext,realPayment=false,enabled=true,pollInt
     for(let n=0;!record.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));record=(await runtime.event(source,'session',accepted.processed_event.processed_event_id)).admission;}
     assert.ok(record.run_id);events.set(record.run_id,accepted.processed_event.processed_event_id);return record.run_id;
   }
-  return {runtime,payment,storage,directory,nativeInputs,detach:(run:string)=>detached.add(run),settle:(run:string)=>runtime.reconcile(source,'session',events.get(run)!),complete:(run:string,text:string)=>completed.set(run,text),result:(run:string,sealed=false)=>runtime.result(source,'session',events.get(run)!,sealed?{text_replay:'sealed'}:{}),requests,source,submit,rejections,setPaired:(devices:typeof paired)=>{paired=devices;},rejectHandle:(s:object)=>rejectedSources.add(s),authorityCalls:()=>({input:authorityInputs,watch:authorityWatches}),terminalChanges:()=>terminalChanges,ports:()=>ports!,relock:()=>{lease=false;}};
+  return {runtime,admission,payment,storage,directory,nativeInputs,detach:(run:string)=>detached.add(run),settle:(run:string)=>runtime.reconcile(source,'session',events.get(run)!),complete:(run:string,text:string)=>completed.set(run,text),result:(run:string,sealed=false)=>runtime.result(source,'session',events.get(run)!,sealed?{text_replay:'sealed'}:{}),requests,source,submit,rejections,setPaired:(devices:typeof paired)=>{paired=devices;},rejectHandle:(s:object)=>rejectedSources.add(s),authorityCalls:()=>({input:authorityInputs,watch:authorityWatches}),terminalChanges:()=>terminalChanges,ports:()=>ports!,relock:()=>{lease=false;}};
 }
 const args={action:'request',purpose:'午饭',app:'千问',budget_yuan:16.6};
 test('payment owner facts reject model retirement while channel readiness is in flight',async t=>{
@@ -340,7 +340,9 @@ test('a spoken pay phrase without a card reaches native unchanged and may reques
   const run=await f.submit('recovery-owner-reply',false,turn,true);
   const native=f.nativeInputs[0]!,d=JSON.parse(native.input);
   assert.deepEqual(d.content.app_event,turn);
-  assert.equal(principalAttribution(d),'owner_call_turn');assert.equal(native.run_scope,undefined);
+  assert.equal(principalAttribution(d),'owner_call_turn');
+  assert.equal((await f.admission.getNativeBinding(f.source.principal_id,'session',d.processed_event_id))?.scope,'owner');
+  assert.equal(Object.hasOwn(native,'run_scope'),false);
   assert.equal(Object.hasOwn(native,'memory_write'),false);
   const ignored=f.payment.store.events().filter(e=>e.kind==='voice_ignored');
   assert.equal(ignored.length,1);assert.equal(ignored[0]!.data.reason,'NO_PENDING_PAYMENT');
@@ -454,7 +456,7 @@ test('uncertain directed phone PTT cannot request a payment intent before Face I
  const accepted=await admit.admitProcessed(d,f.source,'session');
  let run=accepted.admission;
  for(let n=0;!run.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));run=(await f.runtime.event(f.source,'session',d.processed_event_id)).admission;}
- assert.ok(run.run_id);assert.deepEqual(f.nativeInputs[0]!.grant_toolsets,[]);assert.equal(Object.hasOwn(f.nativeInputs[0]!,'memory_write'),false);
+ assert.ok(run.run_id);assert.deepEqual((await f.admission.getNativeBinding(f.source.principal_id,'session',d.processed_event_id))?.grant_toolsets,[]);assert.equal(Object.hasOwn(f.nativeInputs[0]!,'memory_write'),false);
  assert.deepEqual(await f.runtime.tool('paios_payment',{context:{run_id:run.run_id,session_id:'session',tool_call_id:'unverified-purchase'},args}),{status:'rejected',error_code:'PAYMENT_SOURCE_NOT_OWNER'});
  assert.equal(f.requests.length,0,'unverified PTT never reaches the payment intent producer');
  const [pending]=await f.runtime.voiceConfirmations(f.source);assert.ok(pending);

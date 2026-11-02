@@ -422,10 +422,9 @@ function validatePayload(value: unknown, expectedEvidenceRef?: unknown, expected
 }
 
 function wrapFinalTranscriptRepository(base: RealtimeAuthorityRepository): RealtimeAuthorityRepository {
-  if (!base || typeof base.transaction !== "function") fail("FINAL_TRANSCRIPT_REPOSITORY_REQUIRED");
   return Object.freeze({
     transaction<T>(operation: string, work: (transaction: RealtimeAuthorityTransaction) => Promise<T>): Promise<T> {
-      if (operation !== OPERATION || typeof work !== "function") {
+      if (operation !== OPERATION) {
         return Promise.reject(new FinalTranscriptEvidencePostgresError("FINAL_TRANSCRIPT_OPERATION_INVALID"));
       }
       return base.transaction<T>(operation, async (transaction) => {
@@ -479,7 +478,6 @@ function wrapFinalTranscriptRepository(base: RealtimeAuthorityRepository): Realt
 }
 
 export function createFinalTranscriptEvidencePostgresBridge(pool: Pool): FinalTranscriptEvidencePostgresBridge {
-  if (!pool || typeof pool.connect !== "function") fail("FINAL_TRANSCRIPT_POOL_REQUIRED");
   return Object.freeze({
     repository: wrapFinalTranscriptRepository(createRealtimeAuthorityRepository(pool)),
     reader: createFinalTranscriptEvidencePostgresReader(pool),
@@ -576,7 +574,6 @@ async function readEvidence(client: PoolClient, ref: CanonicalObjectVersionRef):
 }
 
 export function createFinalTranscriptEvidencePostgresReader(pool: Pool): FinalTranscriptEvidenceReader {
-  if (!pool || typeof pool.connect !== "function") fail("FINAL_TRANSCRIPT_POOL_REQUIRED");
   return Object.freeze({
     read: (ref: CanonicalObjectVersionRef) => withStableReadOnlyTransaction(pool, (client) => readEvidence(client, ref)),
   });

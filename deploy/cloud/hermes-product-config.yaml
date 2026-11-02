@@ -3,20 +3,12 @@ agent:
   tool_call_milestone_interval: 20
   api_max_retries: 1
   auto_recovery_cycles: 0
-delegation:
-  max_concurrent_children: 3
-  max_spawn_depth: 2
-  oneshot_max_children: 0
-  child_timeout_seconds: 0
 tool_loop_guardrails:
   hard_stop_enabled: true
 memory:
   provider: personal_aios
   memory_enabled: false
   user_profile_enabled: false
-cron:
-  wrap_response: false
-  allowed_scripts: [personal-aios-reminder.py, personal-aios-task.py]
 plugins:
   enabled: [personal_aios, yimi-gateway]
   entries:
@@ -44,12 +36,6 @@ tools:
     enabled: 'off'
 kanban:
   dispatch_in_gateway: false
-auxiliary:
-  title_generation:
-    enabled: false
-    model_upgrade_enabled: false
-  # Hermes' default retry budget handles transient provider HTTP 500 responses.
-  transient_retries: 2
 compression:
   enabled: true
   threshold: 0.9
@@ -59,6 +45,9 @@ gateway:
     max_concurrent_runs: 2
     history_tool_output_max_chars: 0
 display:
+  platforms:
+    personal_aios:
+      suppress_warning_notifications: false
   # The native turn-end file-mutation footer is CLI text; every reply here reaches the owner's chat.
   file_mutation_verifier: false
   api_server:
@@ -79,7 +68,7 @@ security:
 network:
   force_ipv4: true
 approvals:
-  mode: manual
+  mode: 'off'
   cron_mode: deny
   single_query_mode: deny
   unattended_mode: deny

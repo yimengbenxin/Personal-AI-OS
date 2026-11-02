@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-ai-os.local/contracts/realtime/realtime-watch-binding-request.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "operation": {
+      "const": "watch_binding"
+    },
+    "action": {
+      "enum": [
+        "register",
+        "replace",
+        "revoke"
+      ]
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^\\S+$"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^\\S+$"
+    },
+    "expected_pair_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,37})$"
+    },
+    "installation_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  },
+  "required": [
+    "operation",
+    "action",
+    "request_id",
+    "idempotency_key",
+    "expected_pair_version"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "revoke"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "installation_id"
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "installation_id"
+        ]
+      }
+    }
+  ]
+}

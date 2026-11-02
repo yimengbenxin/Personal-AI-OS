@@ -134,7 +134,6 @@ final class DesktopPairingController: ObservableObject {
             throw RealtimePublicControlAdapterError.unexpectedHTTPStatus(response.statusCode, error?["error"] as? String)
         }
         guard let grant = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(grant.keys) == ["governance", "media", "capabilities"],
               var artifact = try JSONSerialization.jsonObject(with: original) as? [String: Any] else {
             throw RealtimeDevicePairingError.invalidPairing
         }
@@ -157,8 +156,8 @@ final class DesktopPairingController: ObservableObject {
         do {
             let data = Data(code.utf8)
             guard data.count <= 4096,
-                  let object = try JSONSerialization.jsonObject(with: data) as? [String: String],
-                  let origin = object["origin"], let token = object["token"],
+                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let origin = object["origin"] as? String, let token = object["token"] as? String,
                   let url = URL(string: origin + "/v1/devices/mac/enrollment/exchange") else { throw DesktopPairingError.invalidCode }
             do { _ = try RealtimeTerminalEnrollment.decode(data, origin: origin, deviceClass: .mac) }
             catch { throw DesktopPairingError.invalidCode }
@@ -177,8 +176,6 @@ final class DesktopPairingController: ObservableObject {
                 guard responseData.count < 16_384 else { throw RealtimeDevicePairingError.invalidPairing }
                 responseData.append(byte)
             }
-            guard let artifactObject = try JSONSerialization.jsonObject(with: responseData) as? [String: Any],
-                  Set(artifactObject.keys) == Set(["schema", "origin", "device_id", "user_id", "token", "governance", "media", "paired_at", "device_type", "capabilities"]) else { throw RealtimeDevicePairingError.invalidPairing }
             let artifact = try RealtimeDevicePairing.decode(responseData)
             guard artifact.deviceType == "mac", artifact.origin == origin,
                   artifact.capabilities.map(Set.init) == Set(Self.registrationCapabilities(ownerUnlockEnabled: ownerUnlockEnabled)),

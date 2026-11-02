@@ -1,10 +1,7 @@
 import type {
-  AuthorityWatermark,
   AcceptedDreamDeltaPage,
   AcceptedDreamDeltaQuery,
-  CanonicalUtcInstant,
   CompilerQuery,
-  DeletionJobScope,
   MemoryCandidateQuery,
   MemoryCandidateRecord,
   MemoryCandidateSnapshot,
@@ -21,16 +18,6 @@ import type {
   MemoryVersionRecord,
 } from "./domain.ts";
 import type { AdmittedMemoryCandidateIntent } from "./admission.ts";
-import type {
-  T05DeletionSurfaceResult,
-  T05DeletionWorkPlan,
-  T05DeletionWorkResult,
-  T03DeletionMutationProjection,
-} from "./deletion-attestation-adapter.ts";
-import type {
-  MemoryRebuildRequestManifest,
-  RebuiltProjectionResult,
-} from "./rebuild-manifest.ts";
 import type { CanonicalObjectVersionRef, Sha256 } from "./canonical-ref.ts";
 import type {
   CandidateIssueInput,
@@ -313,33 +300,6 @@ export interface MemoryCanonicalAppendWriter {
   }>>;
 }
 
-/**
- * The deletion seam remains T03 intent-only.  A successor receipt is the
- * complete T05-issued canonical object that T02 may append atomically.
- */
-export interface MemoryDeletionSuccessorReceipt {
-  readonly targetRef: CanonicalObjectVersionRef;
-  readonly receipt: ProductionMemoryIssuerReceipt;
-}
-
-export interface MemoryCanonicalDeletionLifecycle {
-  readonly reader: MemoryCanonicalVersionReader;
-  /** T05 adapter calls the accepted canonical issuer and returns a composite receipt. */
-  readonly issueSuccessor: (input: {
-    readonly target: MemoryCanonicalVersionRead;
-    readonly projection: T03DeletionMutationProjection;
-  }) => ProductionMemoryIssuerReceipt;
-  readonly append: (input: {
-    readonly idempotencyKey: string;
-    readonly fingerprint: Sha256;
-    readonly projections: readonly MemoryDeletionMutationProjection[];
-    readonly successors: readonly MemoryDeletionSuccessorReceipt[];
-  }) => Promise<OwnerPortResult<{
-    readonly authorityWatermark: AppendOnlyAuthorityWatermark;
-    readonly completedAt: CanonicalUtcInstant;
-  }>>;
-}
-
 /** Explicit non-production fixture projection; it never mints missing refs. */
 export interface NonProductionMemoryIdentityFixture {
   readonly environment: "non-production";
@@ -473,23 +433,6 @@ export interface MemoryCommandRepository {
   ): Promise<T>;
 }
 
-/** T03 supplies this complete projected mutation; T02 executes it mechanically. */
-export type MemoryDeletionMutationProjection = T03DeletionMutationProjection;
-
-/** Durable deletion mechanics exposed by the platform adapter. */
-export interface MemoryDeletionMutationWriter {
-  applyDeletionMutations(input: {
-    readonly idempotencyKey: string;
-    readonly fingerprint: Sha256;
-    readonly projections: readonly MemoryDeletionMutationProjection[];
-    /** T05-issued full successors; T02 must reject targetRef-only synthesis. */
-    readonly successors?: readonly MemoryDeletionSuccessorReceipt[];
-  }): Promise<OwnerPortResult<{
-    readonly authorityWatermark: AuthorityWatermark;
-    readonly completedAt: CanonicalUtcInstant;
-  }>>;
-}
-
 /** Owner state results deliberately carry no T01/T02/T03 wire envelope. */
 export type OwnerPortResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -501,57 +444,6 @@ export interface AcceptedDreamDeltaReader {
     query: AcceptedDreamDeltaQuery,
   ): Promise<AcceptedDreamDeltaPage>;
 }
-
-/** T03 owns deletion-job policy and supplies only a scoped projection. */
-export interface DeletionJobReader {
-  readDeletionJob(input: {
-    readonly deletionJobRef: CanonicalObjectVersionRef;
-  }): Promise<OwnerPortResult<DeletionJobScope & {
-    readonly projectedMutations?: readonly MemoryDeletionMutationProjection[];
-  }>>;
-}
-
-export interface AuthoritativeSuppressionResult {
-  readonly completedAt: CanonicalUtcInstant;
-  readonly authorityWatermark: AuthorityWatermark;
-}
-
-export interface DerivedPurgeResult {
-  readonly completedAt: CanonicalUtcInstant;
-  readonly authorityWatermark: AuthorityWatermark;
-  readonly surfaceResults: readonly T05DeletionSurfaceResult[];
-}
-
-/** T05 orchestrates these calls; T02 supplies durable mechanics. */
-export interface T05DeletionRuntime {
-  applyAuthoritativeSuppression(
-    plan: T05DeletionWorkPlan,
-  ): Promise<OwnerPortResult<AuthoritativeSuppressionResult>>;
-
-  purgeDerivedSurfaces(
-    plan: T05DeletionWorkPlan,
-  ): Promise<OwnerPortResult<DerivedPurgeResult>>;
-}
-
-/** T13 exposes only immutable canonical lineage refs, never raw metadata/bytes. */
-export interface T13SourceReferenceReader {
-  enumerateSourceReferences(input: {
-    readonly deletionJobRef: CanonicalObjectVersionRef;
-    readonly targetMemoryRefs: readonly CanonicalObjectVersionRef[];
-    readonly authorityWatermark: AuthorityWatermark;
-  }): Promise<OwnerPortResult<readonly CanonicalObjectVersionRef[]>>;
-}
-
-/** Derived FTS/vector/graph implementations are replaceable and non-authoritative. */
-export interface DerivedProjectionRebuilder {
-  rebuild(input: {
-    readonly request: MemoryRebuildRequestManifest;
-    readonly sourceArtifactRefs: readonly CanonicalObjectVersionRef[];
-  }): Promise<OwnerPortResult<readonly RebuiltProjectionResult[]>>;
-}
-
-/** Convenience type for a T05 adapter that emits the completed work shape. */
-export type T05CompletedDeletionWork = OwnerPortResult<T05DeletionWorkResult>;
 
 /** Kept as a type-only compatibility seam for future application services. */
 export type MemoryCandidateCommandInput = MemoryCandidateIntent;

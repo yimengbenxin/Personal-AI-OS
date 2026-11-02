@@ -41,7 +41,8 @@ async function decideEffectConsent(ports:Parameters<typeof effectConsent>[0],ent
     (effect.kind!=='send'||typeof effect.recipient==='string'&&effect.recipient.trim().length>0&&effect.recipient.length<=200),
     'EFFECT_CLASSIFICATION_REQUIRED');
   const sending=effect.kind==='send',persistent=sending&&effect.requested&&!forceOnce,scope={principal_id:entry.d.principal_id,kind:effect.kind,task_type:effect.task_type,
-    ...(sending?{recipient:effect.recipient}:{}),...(!persistent?{run_id:context.run_id,tool_call_id:context.tool_call_id}:{})},key=digest(scope);
+    ...(sending?{recipient:effect.recipient}:{}),...(!persistent?{run_id:context.run_id,tool_call_id:context.tool_call_id}:{}),
+    ...(forceOnce&&approvalRequestId?{approval_request_id:approvalRequestId}:{})},key=digest(scope);
   const required=forceOnce||sending||!effect.requested;
   if(!required)return {status:'allowed'};
   const parse=(bytes:Uint8Array)=>JSON.parse(Buffer.from(bytes).toString('utf8')) as Record<string,unknown>;

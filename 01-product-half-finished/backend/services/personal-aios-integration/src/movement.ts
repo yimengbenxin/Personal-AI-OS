@@ -151,7 +151,10 @@ export class Movement {
     if(latest)state.ride_mode=ride.state==='started';
     const stored=state.ride;
     const report=this.ports.event(principal,`ride:${ride.ride_id}:${ride.state}`,ride.at,{kind:ride.state==='started'?'ride_start':'ride_end',...ride},onDurable);
-    await Promise.all([report,...(latest?[this.ports.send(principal,'phone',{operation:'ride_feedback',ride_id:ride.ride_id,at:ride.at,hr_zone:null,text:null,max_hr_bpm:null})]:[]),...(ride.state==='ended'?[this.ports.send(principal,'glasses',{operation:'ride_summary',ride_id:ride.ride_id,...ride.summary!})]:[])]);
+    // A failed projection must not let shutdown overtake the event write.
+    const failed=(await Promise.allSettled([report,...(latest?[this.ports.send(principal,'phone',{operation:'ride_feedback',ride_id:ride.ride_id,at:ride.at,hr_zone:null,text:null,max_hr_bpm:null})]:[]),...(ride.state==='ended'?[this.ports.send(principal,'glasses',{operation:'ride_summary',ride_id:ride.ride_id,...ride.summary!})]:[])])).filter((r):r is PromiseRejectedResult=>r.status==='rejected');
+    if(failed.length===1)throw failed[0]!.reason;
+    if(failed.length)throw new AggregateError(failed.map(r=>r.reason),'MOVEMENT_DELIVERY_FAILED');
     if(latest&&state.ride===stored)state.reported=ride.state;
   }
   async frame(principal:string,frame:MoveFrame) {

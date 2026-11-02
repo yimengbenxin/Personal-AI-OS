@@ -1,10 +1,13 @@
 import {randomUUID,createHmac} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
-import {canonical,check,sha256} from './contracts.ts';
+import {canonical,check,sha256,digest} from './contracts.ts';
 import {openOwnerDatabase,inTransaction} from './owner-db.ts';
 import {ModelVault,loadModelMasterKey,type SealedModelKey} from './model-settings-vault.ts';
-import {validateModelSnapshot,immutableReadOnly,modelRoleKey,type ModelSnapshot,type ModelResolution,type ModelRole,type SettingsAction,type SettingsDraftRequest} from './model-settings-contract.ts';
+import {validateModelSnapshot,mergeModelSnapshot,immutableReadOnly,modelRoleKey,executorModelRoles,type ModelSnapshot,type ModelResolution,type ModelRole,type SettingsAction,type SettingsDraftRequest} from './model-settings-contract.ts';
+import {ModelSettingsIntegrity} from './model-settings-integrity.ts';
+import {projectModelSettings} from './model-settings-projection.ts';
 import {probeModelConnection} from './model-settings-probe.ts';
+import {splitRevision,mergeRevision,extensionInForce,type Invalidated} from './model-settings-legacy-record.ts';
 import {fetchModelCatalog} from './model-settings-catalog.ts';
 import {defaultCacheWriteBilling,type ModelUsage,type UsageAttempt} from './model-usage.ts';
 import {localModelKinds,localModelPin,localModelInstalled,validateLocalSwitch,type LocalModelKind,type LocalModelEntry,type LocalModelSelection,type LocalModelCatalog} from './model-settings-local-catalog.ts';
@@ -29,18 +32,26 @@ interface Options {
   environment_id:string;master_key?:Buffer;master_key_file?:string;now?:()=>number;allow_private_hosts?:readonly string[];
   activate?:(group:Group,revision:number,authority:ModelSettingsAuthority)=>Promise<void>;
   onAction?:(draft:ModelSettingsDraft)=>void;
+  /** Plain-language facts about a saved revision that its consumers report; never a reason to refuse a save. */
+  notices?:(revision:number)=>{code:string;text:string}[];
   onEffective?:(group:Group,revision:number,authority:ModelSettingsAuthority)=>void;
   probe?:typeof probeModelConnection;
   probeUsage?:()=>ModelUsage;
   local_catalog?:()=>LocalModelCatalog;
+  projection_dir?:string;
 }
 const DDL=`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS model_revisions(revision INTEGER PRIMARY KEY,previous INTEGER,body TEXT NOT NULL,actor TEXT NOT NULL,created_at TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS model_revision_extensions(revision INTEGER PRIMARY KEY,body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS model_groups(name TEXT PRIMARY KEY,desired INTEGER NOT NULL,effective INTEGER NOT NULL,status TEXT NOT NULL,error TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS model_activation_leases(name TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(name,revision)) STRICT;
+CREATE TABLE IF NOT EXISTS model_projection_publications(name TEXT PRIMARY KEY,revision INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS model_local_state(kind TEXT PRIMARY KEY,body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS model_drafts(id TEXT PRIMARY KEY,body TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS model_receipts(principal TEXT NOT NULL,device TEXT NOT NULL,nonce TEXT NOT NULL,draft TEXT NOT NULL,fingerprint TEXT,body TEXT NOT NULL,PRIMARY KEY(principal,device,nonce)) STRICT;`;
+CREATE TABLE IF NOT EXISTS model_receipts(principal TEXT NOT NULL,device TEXT NOT NULL,nonce TEXT NOT NULL,draft TEXT NOT NULL,fingerprint TEXT,body TEXT NOT NULL,PRIMARY KEY(principal,device,nonce)) STRICT;
+CREATE INDEX IF NOT EXISTS model_drafts_expiry ON model_drafts(json_extract(body,'$.expires_at_ms'));
+CREATE INDEX IF NOT EXISTS model_revision_draft ON model_revisions(json_extract(actor,'$.draft_id'));
+CREATE INDEX IF NOT EXISTS model_receipt_draft ON model_receipts(draft);`;
 
 /** Owns persisted model facts. Native runtimes own inference and ordered fallback execution. */
 export class ModelSettingsAuthority {
@@ -50,6 +61,7 @@ export class ModelSettingsAuthority {
   private readonly now:()=>number;
   private readonly options:Options;
   private readonly handleKey:Buffer;
+  private readonly integrity:ModelSettingsIntegrity;
   private readonly listeners=new Set<()=>void>();
   private readonly activating=new Map<Group,Promise<GroupState>>();
   private readonly localActivating=new Map<LocalModelKind,{controller:AbortController;work:Promise<LocalModelState>}>();
@@ -63,7 +75,15 @@ export class ModelSettingsAuthority {
     this.vault=new ModelVault(db,this.environment_id,master,this.now);
     for(const group of ['brain','build'])db.prepare("INSERT OR IGNORE INTO model_groups VALUES(?,0,0,'effective',NULL)").run(group);
     db.prepare("UPDATE model_groups SET status='pending',error=NULL WHERE status='applying'").run();
-    this.checkpointPendingKeys();
+    db.prepare(`INSERT OR IGNORE INTO model_projection_publications SELECT name,effective FROM model_groups
+      WHERE error='MODEL_SETTINGS_PROJECTION_PUBLISH_FAILED'`).run();
+    this.integrity=new ModelSettingsIntegrity(db,this.environment_id,master,this.now,options.allow_private_hosts);
+    const projections=options.projection_dir??(db.prepare("SELECT value FROM meta WHERE key='model_projection_directory'").get() as {value:string}|undefined)?.value;
+    // A removed current projection is republished from the authority at the group's next publication.
+    if(projections)this.integrity.inspectProjections(projections,group=>db.prepare(`INSERT INTO model_projection_publications
+      SELECT name,effective FROM model_groups WHERE name=? AND effective>0 ON CONFLICT(name) DO UPDATE SET revision=excluded.revision`).run(group));
+    this.integrity.finish();
+    if(!this.integrity.summary().length)this.checkpointPendingKeys();
   }
   static open(directory:string,options:Options):ModelSettingsAuthority {
     check(/^[a-z0-9][a-z0-9_.-]{0,127}$/u.test(options.environment_id)&&!!(options.master_key||options.master_key_file),'MODEL_SETTINGS_BOOTSTRAP_INVALID',503);
@@ -76,8 +96,21 @@ export class ModelSettingsAuthority {
   private latest():number {return Number(this.db.prepare('SELECT MAX(revision) revision FROM model_revisions').get()!.revision??0);}
   private revision(revision:number):Revision {
     if(revision===0)return {revision:0,snapshot:{providers:[],roles:[]},versions:{}};
+    return this.stored(revision).value;
+  }
+  /** One revision as N16 reads it: N15's base row plus the N16-only record in force, and what of that record N15 overrode. */
+  private stored(revision:number){
     const row=this.db.prepare('SELECT body FROM model_revisions WHERE revision=?').get(revision) as {body:string}|undefined;
-    check(row,'MODEL_SETTINGS_REVISION_UNKNOWN',404);return JSON.parse(row.body) as Revision;
+    check(row,'MODEL_SETTINGS_REVISION_UNKNOWN',404);
+    return mergeRevision(JSON.parse(row.body) as Revision,extensionInForce(this.db,revision));
+  }
+  /** N16-only parameters that N15 writes have since overridden; reported as differences, never quarantined. */
+  overriddenByN15(revision=this.latest()):Invalidated[] {return revision?this.stored(revision).invalidated:[];}
+  /** The N15-readable base row and the N16-only extension row of one revision commit together. */
+  private insertRevision(value:Revision,previous:number|null,actor:object):void {
+    const {base,extension}=splitRevision(value);
+    this.db.prepare('INSERT INTO model_revisions VALUES(?,?,?,?,?)').run(value.revision,previous,canonical(base),canonical(actor),new Date(this.now()).toISOString());
+    this.db.prepare('INSERT INTO model_revision_extensions VALUES(?,?)').run(value.revision,canonical(extension));
   }
   readRevision(revision:number):Revision {return this.revision(revision);}
   localState(kind:LocalModelKind):LocalModelState|undefined {
@@ -90,17 +123,56 @@ export class ModelSettingsAuthority {
     if(this.localState(entry.kind))return;const selected={generation:0,entry:structuredClone(entry)};
     this.saveLocal({kind:entry.kind,desired:selected,effective:selected,status:'effective',error:null});
   }
+  /** Hosted embedding pins the same authority revision as the generation being reindexed. */
+  remoteEmbeddingEntry(revision:number):Extract<LocalModelEntry,{remote:true}> {
+    const route=this.resolve(this.environment_id,'owner','visual.embedding',revision);
+    check(!route.disabled&&route.provider?.wire_protocol==='dashscope_embedding'&&!route.ordered_fallbacks.length,'LOCAL_EMBEDDING_ROUTE_UNSUPPORTED',409);
+    const dimensions=route.parameters.dimensions??1024;
+    check(dimensions===1024,'LOCAL_EMBEDDING_DIMENSIONS_UNSUPPORTED',409);
+    const space_id=`legacy:${digest({model:route.model_id,endpoint:route.provider.base_url,dimensions})}`;
+    return {id:'hosted-embedding',display_name:'云端视觉 Embedding',kind:'embedding',remote:true,
+      config:{profile:'owner',role:'visual.embedding',revision,space_id,dimensions}};
+  }
+  registerRemoteEmbeddingBaseline():void {
+    const revision=this.read().groups.brain.effective,entry=this.remoteEmbeddingEntry(revision),state=this.localState('embedding');
+    if(!state){this.registerLocalBaseline(entry);return;}
+    const route=this.resolve(this.environment_id,'owner','visual.embedding',revision);
+    for(const selection of [state.desired,state.effective,state.installing,state.previous]){
+      if(selection?.entry.kind!=='embedding'||!('legacy' in selection.entry))continue;
+      check(selection.entry.config.model===route.model_id&&selection.entry.config.endpoint===route.provider!.base_url,
+        'LOCAL_EMBEDDING_LEGACY_CONFIG_CHANGED',503);
+      selection.entry={...entry,config:{...entry.config,space_id:selection.entry.config.space_id,dimensions:selection.entry.config.dimensions}};
+    }
+    this.saveLocal(state);
+  }
+  private stageRemoteEmbedding(previous:number,revision:number):void {
+    const state=this.localState('embedding');if(!state)return;
+    const exists=this.revision(revision).snapshot.roles.some(role=>role.profile==='owner'&&role.id==='visual.embedding');if(!exists)return;
+    const facts=(r:number)=>{const route=this.resolve(this.environment_id,'owner','visual.embedding',r);
+      return canonical({provider:route.provider,model:route.model_id,parameters:route.parameters,version:route.credential_version,disabled:route.disabled});};
+    if(this.revision(previous).snapshot.roles.some(role=>role.profile==='owner'&&role.id==='visual.embedding')&&facts(previous)===facts(revision))return;
+    state.desired={generation:revision,entry:this.remoteEmbeddingEntry(revision)};
+    state.status='pending';state.error=null;delete state.progress;this.saveLocal(state);
+  }
   localSelection(kind:LocalModelKind){return this.localState(kind)?.desired;}
   localCandidates(kind:LocalModelKind):LocalModelSelection[]{
     const state=this.localState(kind);return state?[state.effective,state.installing,state.previous].filter((value):value is LocalModelSelection=>!!value):[];
   }
   localModelCurrent(kind:LocalModelKind,generation:number):boolean {return this.localState(kind)?.desired.generation===generation;}
+  private localCatalogEntries():LocalModelCatalog {
+    const catalog=this.options.local_catalog?.()??{catalog_id:'settings',models:[]},revision=this.read().groups.brain.effective;
+    const role=this.revision(revision).snapshot.roles.find(role=>role.profile==='owner'&&role.id==='visual.embedding');
+    if(!this.localState('embedding')||!role||role.disabled)return catalog;
+    const remote=this.remoteEmbeddingEntry(revision);
+    check(!catalog.models.some(entry=>entry.id===remote.id),'LOCAL_MODEL_CATALOG_ID_RESERVED',409);
+    return {...catalog,models:[...catalog.models,remote]};
+  }
   localCatalog(request:{offset?:number}={}){
-    const catalog=this.options.local_catalog?.();
-    const models=catalog?.models??[],offset=request.offset??0;
+    const catalog=this.localCatalogEntries();
+    const models=catalog.models,offset=request.offset??0;
     check(Number.isSafeInteger(offset)&&offset>=0&&offset<=models.length,'MODEL_SETTINGS_PAGE_INVALID');
     return {catalog_id:catalog?.catalog_id??null,items:models.slice(offset,offset+8).map(entry=>({id:entry.id,kind:entry.kind,display_name:entry.display_name,
-      installed:localModelInstalled(entry),switchable:entry.kind!=='face',requires:entry.kind==='voiceprint'?'reenrollment_and_calibration':entry.kind==='embedding'?'reindex':entry.kind==='face'?'face_enrollment':'service_restart'})),next_offset:offset+8<models.length?offset+8:null};
+      installed:localModelInstalled(entry),switchable:true,requires:entry.kind==='voiceprint'?'reenrollment_and_calibration':entry.kind==='embedding'?'reindex':'service_restart'})),next_offset:offset+8<models.length?offset+8:null};
   }
   publicLocalStates(){
     const selection=(value:LocalModelSelection)=>({generation:value.generation,id:value.entry.id,display_name:value.entry.display_name});
@@ -128,6 +200,7 @@ export class ModelSettingsAuthority {
             next.effective=target;delete next.installing;delete next.progress;next.status='effective';next.error=null;this.saveLocal(next);});committed=true;
         }}));
         check(committed,'LOCAL_MODEL_ACK_REQUIRED',503);
+        if(this.promoteKeys())this.checkpointPendingKeys();
       }catch(error){
         const next=this.localState(kind)!;
         if(next.desired.generation===target.generation){next.status='failed';next.error=(error as {code?:string}).code?.match(/^(?:LOCAL_MODEL|LOCAL_EMBEDDING|VISUAL_EMBEDDING|SPEECH_MODEL)_[A-Z_]+$/u)?.[0]??'LOCAL_MODEL_ACTIVATION_FAILED';this.saveLocal(next);}
@@ -166,7 +239,9 @@ export class ModelSettingsAuthority {
   private promoteKeys():boolean {
     const latest=this.revision(this.latest());let changed=false;
     const retained=this.db.prepare(`SELECT name,effective AS revision FROM model_groups
-      UNION SELECT name,revision FROM model_activation_leases`).all() as {name:Group;revision:number}[];
+      UNION SELECT CASE WHEN name LIKE 'video:%' THEN 'brain' ELSE name END AS name,revision FROM model_activation_leases`).all() as {name:Group;revision:number}[];
+    for(const state of this.localStates())for(const selection of [state.effective,state.installing,state.previous])
+      if(selection?.entry.kind==='embedding'&&'remote' in selection.entry)retained.push({name:'brain',revision:selection.entry.config.revision});
     const uses=(ref:string,version:number)=>retained.some(group=>this.groupFacts(this.revision(group.revision),group.name).versions[ref]===version);
     for(const draft of this.keyDrafts()){
       const key=draft.sealed_key!,desired=latest.versions[key.ref]===key.version;
@@ -186,6 +261,13 @@ export class ModelSettingsAuthority {
   }
   /** A checkpoint is cleanup after a durable key mutation, never the mutation's commit point. */
   checkpointPendingKeys():boolean {
+    inTransaction(this.db,()=>{
+      // Revision retention also protects effective and uncertain activation leases, and Mac authorization replay.
+      const removed=this.db.prepare(`DELETE FROM model_drafts WHERE json_extract(body,'$.expires_at_ms')<=?
+        AND NOT EXISTS(SELECT 1 FROM model_revisions WHERE json_extract(actor,'$.draft_id')=model_drafts.id)
+        AND NOT EXISTS(SELECT 1 FROM model_receipts WHERE draft=model_drafts.id)`).run(this.now());
+      if(removed.changes>0)this.db.prepare("INSERT INTO meta VALUES('keys_cleanup_pending','1') ON CONFLICT(key) DO UPDATE SET value='1'").run();
+    });
     if(!this.db.prepare("SELECT 1 FROM meta WHERE key='keys_cleanup_pending'").get())return true;
     try{
       const result=this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as {busy:number};
@@ -199,18 +281,26 @@ export class ModelSettingsAuthority {
     inTransaction(this.db,()=>{
       for(const [ref,key] of Object.entries(keys)){check(snapshot.providers.some(p=>p.credential_ref===ref),'MODEL_SETTINGS_CREDENTIAL_UNKNOWN');this.vault.save(this.vault.seal(ref,key));}
       const body:Revision={revision:1,snapshot:structuredClone(snapshot),versions:this.versions(snapshot)};
-      this.db.prepare('INSERT INTO model_revisions VALUES(1,NULL,?,?,?)').run(canonical(body),canonical({source:'explicit_import'}),new Date(this.now()).toISOString());
+      this.insertRevision(body,null,{source:'explicit_import'});
       for(const group of ['brain','build'])this.db.prepare("UPDATE model_groups SET desired=1,effective=1,status='effective',error=NULL WHERE name=?").run(group);
     });this.changed();
   }
+  notices(revision=this.read().desired){return this.options.notices?.(revision)??[];}
   read(){
     const desired=this.latest(),current=desired?this.revision(desired):undefined;
     const cleanupPending=!!this.db.prepare("SELECT 1 FROM meta WHERE key='keys_cleanup_pending'").get();
-    const groups=Object.fromEntries(this.db.prepare('SELECT * FROM model_groups').all().map(row=>[row.name,{desired:row.desired,effective:row.effective,status:row.status,error:row.error??(cleanupPending?'MODEL_SETTINGS_VAULT_CLEANUP_FAILED':null)}])) as Record<Group,GroupState>;
+    const groups=Object.fromEntries(this.db.prepare('SELECT * FROM model_groups').all().map(row=>{
+      return [row.name,{desired:row.desired,effective:row.effective,status:row.status,
+        error:row.error??(cleanupPending?'MODEL_SETTINGS_VAULT_CLEANUP_FAILED':null)}];
+    })) as Record<Group,GroupState>;
     const refs=new Set([...(current?.snapshot.providers??[]).flatMap(provider=>provider.credential_ref?[provider.credential_ref]:[]),...Object.keys(current?.versions??{})]);
     const credentials=Object.fromEntries([...refs].map(ref=>[ref,this.vault.projection(ref,this.staged(ref,current!.versions[ref]??0,desired))]));
     const locals=this.publicLocalStates();
-    return {environment_id:this.environment_id,desired,groups,providers:current?.snapshot.providers??[],roles:current?.snapshot.roles??[],credentials,...(locals.length?{local_models:locals}:{})};
+    // Only the upgrade switch reads this: a quarantined value in the revision production runs or is activating.
+    const quarantine=this.integrity.summary(),running=new Set([desired,...Object.values(groups).flatMap(group=>[group.desired,group.effective])]);
+    const blocked=quarantine.some(item=>item.kind==='revision'&&running.has(Number(item.revision)));
+    return {environment_id:this.environment_id,desired,groups,providers:current?.snapshot.providers??[],roles:current?.snapshot.roles??[],credentials,
+      ...(quarantine.length?{integrity:{status:'quarantined' as const,blocked,objects:quarantine}}:{}),...(locals.length?{local_models:locals}:{})};
   }
   resolve(environment:string,profile:string,roleId:string,revision:number):ModelResolution {
     check(environment===this.environment_id,'MODEL_SETTINGS_ENVIRONMENT_MISMATCH',403);
@@ -236,17 +326,71 @@ export class ModelSettingsAuthority {
     const route=routes.find(route=>route.credential_handle===input.handle);check(route&&route.provider?.credential_ref,'MODEL_SETTINGS_CREDENTIAL_SCOPE_DENIED',403);
     return this.vault.reveal(route.provider.credential_ref,route.credential_version!,this.staged(route.provider.credential_ref,route.credential_version!,input.revision));
   }
+  /** Service-only task snapshot. Credentials stay handles; pending generations never reach a task. */
+  executorModels(tier:'fast'|'thorough'){
+    const revision=this.read().groups.brain.effective,profile='executor',value=this.revision(revision);
+    const roles=Object.fromEntries(executorModelRoles.map(name=>{
+      const id=tier==='thorough'?'executor.thorough':`executor.fast.${name}`;
+      const role=value.snapshot.roles.find(role=>role.profile===profile&&role.id===id);
+      check(role&&!role.read_only&&role.activation_boundary==='brain_idle','MODEL_SETTINGS_EXECUTOR_UPGRADE_REQUIRED',409);
+      const route=this.resolve(this.environment_id,profile,id,revision);
+      check(!route.disabled&&route.provider?.wire_protocol==='chat_completions'&&!route.ordered_fallbacks.length,
+        'MODEL_SETTINGS_EXECUTOR_ROUTE_UNSUPPORTED',409);
+      check(route.credential_handle&&route.credential_version&&route.provider.credential_ref&&
+        this.credentialConfigured(route.provider.credential_ref,route.credential_version,revision),'MODEL_SETTINGS_EXECUTOR_CREDENTIAL_REQUIRED',409);
+      return [name,{provider:route.provider,model_id:route.model_id!,parameters:route.parameters,
+        credential_handle:route.credential_handle,credential_version:route.credential_version}];
+    }));
+    const ocr=Object.fromEntries(['det','cls','rec'].map(part=>{
+      const id=`executor.ocr.${part}`,role=value.snapshot.roles.find(role=>role.profile===profile&&role.id===id);
+      check(role&&!role.read_only&&role.activation_boundary==='brain_idle','MODEL_SETTINGS_EXECUTOR_OCR_UPGRADE_REQUIRED',409);
+      const route=this.resolve(this.environment_id,profile,id,revision);
+      check(!route.disabled&&route.provider?.wire_protocol==='local_onnx'&&!route.ordered_fallbacks.length&&
+        !!route.model_id&&!/[\\/]/u.test(route.model_id)&&route.model_id.endsWith('.onnx'),
+        'MODEL_SETTINGS_EXECUTOR_OCR_UNSUPPORTED',409);
+      return [part,{provider:route.provider,model_id:route.model_id!}];
+    }));
+    return {environment_id:this.environment_id,profile,revision,roles,ocr};
+  }
+  retainVideoRoute(id:string,revision:number):void {
+    check(id.length>0&&id.length<=256,'MODEL_SETTINGS_VIDEO_SESSION_INVALID');
+    this.resolve(this.environment_id,'owner','video.generate',revision);
+    this.db.prepare('INSERT OR IGNORE INTO model_activation_leases VALUES(?,?)').run(`video:${id}`,revision);
+  }
+  releaseVideoRoute(id:string):void {
+    this.db.prepare('DELETE FROM model_activation_leases WHERE name=?').run(`video:${id}`);
+    if(this.promoteKeys())this.checkpointPendingKeys();
+  }
+  /** Controlled adoption takes the running consumer's choices, never its old read-only mirror. */
+  executorSettingsDraft(source:Actor,expected_revision:number,actual?:ModelSnapshot){
+    check(expected_revision===this.latest(),'MODEL_SETTINGS_REVISION_CONFLICT',409);
+    check(actual,'MODEL_SETTINGS_ACTUAL_SOURCE_REQUIRED',409);
+    const current=this.revision(expected_revision),snapshot=structuredClone(current.snapshot);
+    const ids=new Set(['executor.thorough',...executorModelRoles.map(name=>`executor.fast.${name}`)]);
+    check(actual.roles.length===ids.size&&actual.roles.every(role=>role.profile==='executor'&&ids.has(role.id)),
+      'MODEL_SETTINGS_EXECUTOR_ROLES_REQUIRED',409);
+    const roles=structuredClone(actual.roles);
+    for(const role of roles){
+      delete role.read_only;role.activation_boundary='brain_idle';
+      check(!role.disabled&&!role.inherit_from&&!role.ordered_fallbacks.length,'MODEL_SETTINGS_EXECUTOR_ROUTE_UNSUPPORTED',409);
+    }
+    for(const provider of actual.providers){
+      check(roles.some(role=>role.provider_ref===provider.id),'MODEL_SETTINGS_ACTUAL_SOURCE_INVALID',409);
+      const prior=snapshot.providers.find(value=>value.id===provider.id);
+      check(!prior||canonical(prior)===canonical(provider),'MODEL_SETTINGS_ACTUAL_PROVIDER_CONFLICT',409);
+      if(!prior)snapshot.providers.push(structuredClone(provider));
+    }
+    snapshot.roles=[...snapshot.roles.filter(role=>role.profile!=='executor'||!ids.has(role.id)),...roles];
+    validateModelSnapshot(snapshot,this.options.allow_private_hosts);
+    return this.saveDraft(source,'commit',{expected_revision,change_summary:'采用运行中的手机模型与凭据引用'},snapshot,this.versions(snapshot,current.versions));
+  }
   draft(source:Actor,request:SettingsDraftRequest){
     check(Number.isSafeInteger(request.expected_revision)&&request.expected_revision===this.latest(),'MODEL_SETTINGS_REVISION_CONFLICT',409);
     const action=request.action??'commit',current=this.revision(request.expected_revision);
     let snapshot=current.snapshot,versions=current.versions,payload:object=request;
     if(action==='commit'){
       check(request.providers||request.roles,'MODEL_SETTINGS_SNAPSHOT_REQUIRED');
-      const providers=new Map(current.snapshot.providers.map(provider=>[provider.id,provider]));
-      const roles=new Map(current.snapshot.roles.map(role=>[modelRoleKey(role),role]));
-      for(const provider of request.providers??[])providers.set(provider.id,provider);
-      for(const role of request.roles??[])roles.set(modelRoleKey(role),role);
-      snapshot={providers:[...providers.values()],roles:[...roles.values()]};
+      snapshot=mergeModelSnapshot(current.snapshot,request);
       validateModelSnapshot(snapshot,this.options.allow_private_hosts);immutableReadOnly(current.snapshot,snapshot);versions=this.versions(snapshot,current.versions);
     }else if(action==='undo'){
       check(Number.isSafeInteger(request.revision),'MODEL_SETTINGS_REVISION_UNKNOWN');const target=this.revision(request.revision!);
@@ -254,7 +398,7 @@ export class ModelSettingsAuthority {
     }else if(action==='switch_local'){
       check(localModelKinds.includes(request.local_kind!),'LOCAL_MODEL_KIND_INVALID');
       const state=this.localState(request.local_kind!);check(state,'LOCAL_MODEL_NOT_CONFIGURED',409);
-      const catalog=this.options.local_catalog?.(),retained=request.local_target==='previous'||request.local_target==='effective';
+      const catalog=this.localCatalogEntries(),retained=request.local_target==='previous'||request.local_target==='effective';
       const entry=request.local_target==='previous'?state.previous?.entry:request.local_target==='effective'?state.effective.entry:
         catalog?.models.find(entry=>entry.id===request.local_target&&entry.kind===request.local_kind);
       check(entry,'LOCAL_MODEL_NOT_IN_CATALOG',409);validateLocalSwitch(state.effective.entry,entry);
@@ -272,9 +416,10 @@ export class ModelSettingsAuthority {
   keyDraft(source:Actor,request:{expected_revision:number;credential_ref:string;key:string}){
     check(request.expected_revision===this.latest(),'MODEL_SETTINGS_REVISION_CONFLICT',409);const current=this.revision(request.expected_revision);
     check(typeof request.credential_ref==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(request.credential_ref),'MODEL_SETTINGS_CREDENTIAL_UNKNOWN');
-    const version=Math.max(this.vault.version(request.credential_ref)??0,...(this.db.prepare('SELECT body FROM model_drafts').all() as {body:string}[]).map(row=>{const value=JSON.parse(row.body) as ModelSettingsDraft;return value.sealed_key?.ref===request.credential_ref?value.sealed_key.version:0;}))+1;
-    const sealed=this.vault.seal(request.credential_ref,request.key,version),versions={...current.versions,[request.credential_ref]:sealed.version};
-    return this.saveDraft(source,'set_key',{expected_revision:request.expected_revision,credential_ref:request.credential_ref},current.snapshot,versions,sealed);
+    return inTransaction(this.db,()=>{
+      const sealed=this.vault.seal(request.credential_ref,request.key),versions={...current.versions,[request.credential_ref]:sealed.version};
+      return this.saveDraft(source,'set_key',{expected_revision:request.expected_revision,credential_ref:request.credential_ref},current.snapshot,versions,sealed);
+    });
   }
   private saveDraft(source:Actor,action:SettingsAction,payload:object,snapshot:ModelSnapshot,versions:Record<string,number>,sealed_key?:SealedModelKey){
     const draft:ModelSettingsDraft={...source,environment_id:this.environment_id,draft_id:randomUUID(),action,expected_revision:this.latest(),revision:this.latest()+1,
@@ -295,15 +440,29 @@ export class ModelSettingsAuthority {
     check(draft.principal_id===source.principal_id&&draft.device_id===source.device_id,'MODEL_SETTINGS_DRAFT_SOURCE_MISMATCH',403);return draft;
   }
   private requireKeys(snapshot:ModelSnapshot,versions:Record<string,number>,staged?:SealedModelKey,revision=this.latest()):void {
-    const refs=new Set(snapshot.roles.filter(role=>!role.disabled&&!role.read_only).flatMap(role=>{
+    const liveRefs=new Set<string>();
+    const refs=new Set(snapshot.roles.filter(role=>!role.disabled&&(!role.read_only||role.id==='call.voice')).flatMap(role=>{
       let selected=role;for(;;){if(selected.disabled)return [];if(!selected.inherit_from)break;
         selected=snapshot.roles.find(candidate=>candidate.profile===role.profile&&candidate.id===selected.inherit_from)!;}
-      return [selected.provider_ref,...role.ordered_fallbacks.map(route=>route.provider_ref)].map(id=>snapshot.providers.find(p=>p.id===id)?.credential_ref).filter((ref):ref is string=>typeof ref==='string');}));
+      return [selected.provider_ref,...role.ordered_fallbacks.map(route=>route.provider_ref)].map(id=>{
+        const provider=snapshot.providers.find(p=>p.id===id)!;
+        if(provider.wire_protocol==='openai_live'){
+          check(provider.credential_ref,'MODEL_SETTINGS_CREDENTIAL_REQUIRED');liveRefs.add(provider.credential_ref);
+        }
+        return provider.credential_ref;
+      }).filter((ref):ref is string=>typeof ref==='string');}));
     for(const ref of refs){const version=versions[ref];check(version!==undefined&&version>0&&(staged?.ref===ref?staged.version===version:this.credentialConfigured(ref,version,revision)),'MODEL_SETTINGS_KEY_REENTRY_REQUIRED',409);}
+    for(const ref of liveRefs)this.vault.reveal(ref,versions[ref]!,staged?.ref===ref?staged:this.staged(ref,versions[ref]!,revision));
   }
   cached(source:Actor,id:string,nonce:string,fingerprint?:string){
-    const row=this.db.prepare('SELECT draft,fingerprint,body FROM model_receipts WHERE principal=? AND device=? AND nonce=?').get(source.principal_id,source.device_id,nonce) as {draft:string;fingerprint:string|null;body:string}|undefined;
+    const row=this.db.prepare('SELECT rowid,draft,fingerprint,body FROM model_receipts WHERE principal=? AND device=? AND nonce=?').get(source.principal_id,source.device_id,nonce) as {rowid:number;draft:string;fingerprint:string|null;body:string}|undefined;
     if(!row)return undefined;check(row.draft===id&&(row.fingerprint??undefined)===fingerprint,'MODEL_SETTINGS_NONCE_CONFLICT',409);return JSON.parse(row.body) as ReturnType<ModelSettingsAuthority['read']>;
+  }
+  /** A migration's final commit receipt is its durable completion proof, in the same transaction as its settings. */
+  committedReceipt(source:Actor,nonce:string){
+    const row=this.db.prepare('SELECT body FROM model_receipts WHERE principal=? AND device=? AND nonce=?')
+      .get(source.principal_id,source.device_id,nonce) as {body:string}|undefined;
+    return row?JSON.parse(row.body) as ReturnType<ModelSettingsAuthority['read']>:undefined;
   }
   /** Committed approval generation is the cross-store replay authority, independent of registry commit timing. */
   latestMacAuthorization(principal_id:string,device_id:string):{revision:number;public_x963_b64:string}|undefined {
@@ -321,12 +480,12 @@ export class ModelSettingsAuthority {
     if(draft.action==='switch_local'){
       const kind=draft.payload.local_kind as LocalModelKind,state=this.localState(kind)!;
       const entry=draft.payload.local_target==='previous'?state.previous?.entry:draft.payload.local_target==='effective'?state.effective.entry:
-        this.options.local_catalog?.().models.find(entry=>entry.id===draft.payload.local_target&&entry.kind===kind);
+        this.localCatalogEntries().models.find(entry=>entry.id===draft.payload.local_target&&entry.kind===kind);
       check(entry&&localModelPin(entry)===draft.payload.local_pin,'LOCAL_MODEL_CATALOG_CHANGED',409);validateLocalSwitch(state.effective.entry,entry);
     }
     let purged=false;const result=inTransaction(this.db,()=>{
       const next={revision:draft.revision,snapshot:draft.snapshot,versions:draft.versions};
-      this.db.prepare('INSERT INTO model_revisions VALUES(?,?,?,?,?)').run(draft.revision,draft.expected_revision,canonical(next),canonical({...source,action:draft.action,draft_id:id,change_sha256:draft.change_sha256,nonce}),new Date(this.now()).toISOString());
+      this.insertRevision(next,draft.expected_revision,{...source,action:draft.action,draft_id:id,change_sha256:draft.change_sha256,nonce});
       if(draft.action==='switch_local'){
         const kind=draft.payload.local_kind as LocalModelKind,state=this.localState(kind)!;
         state.desired={generation:draft.revision,entry:draft.payload.local_entry as LocalModelEntry};
@@ -334,6 +493,7 @@ export class ModelSettingsAuthority {
       }
       if(['commit','undo','set_key'].includes(draft.action)){
         const previous=this.revision(draft.expected_revision);
+        this.stageRemoteEmbedding(draft.expected_revision,draft.revision);
         for(const group of ['brain','build'] as const){
           const before=canonical(this.groupFacts(previous,group)),after=canonical(this.groupFacts(draft,group));
           if(before!==after){
@@ -347,9 +507,21 @@ export class ModelSettingsAuthority {
       const receipt=this.read();this.db.prepare('INSERT INTO model_receipts VALUES(?,?,?,?,?,?)').run(source.principal_id,source.device_id,nonce,id,fingerprint??null,canonical(receipt));return receipt;
     });
     if(draft.action==='switch_local')this.localActivating.get(draft.payload.local_kind as LocalModelKind)?.controller.abort();
+    else if(this.localSelection('embedding')?.generation===draft.revision)this.localActivating.get('embedding')?.controller.abort();
     if(purged)this.checkpointPendingKeys();this.changed();return purged?this.read():result;
   }
+  private publishEffective(group:Group):void {
+    const pending=this.db.prepare('SELECT revision FROM model_projection_publications WHERE name=?').get(group) as {revision:number}|undefined;
+    if(!pending)return;
+    try{this.options.onEffective?.(group,pending.revision,this);}
+    catch{this.db.prepare('UPDATE model_groups SET error=? WHERE name=?').run('MODEL_SETTINGS_PROJECTION_PUBLISH_FAILED',group);return;}
+    inTransaction(this.db,()=>{
+      this.db.prepare('DELETE FROM model_projection_publications WHERE name=? AND revision=?').run(group,pending.revision);
+      this.db.prepare("UPDATE model_groups SET error=NULL WHERE name=? AND error='MODEL_SETTINGS_PROJECTION_PUBLISH_FAILED'").run(group);
+    });this.changed();
+  }
   async activateIdle(group:Group,idle:boolean):Promise<GroupState>{
+    this.publishEffective(group);
     const current=this.read().groups[group];check(current,'MODEL_SETTINGS_GROUP_UNKNOWN');
     const recovering=!!this.db.prepare('SELECT 1 FROM model_activation_leases WHERE name=?').get(group);
     if(!idle||current.desired===current.effective&&!recovering)return current;
@@ -368,13 +540,15 @@ export class ModelSettingsAuthority {
           this.db.prepare("UPDATE model_groups SET effective=?,status=CASE WHEN desired=? THEN 'effective' ELSE 'pending' END,error=NULL WHERE name=?").run(current.desired,current.desired,group);
           // This ACK also resolves every uncertain prior install for this group, including crash recovery/rollback.
           this.db.prepare('DELETE FROM model_activation_leases WHERE name=?').run(group);
+          this.db.prepare(`INSERT INTO model_projection_publications VALUES(?,?)
+            ON CONFLICT(name) DO UPDATE SET revision=excluded.revision`).run(group,current.desired);
           return this.promoteKeys();});
         if(purged)this.checkpointPendingKeys();
-        try{this.options.onEffective?.(group,current.desired,this);}
-        catch{this.db.prepare('UPDATE model_groups SET error=? WHERE name=?').run('MODEL_SETTINGS_PROJECTION_PUBLISH_FAILED',group);}
+        this.publishEffective(group);
       }catch(error){
-        const pending=(error as {code?:string}).code==='MODEL_SETTINGS_BUSY';
-        this.db.prepare('UPDATE model_groups SET status=?,error=? WHERE name=?').run(pending?'pending':'failed',pending?null:'MODEL_SETTINGS_ACTIVATION_FAILED',group);
+        const code=(error as {code?:string}).code,pending=code==='MODEL_SETTINGS_BUSY';
+        this.db.prepare('UPDATE model_groups SET status=?,error=? WHERE name=?').run(pending?'pending':'failed',
+          pending?null:'MODEL_SETTINGS_ACTIVATION_FAILED',group);
       }finally{this.activating.delete(group);this.changed();}
       return this.read().groups[group];
     });this.activating.set(group,work);return work;

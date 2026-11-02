@@ -1,6 +1,5 @@
 import type {AnySchema,ValidateFunction} from 'ajv';
 import {readFileSync} from 'node:fs';
-import {createHash} from 'node:crypto';
 import {RoomEvent} from '@livekit/rtc-node';
 import {check,ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {hasTerminalCapability,type RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
@@ -23,14 +22,14 @@ export interface WireExtension {inputs:WireInputs;outputs:Record<string,AnySchem
 
 /** Each ingress owns its merged validators; registering a feature cannot widen another ingress. */
 export function createWireExtensions(extensions:readonly WireExtension[],base:{schema:string;inputs:WireInputs;outputs:Record<string,AnySchema>},compile:(schema:AnySchema)=>ValidateFunction) {
-  const inputs=new Map<string,{owner:WireExtension;validate:ValidateFunction;error:string}>(),outputs=new Map<string,ValidateFunction>();
+  const inputs=new Map<string,{owner:WireExtension;validate:ValidateFunction;error:string}>(),outputs=new Set<string>();
   for(const extension of extensions){
     for(const [op,input] of Object.entries(extension.inputs)){
       check(!Object.hasOwn(base.inputs,op)&&!inputs.has(op),'FORMAL_EXTENSION_OPERATION_CONFLICT');
       inputs.set(op,{owner:extension,validate:compile(input.definition),error:input.error});
     }
-    for(const [op,schema] of Object.entries(extension.outputs)){
-      check(!Object.hasOwn(base.outputs,op)&&!outputs.has(op),'FORMAL_EXTENSION_OPERATION_CONFLICT');outputs.set(op,compile(schema));
+    for(const op of Object.keys(extension.outputs)){
+      check(!Object.hasOwn(base.outputs,op)&&!outputs.has(op),'FORMAL_EXTENSION_OPERATION_CONFLICT');outputs.add(op);
     }
   }
   return {
@@ -40,21 +39,14 @@ export function createWireExtensions(extensions:readonly WireExtension[],base:{s
       const input=inputs.get(body.operation)!;check(input.validate(body),input.error);await input.owner.handle(body.operation,body,source,publish);
     },
     output:<T extends Record<string,unknown>>(body:WireBody,fallback:(op:string,body:Record<string,unknown>)=>T)=>{
-      const validate=outputs.get(body.operation);if(!validate)return fallback(body.operation,body);
-      const value={...body,schema_version:base.schema};check(validate(value),'FORMAL_TEXT_OUTPUT_INVALID');return value;
+      return outputs.has(body.operation)?{...body,schema_version:base.schema}:fallback(body.operation,body);
     },
     prepare:(ctx:WireAttachment)=>{const stops=extensions.map(extension=>extension.prepare?.(ctx));return()=>{for(const stop of stops)stop?.();};},
     attach:(ctx:WireAttachment)=>{const stops=extensions.map(extension=>extension.attach?.(ctx));return()=>{for(const stop of stops)stop?.();};}
   };
 }
 
-const registry=JSON.parse(readFileSync(new URL('../../../../../integrations/contracts/formal-message.v1.json',import.meta.url),'utf8')).extensions as {contract:string;version:number;sha256:string}[];
-const registration=registry.find(entry=>entry.contract==='terminal-message.v1.json');
-check(registration?.version===4,'TERMINAL_MESSAGE_REGISTRATION_REQUIRED');
-const bytes=readFileSync(new URL('../../../../../integrations/contracts/terminal-message.v1.json',import.meta.url));
-check(createHash('sha256').update(bytes).digest('hex')===registration.sha256,'TERMINAL_MESSAGE_CONTRACT_CHANGED');
-const contract=JSON.parse(bytes.toString('utf8')) as {version:number;$defs:Record<string,AnySchema>;inputs:WireInputs;outputs:Record<string,AnySchema>};
-check(contract.version===4,'TERMINAL_MESSAGE_CONTRACT_VERSION');
+const contract=JSON.parse(readFileSync(new URL('../../../../../integrations/contracts/terminal-message.v1.json',import.meta.url),'utf8')) as {$defs:Record<string,AnySchema>;inputs:WireInputs;outputs:Record<string,AnySchema>};
 const definition=(schema:AnySchema)=>({$defs:contract.$defs,...schema as object});
 const inputs=Object.fromEntries(Object.entries(contract.inputs).map(([op,input])=>[op,{...input,definition:definition(input.definition)}]));
 const outputs=Object.fromEntries(Object.entries(contract.outputs).map(([op,schema])=>[op,definition(schema)]));

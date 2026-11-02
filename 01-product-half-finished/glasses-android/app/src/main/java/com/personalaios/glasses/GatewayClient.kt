@@ -156,10 +156,11 @@ class GatewayClient internal constructor(private val enrollment: Enrollment,
                 request(bytes, snapshot, body.getString("request_id"), openConnection(URL(alternate + path)))
             }
         } catch (answered: GatewayControlAnswered) {
-            // An answered control ends its replay duty: the next Start is a fresh request, which supersedes this device's
-            // old session on the gateway, never the same answered bytes again. A refused stop leaves nothing to stop either.
-            if (slug == "media-stop") bootstrap = null
-            if (slug != "e2ee-key-resolve") enrollment.saveControlJournal(if (bootstrap == null) null else journal())
+            // A recoverable answer leaves the canonical pending and original binding untouched for recover().
+            if (!ControlResponse.canRecover(slug, answered)) {
+                if (slug == "media-stop") bootstrap = null
+                if (slug != "e2ee-key-resolve") enrollment.saveControlJournal(if (bootstrap == null) null else journal())
+            }
             throw answered
         }
         val key = when (slug) {
@@ -217,20 +218,7 @@ class GatewayClient internal constructor(private val enrollment: Enrollment,
             val status = connection.responseCode
             val timeLearned = clock.learn(connection)
             val text = (if (status in 200..299) connection.inputStream else connection.errorStream)?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
-            if (status !in 200..299) {
-                val rejection = runCatching { JSONObject(text) }.getOrNull()
-                val code = rejection?.optString("error").orEmpty()
-                if (code in setOf("CONTROL_CAPABILITY_INVALID", "PAIRED_DEVICE_REVOKED", "CONTROL_CAPABILITY_DEVICE_MISMATCH", "PAIRED_DEVICE_BEARER_MISMATCH") ||
-                    rejection?.optString("status") == "revoked" && rejection.optString("request_id") == requestId) {
-                    throw PairingAuthenticationLost("眼镜配对已失效，请重新配对")
-                }
-                val message = "Gateway control HTTP $status $code"
-                // The gateway's ledger replays this coded answer to every retry of the same idempotency key (for example,
-                // a stored ACCEPTED_ACTIVITY_FUTURE); only a running attempt is still open.
-                if (code.isNotEmpty() && code != "PUBLIC_OPERATION_RECEIPT_IN_FLIGHT") throw GatewayControlAnswered(message, code, timeLearned)
-                if (status >= 500 || status in 300..399) throw IOException(message)
-                throw GatewayControlRejected(message)
-            }
+            if (status !in 200..299) ControlResponse.rejectHttp(status, text, requestId, timeLearned)
             return JSONObject(text)
         } finally { connection.disconnect() }
     }
@@ -245,7 +233,3 @@ class GatewayClient internal constructor(private val enrollment: Enrollment,
         val bb = java.nio.ByteBuffer.wrap(b); return UUID(bb.long, bb.long).toString()
     }
 }
-
-private class GatewayControlRejected(message: String) : Exception(message)
-/** The gateway's own coded error for a control request; retrying the same request can only repeat it. */
-private class GatewayControlAnswered(message: String, val code: String, val timeLearned: Boolean) : IOException(message)

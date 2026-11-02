@@ -89,6 +89,49 @@ test('current model identity must be bound to the registry snapshot',async t=>{
   await assert.rejects(evaluate(f),/OFFLINE_CURRENT_MODEL_MISMATCH/);
 });
 
+test('comparison binds the common operating point to the exact current model and archived channel line',async t=>{
+  const f=await fixture(t),model=f.registry.owner_sets[0]!.model,old=structuredClone(f.registry.call_owner!);
+  old.model={...model,id:'retired'};old.verified_threshold=.9;
+  f.registry.learned_owner={call:old};f.registry.verified_lines=[
+    {model,channel:'call',threshold:.7},{model:{...model,dim:24},channel:'call',threshold:.95},
+    {model:{...model,sha256:'b'.repeat(64)},channel:'call',threshold:.96},
+    {model,channel:'file',threshold:.97}];
+  const before=JSON.stringify(f.registry),ports={base:f.root,directory:f.directory,models:f.models,
+    registry:f.registry,policy:voiceprintPolicy(),model};
+  const result=await compareSpeakerModels(f.manifest,ports);
+  assert.ok(result.models.every(m=>m.channels.call!.verified_line===.7));
+  assert.equal(result.models[0]!.channels.call!.at_channel_line.recall,.25);
+  assert.equal(JSON.stringify(f.registry),before);
+  await assert.rejects(evaluate(f),/OFFLINE_MODEL_SELECTION_REQUIRED/);
+  const wrong={...ports,model:{...model,dim:24}};
+  const mismatch=await compareSpeakerModels(f.manifest,wrong);
+  assert.equal(mismatch.models[0]!.status,'failed');
+});
+
+test('CLI requires explicit model identity for mixed registries and keeps the export unchanged',async t=>{
+  const f=await fixture(t),model=f.registry.owner_sets[0]!.model,old=structuredClone(f.registry.owner_sets[0]!);
+  old.model={...model,id:'retired'};old.verified_threshold=.9;f.registry.conversation_owner=[old];
+  const before=JSON.stringify(f.registry);await writeFile(f.file,before);
+  const identity=join(f.root,'speaker-model.json');await writeFile(identity,JSON.stringify(model));
+  const args=['--mode','adaptive','--registry-file',f.file,'--output-prefix',join(f.root,'selected')];
+  const ambiguous=await command(args);assert.equal(ambiguous.code,2);assert.match(ambiguous.err,/OFFLINE_MODEL_SELECTION_REQUIRED/);
+  const selected=await command([...args,'--speaker-model',identity]);assert.equal(selected.code,0,selected.err);
+  const result=JSON.parse(await readFile(join(f.root,'selected.json'),'utf8'));
+  assert.equal(result.channels.file.current_threshold,.68);assert.equal(await readFile(f.file,'utf8'),before);
+});
+
+test('offline replay and comparison reject corrupt archived watermarks without mutation',async t=>{
+  const {evaluateAdaptiveRegistry}=await import('../tools/voiceprint-adaptive-replay.ts');
+  const f=await fixture(t),model=f.registry.owner_sets[0]!.model;
+  for(const threshold of ['bad',null,0,1]){
+    f.registry.verified_lines=[{model,channel:'call',threshold:threshold as number}];
+    const before=JSON.stringify(f.registry);
+    await assert.rejects(evaluateAdaptiveRegistry(f.registry),/VOICEPRINT_REGISTRY_CORRUPT/);
+    await assert.rejects(evaluate(f),/VOICEPRINT_REGISTRY_CORRUPT/);
+    assert.equal(JSON.stringify(f.registry),before);
+  }
+});
+
 test('an unscorable owner window is counted and cannot silently improve reported recall',async t=>{
   const f=await fixture(t);f.models.models[0]!.runtime='sherpa';let calls=0,closed=false;
   const result=await compareSpeakerModels(f.manifest,{base:f.root,directory:f.directory,models:f.models,

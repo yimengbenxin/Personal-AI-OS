@@ -47,17 +47,12 @@ services:
       - ${PAIOS_SECRETS_DIR:?}/agentbay.key:/run/secrets/agentbay.key:ro
       - ${PAIOS_SECRETS_DIR:?}/agentbay.adbkey:/run/secrets/agentbay.adbkey:ro
       - ${PAIOS_SECRETS_DIR:?}/agentbay.adbkey.pub:/run/secrets/agentbay.adbkey.pub:ro
-      - ${PAIOS_SECRETS_DIR:?}/deepseek.key:/run/secrets/deepseek.key:ro
-      - ${PAIOS_SECRETS_DIR:?}/siliconflow.key:/run/secrets/siliconflow.key:ro
-      - ${PAIOS_SECRETS_DIR:?}/role-executor-fast.key:/run/secrets/role-executor-fast.key:ro
-      - ${PAIOS_SECRETS_DIR:?}/role-executor-thorough.key:/run/secrets/role-executor-thorough.key:ro
       - hermes-home:/opt/data
       - core-profile:/opt/data/memories:ro
       - model-settings-projections:/etc/paios/model-settings:ro
       - workshop-access:/run/workshop-access
       - errands:/var/lib/paios/state/errands
       - ./.build/production.json:/etc/paios/cloud.json:ro
-      - ./.build/executor-models.json:/etc/paios/executor-models.json:ro
   front:
     profiles: [single-host]
     healthcheck:

@@ -20,10 +20,7 @@
       },
       "secrets": [
         {
-          "name": "PAIOS_DEEPSEEK_KEY_FILE"
-        },
-        {
-          "name": "PAIOS_SILICONFLOW_KEY_FILE"
+          "name": "PAIOS_MODEL_SETTINGS_TOKEN_FILE"
         },
         {
           "name": "PAIOS_PAYMENT_KEY_FILE"
@@ -35,12 +32,6 @@
           "name": "PAIOS_AGENTBAY_ADBKEY"
         },
         {
-          "name": "PAIOS_EXECUTOR_FAST_KEY_FILE"
-        },
-        {
-          "name": "PAIOS_EXECUTOR_THOROUGH_KEY_FILE"
-        },
-        {
           "name": "PAIOS_PHONE_UNLOCK_FILE"
         }
       ],
@@ -48,8 +39,6 @@
         "egress": [
           "127.0.0.1",
           "agentbay.aliyuncs.com",
-          "${PHONE_FAST_MODEL_HOST}",
-          "${PHONE_VISION_MODEL_HOST}",
           "${PHONE_OBJECT_STORAGE_HOST}"
         ]
       },

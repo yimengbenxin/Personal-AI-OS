@@ -1,15 +1,21 @@
-"""Count clear trees without reading L5 payloads; hash only retained authorities."""
+"""One plan: policy rows, per-row streaming seals and hashes of retained authorities only.
+
+Memory and plan size are O(rows + retained objects), never O(files): a clear subtree is one row whose
+counts and seal come from a bounded walk. Hardlinks are counted against the small keep-side inode set.
+"""
 import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
-import tempfile
+import stat as kind
 
 from data_reset_host import run_worker
 from data_reset_policy import classify, digest, require, tree_kind, validate
 from data_reset_sqlite import inventory as sqlite_inventory
 from data_reset_history import SELECTIVE_ROOTS, objects
+import data_reset_walk as walk
+
+MIXED = ('voiceprint', 'override', 'payment')
 
 
 def file_hash(path):
@@ -20,198 +26,154 @@ def file_hash(path):
     return result.hexdigest()
 
 
-def files(root, observe=lambda path: None):
-    for directory, folders, names in os.walk(root, followlinks=False):
-        for name in sorted(folders + names):
-            path = Path(directory) / name
-            observe(path)
-            if path.is_symlink() or path.is_file():
-                yield path
-            else:
-                require(path.is_dir(), 'RESET_SPECIAL_FILE_REFUSED')
-        folders.sort()
-
-
-def voice(path, settings, apply=False, override=False, keep_from=None, restoring=False):
-    result = run_worker(settings, {
-        'path': str(path), 'key_file': str(Path(settings['roots']['secrets']) / 'voiceprint.key'),
-        'apply': apply, 'override': override, 'keep_from': str(keep_from) if keep_from else None})
-    require(result.returncode == 0, 'RESET_ROLLBACK_MIXED_UNMERGEABLE_'+('OVERRIDE' if override else 'VOICEPRINT')
-            if keep_from or restoring else 'RESET_VOICEPRINT_FAILED')
+def voice(path, settings, apply=False, override=False):
+    result = run_worker(settings, {'path': str(path), 'key_file': str(Path(settings['roots']['secrets']) / 'voiceprint.key'),
+                                   'apply': apply, 'override': override})
+    require(result.returncode == 0, 'RESET_VOICEPRINT_FAILED')
     value = json.loads(result.stdout)
     require('error' not in value, 'RESET_VOICEPRINT_FAILED')
+    clear_counts = value.get('clear_counts')
+    require(value.get('partition_schema') == 'paios.rq102.voiceprint-partition.v2'
+            and isinstance(clear_counts, dict) and set(clear_counts) == ({'failures'} if override else {'fields'})
+            and all(type(n) is int and n >= 0 for n in clear_counts.values()), 'RESET_VOICEPRINT_WORKER_VERSION')
     return value
 
 
-def inventory(settings, postgres=None, cold=None, restoring=False, payment_wals=None, *, cut=False):
-    directory = Path(settings['state_dir']); directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(prefix='.inspection-', dir=directory) as scratch:
-        roots, rows, linked = validate(settings, restoring), [], {'keep': {}, 'clear': {}}
-        observed = {**roots, **{'baseline'+str(n): Path(p).resolve() for n, p in enumerate(settings.get('baselines', []))}}
-        from data_reset_cut import stamp
-        observations = {'files': {}, 'selective': {}}
-        def observe(path):
-            if cut:
-                observations['files'].setdefault(str(path), stamp(path))
+def mixed_state(path, action, settings):
+    if action == 'payment':
+        return {'tables': sqlite_inventory(path, True, settings['state_dir'])}
+    return {'voiceprint': voice(path, settings, override=action == 'override')}
 
-        def table_counts(path, mixed=False):
-            if path.suffix not in ('.sqlite', '.db') or path.name == '.reset-payment.sqlite':
-                return []
-            with path.open('rb') as stream:
-                if stream.read(16) != b'SQLite format 3\0':
-                    return []
-            try:
-                return sqlite_inventory(path, mixed, scratch, (payment_wals or {}).get(str(path), True))
-            except sqlite3.DatabaseError:
-                require(not mixed, 'RESET_PAYMENT_SQLITE_UNSUPPORTED')
-                worker = run_worker(settings, {'path': str(path), 'sqlite': True, 'scratch_directory': scratch})
-                require(worker.returncode == 0, 'RESET_SQLITE_WORKER_FAILED')
-                return json.loads(worker.stdout)['tables']
 
-        def meta(role, root, path, action):
-            info = path.lstat()
-            return {'root': role, 'path': path.relative_to(root).as_posix(), 'action': action,
-                    'device': info.st_dev, 'inode': info.st_ino, 'mode': info.st_mode & 0o7777,
-                    'uid': info.st_uid, 'gid': info.st_gid, 'type': 'directory' if path.is_dir() else 'file',
-                    'files': 0, 'bytes': 0}
+def roots_of(settings):
+    roots = validate(settings)
+    return {**roots, **{'baseline' + str(n): Path(p).resolve() for n, p in enumerate(settings.get('baselines', []))}}
 
-        def leaf(role, root, path, action, row):
-            info = path.lstat()
-            require(action == 'keep' or not path.is_symlink(), 'RESET_SYMLINK_REFUSED')
-            require(path.is_file() or path.is_symlink(), 'RESET_SPECIAL_FILE_REFUSED')
-            require(info.st_dev == row['device'], 'RESET_CROSS_FILESYSTEM')
-            row['files'] += 1; row['bytes'] += info.st_size
-            # The control epoch is replaced atomically; it has no quarantined history entry.
-            if info.st_nlink > 1 and action != 'control':
-                linked['keep' if action == 'keep' else 'clear'].setdefault((info.st_dev, info.st_ino), []).append(str(path))
-            if action == 'keep':
-                row['sha256'] = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest() if path.is_symlink() else file_hash(path)
-                if path.is_symlink():
-                    row['symlink'] = True
-            if not path.is_symlink():
-                tables = table_counts(path, action == 'payment')
-                if not tables and action == 'clear':
-                    row['payload_bytes'] = row.get('payload_bytes',0) + info.st_size
-                if tables:
-                    row.setdefault('tables', []).extend({**t, 'path': path.relative_to(root).as_posix()} for t in tables)
-                    if action == 'keep':
-                        for t in row['tables']:
-                            t['keep_rows'], t['clear_rows'] = t['clear_rows'], 0
 
-        def visit(role, root, path):
-            observe(path)
-            relative = path.relative_to(root).as_posix()
-            action = tree_kind(role, '' if relative == '.' else relative)
-            if path.is_dir() and not path.is_symlink():
-                if action == 'clear':
-                    row = meta(role, root, path, action)
-                    for p in files(path, observe):
-                        leaf(role, root, p, action, row)
-                    rows.append(row)
-                else:
-                    for child in sorted(path.iterdir()):
-                        visit(role, root, child)
-                return
-            action = 'keep' if role.startswith('baseline') else classify(role, relative)
-            if action == 'consent':
-                grant = json.loads(path.read_bytes())
-                require(isinstance(grant, dict) and grant.get('kind') in ('send','login','delete','external','file_edit','read'),
-                        'RESET_CONSENT_UNKNOWN')
-                action = 'keep' if grant['kind'] == 'send' else 'clear'
-            row = meta(role, root, path, action); leaf(role, root, path, action, row)
-            if action in ('voiceprint', 'override'):
-                row['voiceprint'] = voice(path, settings, override=action == 'override', restoring=restoring)
-            elif action == 'package_pins':
-                from data_reset_packages import history_rows
-                row['clear_rows'] = history_rows(root, path)
-            rows.append(row)
+def rows(settings, *, hashes=True):
+    """Descend only across policy boundaries. Clear subtrees become single unsealed rows."""
+    result, observed, keep_inodes, selective = [], {}, set(), {}
 
-        for role, root in sorted(observed.items()):
-            if not root.exists():
-                continue  # A pure clear root can be absent after an interrupted quarantine rename.
-            selected = list(objects(role, root)) if role in SELECTIVE_ROOTS else [root]
-            if cut and role in SELECTIVE_ROOTS:
-                observations['selective'][role] = [str(p) for p in selected]
+    def row(role, root, path, action, info):
+        relative = path.relative_to(root).as_posix()
+        return {'id': role + ':' + relative, 'root': role, 'path': relative, 'action': action, 'device': info.st_dev,
+                'inode': info.st_ino, 'mode': info.st_mode & 0o7777, 'uid': info.st_uid, 'gid': info.st_gid,
+                'type': 'directory' if kind.S_ISDIR(info.st_mode) else 'file'}
+
+    def leaf(role, root, path, action):
+        info = path.lstat()
+        value = row(role, root, path, action, info)
+        if action == 'clear':
+            return value  # Sealed later by its own bounded walk.
+        require(kind.S_ISREG(info.st_mode) or action == 'keep' and kind.S_ISLNK(info.st_mode), 'RESET_SPECIAL_FILE_REFUSED')
+        observed[str(path)] = walk.stamp(info)
+        value.update(files=1, directories=0, bytes=info.st_size)
+        if action == 'keep':
+            if info.st_nlink > 1:
+                keep_inodes.add((info.st_dev, info.st_ino))
+            if hashes:
+                value['sha256'] = (hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest() if kind.S_ISLNK(info.st_mode)
+                                   else file_hash(path))
+        elif action in MIXED and hashes:
+            value.update(mixed_state(path, action, settings), original_sha256=file_hash(path))
+        elif action == 'companion' and hashes:
+            value['sha256'] = file_hash(path)
+        return value
+
+    def visit(role, root, path):
+        relative = path.relative_to(root).as_posix()
+        action = tree_kind(role, '' if relative == '.' else relative, appearance)
+        info = path.lstat()
+        # A nested mount is another store the policy never classified: refuse rather than delete across it.
+        require(info.st_dev == roots[role].lstat().st_dev, 'RESET_CROSS_FILESYSTEM')
+        if kind.S_ISDIR(info.st_mode):
+            require(action not in MIXED, 'RESET_SPECIAL_FILE_REFUSED')
+            if action == 'clear':
+                result.append(row(role, root, path, 'clear', info))
+            else:
+                observed[str(path)] = walk.stamp(info)
+                for child in sorted(path.iterdir()):
+                    visit(role, root, child)
+            return
+        action = 'keep' if role.startswith('baseline') else classify(role, relative, appearance)
+        if kind.S_ISSOCK(info.st_mode) and action == 'keep':
+            return  # a unix socket holds no content: never kept, copied or snapshotted; left as it is
+        # A cleared socket goes with its row (walk.seal counts no file or byte for it); a socket where a mixed unit
+        # or the epoch must be still refuses below, like FIFOs and devices anywhere.
+        result.append(leaf(role, root, path, action))
+
+    roots, appearance = roots_of(settings), settings.get('appearance_images')
+    for role, root in sorted(roots.items()):
+        if role in SELECTIVE_ROOTS:
+            selected = list(objects(role, root))
+            selective[role] = [str(p) for p in selected]
             for path in selected:
                 visit(role, root, path)
-        cold_seal = {} if cut else None
-        report = {'id': settings['id'], 'roots': {k: str(v) for k,v in observed.items()}, 'files': rows,
-                  'binding': digest({'roots': settings['roots'], 'cold': cold.config if cold else None,
-                                     'postgres': postgres.identity() if postgres else None}),
-                  'cold_quarantine_root': str(cold.local/cold.prefix) if cold and cold.local else cold.url+'/'+cold.prefix if cold else None,
-                  'cold_root': str(cold.local) if cold and cold.local else cold.url if cold else None,
-                  'postgres': postgres.inventory() if postgres else [], 'cold': cold.inventory(seal=cold_seal) if cold else [],
-                  'hardlink_pairs': [{'clear': c, 'keep': k} for key, names in linked['clear'].items()
-                                     for c in names for k in linked['keep'].get(key, [])]}
-        report['source_bytes'] = sum(r['bytes'] for r in rows if r['action'] not in ('keep', 'control')) + sum(r['bytes'] for r in report['cold'])
-        from data_reset_layout import targets
-        report['quarantine'] = targets(settings, report)
-        if cut:
-            observations['postgres'] = {row['table']: row['sha256'] for row in report['postgres']}
-            observations['cold'] = cold_seal
-            report['cut_observations'] = observations
-        report['preimage'] = digest(report)
-        return report
+        else:
+            visit(role, root, root)
+    # A payment WAL/SHM belongs to its database's mixed unit, never to a separate clear row.
+    companions = [r for r in result if r['action'] == 'companion']
+    for payment in (r for r in result if r['action'] == 'payment'):
+        payment['companions'] = [{k: c[k] for k in ('path', 'bytes', 'sha256') if k in c} for c in companions
+                                 if c['root'] == payment['root'] and c['path'].startswith(payment['path'] + '-')]
+    result = [r for r in result if r['action'] != 'companion']
+    return roots, result, observed, keep_inodes, selective
+
+
+def inventory(settings, postgres=None, cold=None):
+    """The cut: rows, their seals, PG table fingerprints and (cold delete only) the sealed cold listing."""
+    roots, planned, observed, keep_inodes, selective = rows(settings)
+    for value in planned:
+        if value['action'] == 'clear':
+            path = Path(roots[value['root']]) / value['path']
+            value.update(walk.seal(path, value['device'], keep_inodes))
+    cold_seal = {} if cold else None
+    report = {'id': settings['id'], 'roots': {k: str(v) for k, v in roots.items()}, 'files': planned,
+              'binding': digest({'roots': settings['roots'], 'cold': cold.config if cold else None,
+                                 'postgres': postgres.identity() if postgres else None}),
+              'postgres': postgres.inventory() if postgres else [],
+              'cold': cold.inventory(seal=cold_seal) if cold else [], 'cold_seal': cold_seal,
+              'observed': observed, 'selective': selective,
+              'keep_links': sum(r.get('keep_links', 0) for r in planned)}
+    report['source_bytes'] = (sum(r['bytes'] for r in planned if r['action'] not in ('keep', 'control'))
+                              + sum(c['bytes'] for r in planned for c in r.get('companions', []))
+                              + sum(r['bytes'] for r in report['cold']))
+    report['preimage'] = digest(report)
+    return report
 
 
 def retained_hash(row):
     if row['action'] == 'keep':
         return row['sha256']
-    if row['action'] in ('voiceprint','override'):
-        return {k:v for k,v in row['voiceprint'].items() if k.endswith('sha256') and k != 'clear_sha256'}
+    if row['action'] in ('voiceprint', 'override'):
+        return {k: v for k, v in row['voiceprint'].items() if k.endswith('sha256') and k != 'clear_sha256'}
     if row['action'] == 'payment':
-        return {t['table']:t['keep_sha256'] for t in row['tables']}
-
-
-def mixed_state(path, action, settings):
-    if action == 'payment':
-        return {'action':action, 'tables':sqlite_inventory(path, True, settings['state_dir'])}
-    return {'action':action, 'voiceprint':voice(path, settings, override=action == 'override')}
-
-
-def clear_hash(row):
-    if row['action'] == 'payment':
-        return {t['table']:t['clear_sha256'] for t in row['tables']}
-    return row['voiceprint']['clear_sha256']
+        return {t['table']: t['keep_sha256'] for t in row['tables']}
 
 
 def keep_hashes(report):
-    hashes = {r['root']+'/'+r['path']:retained_hash(r) for r in report['files'] if retained_hash(r) is not None}
+    hashes = {r['id']: retained_hash(r) for r in report['files'] if retained_hash(r) is not None}
     for table in report['postgres']:
-        if table['action'] in ('keep','mixed'):
+        if table['action'] in ('keep', 'mixed'):
             hashes['postgres/' + table['table']] = table['keep_sha256']
     return hashes
 
 
 def public_plan(report):
+    """Counts only: no hashes, seals, inode numbers or mixed partitions leave the host."""
+    hidden = ('device', 'inode', 'uid', 'gid', 'mode', 'voiceprint', 'seal')
     def counts(row):
-        return {k: ([counts(t) for t in v] if k == 'tables' else v) for k,v in row.items()
-                if not k.endswith('sha256') and k not in ('device','inode','uid','gid','mode','voiceprint')}
+        return {k: ([counts(t) for t in v] if k in ('tables', 'companions') else v) for k, v in row.items()
+                if not k.endswith('sha256') and k not in hidden}
+    clear = [r for r in report['files'] if r['action'] not in ('keep', 'control')]
     return {'id': report['id'], 'source_bytes': report['source_bytes'], 'roots': report['roots'],
-            'cold_root': report['cold_root'], 'cold_quarantine_root':report['cold_quarantine_root'], 'files': [counts(r) | ({'voiceprint_counts':r['voiceprint']['counts']}
-                if 'voiceprint' in r else {}) for r in report['files']], 'postgres': [counts(r) for r in report['postgres']],
-            'cold': [counts(r) for r in report['cold']], 'quarantine': report['quarantine'],
-            'hardlink_pairs': report['hardlink_pairs'],
-            'classes': {a: {'files':sum(r['files'] for r in report['files'] if r['action']==a),
-                            'bytes':sum(r['bytes'] for r in report['files'] if r['action']==a)}
-                        for a in sorted({r['action'] for r in report['files']})}}
-
-
-def additional_bytes(report, postgres=None, *, database_bytes=None):
-    """Budget payload writes on the device that receives each copy or scratch file."""
-    devices = {}
-    for row in report['files']:
-        if row['action'] in ('voiceprint','override','payment'):
-            devices[row['device']] = devices.get(row['device'], 0) + 3*row['bytes']
-    for path in {pair['clear'] for pair in report['hardlink_pairs']}:
-        info = Path(path).stat()
-        devices[info.st_dev] = devices.get(info.st_dev, 0) + info.st_size
-    database = postgres.database_bytes() if database_bytes is None and postgres else database_bytes or 0
-    if database:
-        # Match manifest.prepare: the first quarantine owns the PG dump and scratch.
-        auxiliary = Path(next(v for v in report['quarantine'].values() if v)).parent/'_postgres'
-        while not auxiliary.exists():
-            auxiliary = auxiliary.parent
-        device = auxiliary.stat().st_dev
-        devices[device] = devices.get(device, 0) + 3*database
-    return devices
+            'files': [counts(r) | ({'voiceprint_counts': r['voiceprint']['counts']} if 'voiceprint' in r else {})
+                      for r in report['files'] if r['action'] != 'keep'],
+            'postgres': [counts(r) for r in report['postgres']], 'cold_objects': len(report['cold']),
+            'cold_bytes': sum(r['bytes'] for r in report['cold']), 'keep_links': report['keep_links'],
+            'classes': {a: {'rows': sum(r['action'] == a for r in report['files']),
+                            'files': sum(r['files'] for r in report['files'] if r['action'] == a),
+                            'bytes': sum(r['bytes'] for r in report['files'] if r['action'] == a)}
+                        for a in sorted({r['action'] for r in report['files']})},
+            'clear': {'rows': len(clear), 'files': sum(r['files'] for r in clear),
+                      'directories': sum(r.get('directories', 0) for r in clear), 'bytes': sum(r['bytes'] for r in clear)}}

@@ -141,3 +141,45 @@ def test_restore_installs_both_runtime_projection_paths(tmp_path, projection, mo
                                ('revisions/3/owner.json', brain), ('revisions/3/workshop.json', build)]:
         assert json.loads((directory / filename).read_text()) == expected
         assert (directory / filename).stat().st_mode & 0o777 == 0o400
+
+
+def test_restore_installs_version_two_revisions_without_reusing_n15_namespace(tmp_path, projection, monkeypatch):
+    _, brain = projection
+    brain = {**brain, 'projection_version': 2}
+    build = {**brain, 'profile': 'workshop', 'group': 'build'}
+    monkeypatch.setattr(model_settings.os, 'chown', lambda *args: None)
+    directory = tmp_path / 'target-projection-volume'
+    model_settings.install_projections({'brain': brain, 'build': build}, tmp_path / 'home', directory)
+    for filename, expected in [('revisions-v2/3/owner.json', brain), ('revisions-v2/3/workshop.json', build)]:
+        assert json.loads((directory / filename).read_text()) == expected
+        assert (directory / filename).stat().st_mode & 0o777 == 0o400
+    assert not (directory / 'revisions/3/owner.json').exists()
+    assert not (directory / 'revisions/3/workshop.json').exists()
+
+
+def test_version_two_collision_guard_checks_its_selected_immutable_namespace(tmp_path, projection, monkeypatch):
+    _, brain = projection
+    brain = {**brain, 'projection_version': 2}
+    build = {**brain, 'profile': 'workshop', 'group': 'build'}
+    monkeypatch.setattr(model_settings.os, 'chown', lambda *args: None)
+    directory = tmp_path / 'target-projection-volume'
+    target = directory / 'revisions-v2/3/owner.json'
+    target.parent.mkdir(parents=True)
+    target.write_text('{"unexpected":"fixture conflict"}\n')
+    with pytest.raises(ValueError, match='Immutable model-settings revision already exists'):
+        model_settings.install_projections({'brain': brain, 'build': build}, tmp_path / 'home', directory)
+    assert target.read_text() == '{"unexpected":"fixture conflict"}\n'
+    assert not (directory / 'revisions/3/owner.json').exists()
+
+
+@pytest.mark.parametrize('version', [3, '2', True])
+def test_unknown_or_noninteger_projection_version_fails_before_install(tmp_path, projection, monkeypatch, version):
+    _, brain = projection
+    brain = {**brain, 'projection_version': version}
+    build = {**brain, 'profile': 'workshop', 'group': 'build'}
+    monkeypatch.setattr(model_settings.os, 'chown', lambda *args: None)
+    directory = tmp_path / 'target-projection-volume'
+    with pytest.raises(ValueError, match='Unsupported model-settings projection version'):
+        model_settings.install_projections({'brain': brain, 'build': build}, tmp_path / 'home', directory)
+    assert not (directory / 'revisions').exists()
+    assert not (directory / 'revisions-v2').exists()

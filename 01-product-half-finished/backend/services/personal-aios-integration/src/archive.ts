@@ -4,15 +4,14 @@ import type {StoredChunk,TrackChunk} from './stream-archive.ts';
 import { bindRaw, canonical, check, ContractError, digest, principalAttribution, sha256, validateProcessed, validateRange, type ArchivedEvent, type BoundEvent,
   type RawEvent, type TrustedContext, type ProcessedEvent, type TimeRange } from './contracts.ts';
 import type { StoragePort } from './storage.ts';
-import type {ColdRecord} from './cold-storage.ts';
-import {requireRawAvailable,streamManifestRevision,StreamArchive,type StreamBudget,type StreamReadOptions,type VerifiedStreamRecord} from './stream-archive.ts';
+import type {ColdGate,ColdRecord} from './cold-storage.ts';
+import {requireRawAvailable,streamManifestRevision,StreamArchive,type StreamBudget,type StreamReadOptions,type StreamDeletionProof,type VerifiedStreamRecord} from './stream-archive.ts';
 import {DerivedArchive,type DerivedManifest,type VerifiedDerivedRecord} from './derived-archive.ts';
 import type {DemuxPort} from './media/tracks.ts';
 import type {MediaView} from './media/align.ts';
 import {constants,promises as fs} from 'node:fs';
 import {dirname,join} from 'node:path';
-import {randomBytes} from 'node:crypto';
-import {DatabaseSync,backup} from 'node:sqlite';
+import {createHash,randomBytes} from 'node:crypto';
 import {PosixStorage} from './storage.ts';
 import {OriginalAdmission} from './original-admission.ts';
 import {finalizeSession} from './session-finalization.ts';
@@ -21,34 +20,43 @@ import type {CallAudioTrack,FinalSession} from './session-records.ts';
 export type {CallAudioTrack} from './session-records.ts';
 import {performance} from 'node:perf_hooks';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {SEGMENT_DIRECTORY,TIER_SCOPES,type TierWorkPage,type TierWorkOutcome,type TierScope} from './l5-layout.ts';
+import type {TierWorkSignals} from './tier-work.ts';
+import {sealOwnerDeletions,withCurrentOwnerDeletions,type DeletionCut} from './archive-deletion-authority.ts';
+import {snapshotCharge,SNAPSHOT_CONSUMERS} from './archive-snapshot.ts';
+import {captureRef,type Capture} from './capture-ref.ts';
+export {TIER_NAMESPACES} from './l5-layout.ts';
 
+type TierPage={page:TierWorkPage;next?:TierScope};
+type TierCandidate=TierRecord|TierPage|null;
 type TierRecord=Omit<ColdRecord,'bytes'>&{size?:number;modified?:number};
+type TierPayload=ColdRecord&{hotFile?:true};
+type TierIdleHead={revision:number;latest:number};
+type TierEnd={schema:string;raw_ref:string;pending?:{ingress_key:string}[]};
+type TierOwnerProof={watch:ReturnType<PosixStorage['watchTierOwner']>;end?:TierEnd;head?:TierIdleHead|null};
+type OwnerDeletionProof={kind:'intent'}|{kind:'missing';error:unknown}|{kind:'original';hashes:string[]}|{kind:'stream';snapshot:StreamDeletionProof};
 export interface TierUploadPolicy {busy?:()=>boolean;max_upload_kbps?:number;budget_ms?:number;paused?:boolean}
-// Immutable archive records use the same cold namespace/key reader. Mutable registries and work intents stay local.
-export const TIER_NAMESPACES=['objects','stream-revisions','manifests','quarantine-manifests',
-  'derived-manifests','derivation-attempts','derivation-settlements','original-source-metadata',
-  'media-source-progress','media-source-failures','media-capture-gaps','media-postarchive-admissions',
-  'media-views','media-vad-selections','processed-media','processed-media-inputs',
-  'media-continuous-candidates','media-continuous-attempts','media-continuous-admitted','media-continuous-dispositions',
-  'media-continuous-selection','media-detection-epochs','media-detection-finished',
-  'audio-consumer-attempts','audio-consumer-accepted','audio-consumer-not-accepted','audio-consumer-results',
-  'audio-consumer-d','audio-consumer-routes','audio-consumer-spans','voice-transcripts'] as const;
+/** RQ-063/Q6: a session folds only 24 h after its last normal-use read; verification, tiering and backup reads do not count. */
+export const FOLD_UNREAD_MS=24*60*60*1000;
 interface TierBacklog {hot_records:number;hot_bytes:number;old_records:number;old_bytes:number;oversized_records:number;
   oldest_hot_record:{namespace:string;key:string;modified_at:string}|null;observed_at:string|null;complete:boolean}
-class TierUploadDeferred extends Error {}
+class TierUploadDeferred extends Error {
+  readonly reason:'deadline'|'busy'|'paused'|'closing'|'source';
+  constructor(reason:TierUploadDeferred['reason']='source'){super();this.reason=reason;}
+}
 class MaintenanceClosed extends Error {}
 
-type Capture=({kind:'stream'|'unknown';raw:Omit<RawEvent,'payload'>|Omit<UnknownClockRaw,'payload'>;chunk:TrackChunk}|
-  {kind:'original';raw:Omit<RawEvent,'payload'>})&{trusted:TrustedContext;received_at:string;binding?:unknown};
 type CaptureResult=Awaited<ReturnType<StreamArchive['append']>>|QuarantinedOriginal|ArchivedEvent;
 
 export type OriginalArchiveRecord = {kind:'original'; event:BoundEvent; bytes:Uint8Array;
   archive_revision:string;payload_sha256:string;total_bytes:number;selected_bytes:number};
 export type StreamArchiveRecord = VerifiedStreamRecord & {kind:'stream';event:BoundEvent;archive_revision:string};
 export type ArchiveRecord = OriginalArchiveRecord | StreamArchiveRecord;
+export type ArchiveReadOptions=StreamReadOptions&{read_purpose?:'user'|'system'};
 export interface OriginalArchive {
   read(rawRef:string,principalId:string,revision:string):Promise<Uint8Array>;
-  readRecord(rawRef:string,principalId:string,revision:string,options?:StreamReadOptions):Promise<ArchiveRecord>;
+  readRecord(rawRef:string,principalId:string,revision:string,options?:ArchiveReadOptions):Promise<ArchiveRecord>;
   validateEvidence(event:ProcessedEvent):Promise<boolean>;
   locate(rawRef:string,principalId:string):Promise<ArchivedEvent>;
 }
@@ -72,14 +80,22 @@ export class RawArchive implements OriginalArchive {
   private closing=false;
   private hotDays=2;
   private sessionFolding=true;
-  private tierScan:AsyncGenerator<TierRecord|null>|undefined;
+  private tierScan:AsyncGenerator<TierCandidate>|undefined;
   private tierNext:TierRecord|undefined;
-  private tierPending:ColdRecord[]=[];
+  private tierPage:TierPage|undefined;
+  private tierPending:TierPayload[]=[];
+  private tierSettle:{page:TierWorkPage;at:number;outcomes:TierWorkOutcome[]}|undefined;
+  private tierAdaptiveLimit:number|undefined;
+  private tierBefore=0;
+  private tierSignals:TierWorkSignals={read:0,ingress:0,producer:0};
+  private tierIdleHeads=new Map<string,TierIdleHead|null>();
+  private readonly tierGateContext=new AsyncLocalStorage<ColdGate>();
   private nextUploadAt=0;
   private tierPaused=false;
   private backlog:TierBacklog={hot_records:0,hot_bytes:0,old_records:0,old_bytes:0,oversized_records:0,oldest_hot_record:null,observed_at:null,complete:false};
   private readonly tierProgress={verified_records:0,hot_bytes:0,cold_bytes:0,evicted_records:0,evicted_bytes:0};
   private evictionAfter='';
+  private reclaimAfter='';
   private evictionPack:string|undefined;
   private foldWork:Promise<void>|undefined;
   private foldResume:(()=>void)|undefined;
@@ -92,7 +108,7 @@ export class RawArchive implements OriginalArchive {
     active_raw_ref:null as string|null,last_error:null as string|null,observed_at:null as string|null};
   private removal:((principal:string,processed:readonly string[],rawRefs:readonly string[])=>void|Promise<void>)|undefined;
   async setRemoval(owner:(principal:string,processed:readonly string[],rawRefs:readonly string[])=>void|Promise<void>):Promise<void> {
-    check(!this.removal,'ARCHIVE_REMOVAL_OWNER_CONFLICT');this.removal=owner;
+    this.removal=owner;
     await this.reconcileRemovals();
   }
   async reconcileRemovals():Promise<void> {
@@ -118,6 +134,25 @@ export class RawArchive implements OriginalArchive {
       if(d.principal_id===principal&&(targets.has(d.raw_ref)||derived))processed.push(d.processed_event_id);
     }
     await this.removal(principal,processed,[...targets]);
+  }
+  private readonly systemReads=new AsyncLocalStorage<true>();
+  /** Normal use of a session's archive. Folding, tiering, evidence verification, deletion and backup reads do not count. */
+  private async noteRead(rawRef:string,records:{namespace:string;key:string}[]=[]){if(!this.systemReads.getStore()&&/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(rawRef))await this.storage.noteSessionRead?.(rawRef,records);}
+  private async normalRead<T>(rawRef:string,work:()=>Promise<T>,records:(value:T)=>{namespace:string;key:string}[]=()=>[]):Promise<T>{
+    if(this.systemReads.getStore()||!/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(rawRef))return work();
+    if(this.storage.withSessionRead)return this.storage.withSessionRead(rawRef,work);
+    const value=await work();await this.noteRead(rawRef,records(value));return value;
+  }
+  private systemRead<T>(work:()=>Promise<T>):Promise<T>{return this.systemReads.run(true,work);}
+  /** Hot until hot_days after the later of the bytes' age and their session's last normal-use read. */
+  private async lastUse(record:{namespace:string;key:string},modified?:number){
+    return Math.max(modified??await this.storage.modifiedAt!(record.namespace,record.key),await this.storage.lastSessionRead?.(record)??0);
+  }
+  private async tierHash(bytes:Uint8Array,gate:()=>void=()=>{}){
+    const hash=createHash('sha256');
+    for(let offset=0;offset<bytes.length;offset+=512*1024){gate();hash.update(bytes.subarray(offset,offset+512*1024));
+      if(offset%(4*1024*1024)===0)await new Promise<void>(resolve=>setImmediate(resolve));}
+    gate();return hash.digest('hex');
   }
   private alert:(reason:string,principal?:string)=>Promise<void>=async reason=>{console.warn(reason);};
   private alertWork=new Set<Promise<void>>();
@@ -157,8 +192,7 @@ export class RawArchive implements OriginalArchive {
       void admitted.commit.then(resolve,reject).finally(()=>signal.removeEventListener('abort',detached));
     });
   }
-  private captureRef(c:Capture){if(c.kind==='original')return `l5:${digest({principal_id:c.trusted.principal_id,event_id:c.raw.event_id})}`;return c.kind==='unknown'?`l5-quarantine:${digest([c.trusted.principal_id,c.raw.event_id,c.chunk.track_id,c.chunk.stream_epoch,c.chunk.seq])}`:
-    `l5:${digest({event_id:c.raw.event_id,principal_id:c.trusted.principal_id,device_id:c.raw.device_id})}`;}
+  private captureRef(c:Capture){return captureRef(c);}
   recover():Promise<void>{
     if(this.closing)return Promise.reject(new ContractError('RAW_ARCHIVE_CLOSED',503));
     return this.recovery??=(async()=>{
@@ -238,7 +272,8 @@ export class RawArchive implements OriginalArchive {
     return this.storage.withOriginalWrite?this.storage.withOriginalWrite(work):work();
   }
   readUnknownClock(ref:string,principal:string,revision:string,maxReadBytes?:number) {
-    return readUnknownClock(this.storage,this.maxEventBytes,ref,principal,revision,maxReadBytes);
+    return this.normalRead(ref,()=>readUnknownClock(this.storage,this.maxEventBytes,ref,principal,revision,maxReadBytes),value=>[
+      {namespace:'quarantine-manifests',key:ref.slice(14)},{namespace:'objects',key:value.receipt.payload_sha256}]);
   }
   async archive(raw: RawEvent, trusted: TrustedContext): Promise<ArchivedEvent> {
     ({raw,trusted}=structuredClone({raw,trusted}));
@@ -291,7 +326,7 @@ export class RawArchive implements OriginalArchive {
   packingSnapshot(){const cold=(this.storage as PosixStorage).cold?.snapshot();
     return {...cold,active:cold?.active??0,queued:cold?.queued??0,folding:this.maintenanceSnapshot(),
       tiering:{paused:this.tierPaused,backlog:{...this.backlog},progress:{...this.tierProgress},
-        scope:'physical immutable archive files; sampled during the resumable sweep; SQLite and mutable registries excluded'}};}
+        scope:'physical immutable archive names, including record-layout rows; mutable registries excluded'}};}
   maintenanceSnapshot(){return {...this.folding,discovery:{...this.folding.discovery},files_scope:'tracked loose records in pending folds; refreshed between sessions'};}
   private foldCheckpoint=async()=>{
     await new Promise<void>(resolve=>setImmediate(resolve));
@@ -303,7 +338,7 @@ export class RawArchive implements OriginalArchive {
   };
   /** One resumable sweep on the existing maintenance clock; durable intents remain the recovery authority. */
   private async foldSessions(now:number){
-    this.folding.phase='discovering';
+    this.folding.phase='discovering';const unreadBefore=now-FOLD_UNREAD_MS;
     if(!this.legacyDiscovered){
       await discoverSessionRecords(this.storage,this.foldCheckpoint,state=>{this.folding.discovery=state;});
       this.legacyDiscovered=true;
@@ -318,7 +353,9 @@ export class RawArchive implements OriginalArchive {
         const final=await this.storage.readFinal?.(ref);
         if(final)at=0;
         else{const head=await this.streams.head(ref,{checkpoint:this.foldCheckpoint});if(!head)continue;
-          at=head.chunks.reduce((latest,c)=>Math.max(latest,Date.parse(c.received_at)),-Infinity);if(at>now-30*60000)continue;idle=true;}}
+          at=head.chunks.reduce((latest,c)=>Math.max(latest,Date.parse(c.received_at)),-Infinity);idle=true;}}
+      // A committed fold (at=0) always finishes its cleanup; anything else waits for 24 h without normal-use reads.
+      if(at!==0&&Math.max(at,await this.storage.lastSessionRead?.(ref)??0)>unreadBefore)continue;
       candidates.push({ref,at,files:await this.storage.sessionRecordCount?.(ref)??0,idle});
     }
     candidates.sort((a,b)=>a.at-b.at||a.ref.localeCompare(b.ref));
@@ -328,7 +365,7 @@ export class RawArchive implements OriginalArchive {
       await this.foldCheckpoint();this.folding.phase='folding';this.folding.active_raw_ref=candidate.ref;
       try{
         const final=await finalizeSession(this.storage,this.streams,candidate.ref,'idle_timeout',true,
-          {checkpoint:this.foldCheckpoint,...(candidate.idle?{idle_before:now-30*60000}:{})});
+          {checkpoint:this.foldCheckpoint,unread_before:unreadBefore,...(candidate.idle?{idle_before:unreadBefore}:{})});
         if(final){this.folding.completed++;this.folding.sessions_remaining--;this.folding.files_remaining-=candidate.files;this.endingSessions.delete(candidate.ref);}
       }catch(error){if(error instanceof MaintenanceClosed)throw error;
         this.folding.last_error=`${candidate.ref}: ${error instanceof Error?error.message:String(error)}`;this.notify('L5_SESSION_FOLD_FAILED');}
@@ -343,6 +380,7 @@ export class RawArchive implements OriginalArchive {
       this.maintenanceBusy=upload.busy??(()=>false);
       this.tierPaused=upload.paused??false;
       if(this.closing||this.tierPaused||this.maintenanceBusy())return;
+      await this.storage.flushStats?.();
       if(this.sessionFolding){
         this.foldPaused=Promise.withResolvers<void>();
         if(!this.foldWork)this.foldWork=this.foldSessions(now).catch(error=>{
@@ -359,158 +397,399 @@ export class RawArchive implements OriginalArchive {
     }).catch(error=>{this.tierFailure(error);throw error;});
   }
   async moveCold(hotDays=2,now=Date.now(),upload:TierUploadPolicy={}):Promise<{segments:number;hot_bytes:number;cold_bytes:number}>{
-    this.setHotDays(hotDays);return this.exclusively(async()=>{const result=await this.moveColdOwned(upload);
-      await this.evictCold(now,false);return result;}).catch(error=>{this.tierFailure(error);throw error;});
+    this.setHotDays(hotDays);return this.exclusively(()=>this.moveColdOwned(upload,now,now)).catch(error=>{this.tierFailure(error);throw error;});
   }
   private tierFailure(error:unknown){this.notify('L5_TIERING_UNAVAILABLE');
     if(error instanceof Error&&/^COLD_.*(?:INTEGRITY|INVALID|TRUNCATED)$/u.test(error.message))this.notify('L5_COLD_VERIFICATION_FAILED');}
-  private async *coldCandidates():AsyncGenerator<TierRecord|null>{
-    // A bounded physical sweep reports all backlog, including records blocked by a live session owner.
-    const sweep:TierBacklog={hot_records:0,hot_bytes:0,old_records:0,old_bytes:0,oversized_records:0,oldest_hot_record:null,observed_at:null,complete:false};
-    const before=Date.now()-this.hotDays*86400000;let oldest=Infinity;
-    for(const namespace of TIER_NAMESPACES)for await(const entry of (this.storage as PosixStorage).hotEntries(namespace)){
-      sweep.hot_records++;sweep.hot_bytes+=entry.size;
-      if(entry.modified<before){sweep.old_records++;sweep.old_bytes+=entry.size;}
-      if(entry.size>64*1024*1024)sweep.oversized_records++;
-      if(entry.modified<oldest){oldest=entry.modified;sweep.oldest_hot_record={namespace,key:entry.key,modified_at:new Date(oldest).toISOString()};}
-      sweep.observed_at=new Date().toISOString();this.backlog={...sweep};yield null;
+  private async prepareTierOwner(ref:string){
+    const disk=this.storage as PosixStorage,gate=this.tierGateContext.getStore();
+      const previous=this.tierIdleHeads.get(ref);
+      if(previous){try{await disk.hotSize('stream-revisions',digest([ref,previous.revision+1]));this.tierIdleHeads.delete(ref);}
+        catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return previous;throw error;}}
+      if(this.tierIdleHeads.has(ref))return this.tierIdleHeads.get(ref);
+      const watch=disk.watchTierProducer(ref);
+      try{await disk.hotSize('session-ends',ref.slice(3));disk.clearTierProducerWatch(ref,watch);this.tierIdleHeads.set(ref,null);return null;}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+      let count=0;const head=await this.streams.head(ref,{resume:true,deferred:error=>error instanceof TierUploadDeferred,
+        checkpoint:async()=>{gate?.(0);if(++count%64===0)await new Promise<void>(resolve=>setImmediate(resolve));gate?.(0);}});
+      let latest=head?.chunks.reduce((n,c)=>Math.max(n,Date.parse(c.received_at)),0)??0;
+      // A recovered admission can commit an old received_at today; the immutable head's publication time
+      // then protects the producer's new append too. A prior cold head was already eligible when moved.
+      if(head)try{latest=Math.max(latest,await disk.modifiedAt('stream-revisions',digest([ref,head.revision])));}
+        catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+      if(head)disk.clearTierProducerWatch(ref,watch);
+      else if(!disk.hasTierProducerWatch(ref,watch)){this.tierIdleHeads.delete(ref);return undefined;}
+      if(this.tierIdleHeads.size>=64)this.tierIdleHeads.delete(this.tierIdleHeads.keys().next().value!);
+      const result=head?{revision:head.revision,latest}:null;this.tierIdleHeads.set(ref,result);return result;
+  }
+  private async prepareTierOwners(record:{namespace:string;key:string}){
+    for(const ref of await (this.storage as PosixStorage).unfinishedSessionOwners(record))await this.prepareTierOwner(ref);
+  }
+  private releaseTierOwnerProofs(proofs:Map<string,TierOwnerProof>){
+    const disk=this.storage as PosixStorage;for(const [ref,proof] of proofs)disk.releaseTierOwner(ref,proof.watch);
+  }
+  /** I/O happens outside the write fence; any producer mutation invalidates only its own proof. */
+  private async prepareTierOwnerProofs(records:{namespace:string;key:string}[]){
+    const disk=this.storage as PosixStorage,gate=this.tierGateContext.getStore(),proofs=new Map<string,TierOwnerProof>();
+    try{for(const record of records)for(const ref of await disk.unfinishedSessionOwners(record)){
+      if(proofs.has(ref))continue;gate?.(0);const proof:TierOwnerProof={watch:disk.watchTierOwner(ref)};proofs.set(ref,proof);
+      try{const end=JSON.parse(Buffer.from(await disk.readHot('session-ends',ref.slice(3))).toString()) as TierEnd;
+        check(end&&end.schema==='paios.session.end.v1'&&end.raw_ref===ref&&
+          (end.pending===undefined||Array.isArray(end.pending)),'SESSION_END_INVALID',500);proof.end=end;}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+        const head=await this.prepareTierOwner(ref);if(head!==undefined)proof.head=head;}
+      gate?.(0);
+    }return proofs;}catch(error){this.releaseTierOwnerProofs(proofs);throw error;}
+  }
+  private async tierProtectedOwnerFenced(record:{namespace:string;key:string},proofs:Map<string,TierOwnerProof>){
+    const disk=this.storage as PosixStorage;
+    for(const ref of await disk.unfinishedSessionOwners(record)){
+      const proof=proofs.get(ref);if(!proof||!proof.watch.valid)return true;
+      if(await disk.tierPendingInput('ref',ref)||disk.activeReadRefs().includes(ref))return true;
+      if(proof.end){for(const input of proof.end.pending??[])if(await disk.tierPendingInput('key',input.ingress_key))return true;}
+      else if(!proof.head||proof.head.latest>=this.tierBefore||(await disk.lastSessionRead(ref))>=this.tierBefore)return true;
     }
-    this.backlog={...sweep,complete:true};
-    // Prefer a final's declared codec. Loose immutable proofs also tier, including unresolved historical leaves.
-    for await(const key of this.storage.hotKeys!('session-finals')){
-      if(await (this.storage as PosixStorage).cold?.contains('session-finals',key)){yield null;continue;}
-      const final=await this.storage.readFinal!(`l5:${key}`);check(final,'SESSION_FINAL_REQUIRED',500);
-      if(await this.storage.hasLiveSessionOwner?.({namespace:'objects',key:final.object_hash})){yield null;continue;}
-      // Referenced originals precede metadata so a paused upload cannot strand an unpacked object.
-      yield {namespace:'objects',key:final.object_hash};
-      for(const object of final.retained_objects??[])yield {namespace:'objects',key:object.key,format:object.format};
-      // Bounded folds leave overflow and later processing proofs at their original keys in the same owner ledger.
-      for(const record of await this.storage.sessionRecords?.(final.raw_ref,true)??[])yield record;
-      // The existing rollback readers cap a decoded cold object at 64 MiB; SQLite still owns oversized metadata.
-      if(await this.storage.hotSize!('session-finals',key)<=64*1024*1024)yield {namespace:'session-finals',key};
+    return false;
+  }
+  /** Unsealed owners stay appendable. A stale producer snapshot never authorizes eviction. */
+  private async tierProtectedOwner(record:{namespace:string;key:string}):Promise<boolean>{
+    const disk=this.storage as PosixStorage;
+    for(const rawRef of await disk.unfinishedSessionOwners(record)){
+      if(await disk.tierPendingInput('ref',rawRef)||disk.activeReadRefs().includes(rawRef))return true;
+      let end:{schema:string;raw_ref:string;pending?:{ingress_key:string}[]};
+      try{end=JSON.parse(Buffer.from(await disk.readHot('session-ends',rawRef.slice(3))).toString());}
+      catch(error){
+        if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+        await this.prepareTierOwners(record);
+        const head=this.tierIdleHeads.get(rawRef);
+        if(!head||head.latest>=this.tierBefore||(await disk.lastSessionRead(rawRef))>=this.tierBefore)return true;
+        continue;
+      }
+      check(end.schema==='paios.session.end.v1'&&end.raw_ref===rawRef&&
+        (end.pending===undefined||Array.isArray(end.pending)),'SESSION_END_INVALID',500);
+      for(const input of end.pending??[]){
+        if(await disk.tierPendingInput('key',input.ingress_key))return true;
+      }
     }
-    for(const namespace of TIER_NAMESPACES)for await(const entry of (this.storage as PosixStorage).hotEntries(namespace)){
-      if(entry.size>64*1024*1024){yield null;continue;}
-      // Pre-ledger journals still prove their live ownership through the producer's original-object edges.
-      if(namespace==='stream-revisions'&&!await this.storage.hasSessionRecord?.({namespace,key:entry.key}))try{
-        const source=this.sourceMetadata(namespace,entry.key,await (this.storage as PosixStorage).readHot(namespace,entry.key));
-        let live=false;for(const object of source.objects)if(await this.storage.hasLiveSessionOwner?.({namespace:'objects',key:object.hash})){live=true;break;}
-        if(live){yield null;continue;}
-      }catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
-      yield {namespace,key:entry.key,size:entry.size,modified:entry.modified};
+    return false;
+  }
+  private async *tierPages(scope:TierScope):AsyncGenerator<TierWorkPage>{
+    for(;;){const now=this.tierBefore+this.hotDays*86400000;
+      const page=await (this.storage as PosixStorage).tierWorkPage(scope.namespace,scope.layout,64,now,this.hotDays*86400000,this.tierSignals);yield page;
+      if(!page.entries.length&&!page.more)break;}
+  }
+  private async *coldCandidates():AsyncGenerator<TierCandidate>{
+    const disk=this.storage as PosixStorage,start=await disk.tierWalkStart();
+    let visited=0;
+    for(let index=start;index<TIER_SCOPES.length;index++){
+      const current=TIER_SCOPES[index]!,namespace=current.namespace;
+      for await(const page of this.tierPages(current)){
+        // Prefer a final's declared codec. Loose immutable proofs also tier, including unresolved historical leaves.
+        if(namespace==='session-finals'){
+          for(const {key} of page.entries){
+            if(page.layout==='files'&&!await disk.refreshTierFile(namespace,key))continue;
+            if(await disk.cold?.contains('session-finals',key)){
+              if(page.layout==='files'){
+                try{const file=await disk.tierHotFileStat(namespace,key);
+                  yield {namespace:'session-finals',key,size:file.size,modified:file.modified};
+                }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+              }else yield null;continue;
+            }
+            const final=await this.storage.readFinal!(`l5:${key}`);check(final,'SESSION_FINAL_REQUIRED',500);
+            if(await this.tierProtectedOwner({namespace:'objects',key:final.object_hash})){yield null;continue;}
+            // Referenced originals precede metadata so a paused upload cannot strand an unpacked object.
+            yield {namespace:'objects',key:final.object_hash};
+            for(const object of final.retained_objects??[])yield {namespace:'objects',key:object.key,format:object.format};
+            // Bounded folds leave overflow and later processing proofs at their original keys in the same owner ledger.
+            for(const record of await this.storage.sessionRecords?.(final.raw_ref,true)??[])yield record;
+            // The existing rollback readers cap a decoded cold object at 64 MiB; SQLite still owns oversized metadata.
+            if((await disk.tierFinalSourceStat(key)).size<=64*1024*1024)yield {namespace:'session-finals',key};
+          }
+        }else{
+          for(const snapshot of page.entries){
+            if(page.layout==='files'&&!await disk.refreshTierFile(namespace,snapshot.key))continue;
+            let entry;try{entry={key:snapshot.key,size:await this.storage.hotSize!(namespace,snapshot.key),modified:await this.storage.modifiedAt!(namespace,snapshot.key)};}
+            catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+            if(++visited%64===0)await new Promise<void>(resolve=>setImmediate(resolve));
+            if(entry.size>64*1024*1024){yield null;continue;}
+            // Pre-ledger journals still prove their live ownership through the producer's original-object edges.
+            if(namespace==='stream-revisions'&&!await this.storage.hasSessionRecord?.({namespace,key:entry.key}))try{
+              const source=this.sourceMetadata(namespace,entry.key,await disk.readHot(namespace,entry.key));
+              let live=false;for(const object of source.objects)if(await this.tierProtectedOwner({namespace:'objects',key:object.hash})){live=true;break;}
+              if(live){yield null;continue;}
+            }catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+            yield {namespace,key:entry.key,size:entry.size,modified:entry.modified};
+          }
+        }
+        const next=page.entries.length||page.more?undefined:TIER_SCOPES[(index+1)%TIER_SCOPES.length]!;
+        yield {page,...(next?{next}:{})};
+      }
     }
   }
-  private async moveColdOwned(upload:TierUploadPolicy,evictAt?:number){
+  private async refreshTierBacklog(){
+    const value=await (this.storage as PosixStorage).tierInventorySnapshot(),oldest=value.oldest;
+    this.backlog={hot_records:value.hot_records,hot_bytes:value.hot_bytes,old_records:value.old_records,old_bytes:value.old_bytes,
+      oversized_records:value.oversized_records,oldest_hot_record:oldest?{namespace:oldest.namespace,key:oldest.key,
+        modified_at:new Date(oldest.modified).toISOString()}:null,observed_at:new Date().toISOString(),complete:value.complete};
+  }
+  private async tierWorkOutcomes(page:TierWorkPage,now:number,gate:ColdGate):Promise<TierWorkOutcome[]>{
+    const disk=this.storage as PosixStorage,window=this.hotDays*86400000;
+    const progress=this.tierSettle??={page,at:0,outcomes:[]};check(progress.page===page,'TIER_WORK_PAGE_INVALID');
+    const {outcomes}=progress;
+    for(;progress.at<page.entries.length;progress.at++){
+      gate(0);const item=page.entries[progress.at]!;
+      const record={namespace:item.namespace,key:item.key};
+      if(item.layout==='files'&&!await disk.refreshTierFile(item.namespace,item.key)){
+        outcomes.push(disk.tierFilePublishing(item)?{item,readyAt:0,kind:'wake'}:
+          {item,readyAt:null,...(item.namespace==='session-finals'?{}:{absent:true})});continue;
+      }
+      if(item.namespace==='session-finals'&&item.layout==='records'&&await disk.cold?.contains(item.namespace,item.key)){
+        outcomes.push({item,readyAt:null,kind:'time'});continue;
+      }
+      let modified:number;
+      try{if(item.namespace!=='session-finals'&&await disk.hotSize(item.namespace,item.key)>64*1024*1024){
+          outcomes.push({item,readyAt:null});continue;}
+        modified=item.layout==='files'&&item.namespace==='session-finals'?
+          (await disk.tierHotFileStat(item.namespace,item.key)).modified:await disk.modifiedAt(item.namespace,item.key);}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+        // A file publication intent can precede its link. Keep it until publication or a later reconciliation.
+        outcomes.push({item,readyAt:0,kind:'wake'});continue;}
+      let base=Math.max(modified,await disk.lastSessionRead(record));
+      if(record.namespace==='stream-revisions'&&!await disk.hasSessionRecord(record))try{
+        const source=this.sourceMetadata(record.namespace,record.key,await disk.readHot(record.namespace,record.key));
+        base=Math.max(base,await disk.lastSessionRead(source.ref));
+      }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+      const owners=await disk.unfinishedSessionOwners(record);
+      for(const ref of owners){
+        const head=this.tierIdleHeads.get(ref);if(head)base=Math.max(base,head.latest,await disk.lastSessionRead(ref));
+      }
+      const waitSubject=await disk.activeReadSubject(record)??owners.find(ref=>disk.activeReadRefs().includes(ref));
+      let inputSubject:string|undefined;
+      for(const ref of owners){inputSubject=await disk.watchPendingTierInput('ref',ref);if(inputSubject)break;}
+      if(!inputSubject&&record.namespace==='objects')inputSubject=await disk.watchPendingTierInput('object',record.key);
+      const producerSubject=owners.find(ref=>!this.tierIdleHeads.get(ref)&&disk.hasTierProducerWatch(ref));
+      outcomes.push(base+window+1>now?{item,readyAt:base+1,kind:'age'}:waitSubject?{item,readyAt:0,kind:'read',waitSubject}:
+        inputSubject?{item,readyAt:0,kind:'input',waitSubject:inputSubject}:producerSubject?{item,readyAt:0,kind:'producer',waitSubject:producerSubject}:
+          {item,readyAt:0,kind:'wake'});
+    }
+    return outcomes;
+  }
+  private async moveColdOwned(upload:TierUploadPolicy,evictAt?:number,referenceNow=evictAt??Date.now()){
     check(this.storage.moveCold&&this.storage.hotKeys&&this.storage.hotSize&&this.storage.modifiedAt,'COLD_STORAGE_NOT_CONFIGURED',503);
     const cold=(this.storage as PosixStorage).cold,scan=this.tierScan??=this.coldCandidates();
-    let segments=0,hot_bytes=0,cold_bytes=0,finished=false;const deadline=performance.now()+(upload.budget_ms??5000);
+    let segments=0,hot_bytes=0,cold_bytes=0,finished=false,attempted=0;const deadline=performance.now()+(upload.budget_ms??5000);
     const evictedPacks=new Set<string>();
-    const yielded=()=>this.closing||!!upload.paused||!!upload.busy?.()||performance.now()>=deadline;
-    const gate=()=>{if(this.closing||upload.paused||upload.busy?.())throw new TierUploadDeferred();};
+    const reason=()=>this.closing?'closing':upload.paused?'paused':upload.busy?.()?'busy':performance.now()>=deadline?'deadline':undefined;
+    const yielded=()=>reason()!==undefined;
+    const gate=Object.assign(()=>{const cause=reason();if(cause)throw new TierUploadDeferred(cause);},{deadline});
+    const reserveCold=()=>{const state=cold?.snapshot();if(state&&(state.active||state.queued))throw new TierUploadDeferred('busy');};
+    // Reserve most of a tick for verification, codecs and scheduling. The cap includes header/codec headroom.
+    const configured=upload.max_upload_kbps?Math.min(2*1024*1024,Math.floor(upload.max_upload_kbps*(upload.budget_ms??5000)*0.35/8)-65536):2*1024*1024;
+    const packLimit=Math.min(configured,this.tierAdaptiveLimit??configured);
     const pace=async(bytes:number)=>{
       gate();if(!upload.max_upload_kbps)return;
       this.nextUploadAt=Math.max(performance.now(),this.nextUploadAt)+bytes*8/upload.max_upload_kbps;
       for(;;){const remaining=this.nextUploadAt-performance.now();if(remaining<=0)break;
         await sleep(Math.min(50,remaining));gate();}
     };
-    try{
-      if(evictAt!==undefined)await this.evictCold(evictAt,false,0,yielded);
+    return this.tierGateContext.run(gate,()=>(this.storage as PosixStorage).withTierGate(gate,async()=>{try{
+      if(packLimit<=0)throw new TierUploadDeferred('deadline');
+      gate();this.tierBefore=referenceNow-this.hotDays*86400000;
+      for(const [ref,head] of this.tierIdleHeads)if(!head)this.tierIdleHeads.delete(ref);
+      const disk=this.storage as PosixStorage;
+      while(!await disk.advanceTierIngress(64)){gate();await new Promise<void>(resolve=>setImmediate(resolve));}
+      this.tierSignals=disk.tierSignals();
+      const inventoryDeadline=Math.min(deadline,performance.now()+Math.min(1000,(upload.budget_ms??5000)*0.05));
+      for(let pages=0;pages<16;pages++){gate();const result=await disk.advanceTierInventory(this.tierBefore,64);
+        if(result.agesCurrent||performance.now()>=inventoryDeadline)break;await new Promise<void>(resolve=>setImmediate(resolve));}
+      await this.refreshTierBacklog();
+      if(evictAt!==undefined&&this.evictionPack)await this.evictCold(evictAt,false,0,yielded,gate);
       // 3072 items keep the existing 1-MiB decoded header contract. No new pack format or index migration.
       // Pending bytes survive realtime yields; after restart, verified locations are the resume authority.
       while(!finished&&!yielded()){
         const records=this.tierPending,ids=new Set(records.map(r=>`${r.namespace}:${r.key}`));let size=records.reduce((n,r)=>n+r.bytes.length,0);
-        while(records.length<3072&&size<16*1024*1024&&!yielded()){
+        while(!this.tierPage&&records.length<3072&&size<packLimit&&!yielded()){
           const batch:TierRecord[]=[];let planned=size;
           while(batch.length<8&&records.length+batch.length<3072&&!yielded()){
-            if(!this.tierNext){const next=await scan.next();
+            if(!this.tierNext){let next;try{next=await scan.next();}catch(error){this.tierScan=undefined;throw error;}
               if(next.done){finished=true;this.tierScan=undefined;break;}
-              if(!next.value)continue;this.tierNext=next.value;}
+              if(!next.value)continue;if('page' in next.value){this.tierPage=next.value;break;}this.tierNext=next.value;}
             const record=this.tierNext,id=`${record.namespace}:${record.key}`;
-            if(ids.has(id)||await this.storage.hasLiveSessionOwner?.(record)){this.tierNext=undefined;continue;}
+            if(ids.has(id)||await this.tierProtectedOwner(record)){this.tierNext=undefined;continue;}
             const location=(await cold?.locations([record]))?.[0];
             if(location){
               // Hot discovery, not the size of cold history, determines the age-to-eviction delay.
               if(evictAt!==undefined&&!evictedPacks.has(location.pack))try{
-                if((record.modified??await this.storage.modifiedAt!(record.namespace,record.key))<evictAt-this.hotDays*86400000){
-                  evictedPacks.add(location.pack);this.evictionPack=location.pack;await this.evictCold(evictAt,false,0,yielded);
+                if(await this.lastUse(record,record.modified)<evictAt-this.hotDays*86400000){
+                  evictedPacks.add(location.pack);this.evictionPack??=location.pack;await this.evictCold(evictAt,false,0,yielded,gate);
                 }
               }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
               this.tierNext=undefined;continue;
             }
             try{
               const next=record.size??await this.storage.hotSize!(record.namespace,record.key);check(next<=64*1024*1024,'COLD_SEGMENT_LIMIT');
-              if((records.length||batch.length)&&planned+next>16*1024*1024)break;
+              if((records.length||batch.length)&&planned+next>packLimit)break;
               batch.push(record);ids.add(id);planned+=next;
             }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-            this.tierNext=undefined;if(planned>=16*1024*1024)break;
+            this.tierNext=undefined;if(planned>=packLimit)break;
           }
           const physical=batch.filter(r=>r.namespace!=='session-finals'),data=await (this.storage as PosixStorage).readHotMany(physical);let offset=0;
-          for(const record of batch){const bytes=record.namespace==='session-finals'?await this.storage.read(record.namespace,record.key):data[offset++];
-            if(bytes){records.push({namespace:record.namespace,key:record.key,...(record.format?{format:record.format}:{}),bytes});size+=bytes.length;}}
-          if(finished||this.tierNext||!batch.length)break;
+          for(const record of batch){let bytes:Uint8Array|null|undefined,hotFile=false;
+            if(record.namespace==='session-finals')try{bytes=await disk.readHot(record.namespace,record.key);hotFile=true;}
+              catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;bytes=await this.storage.read(record.namespace,record.key);}
+            else bytes=data[offset++];
+            if(bytes){records.push({namespace:record.namespace,key:record.key,...(record.format?{format:record.format}:{}),
+              ...(hotFile?{hotFile:true}:{}),bytes});size+=bytes.length;}}
+          if(finished||this.tierPage||this.tierNext||!batch.length)break;
         }
-        if(records.length){gate();const receipt=await this.storage.moveCold(records,gate,pace);
-          segments++;hot_bytes+=size;cold_bytes+=receipt.bytes;this.tierProgress.verified_records+=records.length;
-          this.tierProgress.hot_bytes+=size;this.tierProgress.cold_bytes+=receipt.bytes;this.tierPending=[];
-          this.evictionPack=receipt.pack;
-          if(evictAt!==undefined)await this.evictCold(evictAt,false,0,yielded);}
+        if(records.length){
+          const disk=this.storage as PosixStorage;
+          const proofs=await this.prepareTierOwnerProofs(records);let eligible:TierPayload[];
+          try{eligible=await disk.withTierOriginalWrite(async()=>{
+              gate();
+              const safe:TierPayload[]=[];
+              for(const record of records)if(!await this.tierProtectedOwnerFenced(record,proofs)&&!(record.namespace==='objects'&&await disk.tierPendingInput('object',record.key)))safe.push(record);
+              return safe;
+            });}finally{this.releaseTierOwnerProofs(proofs);}
+          this.tierPending=eligible;if(eligible.length){
+          gate();let receipt:{pack:string;bytes:number};
+          const pending=cold?await cold.pendingMultipart(eligible,gate):-1;
+          const batch:TierPayload[]=[];let batchBytes=0;
+          for(const [index,record] of eligible.entries()){
+            if(index===pending&&batch.length)break;
+            if(batch.length&&batchBytes+record.bytes.length>packLimit)break;
+            batch.push(record);batchBytes+=record.bytes.length;if(index===pending)break;
+          }
+          if(pending===0||batch.length===1&&batch[0]!.bytes.length>packLimit){
+            check(cold,'COLD_STORAGE_NOT_CONFIGURED',503);const record=batch[0]!;
+            const stat=async()=>record.hotFile?disk.tierHotFileStat(record.namespace,record.key):
+              {size:await disk.hotSize(record.namespace,record.key),modified:await disk.modifiedAt(record.namespace,record.key)};
+            const modified=(await stat()).modified;
+            const hash=record.namespace==='objects'?record.key:await this.tierHash(record.bytes,gate);
+            const source={namespace:record.namespace,key:record.key,size:record.bytes.length,hash,identity:`${record.namespace}:${record.key}:${record.bytes.length}:${hash}`,
+              ...(record.format?{format:record.format}:{}),bytes:record.bytes,
+              read:async(offset:number,length:number)=>record.bytes.subarray(offset,offset+length),
+              validate:async()=>{gate();try{const current=await stat();if(current.size!==record.bytes.length||
+                    current.modified!==modified)throw new TierUploadDeferred();}
+                catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')throw new TierUploadDeferred();throw error;}}};
+            reserveCold();attempted=packLimit;const part=await cold.advanceMultipart(source,packLimit,gate,pace);attempted=0;
+            cold_bytes+=part.bytes;this.tierProgress.cold_bytes+=part.bytes;
+            if(!part.complete)break;
+            check(part.pack,'COLD_LOCATION_INVALID',500);receipt={pack:part.pack,bytes:0};
+          }else{reserveCold();attempted=batchBytes;receipt=await this.storage.moveCold!(batch,gate,pace);attempted=0;}
+          const eligibleSize=batch.reduce((n,record)=>n+record.bytes.length,0);
+          segments++;hot_bytes+=eligibleSize;cold_bytes+=receipt.bytes;this.tierProgress.verified_records+=batch.length;
+          this.tierProgress.hot_bytes+=eligibleSize;this.tierProgress.cold_bytes+=receipt.bytes;this.tierPending=eligible.slice(batch.length);
+          this.evictionPack??=receipt.pack;
+          if(evictAt!==undefined)await this.evictCold(evictAt,false,0,yielded,gate);}}
+        if(this.tierPage&&!this.tierPending.length){const outcomes=await this.tierWorkOutcomes(this.tierPage.page,referenceNow,gate);
+          await (this.storage as PosixStorage).commitTierWorkPage(this.tierPage.page,outcomes,this.tierPage.next);this.tierPage=undefined;this.tierSettle=undefined;}
       }
-      return {segments,hot_bytes,cold_bytes};
+      await this.refreshTierBacklog();return {segments,hot_bytes,cold_bytes};
     }catch(error){
-      if(error instanceof TierUploadDeferred)return {segments,hot_bytes,cold_bytes};
-      await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPending=[];throw error;}
+      if(error instanceof TierUploadDeferred){
+        // A pack started near the end of a productive tick has not had a full budget yet.
+        if(error.reason==='deadline'&&attempted>0&&segments===0&&cold_bytes===0)
+          this.tierAdaptiveLimit=Math.max(16*1024,Math.floor(Math.min(packLimit,attempted)/2));
+        return {segments,hot_bytes,cold_bytes};
+      }
+      await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPage=undefined;this.tierPending=[];this.tierSettle=undefined;throw error;}}));
   }
-  private async evictCold(now:number,emergency:boolean,pendingBytes=0,yieldWork=()=>false){
+  private async evictCold(now:number,emergency:boolean,pendingBytes=0,yieldWork=()=>false,gate?:()=>void){
     const disk=this.storage as PosixStorage,cold=disk.cold;if(!cold)return 0;
     const before=now-this.hotDays*86400000;let freed=0;
+    const modifiedAt=async(record:{namespace:string;key:string})=>record.namespace==='session-finals'?
+      (await disk.tierHotFileStat(record.namespace,record.key)).modified:disk.modifiedAt(record.namespace,record.key);
     const preferred=this.evictionPack;
-    let packs=preferred?[{key:preferred}]:await cold.packs(true,this.evictionAfter,8);
-    if(!preferred&&packs.length===0&&this.evictionAfter){this.evictionAfter='';packs=await cold.packs(true,'',8);}
+    const after=emergency?this.reclaimAfter:this.evictionAfter;
+    let packs=preferred?[{key:preferred}]:await cold.packs(true,after,8);
+    if(!preferred&&packs.length===0&&after){if(emergency)this.reclaimAfter='';else this.evictionAfter='';packs=await cold.packs(true,'',8);}
     for(const pack of packs){
       if(yieldWork())break;
       if(emergency&&await disk.reserveFits(pendingBytes))break;
       const selection=[];
       for(const record of await cold.locations(undefined,pack.key)){
-        try{const modified=await disk.modifiedAt(record.namespace,record.key);if(emergency||modified<before)selection.push(record);}
+        gate?.();
+        try{const modified=await modifiedAt(record);
+          if(emergency||await this.lastUse(record,modified)<before)selection.push(record);}
         catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
+      const multipart=await cold.isMultipartPack(pack.key);
       let verified:Awaited<ReturnType<typeof cold.verifiedRecords>>;
-      try{verified=await cold.verifiedRecords(selection);}
-      catch(error){this.notify('L5_COLD_VERIFICATION_FAILED');throw new AggregateError([error],'L5_COLD_VERIFICATION_FAILED');}
+      try{if(selection.length&&multipart){
+          check(selection.length===1,'COLD_LOCATION_INVALID',500);
+          const result=await cold.advanceMultipartVerification(selection[0]!.namespace,selection[0]!.key,gate);
+          check(result,'COLD_LOCATION_INVALID',500);
+          if(!result.complete){this.evictionPack=pack.key;return freed;}
+          check(result.location,'COLD_LOCATION_INVALID',500);verified=[result.location];
+        }else verified=await cold.verifiedRecords(selection,gate);}
+      catch(error){if(error instanceof TierUploadDeferred)throw error;this.notify('L5_COLD_VERIFICATION_FAILED');throw new AggregateError([error],'L5_COLD_VERIFICATION_FAILED');}
+      // Resolve first-read finite owners and legacy proof aliases without holding the capture fence.
+      const finite=new Map<string,string|null>(),proofOwners=new Map<string,string>();
+      const readers=disk.activeReadRefs();
+      for(const ref of readers){
+        const key=ref.slice(ref.indexOf(':')+1),namespace=ref.startsWith('l5-quarantine:')?'quarantine-manifests':'manifests';let bytes:Uint8Array|undefined;
+        try{bytes=await disk.readHot(namespace,key);}
+        catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+          if(await cold.contains(namespace,key))bytes=await cold.read(namespace,key,gate);}
+        finite.set(ref,bytes?this.sourceMetadata(namespace,key,bytes).objects[0]!.hash:null);
+      }
+      for(const record of verified)if(record.namespace==='stream-revisions'&&(readers.length||!await disk.hasSessionRecord(record)))try{
+        proofOwners.set(record.key,this.sourceMetadata(record.namespace,record.key,await disk.readHot(record.namespace,record.key)).ref);
+      }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
       // Raise the owner notice before crossing the configured hot window, outside the original-write fence.
       if(emergency&&verified.length)await this.alert('L5_HOT_WINDOW_EMERGENCY');
       const batchSize=emergency?1:64;
       for(let offset=0;offset<verified.length;offset+=batchSize){
         if(yieldWork())return freed;
+        const batch=verified.slice(offset,offset+batchSize),beforeRead=new Map<string,number>();
+        for(const record of batch)try{beforeRead.set(`${record.namespace}:${record.key}`,await modifiedAt(record));}
+          catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+        // Read and hash the hot bytes without monopolizing the producer's write fence.
+        const data=await disk.readHotMany(batch),prepared=new Map<string,{modified:number;bytes:number}>();
+        for(let n=0;n<batch.length;n++){const record=batch[n]!,value=data[n],id=`${record.namespace}:${record.key}`,modified=beforeRead.get(id);
+          if(!value||modified===undefined)continue;
+          try{if(await modifiedAt(record)!==modified)continue;}
+          catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+          check(value.length===record.size&&await this.tierHash(value,gate)===record.hash,'HOT_EVICTION_CONFLICT',500);
+          prepared.set(id,{modified,bytes:value.length});
+        }
+        const proofs=await this.prepareTierOwnerProofs(batch);
         const remove=async()=>{
+          gate?.();
           if(emergency&&await disk.reserveFits(pendingBytes))return false;
-          const batch=verified.slice(offset,offset+batchSize),current=new Map((await cold.locations(batch)).map(r=>[`${r.namespace}:${r.key}`,r]));
-          const ingress=new Set<string>();
-          if(batch.some(r=>r.namespace==='objects'))for(const key of await disk.listHot('raw-ingress')){
-            const input=JSON.parse(Buffer.from(await disk.readHot('raw-ingress',key)).toString());ingress.add(input.object_hash);}
-          const eligible=[];
-          for(const record of batch){const location=current.get(`${record.namespace}:${record.key}`);
+          const current=new Map((await cold.locations(batch)).map(r=>[`${r.namespace}:${r.key}`,r])),removals=[],releases:(()=>void)[]=[];let bytes=0;
+          try{for(const record of batch){const id=`${record.namespace}:${record.key}`,location=current.get(id),snapshot=prepared.get(id),version=disk.readVersion();
+            gate?.();
+            if(!snapshot)continue;
             if(!location||location.pack!==record.pack||location.hash!==record.hash||location.size!==record.size)continue;
-            if(await disk.hasLiveSessionOwner(record)||record.namespace==='objects'&&ingress.has(record.key))continue;
-            try{if(emergency||await disk.modifiedAt(record.namespace,record.key)<before)eligible.push(record);}
+            if(await disk.hasActiveRead(record,finite,proofOwners.get(record.key),record.namespace!=='stream-revisions'||proofOwners.has(record.key))||
+              await this.tierProtectedOwnerFenced(record,proofs)||record.namespace==='objects'&&await disk.tierPendingInput('object',record.key))continue;
+            const proofOwner=proofOwners.get(record.key);
+            if(!emergency&&proofOwner&&(await disk.lastSessionRead(proofOwner))>=before)continue;
+            try{const modified=await modifiedAt(record);
+              if(modified===snapshot.modified&&(emergency||await this.lastUse(record,modified)<before)){
+                const release=disk.beginEviction(record,version);if(release){releases.push(release);removals.push(record);bytes+=snapshot.bytes;}}}
             catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
-          // A missing hot name never starts a remote read under the original-write fence.
-          const data=await disk.readHotMany(eligible),removals=[];let bytes=0;
-          for(let n=0;n<eligible.length;n++){const record=eligible[n]!,value=data[n];if(!value)continue;
-            check(value.length===record.size&&sha256(value)===record.hash,'HOT_EVICTION_CONFLICT',500);
-            removals.push(record);bytes+=value.length;}
-          await disk.removeOriginals(removals);freed+=bytes;
+          // The verified cold copy keeps these bytes; segment space returns when its last original leaves.
+          gate?.();
+          await disk.removeOriginals(removals,{erase:false});freed+=bytes;
           this.tierProgress.evicted_records+=removals.length;this.tierProgress.evicted_bytes+=bytes;
           return !emergency||!await disk.reserveFits(pendingBytes);
+          }finally{for(const release of releases)release();}
         };
-        if(!await disk.withOriginalWrite(remove))return freed;
+        let proceed:boolean;try{proceed=await disk.withTierOriginalWrite(remove);}finally{this.releaseTierOwnerProofs(proofs);}
+        if(!proceed){if(multipart)await cold.finishMultipartVerification(pack.key);return freed;}
       }
-      if(preferred)this.evictionPack=undefined;else this.evictionAfter=pack.key;
+      if(multipart)await cold.finishMultipartVerification(pack.key);
+      if(preferred)this.evictionPack=undefined;else if(emergency)this.reclaimAfter=pack.key;else this.evictionAfter=pack.key;
     }
     if(emergency&&preferred&&!this.evictionPack&&!await disk.reserveFits(pendingBytes))
-      freed+=await this.evictCold(now,true,pendingBytes,yieldWork);
+      freed+=await this.evictCold(now,true,pendingBytes,yieldWork,gate);
     return freed;
   }
-  readExactChunk(event:ArchivedEvent,chunk:TrackChunk,maxBytes:number){return this.streams.readExactChunk(event,chunk,maxBytes);}
+  async readExactChunk(event:ArchivedEvent,chunk:TrackChunk,maxBytes:number,options:Pick<ArchiveReadOptions,'read_purpose'>={}){
+    const work=()=>this.streams.readExactChunk(event,chunk,maxBytes);
+    return options.read_purpose==='system'?work():this.normalRead(event.raw_ref,work);}
   async bindCallTrack(rawRef:string,group:CallAudioTrack):Promise<void>{
     check(this.storage.bindCallTrack,'CALL_TRACK_STORAGE_REQUIRED',503);
     await this.storage.bindCallTrack(rawRef,group);
@@ -530,8 +809,10 @@ export class RawArchive implements OriginalArchive {
     return result;
   }
   async read(rawRef: string, principalId: string, revision: string): Promise<Uint8Array> {
-    const record=await this.readRecord(rawRef,principalId,revision);
-    check(record.kind==='original','STREAM_REQUIRES_RECORD_READ',409);
+    const record=await this.normalRead(rawRef,async()=>{
+      const value=await this.readRecordOwned(rawRef,principalId,revision,{});
+      check(value.kind==='original','STREAM_REQUIRES_RECORD_READ',409);return value;
+    },value=>[{namespace:'manifests',key:rawRef.slice(3)},{namespace:'objects',key:value.payload_sha256}]);
     return record.bytes;
   }
   /** Explicit-reference metadata lookup. Payload I/O belongs to the caller's selected, bounded read. */
@@ -542,7 +823,12 @@ export class RawArchive implements OriginalArchive {
     await requireRawAvailable(this.storage,rawRef);
     return event;
   }
-  async readRecord(rawRef:string,principalId:string,revision:string,options:StreamReadOptions={}):Promise<ArchiveRecord> {
+  async readRecord(rawRef:string,principalId:string,revision:string,options:ArchiveReadOptions={}):Promise<ArchiveRecord> {
+    const work=()=>this.readRecordOwned(rawRef,principalId,revision,options);
+    return options.proof_only||options.read_purpose==='system'?work():this.normalRead(rawRef,work,record=>record.kind==='original'?
+      [{namespace:'manifests',key:rawRef.slice(3)},{namespace:'objects',key:record.payload_sha256}]:[]);
+  }
+  private async readRecordOwned(rawRef:string,principalId:string,revision:string,options:StreamReadOptions):Promise<ArchiveRecord> {
     options = structuredClone(options);
     check(/^l5:[a-f0-9]{64}$/u.test(rawRef), 'INVALID_RAW_REF');
     await requireRawAvailable(this.storage,rawRef);
@@ -572,14 +858,68 @@ export class RawArchive implements OriginalArchive {
       payload_sha256:manifest.payload_sha256,total_bytes:manifest.bytes,selected_bytes:bytes.length};
   }
   async delete(rawRef:string,principal:string):Promise<{status:'deleted'}>{return this.deleteMany([rawRef],principal);}
+  private async ownerDeletionProof(ref:string,principal:string,previous?:OwnerDeletionProof):Promise<OwnerDeletionProof>{
+    check(/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');
+    const key=ref.slice(ref.indexOf(':')+1);
+    const intent=async()=>{
+      let stored:Uint8Array;try{stored=await this.storage.read('owner-deletions',key);}
+      catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+      const value=JSON.parse(Buffer.from(stored).toString());
+      check(value.principal_id===principal&&(!value.raw_ref||value.raw_ref===ref),'RAW_ACCESS_DENIED',403);return true;
+    };
+    if(await intent())return {kind:'intent'};
+    try{
+      const namespace=ref.startsWith('l5-quarantine:')?'quarantine-manifests':'manifests';
+      let stored:Uint8Array|undefined,missing:unknown;
+      try{stored=await this.storage.read(namespace,key);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;missing=error;}
+      if(stored&&namespace==='quarantine-manifests'){
+        const manifest=JSON.parse(Buffer.from(stored).toString()) as QuarantinedOriginal;
+        const {receipt}=await readUnknownClock(this.storage,this.maxEventBytes,ref,principal,manifest.archive_revision,this.maxEventBytes,true);
+        return {kind:'original',hashes:[receipt.payload_sha256]};
+      }
+      if(stored){
+        const manifest=JSON.parse(Buffer.from(stored).toString()) as Manifest;
+        const record=await this.readRecordOwned(ref,principal,manifest.archive_revision,{proof_only:true});
+        check(record.kind==='original','ARCHIVE_MANIFEST_INVALID',500);return {kind:'original',hashes:[record.payload_sha256]};
+      }
+      if(namespace==='quarantine-manifests')return {kind:'missing',error:missing};
+      const stream=await this.streams.deletionProof(ref,principal,previous?.kind==='stream'?previous.snapshot:undefined);
+      return stream?{kind:'stream',snapshot:stream}:{kind:'missing',error:new ContractError('RAW_REF_NOT_FOUND',404)};
+    }catch(error){if(error instanceof ContractError&&error.code==='RAW_DELETED'&&await intent())return {kind:'intent'};throw error;}
+  }
+  private async deletionProofAdvanced(ref:string,proof:OwnerDeletionProof):Promise<boolean>{
+    const exists=async(namespace:string,key:string)=>{
+      try{await this.storage.read(namespace,key);return true;}
+      catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+    };
+    const key=ref.slice(ref.indexOf(':')+1);
+    if(proof.kind==='intent')return !await exists('owner-deletions',key);
+    if(proof.kind==='original')return false;
+    if(proof.kind==='stream')return exists('stream-revisions',digest([ref,proof.snapshot.revision+1]));
+    if(ref.startsWith('l5-quarantine:'))return exists('quarantine-manifests',key);
+    return await exists('manifests',key)||await exists('stream-revisions',digest([ref,1]));
+  }
   /** Exact owner-confirmed references only. Tombstones survive crashes; shared payloads survive other owners' deletion. */
   async deleteMany(rawRefs:string[],principal:string):Promise<{status:'deleted'}>{
-    return this.exclusively(()=>this.storage.withOriginalWrite?this.storage.withOriginalWrite(()=>this.deleteManyOwned(rawRefs,principal)):this.deleteManyOwned(rawRefs,principal));
+    return this.exclusively(async()=>{
+      let previous=new Map<string,OwnerDeletionProof>();
+      for(;;){
+        const proofs=new Map<string,OwnerDeletionProof>();for(const ref of new Set(rawRefs))proofs.set(ref,await this.ownerDeletionProof(ref,principal,previous.get(ref)));
+        const work=async()=>{
+          for(const [ref,proof] of proofs)if(await this.deletionProofAdvanced(ref,proof))return null;
+          return this.storage instanceof PosixStorage?sealOwnerDeletions(this.storage,()=>this.deleteManyOwned(rawRefs,principal,proofs)):this.deleteManyOwned(rawRefs,principal,proofs);
+        };
+        const result=await (this.storage.withOriginalWrite?this.storage.withOriginalWrite(work):work());
+        if(result)return result;
+        previous=proofs;
+        await new Promise<void>(resolve=>setImmediate(resolve));
+      }
+    });
   }
-  private async deleteManyOwned(rawRefs:string[],principal:string):Promise<{status:'deleted'}>{
+  private async deleteManyOwned(rawRefs:string[],principal:string,proofs?:Map<string,OwnerDeletionProof>):Promise<{status:'deleted'}>{
     check(this.storage.removeOriginals,'OWNER_DELETE_NOT_CONFIGURED',503);
     // A realtime yield may hold an uncommitted pack. Deletion retires that scan before changing its sources.
-    await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPending=[];
+    await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPage=undefined;this.tierPending=[];this.tierSettle=undefined;
     const targets=new Set(rawRefs),objects=new Set<string>(),preserved=new Set<string>(),remove:Pick<ColdRecord,'namespace'|'key'>[]=[];
     const transcripts:{raw_ref:string;key:string}[]=[];
     for(const key of await this.storage.list('voice-transcripts')){
@@ -602,19 +942,18 @@ export class RawArchive implements OriginalArchive {
     for(const ref of targets){check(/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');const key=ref.slice(ref.indexOf(':')+1);let intent:{principal_id:string;raw_ref?:string;objects:string[];derivations?:string[];records?:TierRecord[]};
       try{intent=JSON.parse(Buffer.from(await this.storage.read('owner-deletions',key)).toString());}
       catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
-        let hashes:string[]=[];
-        try{if(ref.startsWith('l5-quarantine:')){
-          const manifest=JSON.parse(Buffer.from(await this.storage.read('quarantine-manifests',key)).toString()) as QuarantinedOriginal;
-          const {receipt}=await readUnknownClock(this.storage,this.maxEventBytes,ref,principal,manifest.archive_revision,this.maxEventBytes,true);hashes=[receipt.payload_sha256];
-        }else{const event=await this.locateMetadata(ref,principal),record=await this.readRecord(ref,principal,event.archive_revision,{proof_only:true});
-          hashes=record.kind==='stream'?record.manifest.chunks.map(c=>c.object_hash):[record.payload_sha256];}}
-        catch(error){if(!pending.some(p=>p.ref===ref)||!((error as NodeJS.ErrnoException).code==='ENOENT'||error instanceof ContractError&&error.code==='RAW_REF_NOT_FOUND'))throw error;}
+        const proof=proofs?.get(ref);check(proof&&proof.kind!=='intent','OWNER_DELETE_PROOF_REQUIRED',500);
+        if(proof.kind==='missing'&&!pending.some(p=>p.ref===ref))throw proof.error;
+        const hashes=proof.kind==='missing'?[]:(proof.kind==='stream'?proof.snapshot.hashes:proof.hashes).slice();
         const final=ref.startsWith('l5:')?await this.storage.readFinal?.(ref):null;
         if(final)hashes.push(final.object_hash,...final.objects.map(o=>o.key),...final.retained_objects?.map(o=>o.key)??[]);
         intent={principal_id:principal,raw_ref:ref,objects:[...new Set([...hashes,...pending.filter(p=>p.ref===ref).map(p=>p.hash)])]};
         const bytes=Buffer.from(canonical(intent));
-        if(this.storage.publishIngressMeta)await this.storage.publishIngressMeta('owner-deletions',key,bytes);else await this.storage.publish('owner-deletions',key,bytes);}
+        const disk=this.storage;
+        if(disk instanceof PosixStorage)await disk.publishIngressMeta('owner-deletions',key,bytes,()=>disk.revokeSessionReads(ref));
+        else if(disk.publishIngressMeta)await disk.publishIngressMeta('owner-deletions',key,bytes);else await disk.publish('owner-deletions',key,bytes);}
       check(intent.principal_id===principal&&(!intent.raw_ref||intent.raw_ref===ref),'RAW_ACCESS_DENIED',403);
+      if(this.storage instanceof PosixStorage)this.storage.revokeSessionReads(ref);
       const final=ref.startsWith('l5:')?await this.storage.readFinal?.(ref):null;
       const owned=[...derivations].filter(([,d])=>d.raw_ref===ref),derivedHashes=owned.flatMap(([,d])=>d.hashes);
       const keys=[...new Set([...(intent.derivations??[]),...owned.map(([key])=>key)])];
@@ -630,6 +969,8 @@ export class RawArchive implements OriginalArchive {
       for(const key of intent.derivations??[])remove.push(...['derived-manifests','derivation-attempts','derivation-settlements'].map(namespace=>({namespace,key})));
       remove.push(...intent.records??[]);
     }
+    // Invalidate prepared proofs as soon as all target owners have been authorized.
+    for(const ref of targets){this.streams.invalidateHead(ref);this.tierIdleHeads.delete(ref);}
     const deleted=new Set<string>();for(const key of await this.storage.list('owner-deletions')){
       const intent=JSON.parse(Buffer.from(await this.storage.read('owner-deletions',key)).toString());deleted.add(intent.raw_ref??`l5:${key}`);}
     const liveRefs=new Set<string>(),sharedRecords=new Set<string>(),removedFinals:FinalSession[]=[];
@@ -675,8 +1016,10 @@ export class RawArchive implements OriginalArchive {
     for(const hash of preserved)objects.delete(hash);
     remove.push(...[...objects].map(key=>({namespace:'objects',key})),...rawRefs.filter(ref=>ref.startsWith('l5:')).map(ref=>({namespace:'session-ends',key:ref.slice(3)})));
     const exclusive=remove.filter(record=>!sharedRecords.has(`${record.namespace}:${record.key}`));
+    // Only the sources about to be deleted may lose their unfinished cold jobs.
+    await (this.storage as PosixStorage).cold?.cancelPendingMultipart(exclusive);
     await this.notifyRemoval(principal,targets);
-    await this.removeColdRecords(exclusive);await this.storage.removeSessions?.([...targets].filter(ref=>ref.startsWith('l5:')));await this.storage.removeOriginals(exclusive);return {status:'deleted'};
+    await this.removeColdRecords(exclusive);await this.storage.removeSessions?.([...targets]);await this.storage.removeOriginals(exclusive);return {status:'deleted'};
   }
   private validateOriginalBytes(manifest:Manifest):void {
     check(Number.isSafeInteger(manifest.bytes)&&(manifest.bytes>0||manifest.bytes===0&&
@@ -700,12 +1043,15 @@ export class RawArchive implements OriginalArchive {
     const cold=(this.storage as PosixStorage).cold;if(!cold)return;
     const removed=new Set(records.map(r=>`${r.namespace}:${r.key}`)),packs=new Set([
       ...(await cold.locations(records)).map(r=>r.pack),...(await cold.packs('unreferenced')).map(p=>p.key)]);
+    const pins=await this.snapshotPins(),handled=new Set<string>();
     for(const pack of packs){const locations=await cold.locations(undefined,pack);
       const keep=locations.filter(r=>!removed.has(`${r.namespace}:${r.key}`));
       if(keep.length){const data=await cold.records(pack);await this.storage.moveCold!(data.filter(r=>keep.some(k=>k.namespace===r.namespace&&k.key===r.key)));}
       await cold.forget(records,pack);
-      if(!(await this.snapshotPins()).has(pack))await cold.removePack(pack);
+      if(!pins.has(pack)){await cold.removePack(pack);handled.add(pack);}
     }
+    // Dropping a multipart anchor can make its children newly unreferenced.
+    for(const pack of await cold.packs('unreferenced'))if(!pins.has(pack.key)&&!handled.has(pack.key))await cold.removePack(pack.key);
   }
   async retainBackupDependencies(id:string):Promise<{packs:number;bytes:number}>{
     check(/^[a-f0-9]{64}$/u.test(id),'INVALID_BACKUP_ID');
@@ -727,52 +1073,26 @@ export class RawArchive implements OriginalArchive {
       for(const pack of receipt.dependency_packs)pins.add(pack.key);}
     return pins;
   }
-  private async copySnapshotTree(source:string,target:string,consumer=false){
-    await fs.mkdir(target,{recursive:true,mode:0o700});let bytes=0;
-    for await(const entry of await fs.opendir(source)){
-      const from=join(source,entry.name),to=join(target,entry.name),root=(this.storage as PosixStorage).root;
-      if(entry.name==='.snapshots'||entry.name==='.raw-ingress-reserve'||source===(this.storage as PosixStorage).root&&['snapshot.json','voiceprints'].includes(entry.name)||entry.name.startsWith('.pending-')||
-        ['-wal','-shm','-journal'].some(suffix=>entry.name.endsWith(suffix)))continue;
-      check(!entry.isSymbolicLink(),'UNSAFE_ARCHIVE_SNAPSHOT',500);
-      if(entry.isDirectory())bytes+=await this.copySnapshotTree(from,to,consumer);
-      else{check(entry.isFile(),'UNSAFE_ARCHIVE_SNAPSHOT',500);
-        if(!consumer&&source===join(root,'objects'))await fs.link(from,to);
-        else{const input=await fs.open(from,constants.O_RDONLY|constants.O_NOFOLLOW);try{
-          const before=await input.stat(),header=Buffer.alloc(16);await input.read(header,0,16,0);
-          if(header.equals(Buffer.from('SQLite format 3\0'))){const db=new DatabaseSync(from,{readOnly:true});try{
-            const pages=db.prepare('PRAGMA page_count').get()!.page_count as number,pageSize=db.prepare('PRAGMA page_size').get()!.page_size as number;
-            await (this.storage as PosixStorage).reserve(pages*pageSize);await backup(db,to);
-          }finally{db.close();}}
-          else{await (this.storage as PosixStorage).reserve(before.size);await fs.copyFile(from,to);const after=await fs.stat(from);
-            check(before.ino===after.ino&&before.size===after.size&&before.mtimeMs===after.mtimeMs,'ARCHIVE_SNAPSHOT_CONSUMER_CHANGED',409);}
-          const output=await fs.open(to,constants.O_RDONLY|constants.O_NOFOLLOW);try{await output.sync();}finally{await output.close();}
-        }finally{await input.close();}}
-        bytes+=(await fs.stat(to)).size;}
-    }const directory=await fs.open(target,'r');try{await directory.sync();}finally{await directory.close();}return bytes;
-  }
-  /** A coherent archive cut. Hard links pin hot bytes; the durable manifest pins cold dependencies during transfer. */
+  /** A coherent independent hot copy; the durable manifest pins versioned cold dependencies during transfer. */
   async snapshot(includeConsumerState=false){return this.exclusively(async()=>{
     check(this.storage instanceof PosixStorage,'ARCHIVE_SNAPSHOT_STORAGE_REQUIRED',503);
     const disk=this.storage,source=disk.root,id=randomBytes(32).toString('hex'),target=join(source,'.snapshots',id),pending=join(source,'.snapshots',`.pending-${id}`);
     const dependency_packs=(await disk.cold?.packs(true)??[]).map(p=>({key:p.key,size:p.size}));
     const receipt={schema:'paios.archive.snapshot.v1' as const,snapshot_id:id,root:target,dependency_mode:'remote-versioned' as const,dependency_packs,hot_bytes:0,reserve_bytes:disk.reserveBytes,
-      ...(includeConsumerState?{consumer_root:join(target,'.consumer-state'),consumer_roots:['resources','state'],consumer_bytes:0}:{})};
-    try{await disk.withOriginalWrite(async()=>{
-      await fs.mkdir(pending,{recursive:true,mode:0o700});
-      if(includeConsumerState){
-        await fs.mkdir(join(pending,'.consumer-state'),{mode:0o700});
-        for(const name of receipt.consumer_roots!){const root=join(dirname(source),name);
-          try{check((await fs.lstat(root)).isDirectory(),'UNSAFE_ARCHIVE_SNAPSHOT',500);}
-          catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
-          receipt.consumer_bytes!+=await this.copySnapshotTree(root,join(pending,'.consumer-state',name),true);
-        }
-      }
-      receipt.hot_bytes=await this.copySnapshotTree(source,pending);
+      deletion_policy:'current-owner-required' as const,
+      deletion_authority:undefined as DeletionCut|undefined,
+      ...(includeConsumerState?{consumer_root:join(target,'.consumer-state'),consumer_roots:[...SNAPSHOT_CONSUMERS],consumer_bytes:0}:{})};
+    try{await disk.withOriginalWrite(()=>sealOwnerDeletions(disk,async cut=>{
+      receipt.deletion_authority=cut;
+      await disk.sealSegments();
+      const copied=await snapshotCharge(source,includeConsumerState,check,{target:pending,reserve:bytes=>disk.reserve(bytes,pending)});
+      receipt.hot_bytes=copied.hot_bytes;
+      if(includeConsumerState)receipt.consumer_bytes=copied.consumer_bytes;
       const handle=await fs.open(join(pending,'snapshot.json'),'wx',0o600);
       try{await handle.writeFile(canonical(receipt));await handle.sync();}finally{await handle.close();}
       const directory=await fs.open(pending,'r');try{await directory.sync();}finally{await directory.close();}
       await fs.rename(pending,target);const parent=await fs.open(join(source,'.snapshots'),'r');try{await parent.sync();}finally{await parent.close();}
-    });return receipt;}catch(error){await fs.rm(pending,{recursive:true,force:true});await fs.rm(target,{recursive:true,force:true});
+    }));return receipt;}catch(error){await fs.rm(pending,{recursive:true,force:true});await fs.rm(target,{recursive:true,force:true});
       if((error as NodeJS.ErrnoException).code==='ENOSPC')this.notify('L5_BACKUP_DISK_RESERVE_EXHAUSTED');throw error;}
   });}
   async releaseSnapshot(id:string,retainDependencies=false){return this.exclusively(async()=>{
@@ -783,11 +1103,15 @@ export class RawArchive implements OriginalArchive {
     const cold=this.storage.cold;if(cold){const referenced=new Set((await cold.packs(true)).map(p=>p.key)),pins=await this.snapshotPins();
       for(const p of receipt.dependency_packs)if(!referenced.has(p.key)&&!pins.has(p.key))await cold.removePack(p.key);}
   });}
-  /** Explicit restore verifies the versioned dependencies and preserves their cold locations. */
-  async restoreSnapshot(){return this.exclusively(async()=>{
+  /** Recovery needs the current deletion owner, separately retained from the historical cut. */
+  async restoreSnapshot(deletionAuthority:RawArchive){
+    check(this.storage instanceof PosixStorage&&deletionAuthority?.storage instanceof PosixStorage&&
+      deletionAuthority.storage.root!==this.storage.root,'ARCHIVE_SNAPSHOT_DELETION_AUTHORITY_REQUIRED',503);
+    return deletionAuthority.exclusively(()=>this.exclusively(()=>this.systemRead(async()=>{
     check(this.storage instanceof PosixStorage,'ARCHIVE_SNAPSHOT_STORAGE_REQUIRED',503);
     const disk=this.storage,receipt=JSON.parse(await fs.readFile(join(disk.root,'snapshot.json'),'utf8'));
     check(receipt.schema==='paios.archive.snapshot.v1'&&receipt.dependency_mode==='remote-versioned'&&Array.isArray(receipt.dependency_packs),'ARCHIVE_SNAPSHOT_INVALID',500);
+    return withCurrentOwnerDeletions(deletionAuthority.storage as PosixStorage,receipt.deletion_authority,async deletions=>{
     await disk.publishRestored('backup-dependencies',receipt.snapshot_id,Buffer.from(canonical(receipt)));
     const sizes=new Map((await disk.cold?.packs()??[]).map(p=>[p.key,p.size]));
     let objects=0;for(const pack of receipt.dependency_packs){check(disk.cold,'ARCHIVE_SNAPSHOT_CODEC_REQUIRED',503);
@@ -795,10 +1119,17 @@ export class RawArchive implements OriginalArchive {
       const records=await disk.cold.records(pack.key);
       objects+=records.filter(r=>r.namespace==='objects').length;
     }
-    await disk.withOriginalWrite(async()=>{for(const key of await this.storage.list('owner-deletions')){
+    await disk.withOriginalWrite(()=>sealOwnerDeletions(disk,async()=>{
+      // Detached immutable backups cannot receive later deletions. Merge the current owner's durable intents first.
+      for(const key of deletions){
+        const bytes=await deletionAuthority.storage.read('owner-deletions',key);
+        const saved=await disk.publishIngressMeta('owner-deletions',key,bytes);
+        if(!Buffer.from(saved).equals(bytes))await disk.replace('owner-deletions',key,bytes);
+      }
+      for(const key of await this.storage.list('owner-deletions')){
       const intent=JSON.parse(Buffer.from(await this.storage.read('owner-deletions',key)).toString());
       await this.deleteManyOwned([intent.raw_ref??`l5:${key}`],intent.principal_id);
-    }});
+    }}));
     if(receipt.consumer_root){const labels=join(dirname(disk.root),'state','call-turns');let files:string[]=[];
     try{files=await fs.readdir(labels);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
     for(const file of files.filter(file=>file.endsWith('.json'))){
@@ -809,8 +1140,8 @@ export class RawArchive implements OriginalArchive {
           else await this.read(event.raw_ref,event.principal_id,event.archive_revision);}
         catch(error){if(!(error instanceof ContractError&&error.code==='RAW_DELETED'))throw error;}
       }
-    }}return {packs:receipt.dependency_packs.length,objects};
-  });}
+    }}return {packs:receipt.dependency_packs.length,objects};});
+  })));}
   async uploadBackup(name:string,bytes:Uint8Array){check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/u.test(name),'BACKUP_NAME_INVALID');
     const cold=(this.storage as PosixStorage).cold;check(cold,'COLD_STORAGE_NOT_CONFIGURED',503);
     const receipt=await cold.upload(`backups/${name}`,bytes);return {name,size:receipt.size,sha256:receipt.hash};}
@@ -832,8 +1163,9 @@ export class RawArchive implements OriginalArchive {
     check(record.kind==='original'&&canonical(this.originalEvent(record,original.raw_ref))===canonical(original),'DERIVATION_SOURCE_MISMATCH');
     return this.derivatives.read(original,ref);
   }
-  /** Actual L5 evidence check, not a reference-shape or model-content check. */
-  async validateEvidence(d:ProcessedEvent):Promise<boolean> {
+  /** Actual L5 evidence check, not a reference-shape or model-content check. A system read. */
+  validateEvidence(d:ProcessedEvent):Promise<boolean> {return this.systemRead(()=>this.validateEvidenceOwned(d));}
+  private async validateEvidenceOwned(d:ProcessedEvent):Promise<boolean> {
     try {
       validateProcessed(d);
       // The proof, never the whole lane's bytes: a wake turn late in a 10-minute lane read ~17 MB here.

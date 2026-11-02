@@ -3,7 +3,7 @@ import test from 'node:test';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {receipt,succeeded,unknown,value,type Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
+import {receipt,succeeded,unknown,failed,waiting,value,effect,type Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
 import {result,type ResultInput} from '../../../../../capability/packages/ts-host/result.ts';
 import {receiptFacts,recordFacts,renderFacts} from '../src/capability/renderer.ts';
 import {checkReport,factCarried} from '../src/capability/checker.ts';
@@ -73,6 +73,70 @@ test('omissions are reported and repaired without expanding the list; contradict
   assert.ok(checkReport('失败了。',[unresolved],'',receiptFacts([unresolved])).removed.some(row=>row.reasons.includes('status_conflict')));
   assert.ok(checkReport('face_recognition：是。',[body],'',facts).removed.some(row=>row.reasons.includes('value_conflict')));
   assert.ok(checkReport('people[0].display_name是张三。',[body],'',facts).removed.some(row=>row.reasons.includes('value_conflict')));
+});
+
+test('send-completion phrases are succeeded claims for every capability, so an unconfirmed send cannot carry them',()=>{
+  const pending=unknown({effects:[effect('send','wechat:name:张三','send','unknown','')],
+    unknowns:[{about:'wechat:name:张三',why:'未核实送达'}]});
+  const sent=succeeded({effects:[effect('send','email:owner@example.com','send','service_ack','transport ACK')]});
+  for(const sentence of ['合同文件已发送给张三。','文件已经发给张三了。','文件发出去了。','我已经发过去了。','照片发好了。',
+    '文件已发给张三。','文件发送成功。','文件已发出。']){
+    const checked=checkReport(sentence,[pending],'',receiptFacts([pending]));
+    assert.ok(checked.removed.some(row=>row.sentence===sentence&&row.reasons.includes('status_conflict')),sentence);
+    assert.ok(!checkReport(sentence,[sent],'',receiptFacts([sent])).removed.some(row=>row.reasons.includes('status_conflict')),sentence);
+  }
+  for(const sentence of ['还不能确认文件是否已发送。','我无法确认已发送，需要先核对。']){
+    assert.ok(!checkReport(sentence,[pending],'',receiptFacts([pending])).removed.some(row=>row.reasons.includes('status_conflict')),sentence);
+  }
+});
+
+test('honest negations, doubts and confirmation-card sentences are never stripped as send claims',()=>{
+  const refused=failed({status:{reason_code:'WECHAT_DRAFT_NOT_EMPTY'}});
+  const pending=unknown({effects:[effect('send','wechat:name:张三','send','unknown','')]});
+  const card=waiting({status:{reason_code:'needs_confirmation'},next:{waiting_on:'owner'}});
+  for(const [sentence,body] of [['文件没有发送成功。',refused],['文件未发送成功，草稿框里有内容。',refused],
+    ['还不知道是否发送成功。',pending],['我不确定已发送，需要先核对。',pending],['还不能确认已经发出。',pending],
+    ['我已发给你一张确认卡。',card],['确认卡已发送到你的手机。',card]] as [string,Receipt][]){
+    const checked=checkReport(sentence,[body],'',receiptFacts([body]));
+    assert.ok(!checked.removed.some(row=>row.reasons.includes('status_conflict')),sentence+JSON.stringify(checked.removed));
+    assert.ok(checked.text.includes(sentence.replace(/[。]$/u,'')),sentence+' → '+checked.text);
+  }
+});
+
+test('a sent claim needs an acknowledged send-class effect in the same round, whatever else succeeded',()=>{
+  const release=succeeded({effects:[effect('workspace','copy','release_snapshot','verified','not delivery evidence')]});
+  const sent=succeeded({effects:[effect('send','email:owner@example.com','send','service_ack','transport ACK')]});
+  for(const sentence of ['合同文件已发送给张三。','文件已经发给张三了。']){
+    const alone=checkReport(sentence,[release],'',receiptFacts([release]));
+    assert.ok(alone.removed.some(row=>row.reasons.includes('effect_unproven')),sentence);
+    assert.ok(!checkReport(sentence,[release,sent],'',receiptFacts([release,sent])).removed.length,sentence);
+  }
+  assert.ok(!checkReport('副本已释放。',[release],'',receiptFacts([release])).removed.length);
+});
+
+test('a negation or doubt strips a send claim only when it applies directly to the send verb (RR12-P2-02)',()=>{
+  const refused=failed({status:{reason_code:'WECHAT_DRAFT_NOT_EMPTY'}});
+  const pending=unknown({effects:[effect('send','wechat:name:张三','send','unknown','')]});
+  for(const [sentence,body] of [['原图未经压缩已发送给张三。',refused],['我没有改动内容已经发给张三了。',refused],
+    ['他看没看我不清楚但已发送。',pending],['文件已发给张三并附上了确认卡。',refused],['不管他是否在线都已发出。',pending]] as [string,Receipt][]){
+    const checked=checkReport(sentence,[body],'',receiptFacts([body]));
+    assert.ok(checked.removed.some(row=>row.sentence===sentence&&row.reasons.includes('status_conflict')),sentence+' → '+checked.text);
+  }
+});
+
+test('owner-directed codes, delivery to the owner and possible sends keep honest sentences (RR12-P2-03)',()=>{
+  const login=waiting({status:{reason_code:'needs_code'},next:{waiting_on:'owner'}});
+  const report=succeeded({effects:[effect('workspace','report.pdf','write','verified','file written')]});
+  const pending=unknown({effects:[effect('send','wechat:name:张三','send','unknown','')]});
+  const mail=succeeded({effects:[effect('send','email:zhang@example.com','send','service_ack','transport ACK')]});
+  const refused=failed({status:{reason_code:'WECHAT_DRAFT_NOT_EMPTY'}});
+  for(const [sentence,body] of [['验证码已发送到你的手机，请把验证码告诉我。',login],['报告已发给你了。',report],
+    ['消息可能已发出，但还没核实。',pending],['邮件已发送给张三。',mail],['文件没有发送成功。',refused]] as [string,Receipt][]){
+    const checked=checkReport(sentence,[body],'',receiptFacts([body]));
+    assert.deepEqual(checked.removed,[],sentence+' → '+checked.text);
+  }
+  const thirdParty=checkReport('报告已发送给张三。',[report],'',receiptFacts([report]));
+  assert.ok(thirdParty.removed.some(row=>row.reasons.includes('effect_unproven')),'a third-party recipient still needs a send effect');
 });
 
 test('a general fact budget records deferred facts and never acknowledges their hidden details',async t=>{

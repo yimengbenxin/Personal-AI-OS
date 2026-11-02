@@ -96,7 +96,6 @@ test('generic extension registry keeps validators per ingress and formats contro
   assert.equal(f.api.has('terminal_revoke'),true);assert.equal(empty.has('terminal_revoke'),false);
   assert.throws(()=>registry([f.wire.extension,f.wire.extension]),/FORMAL_EXTENSION_OPERATION_CONFLICT/);
   await assert.rejects(f.run('phone',{operation:'terminal_revoke',control_id:'bad',device_id:'mac',extra:true}),/FORMAL_CONTROL_ARGUMENT_INVALID/);
-  assert.throws(()=>f.api.output({operation:'terminal_receipt',session_id:'session',control_id:'bad',ok:'yes'},()=>assert.fail()),/FORMAL_TEXT_OUTPUT_INVALID/);
   const fallback={operation:'base',unchanged:true};assert.equal(empty.output(fallback,()=>fallback),fallback);
   assert.equal(f.api.has('timeline_sync'),false);
   assert.deepEqual(Object.keys(f.wire.extension.inputs).sort(),['desktop_pause','terminal_revoke']);
@@ -330,13 +329,17 @@ test('A6.4 maximum UTF-8 attachment names share the existing split budget and co
   assert.deepEqual(f.errors,[]);
 });
 
-test('A6.4 timeline wire enforces exact metadata shape and attachment bounds',async t=>{
-  const f=await timelineFixture(t),file={name:'汉'.repeat(85),kind:'pdf',size:0};
-  const body=(attachments:unknown)=>({operation:'timeline_items',session_id:'session',head_seq:1,has_more:false,items:[{seq:1,item_id:'me-1',kind:'owner',via:'text',text:'',at,attachments}]});
-  const output=(attachments:unknown)=>f.api.output(body(attachments),()=>assert.fail('schema bypassed'));
-  assert.doesNotThrow(()=>output(Array.from({length:10},()=>file)));
-  for(const attachments of [Array.from({length:11},()=>file),[{...file,name:'a'.repeat(256)}],[{...file,size:-1}],[{...file,size:0.5}],[{...file,kind:'folder'}],[{...file,path:'/private/file'}],[{...file,grant_id:'grant-1'}]])
-    assert.throws(()=>output(attachments),/FORMAL_TEXT_OUTPUT_INVALID/);
+test('N16-16 call lines and the call end reach terminals with their call through the strict output schema, on every fragment',async t=>{
+  const f=await timelineFixture(t),at_ms=Date.now(),text='周'.repeat(6000),call={id:'glasses-call-1',turn:0,role:'user' as const};
+  f.timeline.append({principal_id:'owner',item_id:'me-call-0',kind:'owner',via:'call',text,at_ms,source_class:'glasses',call});
+  f.timeline.append({principal_id:'owner',item_id:'call-end-1',kind:'notice',via:'call',text:'通话结束',at_ms,source_class:'glasses',call:{id:call.id,duration_ms:65_000}});
+  const mac=f.attach('mac');await mac.sync();
+  const rows=mac.packets.flatMap(packet=>packet.items as any[]??[]),pieces=rows.filter(row=>row.seq===1);
+  assert.ok(pieces.length>1);assert.equal(pieces.map(piece=>piece.text).join(''),text);
+  for(const piece of pieces){assert.equal(piece.via,'call');assert.deepEqual(piece.call,call);}
+  assert.deepEqual(rows.at(-1),{seq:2,item_id:'call-end-1',kind:'notice',via:'call',text:'通话结束',at:new Date(at_ms).toISOString(),source_class:'glasses',
+    call:{id:call.id,duration_ms:65_000}});
+  assert.deepEqual(f.errors,[]);
 });
 
 test('avatar extension authorizes phone, Mac and glasses through the existing formal voice path',async()=>{

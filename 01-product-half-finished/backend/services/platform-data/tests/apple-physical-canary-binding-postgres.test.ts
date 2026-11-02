@@ -157,6 +157,7 @@ interface FakePoolOptions {
 
 class FakePool {
   row: Record<string, unknown> | undefined;
+  pairedDevice: Record<string, unknown> | undefined;
   readonly watchLeases = new Map<string, Record<string, unknown>>();
   readonly ledger = new Map<string, Record<string, unknown>>();
   readonly outbox = new Map<string, Record<string, unknown>>();
@@ -293,6 +294,16 @@ class FakeClient {
       const row = this.pool.row;
       if (row === undefined) return result();
       return result(this.pool.options.multipleActive ? [clone(row), clone(row)] : [clone(row)]);
+    }
+    if (sql.includes("FROM paired_devices WHERE user_id=$1 AND device_id=$2")) {
+      const row = this.pool.pairedDevice;
+      if (row === undefined || row.user_id !== values[0] || row.device_id !== values[1]) return result();
+      return result([{ ...clone(row), observed_at: this.pool.now }]);
+    }
+    if (sql.includes("FROM paired_devices WHERE watch_binding->>'bindingId'=$1")) {
+      const row = this.pool.pairedDevice;
+      if (row === undefined || (row.watch_binding as Record<string, unknown> | null)?.bindingId !== values[0]) return result();
+      return result([clone(row)]);
     }
     if (sql.startsWith("SELECT s.user_id, il.device_id")) {
       return result([{ user_id: USER_ID, device_id: IPHONE_DEVICE_ID,
@@ -911,7 +922,7 @@ test("0005 migration is ordered, symmetric, exact-scope and statically fail clos
   }
   assert.doesNotMatch(source, /\.end\s*\(|createPostgresPool|console\.|LiveKit|E2EE|token mint|startService/iu);
   const writeTargets = [...source.matchAll(/(?:INSERT INTO|UPDATE) ([a-z_]+)/gu)].map((match) => match[1]);
-  assert.deepEqual([...new Set(writeTargets)].sort(), ["apple_physical_canary_bindings", "device_leases"]);
+  assert.deepEqual([...new Set(writeTargets)].sort(), ["apple_physical_canary_bindings", "device_leases", "paired_devices"]);
   assert.doesNotMatch(source, /(?:INSERT INTO|UPDATE) realtime_sessions/u);
 });
 
@@ -1034,100 +1045,121 @@ test("0005 down separates PG18 NOT NULL rows and rejects business or nullability
   assert.notDeepEqual(["revoked_at", "state"], expectedNullable);
 });
 
-// The fixture starts with the same issued lease, then supplies the formal receipt discriminator.
-async function formalHarness(options: FakePoolOptions = {}) {
-  const h = harness(options);
-  const legacy = await h.port.issue(input({ ttlSeconds: 600 }));
-  const body = { ...legacy, kind: "t02.apple.watch-binding.v1" as const, pairVersion: "1",
-    installationId: RAW_WATCH_CLIENT, userId: USER_ID, principalRef: "phone-principal", status: "active" as const };
-  const { canonicalPayloadSha256: _old, ...clean } = body;
-  const receipt: AppleFormalWatchBindingReceipt = { ...clean, canonicalPayloadSha256: createHash("sha256")
-    .update(`paios.t02.apple-watch-binding.receipt.v1\n${stable(clean)}`).digest("hex") };
-  Object.assign(h.pool.row!, { companion_source: "apple_watch_binding_v1", pair_version: "1", user_id: USER_ID,
-    principal_ref: receipt.principalRef, watch_installation_id: receipt.installationId,
-    canonical_payload_sha256: receipt.canonicalPayloadSha256, receipt_jcs: stable(receipt) });
-  const auth = { userId: USER_ID, deviceId: IPHONE_DEVICE_ID, principalRef: receipt.principalRef,
-    expiresAt: AUTHORITY_EXPIRES, purpose: "apple-physical-canary", policyDecisionRef: { ref: "policy-apple-141" },
-    capabilities: ["apple_companion"] };
+// Formal bindings are read from the paired iPhone row, independently of sessions and leases.
+async function formalHarness() {
+  const h = harness();
+  const body = {
+    bindingId: SESSION_ID,
+    idempotencyKey: "apple-watch-formal-idempotency-141",
+    iphone: { deviceId: IPHONE_DEVICE_ID, clientInstanceId: IPHONE_LEASE_ID },
+    issuedAt: NOW,
+    kind: "t02.apple.watch-binding.v2" as const,
+    objectVersion: "1",
+    requestFingerprintSha256: HASH,
+    requestId: "apple-watch-formal-request-141",
+    watch: { deviceId: WATCH_LEASE_ID, clientInstanceId: CONTINUITY_ID },
+    pairVersion: "1",
+    installationId: RAW_WATCH_DEVICE,
+    userId: USER_ID,
+    principalRef: USER_ID,
+    status: "active" as const,
+  } satisfies Omit<AppleFormalWatchBindingReceipt, "canonicalPayloadSha256">;
+  const receipt: AppleFormalWatchBindingReceipt = {
+    ...body,
+    canonicalPayloadSha256: createHash("sha256")
+      .update(`paios.t02.apple-watch-binding.receipt.v2\n${stable(body)}`).digest("hex"),
+  };
+  const auth = {
+    userId: USER_ID,
+    deviceId: IPHONE_DEVICE_ID,
+    principalRef: USER_ID,
+    expiresAt: AUTHORITY_EXPIRES,
+    purpose: "apple-physical-canary",
+    policyDecisionRef: { ref: "policy-apple-141" },
+    capabilities: ["audio", "data"],
+  };
+  h.pool.pairedDevice = {
+    device_id: IPHONE_DEVICE_ID,
+    user_id: USER_ID,
+    device_class: "iphone",
+    status: "active",
+    governance: { policy_decision_refs: [auth.policyDecisionRef], purpose_scopes: [auth.purpose] },
+    media: auth.capabilities,
+    watch_binding: body,
+    watch_token_sha256: HASH,
+    watch_token_expires_at: AUTHORITY_EXPIRES,
+    watch_token_revoked: false,
+  };
   const port = createApplePhysicalCanaryBindingPostgres({ pool: h.pool as unknown as Pool,
     identity: h.identity, canonicalDeviceIssuer: h.canonicalDeviceIssuer,
     formalPrimaryAuthority: { resolve: async bearer => { assert.equal(bearer, auth); return auth; } } });
-  return { ...h, port, auth, receipt, read: () => port.readFormal({ realtimeSessionRef: SESSION_REF, iphoneDeviceLeaseRef: IPHONE_LEASE_REF }, auth) };
+  return {
+    ...h,
+    port,
+    auth,
+    receipt,
+    read: () => port.readFormal({}, auth),
+  };
 }
 
-test("authenticated formal read renews the same Watch after 600 seconds and caps its lease at the live parent", async () => {
+test("authenticated formal read returns the pairing-owned Watch after the old session expiry window without renewing it", async () => {
   const h = await formalHarness();
-  h.pool.now = "2026-08-30T10:10:01.000Z";
-  const renewed = await h.read();
-  assert.deepEqual(renewed.pairState, { pairVersion: "1", status: "active", requiresRebind: false });
-  assert.equal(renewed.binding?.expiresAt, "2026-08-30T10:20:01.000Z");
-  assert.deepEqual({ ...renewed.binding, expiresAt: h.receipt.expiresAt,
-    canonicalPayloadSha256: h.receipt.canonicalPayloadSha256 }, h.receipt);
-  const child = h.pool.watchLeases.get(WATCH_LEASE_ID)!;
-  assert.equal(child.expires_at, renewed.binding?.expiresAt);
-  assert.equal(child.lease_version, "2"); assert.equal(child.fencing_token, "2");
-  const writes = h.pool.writes;
-  assert.deepEqual(await h.read(), renewed);
-  assert.equal(h.pool.writes, writes, "repeated reads outside the renewal window do not mutate leases");
-  h.pool.now = "2026-08-30T10:59:00.000Z";
-  assert.equal((await h.read()).binding?.expiresAt, AUTHORITY_EXPIRES);
-  h.pool.now = AUTHORITY_EXPIRES;
-  await assert.rejects(h.read(), /AUTHORITY_MISMATCH|PRIMARY_.*EXPIRED/);
+  // This is later than the old ten-minute session-bound receipt expiry.
+  h.pool.now = "2026-08-30T10:20:01.000Z";
+  const before = h.pool.writes;
+  const read = await h.read();
+  assert.deepEqual(read.pairState, { pairVersion: "1", status: "active", requiresRebind: false });
+  assert.deepEqual(read.binding, h.receipt);
+  assert.deepEqual(await h.port.read(h.receipt.bindingId), h.receipt);
+  assert.equal(Object.hasOwn(read.binding!, "realtimeSessionRef"), false);
+  assert.equal(Object.hasOwn(read.binding!, "expiresAt"), false);
+  assert.equal(Object.hasOwn(read.binding!.iphone, "deviceLeaseRef"), false);
+  assert.equal(Object.hasOwn(read.binding!.watch, "deviceLeaseRef"), false);
+  assert.equal(Object.hasOwn(h.pool.pairedDevice!.watch_binding as object, "canonicalPayloadSha256"), false);
+  assert.equal(h.pool.writes, before);
+  assert.equal(h.pool.row, undefined, "formal reads do not materialize a session-scoped canary row");
+  assert.equal(h.pool.watchLeases.size, 0, "formal reads do not renew or recreate a companion lease");
+  assert.equal(h.pool.statements.some(sql => /FROM realtime_sessions|FROM device_leases/iu.test(sql)), false,
+    "formal pairing reads do not consult session or lease state");
 });
 
-test("formal renewal cannot revive revoked identity or follow parent rotation", async () => {
-  for (const failure of ["revoked", "principal", "parent", "lease", "released"] as const) {
+test("formal read rejects an inactive or mismatched paired iPhone authority", async () => {
+  for (const alter of [
+    (h: Awaited<ReturnType<typeof formalHarness>>) => { h.auth.principalRef = CONTINUITY_ID; },
+    (h: Awaited<ReturnType<typeof formalHarness>>) => { h.pool.pairedDevice!.status = "revoked"; },
+    (h: Awaited<ReturnType<typeof formalHarness>>) => { h.pool.pairedDevice!.device_class = "watch"; },
+    (h: Awaited<ReturnType<typeof formalHarness>>) => { h.pool.now = AUTHORITY_EXPIRES; },
+  ]) {
     const h = await formalHarness();
-    h.pool.now = "2026-08-30T10:10:01.000Z";
-    if (failure === "principal") h.auth.principalRef = "different-principal";
-    if (failure === "parent" || failure === "lease") {
-      const receipt = failure === "parent"
-        ? { ...h.receipt, realtimeSessionRef: { ...SESSION_REF, ref_id: WATCH_LEASE_ID } }
-        : { ...h.receipt, iphone: { ...h.receipt.iphone, deviceLeaseRef: { ...IPHONE_LEASE_REF, ref_id: "019b0000-0000-7000-8000-000000000199" } } };
-      const { canonicalPayloadSha256: _old, ...clean } = receipt;
-      receipt.canonicalPayloadSha256 = createHash("sha256").update(`paios.t02.apple-watch-binding.receipt.v1\n${stable(clean)}`).digest("hex");
-      Object.assign(h.pool.row!, { realtime_session_ref: receipt.realtimeSessionRef,
-        session_ref_id: (receipt.realtimeSessionRef as any).ref_id, iphone_device_lease_ref: receipt.iphone.deviceLeaseRef,
-        iphone_lease_ref_id: (receipt.iphone.deviceLeaseRef as any).ref_id,
-        canonical_payload_sha256: receipt.canonicalPayloadSha256, receipt_jcs: stable(receipt) });
-    }
-    if (failure === "revoked") {
-      const receipt = { ...h.receipt, status: "revoked" as const };
-      const { canonicalPayloadSha256: _old, ...clean } = receipt;
-      receipt.canonicalPayloadSha256 = createHash("sha256").update(`paios.t02.apple-watch-binding.receipt.v1\n${stable(clean)}`).digest("hex");
-      Object.assign(h.pool.row!, { state: "revoked", revoked_at: h.pool.now,
-        canonical_payload_sha256: receipt.canonicalPayloadSha256, receipt_jcs: stable(receipt) });
-    }
-    if (failure === "released") h.pool.watchLeases.get(WATCH_LEASE_ID)!.state = "released";
-    const before = h.pool.writes;
-    {
-      const result = await h.read();
-      assert.equal(result.pairState.requiresRebind, true, failure);
-      assert.equal(result.binding, undefined);
-    }
-    assert.equal(h.pool.writes, before, failure + " must not renew");
+    alter(h);
+    await assert.rejects(h.read(), /APPLE_FORMAL_WATCH_AUTHORITY_MISMATCH/u);
+    assert.equal(h.pool.writes, 0);
   }
 });
 
-
-test("formal renewal needs live authenticated owner and live parent authority", async () => {
-  for (const failure of ["owner", "bearer", "parent"] as const) {
-    const h = await formalHarness(failure === "parent" ? { authorityExpiresAt: "2026-08-30T10:10:00.000Z" } : {});
-    h.pool.now = "2026-08-30T10:10:01.000Z";
-    if (failure === "owner") h.auth.userId = CONTINUITY_ID;
-    if (failure === "bearer") h.auth.expiresAt = h.pool.now;
-    const before = h.pool.writes;
-    await assert.rejects(h.read(), /AUTHORITY_MISMATCH|PRIMARY_.*EXPIRED/);
-    assert.equal(h.pool.writes, before);
+test("formal read checks pairing governance, capabilities and purpose", async () => {
+  for (const alter of [
+    (h: Awaited<ReturnType<typeof formalHarness>>) => { h.pool.pairedDevice!.governance = { policy_decision_refs: [{ ref: "other-policy" }] }; },
+    (h: Awaited<ReturnType<typeof formalHarness>>) => { h.pool.pairedDevice!.media = ["data"]; },
+    (h: Awaited<ReturnType<typeof formalHarness>>) => {
+      const governance = h.pool.pairedDevice!.governance as Record<string, unknown>;
+      h.pool.pairedDevice!.governance = { ...governance, purpose_scopes: ["other-purpose"] };
+    },
+  ]) {
+    const h = await formalHarness();
+    alter(h);
+    await assert.rejects(h.read(), /APPLE_FORMAL_WATCH_AUTHORITY_POLICY_MISMATCH/u);
+    assert.equal(h.pool.writes, 0);
   }
 });
 
-test("formal renewal starts before expiry on the existing credential refresh schedule", async () => {
+test("formal read reports no binding when the authenticated paired iPhone has none", async () => {
   const h = await formalHarness();
-  h.pool.now = "2026-08-30T10:09:00.000Z";
-  const result = await h.read();
-  assert.equal(result.binding?.expiresAt, "2026-08-30T10:19:00.000Z");
-  assert.equal(result.binding?.pairVersion, "1");
-  assert.equal(result.binding?.installationId, h.receipt.installationId);
-  assert.equal(result.pairState.requiresRebind, false);
+  h.pool.pairedDevice!.watch_binding = null;
+  const read = await h.read();
+  assert.deepEqual(read, {
+    pairState: { pairVersion: "0", status: "absent", requiresRebind: false },
+    binding: undefined,
+  });
+  assert.equal(h.pool.writes, 0);
 });

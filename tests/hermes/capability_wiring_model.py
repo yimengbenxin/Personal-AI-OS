@@ -189,7 +189,6 @@ from tools.mcp_tool_discovery import discover_mcp_tools, _get_connected_server_f
 from tools.mcp_tool_lifecycle import shutdown_mcp_servers
 discover_mcp_tools()
 from gateway.session_context import set_session_vars, clear_session_vars, bind_api_run_conversation, reset_api_run_conversation
-from gateway.run_scope import restrict_agent, runtime_scope
 from tools import approval_context
 
 
@@ -208,10 +207,8 @@ try:
         policy = bind_api_run_conversation(run, session)
         approval = approval_context.set_current_session_key(run)
         agent = brain(config, tools=turn['tools'], session=session, max_tokens=None)
-        restrict_agent(agent, turn.get('scope', 'owner'))
         try:
-            with runtime_scope(turn.get('scope', 'owner')):
-                result = agent.run_conversation(turn['input'], system_message=turn['system'])
+            result = agent.run_conversation(turn['reserved_native_input'], system_message=turn['system'])
             messages = result.get('messages') or []
             answers = {m.get('tool_call_id'): m.get('content') for m in messages if m.get('role') == 'tool'}
             calls = [{'tool': call['function']['name'], 'args': json.loads(call['function']['arguments'] or '{}'),

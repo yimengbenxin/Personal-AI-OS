@@ -4,7 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {RunAdmission} from '../src/admission.ts';
-import {nativeRunStreamFixture,waitForNativeCondition} from './native-run-stream-fixture.ts';
+import {nativeRunStreamFixture,waitForCondition as until} from './native-run-stream-fixture.ts';
 import {HermesClient,NATIVE_RUN_SHAPE_SHA256,type NativeRun} from '../src/hermes-client.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
@@ -12,7 +12,6 @@ import {UnifiedIngress} from '../src/ingress.ts';
 import {EVENT_SCHEMA,canonical,digest} from '../src/contracts.ts';
 
 const NATIVE_REQUEST_TIMEOUT_MS=10000;
-const until=(predicate:()=>boolean|Promise<boolean>)=>waitForNativeCondition(predicate,NATIVE_REQUEST_TIMEOUT_MS);
 
 async function fixture(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'paios-amend-')),storage=new PosixStorage(root);
@@ -23,7 +22,7 @@ async function fixture(t:test.TestContext){
     const path=new URL(String(url)).pathname,body=init?.body?JSON.parse(String(init.body)):undefined;
     if(path==='/v1/runs'){
       const run={schema:'hermes.run.v2' as const,shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',
-        run_id:`run-${++creates}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running',granted_toolsets:body.grant_toolsets};
+        run_id:`run-${++creates}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};
       runs.set(run.run_id,run);return Response.json(run,{status:202});
     }
     if(path.endsWith('/events'))return stream.response(new URL(String(url)),init?.signal);

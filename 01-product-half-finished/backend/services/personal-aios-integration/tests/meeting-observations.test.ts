@@ -38,6 +38,55 @@ test('derived records contain only anonymous other words and evidence; stale med
   assert.equal((await meeting.words('owner',row.id)).length,1);
 });
 
+test('capture intervals keep late A media out of B and reject media crossing meeting scopes',async t=>{
+  const f=await scopeFixture(t);let meeting=new MeetingObservations(f.storage,f.authority,f.now);
+  meeting.evidence('owner','mac:demo');meeting.evidence('owner','glasses:demo');
+  const a=await meeting.open({...f.input,glasses_device_id:'glasses:demo'}),start=f.now();
+  const event=(id:string,from:number,to:number)=>({principal_id:'owner',device_id:'glasses:demo',raw_ref:`l5:${id}`,
+    archive_revision:'rev:demo',segment_id:`segment:${id}`,processed_event_id:`processed:${id}`,
+    time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:from,end_ms:to},
+    content:{audio_observations:[{segments:[{speaker:'speaker:meeting-other',text:id}]}]}} as ProcessedEvent);
+  const late=event('late-a',start+10,start+100);
+  f.advance(1000);await meeting.end('owner',a.id,'privacy_pause');
+  f.advance(1000);const b=await meeting.open({...f.input,id:'scope:b',target_id:'deck:b',glasses_device_id:'glasses:demo'});
+  // A restart reloads the same capture ownership, without relying on an in-memory active pointer.
+  meeting.close();meeting=new MeetingObservations(f.storage,f.authority,f.now);
+  meeting.evidence('owner','mac:demo');meeting.evidence('owner','glasses:demo');
+  assert.equal((await meeting.purpose('owner','glasses:demo',late.time_range))?.id,a.id);
+  assert.equal(await meeting.analysisPurpose('owner','glasses:demo',late.time_range),'meeting_paused');
+  assert.equal(await meeting.observe(late),true);
+  assert.equal(await meeting.frame('owner','glasses:demo',new Date(start+50).toISOString(),'l5:late-frame','rev:demo'),true);
+  assert.equal((await meeting.frames('owner',a.id))[0]?.scope_session_id,a.id);
+  assert.deepEqual(await meeting.frames('owner',b.id),[]);
+  assert.deepEqual(await meeting.words('owner',a.id),[]);
+  assert.deepEqual(await meeting.words('owner',b.id),[]);
+  const current=event('current-b',f.now(),f.now()+100);
+  assert.equal(await meeting.analysisPurpose('owner','glasses:demo',current.time_range),'meeting');
+  assert.equal(await meeting.observe(current),true);
+  await meeting.frame('owner','glasses:demo',new Date(f.now()).toISOString(),'l5:current-frame','rev:demo');
+  assert.equal((await meeting.words('owner',b.id))[0]?.text,'current-b');
+  assert.equal((await meeting.frames('owner',b.id))[0]?.raw_ref,'l5:current-frame');
+  for(const [from,to] of [[start-1,start+1],[start+900,start+2100],[start+1900,start+2100]]){
+    const crossing=event('crossing',from!,to!);
+    await assert.rejects(meeting.analysisPurpose('owner','glasses:demo',crossing.time_range),/MEETING_CAPTURE_CROSSES_SCOPE/);
+    await assert.rejects(meeting.observe(crossing),/MEETING_CAPTURE_CROSSES_SCOPE/);
+  }
+  const unsupported={kind:'interval' as const,timebase_id:'device_monotonic',start_ms:0,end_ms:100};
+  await assert.rejects(meeting.analysisPurpose('owner','glasses:demo',unsupported),/MEETING_CLOCK_REQUIRED/);
+  assert.equal(await meeting.analysisPurpose('owner','glasses:demo',event('gap',start+1000,start+2000).time_range),undefined);
+  assert.equal(await meeting.analysisPurpose('owner','other-glasses',late.time_range),undefined);
+  assert.equal(await meeting.analysisPurpose('other-owner','glasses:demo',late.time_range),undefined);
+  assert.equal((await meeting.words('owner',b.id)).length,1);
+  f.advance(100);const switched=f.now();meeting.setEndListener(async()=>{f.advance(10);});
+  const c=await meeting.open({...f.input,id:'scope:c',target_id:'deck:c',glasses_device_id:'glasses:demo'});
+  assert.equal(Date.parse(c.started_at),f.now(),'new capture interval starts after prior scope cleanup');
+  assert.equal(await meeting.analysisPurpose('owner','glasses:demo',current.time_range),'meeting_paused');
+  assert.equal(await meeting.observe({...current,processed_event_id:'processed:late-b'}),true);
+  assert.deepEqual(await meeting.words('owner',c.id),[]);
+  assert.equal(await meeting.analysisPurpose('owner','glasses:demo',event('switch-gap',switched,switched+10).time_range),undefined);
+  assert.equal(await meeting.analysisPurpose('owner','glasses:demo',event('current-c',f.now(),f.now()+1).time_range),'meeting');
+});
+
 test('S13 meeting verification never learns, names guests, or accepts mixed/call-only/assistant identity',async()=>{
   const calls:any[]=[];let n=0;
   const engine={speaker_model:{id:'fixture',sha256:digest('speaker'),dim:2},embed:async()=>Float32Array.of(1,0)};

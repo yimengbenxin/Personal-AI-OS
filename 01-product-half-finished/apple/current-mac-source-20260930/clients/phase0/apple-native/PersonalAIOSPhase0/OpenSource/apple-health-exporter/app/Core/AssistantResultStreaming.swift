@@ -152,7 +152,7 @@ struct AssistantResultEnvelope: Codable, Equatable, Sendable {
         ])
         let required = Set(["stream_id", "sequence", "text"])
         let keys = Set(dictionary.keys)
-        guard keys.isSubset(of: allowed),
+        guard (dictionary["private"] == nil || keys.isSubset(of: allowed)),
               required.isSubset(of: keys),
               keys.contains("is_final") || keys.contains("final")
         else {
@@ -371,8 +371,8 @@ enum CallSilenceTimeout: Int, CaseIterable, Hashable, Sendable {
 }
 
 enum CallConversationMode: String, Codable, CaseIterable, Sendable {
-    case chat, thinking
-    var label: String { self == .chat ? "聊天模式" : "思考模式" }
+    case chat, thinking, unknown
+    var label: String { self == .chat ? "聊天模式" : self == .thinking ? "思考模式" : "模式待确认" }
 }
 
 struct CallThinkingStatus: Decodable, Equatable, Sendable {
@@ -436,12 +436,12 @@ struct CentralCall: Equatable, Sendable {
     var conversationModeControlID: String? { modeControl?.id }
     var thinkingRetryPending: Bool { retryControl != nil }
     var thinkingRetryControlID: String? { retryControl?.id }
-    var avatarAllowed: Bool { conversationMode != .thinking }
+    var avatarAllowed: Bool { conversationMode != .thinking && conversationMode != .unknown }
     var canRetryThinking: Bool {
         conversationMode != nil && thinkingStatus?.actions.contains("retry") == true && processedEventID != nil && !thinkingRetryPending
     }
     mutating func setConversationMode(_ mode: CallConversationMode, controlID: String) throws -> Data {
-        guard let id, isActive, conversationMode != nil, modeControl == nil, mode != conversationMode else { throw CentralTextError.unavailable }
+        guard let id, isActive, conversationMode != nil, conversationMode != .unknown, mode != .unknown, modeControl == nil, mode != conversationMode else { throw CentralTextError.unavailable }
         let bytes = try AssistantCentralTextWire.callConversationMode(callID: id, controlID: controlID, mode: mode)
         modeControl = CallControl(id: controlID, bytes: bytes, mode: mode)
         conversationModeFailure = nil
@@ -509,7 +509,7 @@ struct CentralCall: Equatable, Sendable {
             case "network", "disconnected", "ws_closed": return "通话连接已断开，请重拨"
             case "artc_frame_timeout": return "视频连接超时，请重试"
             case "error", "artc_join_failed", nil: return "通话连接失败，请重试"
-            default: return reason
+            default: return "通话连接失败，请重试"
             }
         }
     }
@@ -556,8 +556,8 @@ struct CentralCall: Equatable, Sendable {
             if video != false, let credentials = try fields.value("media", as: Media.self) { media = credentials }
             state = nextState
             mode = nextMode
-            conversationMode = try fields.value("conversation_mode", as: CallConversationMode.self)
-            thinkingStatus = conversationMode == nil ? nil : try fields.value("thinking_status", as: CallThinkingStatus.self)
+            conversationMode = try fields.value("conversation_mode", as: String.self).map { CallConversationMode(rawValue: $0) ?? .unknown }
+            thinkingStatus = conversationMode == nil || conversationMode == .unknown ? nil : try fields.value("thinking_status", as: CallThinkingStatus.self)
             processedEventID = try fields.value("processed_event_id", as: String.self)
             if let retryControl, retryControl.processedID != processedEventID {
                 self.retryControl = nil; thinkingRetryFailure = nil
@@ -1294,6 +1294,7 @@ struct AssistantCentralTextConsumer: Sendable {
         if try packet.fields.value("operation", as: String.self) == "errand_progress" {
             guard let binding, try packet.fields.value("session_id", as: String.self) == binding.sessionID else { throw CentralTextError.contextChanged() }
             errands = try (packet.fields.value("errands", as: [CentralBody].self) ?? []).map(CentralErrand.init)
+                .filter { WatchYimiErrandState(rawValue: $0.state).map { $0 != .unknown } == true }
             revision &+= 1
             return
         }

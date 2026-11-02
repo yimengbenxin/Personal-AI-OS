@@ -122,7 +122,7 @@ export type LearnedSetDoc = Omit<OwnerSetDoc, 'channel'> & {channel: VoiceprintC
 interface ClusterDoc {
   cluster_id: string; model_sha256: string; centroid: string; count: number; speech_ms: number;
   created_at: string; last_seen: string; display_name?: string; known_person_id?: string;
-  face_samples?: {frame_id: string; embedding: string; at: string}[];
+  face_samples?: {frame_id: string; embedding: string; at: string; model_space?:string}[];
   aliases?: {ids: string[]; names: string[]};
 }
 /** One outgoing voice of the assistant (`voice`: its source, e.g. `system_tts`), learned from the speech the system sends. */
@@ -135,6 +135,7 @@ export interface RegistryDoc {
   conversation_owner?: OwnerSetDoc[];
   owner_sets: OwnerSetDoc[]; clusters: ClusterDoc[]; assistant: AssistantDoc[]; face_recognition?: boolean; recognition_hints?: boolean;
   face_people?: ClusterDoc[];
+  face_model_space?:string; face_baseline_space?:string;
   /** Template replacement must not erase an established model/channel operating line. No vectors are retained here. */
   verified_lines?: VerifiedLineDoc[];
 }
@@ -155,10 +156,18 @@ export function registryOwnerSets(doc: RegistryDoc): (OwnerSetDoc|LearnedSetDoc)
   return [...doc.owner_sets, ...(doc.conversation_owner ?? []), ...(doc.call_owner ? [doc.call_owner] : []),
     ...Object.values(doc.learned_owner ?? {})];
 }
-/** The stored channel watermark also survives stale learned-source bindings and model migrations. */
-export function channelVerifiedLine(doc: RegistryDoc, channel: VoiceprintChannel, policy = DEFAULT_VOICEPRINT_POLICY): number {
-  return Math.max(policy.thresholds.owner_verified, ...registryOwnerSets(doc).filter(set => set.channel === channel)
-    .map(set => set.verified_threshold ?? policy.thresholds.owner_verified));
+export function sameSpeakerModel(a:SpeakerModel,b:SpeakerModel):boolean {return a.id===b.id&&a.sha256===b.sha256&&a.dim===b.dim;}
+/** The same persisted-line contract applies to production loading and offline exports. */
+export function validVerifiedLines(lines:unknown):boolean {
+  return lines===undefined||Array.isArray(lines)&&lines.every(line=>line&&validModel(line.model)&&
+    ['file','phone_app','glasses','mac','call','video','ambient','journal'].includes(line.channel)&&
+    Number.isFinite(line.threshold)&&line.threshold>0&&line.threshold<1);
+}
+/** Live and offline watermarks share exact model/channel identity, including archived lines. */
+export function channelVerifiedLine(doc: RegistryDoc, channel: VoiceprintChannel, model:SpeakerModel,
+  floor = DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified): number {
+  return Math.max(floor,...(doc.verified_lines??[]).filter(line=>line.channel===channel&&sameSpeakerModel(line.model,model)).map(line=>line.threshold),
+    ...registryOwnerSets(doc).filter(set=>set.channel===channel&&sameSpeakerModel(set.model,model)).map(set=>set.verified_threshold??floor));
 }
 /** Decoded vectors exist only for profiles of the current speaker model; others stay opaque until re-enrolled or forgotten. */
 interface State {doc: RegistryDoc; owner: Map<OwnerChannel, Float32Array>; clusters: Map<string, Float32Array>; assistant: Map<string, Float32Array>}
@@ -314,10 +323,9 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   }
   /** Model-settings owns activation. An immutable registry cannot accept work after that activation is retired. */
   requireModelActive(): void {check(this.modelActive?.() !== false, 'VOICEPRINT_MODEL_RETIRED', 409);}
-  private sameModel(a:SpeakerModel,b:SpeakerModel):boolean {return a.id===b.id&&a.sha256===b.sha256&&a.dim===b.dim;}
+  private sameModel(a:SpeakerModel,b:SpeakerModel):boolean {return sameSpeakerModel(a,b);}
   private modelLine(doc:RegistryDoc,model:SpeakerModel,channel:VoiceprintChannel,floor:number):number {
-    return Math.max(floor,...(doc.verified_lines??[]).filter(line=>line.channel===channel&&this.sameModel(line.model,model)).map(line=>line.threshold),
-      ...this.ownerEvidence(doc).filter(set=>set.channel===channel&&this.sameModel(set.model,model)).map(set=>set.verified_threshold??floor));
+    return channelVerifiedLine(doc,channel,model,floor);
   }
   private ownerEvidence(doc:RegistryDoc):(OwnerSetDoc|LearnedSetDoc)[]{
     return [...doc.owner_sets,...(doc.conversation_owner??[]),...(doc.call_owner?[doc.call_owner]:[]),...Object.values(doc.learned_owner??{})];
@@ -401,9 +409,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
       new Set(doc.conversation_owner.map(set => set.channel)).size === doc.conversation_owner.length, 'VOICEPRINT_REGISTRY_CORRUPT', 503);
     check(this.ownerEvidence(doc).every(set => set.verified_threshold === undefined ||
       Number.isFinite(set.verified_threshold) && set.verified_threshold > 0 && set.verified_threshold < 1), 'VOICEPRINT_REGISTRY_CORRUPT', 503);
-    check(doc.verified_lines===undefined||Array.isArray(doc.verified_lines)&&doc.verified_lines.every(line=>validModel(line.model)&&
-      ['file','phone_app','glasses','mac','call','video','ambient','journal'].includes(line.channel)&&Number.isFinite(line.threshold)&&line.threshold>0&&line.threshold<1),
-      'VOICEPRINT_REGISTRY_CORRUPT',503);
+    check(validVerifiedLines(doc.verified_lines),'VOICEPRINT_REGISTRY_CORRUPT',503);
     check([...doc.owner_sets,...(doc.conversation_owner??[]),...(doc.call_owner?[doc.call_owner]:[]),...Object.values(doc.learned_owner??{})]
       .every(set=>set.enrollment_generation===undefined||Number.isSafeInteger(set.enrollment_generation)&&set.enrollment_generation>=0),
       'VOICEPRINT_REGISTRY_CORRUPT',503);
@@ -415,10 +421,12 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     }
     for (const voice of doc.assistant) if (this.live(voice.model_sha256)) state.assistant.set(voice.voice, decodeEmbedding(voice.centroid, this.model.dim));
     check((doc.face_recognition === undefined || typeof doc.face_recognition === 'boolean') &&
+      [doc.face_model_space,doc.face_baseline_space].every(space=>space===undefined||/^[a-f0-9]{64}$/u.test(space)) &&
       (doc.recognition_hints === undefined || typeof doc.recognition_hints === 'boolean') &&
       (doc.face_people === undefined || Array.isArray(doc.face_people) && doc.face_people.every(p => p.count === 0 &&
         isIdentifier(p.cluster_id) && Number(p.cluster_id) < doc.next_number)), 'VOICEPRINT_REGISTRY_CORRUPT', 503);
     for (const cluster of [...doc.clusters, ...(doc.face_people ?? [])]) for (const sample of cluster.face_samples ?? []) {
+      check(sample.model_space===undefined||/^[a-f0-9]{64}$/u.test(sample.model_space),'VOICEPRINT_REGISTRY_CORRUPT',503);
       check(isIdentifier(sample.frame_id), 'VOICEPRINT_REGISTRY_CORRUPT', 503); utc(sample.at); decodeEmbedding(sample.embedding, SFACE_DIM);
     }
     delete (doc as RegistryDoc & {nearby_seen?: unknown}).nearby_seen;
@@ -1172,6 +1180,19 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
       return (p.display_name || p.known_person_id) && elapsed >= 0 && elapsed <= 120000;
     }).map(p => this.view(state, p)));
   }
+  /** Legacy vectors bind once to the saved startup bundle, never to a new candidate. */
+  async selectFaceModelSpace(selected:string,baseline?:string):Promise<void> {
+    this.faceGeneration++;
+    await this.exclusive(state=>{
+      const legacy=state.doc.face_baseline_space??baseline;
+      check(legacy,'FACE_MODEL_BASELINE_REQUIRED',409);
+      if(state.doc.face_model_space===selected&&state.doc.face_baseline_space)return;
+      return this.commit(state,next=>{
+        next.doc.face_baseline_space=legacy;next.doc.face_model_space=selected;
+        for(const person of this.people(next))for(const sample of person.face_samples??[])sample.model_space??=legacy;
+      });
+    });
+  }
   /** Generation fences setting changes and evidence deletion while external inference is running. */
   beginFaceFrame(): Promise<number | null> {
     return this.exclusive(state => state.doc.face_recognition ? this.faceGeneration : null);
@@ -1187,6 +1208,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
           const e = unit(embedding); check(e, 'FACE_EMBEDDING_INVALID');
           let best: ClusterDoc | undefined, score = -1;
           for (const person of this.people(next)) for (const sample of person.face_samples ?? []) {
+            if(sample.model_space!==next.doc.face_model_space)continue;
             const similarity = dot(e, decodeEmbedding(sample.embedding, SFACE_DIM));
             if (similarity > score) {score = similarity; best = person;}
           }
@@ -1198,7 +1220,8 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
             (next.doc.face_people ??= []).push(person);
           }
           person.face_samples = [...(person.face_samples ?? []).filter(sample => sample.frame_id !== input.frame_id),
-            {frame_id: input.frame_id, embedding: encodeEmbedding(e), at: input.at}].slice(-20);
+            {frame_id: input.frame_id, embedding: encodeEmbedding(e), at: input.at,
+              ...(next.doc.face_model_space?{model_space:next.doc.face_model_space}:{})}].slice(-20);
           if (input.at > person.last_seen) person.last_seen = input.at;
           matched.set(person.cluster_id, person);
         }

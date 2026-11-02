@@ -9,17 +9,18 @@ import pytest
 
 from agent import background_review as review
 from agent.review_idle_queue import ReviewIdleQueue
-from gateway.run_scope import restrict_agent
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from run_agent import AIAgent
 from tests.agent.test_skip_background_review import _make_agent, _stub_agent_for_finalize
+from test_provider_context import schemas
 
 
 @pytest.fixture
 def run(tmp_path, monkeypatch):
     token = set_hermes_home_override(tmp_path)
+    (tmp_path / 'config.yaml').write_text(json.dumps({
+        'auxiliary': {'background_review': {'enabled': True, 'include_delegated': True}}}))
     root, child = _make_agent(), _make_agent()
-    root._paios_delegate_toolsets = child._paios_delegate_toolsets = ['skills']
     child._delegate_depth = 1
     child._delegate_parent_ref = weakref.ref(root)
     _stub_agent_for_finalize(child)
@@ -30,7 +31,6 @@ def run(tmp_path, monkeypatch):
     queue._server_idle = lambda: True
     queue._ensure_thread = lambda: None
     monkeypatch.setattr('agent.review_idle_queue.QUEUE', queue)
-    monkeypatch.setattr(review, 'load_background_review_settings', lambda: (True, {}))
     monkeypatch.setattr('agent.review_idle_queue.review_targets_managed_local', lambda *_: False)
     class DeferredThread:
         def __init__(self, *, target, **kwargs):
@@ -67,7 +67,7 @@ def dispatch(queue, clock):
 
 
 @pytest.fixture
-def product_review_context(run, monkeypatch):
+def product_review_context(run, monkeypatch, schemas):
     from hermes_cli import plugins
     from hermes_constants import get_hermes_home
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / 'integrations/hermes'))
@@ -76,8 +76,23 @@ def product_review_context(run, monkeypatch):
     manager._discovered = True
     monkeypatch.delenv('PAIOS_WORKSHOP_HOST', raising=False)
     monkeypatch.setattr(plugins, '_plugin_manager', manager)
-    (get_hermes_home() / 'config.yaml').write_text(
-        'plugins:\n  allow_deprecated_imports: true\n  entries:\n    personal_aios:\n      allow_tool_override: true\n')
+    home = get_hermes_home()
+    key_file = home / 'internal.key'
+    key_file.write_text('synthetic-review-internal-key')
+    (home / 'config.yaml').write_text(json.dumps({
+        'auxiliary': {'background_review': {'enabled': True, 'include_delegated': True}},
+        'plugins': {'allow_deprecated_imports': True, 'entries': {
+            'personal_aios': {'allow_tool_override': True}}},
+        'personal_aios': {'internal_base_url': 'http://127.0.0.1:9',
+                          'internal_key_file': str(key_file)}}))
+    from io import BytesIO
+    def contracts(request, **kwargs):
+        assert request.full_url == 'http://127.0.0.1:9/internal/hermes/tool-contracts'
+        assert request.data is None
+        return BytesIO(json.dumps(schemas).encode())
+    monkeypatch.setattr('urllib.request.urlopen', contracts)
+    monkeypatch.setattr(personal_aios, 'urlopen', contracts)
+    monkeypatch.setattr(plugins, '_delivery_manager', lambda: manager)
     try:
         from plugins.memory import _load_provider_from_dir
         source = Path(personal_aios.__file__).parent
@@ -220,7 +235,7 @@ def test_sibling_reviews_wait_in_native_queue_for_the_same_conversation(run, mon
     root, child, queue, clock, targets = run
     second = _make_agent()
     _stub_agent_for_finalize(second)
-    second._paios_delegate_toolsets, second._delegate_depth = ['skills'], 1
+    second._delegate_depth = 1
     second._delegate_parent_ref = weakref.ref(root)
     second._spawn_background_review = AIAgent._spawn_background_review.__get__(second)
     second.session_id = 'second-execution'
@@ -243,16 +258,19 @@ def test_sibling_reviews_wait_in_native_queue_for_the_same_conversation(run, mon
         second.close()
 
 
-@pytest.mark.parametrize('boundary', ['below_threshold', 'ordinary_child', 'guest', 'owner_uncertain', 'disabled'])
-def test_native_review_boundaries_stay_closed(run, monkeypatch, boundary):
+@pytest.mark.parametrize('boundary', ['below_threshold', 'ordinary_child', 'disabled', 'restricted'])
+def test_native_review_threshold_and_registration_boundaries_stay_closed(run, monkeypatch, boundary):
     root, child, queue, clock, targets = run
     if boundary == 'below_threshold':
         child._iters_since_skill = 9
-    elif boundary == 'ordinary_child':
-        del child._paios_delegate_toolsets
-    elif boundary == 'disabled':
-        monkeypatch.setattr(review, 'load_background_review_settings', lambda: (False, {}))
+    elif boundary == 'restricted':
+        child.skip_background_review = True
     else:
-        restrict_agent(child, boundary)
+        from hermes_constants import get_hermes_home
+        config_file = get_hermes_home() / 'config.yaml'
+        config = json.loads(config_file.read_text())
+        config['auxiliary']['background_review'][
+            'include_delegated' if boundary == 'ordinary_child' else 'enabled'] = False
+        config_file.write_text(json.dumps(config))
     finish(child)
     assert queue.pending_count() == 0 and not targets

@@ -21,6 +21,14 @@ export interface VoiceConfirmationDecision {
 /** The durable id of one native approval card and its decision record. */
 export const nativeApprovalId=(principal_id:string,run_id:string,request_id:string)=>digest({principal_id,run_id,request_id});
 
+/** Owner-facing wording; the original native reason remains in the approval record. */
+export function nativeApprovalText(question:string):string {
+  if(question==='execute_code script execution. The script can spawn subprocesses or mutate files without passing through terminal command approval; approval is one-shot for this run.')
+    return '执行代码可能启动进程或修改文件，且不会逐条经过终端命令审批。本次同意只对这次执行有效。';
+  if(/\p{Script=Han}/u.test(question)&&/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(question))return question;
+  return '这项操作需要你的确认。中文操作说明暂不可用，请先向依米核实具体操作，再选择同意或拒绝。';
+}
+
 /** "确认是我" for an owner_uncertain voice request: one durable record per (principal, D) with a bounded TTL, and a
  *  first-winner decision so one confirmation re-admits the request exactly once. A newer identity prompt
  *  withdraws the previous one in the same conversation. The in-memory index only serves the

@@ -34,7 +34,7 @@ async def main():
     run = SimpleNamespace(run_id='journal-run', put_event=lambda event: _publish_run_event(owner, 'journal-run', event))
     saved = journal_context.set(_model_usage_journal(owner, run, asyncio.get_running_loop()))
     count = {'wire_calls': 0, 'http_failures': 0}
-    def offline(request, timeout):
+    def offline(request):
         assert len(store.status_for_run('fixture', 'journal-run')['status']['activity_events']) == 1
         count['http_failures'] += 1
         raise URLError('fixture integration offline')

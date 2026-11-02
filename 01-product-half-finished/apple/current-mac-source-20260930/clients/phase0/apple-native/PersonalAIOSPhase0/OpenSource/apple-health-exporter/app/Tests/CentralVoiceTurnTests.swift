@@ -45,10 +45,11 @@ final class CentralVoiceTurnTests: XCTestCase {
         try value.accept(status("voice-1", "pending", extra: ["event_id": "voice-source-event"]))
         XCTAssertEqual(value.voiceTurn.phase, .transcribing)
         XCTAssertEqual(try body(value.voiceCandidatesRequest())["operation"] as? String, "voice_candidates")
+        var future = transcript("new kind"); future["kind"] = "future_kind"; future["extra"] = true
         try value.accept(status("voice-1", "candidates", extra: ["candidates": [
             ["candidate_ref": "voice-candidate:p", "candidate_revision": digest, "window_ref": "voice-window:one",
              "selected_input_sha256": digest, "authorization": "unknown", "kind": "partial", "preview": "帮我"],
-            transcript("帮我记下明天早上八点骑行。")]]))
+            future, transcript("帮我记下明天早上八点骑行。")]]))
         XCTAssertEqual(value.voiceTurn.phase, .ready)
         XCTAssertFalse(value.isLocallySubmitted, "Transcription alone has not submitted a local request")
         let candidate = try XCTUnwrap(value.voiceTurn.candidates.first)

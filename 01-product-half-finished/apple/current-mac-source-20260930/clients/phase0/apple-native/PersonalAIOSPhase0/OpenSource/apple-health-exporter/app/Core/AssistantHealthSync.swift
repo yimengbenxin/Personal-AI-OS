@@ -107,28 +107,60 @@ actor AssistantHealthSync {
 /// Reuses HealthKit's observer/background-delivery path. Completion does not claim a network upload.
 /// If iOS suspends the connection, the uncommitted anchor is replayed on foreground/reconnect.
 final class AssistantHealthObservers: @unchecked Sendable {
-    private let store: HKHealthStore
+    private let execute: (HKObserverQuery) -> Void
+    private let stopQuery: (HKObserverQuery) -> Void
+    private let enableDelivery: (HKSampleType, HKUpdateFrequency) async -> Void
+    private let metrics: [HealthMetric]
     private let lock = NSLock()
-    private var queries: [HKObserverQuery] = []
-    init(store: HKHealthStore) { self.store = store }
-    func start(changed: @escaping @Sendable (HealthMetric) async -> Void) async {
-        stop()
-        for metric in AssistantHealthSync.metrics {
-            guard let type = metric.sampleType else { continue }
-            let observer = HKObserverQuery(sampleType: type, predicate: nil) { _, completion, error in
-                guard error == nil else { completion(); return }
-                Task { await changed(metric); completion() }
-            }
-            append(observer)
-            store.execute(observer)
+    private var active: (id: UUID, queries: [HKObserverQuery])?
+    convenience init(store: HKHealthStore) {
+        self.init(execute: { store.execute($0) }, stop: { store.stop($0) }, enableDelivery: { type, frequency in
             _ = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                store.enableBackgroundDelivery(for: type, frequency: metric == .numberOfTimesFallen ? .immediate : .hourly) { success, _ in continuation.resume(returning: success) }
+                store.enableBackgroundDelivery(for: type, frequency: frequency) { success, _ in continuation.resume(returning: success) }
             }
+        })
+    }
+    init(metrics: [HealthMetric] = AssistantHealthSync.metrics, execute: @escaping (HKObserverQuery) -> Void,
+         stop: @escaping (HKObserverQuery) -> Void, enableDelivery: @escaping (HKSampleType, HKUpdateFrequency) async -> Void) {
+        self.metrics = metrics; self.execute = execute; self.stopQuery = stop; self.enableDelivery = enableDelivery
+    }
+    func beginRegistration() -> UUID {
+        lock.withLock {
+            let registration = UUID()
+            if let old = active { for query in old.queries { stopQuery(query) } }
+            active = (registration, [])
+            return registration
         }
     }
-    func stop() {
-        lock.lock(); let old = queries; queries.removeAll(); lock.unlock()
-        for query in old { store.stop(query) }
+    func start(registration: UUID, changed: @escaping @Sendable (HealthMetric) async -> Void) async {
+        defer { if Task.isCancelled { stop(registration: registration) } }
+        for metric in metrics {
+            guard !Task.isCancelled else { return }
+            guard let type = metric.sampleType else { continue }
+            let observer = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, completion, error in
+                guard error == nil else { completion(); return }
+                Task {
+                    if self?.isCurrent(registration) == true { await changed(metric) }
+                    completion()
+                }
+            }
+            // Execute and stop share the same critical section. A retired query cannot execute after stop.
+            let installed = lock.withLock {
+                guard active?.id == registration else { return false }
+                active?.queries.append(observer)
+                execute(observer)
+                return true
+            }
+            guard installed else { return }
+            await enableDelivery(type, metric == .numberOfTimesFallen ? .immediate : .hourly)
+        }
     }
-    private func append(_ query: HKObserverQuery) { lock.lock(); queries.append(query); lock.unlock() }
+    func stop(registration: UUID) {
+        lock.withLock {
+            guard let old = active, old.id == registration else { return }
+            active = nil
+            for query in old.queries { stopQuery(query) }
+        }
+    }
+    private func isCurrent(_ registration: UUID) -> Bool { lock.withLock { active?.id == registration } }
 }

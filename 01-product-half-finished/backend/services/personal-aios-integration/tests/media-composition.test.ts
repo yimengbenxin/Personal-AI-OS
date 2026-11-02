@@ -1,3 +1,4 @@
+import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import test, {after, type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -20,7 +21,8 @@ const raw = (payload: Buffer, visual = false, event_id = 'audio'): RawEvent => (
     event_id, device_id: trusted.device_id, device_type: 'mac', captured_at: at, source: {channel: trusted.channel},
     media_type: visual ? 'visual' : 'audio', mime: visual ? 'image/png' : 'audio/pcm',
     representation: 'received_decoded_sample', payload});
-const vision = {base_url: 'https://configured-vision.invalid/custom/v1', model: 'qwen38-ninfer-standard-262k-c2-k7', timeout_ms: 1000,
+const visionRoute={base_url:'https://configured-vision.invalid/custom/v1',model:'qwen38-ninfer-standard-262k-c2-k7'};
+const vision = {timeout_ms: 1000,
     max_frames: 3, max_input_bytes: 65536, max_tokens: 128};
 const real = {skip: !realModelsPresent || !sayPresent ? 'sherpa models or macOS say voices absent' : false};
 let voices: Promise<{root: string; speech: Buffer}> | undefined;
@@ -46,7 +48,11 @@ async function fixture(t: TestContext, speechConfig = fakeSpeechConfig()) {
             allow_external:true,allow_replay:true,allow_partial:true}, max_segments:4,max_window_ms:10000,
         audio: {provider:'local_sherpa',config:structuredClone(speechConfig)}};
     const storage = new PosixStorage(join(root,'data'));
-    return {root,config,storage};
+    const authority=ModelSettingsAuthority.open(join(root,'model-settings'),{environment_id:'fixture',master_key:Buffer.alloc(32,5),activate:async()=>{}});
+    authority.bootstrap({providers:[{id:'windows',display_name:'windows',wire_protocol:'chat_completions',base_url:visionRoute.base_url,credential_ref:'windows-key'}],
+      roles:[{id:'visual.windows',profile:'owner',provider_ref:'windows',model_id:visionRoute.model,parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}]},
+      {'windows-key':'fixture-windows-key'});t.after(()=>authority.close());
+    return {root,config,storage,authority};
 }
 async function appendAudio(service: Awaited<ReturnType<typeof configureMediaReplay>>['service'], waveform: Buffer,
     event = 'audio') {
@@ -59,14 +65,15 @@ async function appendAudio(service: Awaited<ReturnType<typeof configureMediaRepl
     return {archived,request};
 }
 const fetchVision = (calls: string[], unavailable = false) => (async (url: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
-    const value = String(url);calls.push(value);
-    if(value.endsWith('/health'))return new Response(JSON.stringify({status:'ok',loaded_model:vision.model,loading_model:null,last_error:''}),{status:unavailable?503:200});
-    if(value===vision.base_url+'/models')return new Response(JSON.stringify({data:[{id:vision.model}]}));
-    assert.ok(value.endsWith('/chat/completions'));assert.equal(init?.method,'POST');
-    return new Response(JSON.stringify({model:vision.model,choices:[{finish_reason:'stop',message:{role:'assistant',content:'Controlled visual source result.'}}]}));
+    const value = String(url);calls.push(value);assert.equal((init!.headers as Record<string,string>).Authorization,'Bearer fixture-windows-key');
+    if(value.endsWith('/health'))return new Response(JSON.stringify({status:'ok',loaded_model:visionRoute.model,loading_model:null,last_error:''}),{status:unavailable?503:200});
+    if(value===visionRoute.base_url+'/models')return new Response(JSON.stringify({data:[{id:visionRoute.model}]}));
+    assert.equal(value,visionRoute.base_url+'/chat/completions');assert.equal(init?.method,'POST');
+    assert.equal(JSON.parse(String(init!.body)).model,visionRoute.model);
+    return new Response(JSON.stringify({model:visionRoute.model,choices:[{finish_reason:'stop',message:{role:'assistant',content:'Controlled visual source result.'}}]}));
 }) as typeof fetch;
 async function visionEvidence(root: string) {
-    const path=join(root,'vision-proof.json');await fs.writeFile(path,JSON.stringify({model:vision.model,
+    const path=join(root,'vision-proof.json');await fs.writeFile(path,JSON.stringify({model:visionRoute.model,
         validation:{image_data_png_nonempty_correct:true,image_counterfactual_correct:true},source_fixture:true}));
     return {path,sha256:sha256(await fs.readFile(path))};
 }
@@ -105,7 +112,7 @@ test('ambient readiness loads the shared native engine; unavailable models refus
 test('legal PCM runs real source selection, the local speech engine and D; silence yields no segment; Windows is never probed',real,async t=>{
     const f=await fixture(t,realSpeechConfig);const fetches:string[]=[];
     f.config.windows_vision={config:vision,verified_record:{path:join(f.root,'absent-unrelated-proof'),sha256:'c'.repeat(64)}};
-    const {service,archive,speech:engine}=await configureMediaReplay(f.storage,f.config,400000,fetchVision(fetches));t.after(()=>service.close());
+    const {service,archive,speech:engine}=await configureMediaReplay(f.storage,f.config,400000,fetchVision(fetches),undefined,undefined,undefined,f.authority);t.after(()=>service.close());
     const {archived,request}=await appendAudio(service,(await speech()).speech,'spoken');
     const started=performance.now(),result=await service.process(trusted.principal_id,request);
     t.diagnostic(`composition process ${(performance.now()-started).toFixed(0)} ms for ${((await speech()).speech.length/32000).toFixed(2)} s (includes model load)`);
@@ -124,12 +131,18 @@ test('legal PCM runs real source selection, the local speech engine and D; silen
     assert.deepEqual(fetches,[]);assert.equal((await f.storage.list('media-vad-selections')).length,2);
 });
 
+test('enabled Windows vision requires explicit authority and rejects legacy endpoint/model config',async t=>{
+    const f=await fixture(t);f.config.windows_vision={config:vision};
+    await assert.rejects(configureMediaReplay(f.storage,f.config,65536),/WINDOWS_VISION_MODEL_SETTINGS_REQUIRED/);
+    assert.throws(()=>parseMediaReplayConfiguration({...f.config,windows_vision:{config:{...vision,...visionRoute}}}),/MEDIA_CONFIG_FIELDS/);
+});
+
 test('visual-only uses actual visual frames and fake transport without loading configured missing audio models',async t=>{
     const f=await fixture(t);const fetches:string[]=[];
     f.config.windows_vision={config:vision,verified_record:await visionEvidence(f.root)};
     const opened=LocalSpeechEngine.open;let opens=0;
     LocalSpeechEngine.open=(...args)=>{opens++;return opened.apply(LocalSpeechEngine,args);};t.after(()=>{LocalSpeechEngine.open=opened;});
-    const {service}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches));t.after(()=>service.close());
+    const {service}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches),undefined,undefined,undefined,f.authority);t.after(()=>service.close());
     const b=await service.append(raw(png,true,'visual'),trusted,{track_id:'camera',stream_epoch:'cam-epoch',seq:0,modality:'visual',format:'png',
         source_range:{kind:'instant',timebase_id:'frame',stream_epoch:'cam-epoch',at_ms:0}});
     const result=await service.process(trusted.principal_id,{raw_ref:b.event.raw_ref,archive_revision:b.event.archive_revision,
@@ -175,7 +188,7 @@ test('missing visual proof, current unavailable transport and malformed health f
         const transport=reason==='malformed'?(async(url:Parameters<typeof fetch>[0])=>{
             fetches.push(String(url));return new Response(JSON.stringify(null));
         }) as typeof fetch:fetchVision(fetches,true);
-        const {service,archive}=await configureMediaReplay(f.storage,f.config,65536,transport);
+        const {service,archive}=await configureMediaReplay(f.storage,f.config,65536,transport,undefined,undefined,undefined,f.authority);
         const b=await service.append(raw(png,true,'visual-failure'),trusted,{track_id:'camera',stream_epoch:'cam-epoch',seq:0,
             modality:'visual',format:'png',source_range:{kind:'instant',timebase_id:'frame',stream_epoch:'cam-epoch',at_ms:0}});
         await assert.rejects(service.process(trusted.principal_id,{raw_ref:b.event.raw_ref,archive_revision:b.event.archive_revision,
@@ -193,7 +206,7 @@ test('mixed archive visual window uses unique alignment output; nonoverlap skips
     const f=await fixture(t);const fetches:string[]=[];const unavailable=join(f.root,'unavailable-audio');
     f.config.audio!.config=fakeSpeechConfig(unavailable);
     f.config.windows_vision={config:vision,verified_record:await visionEvidence(f.root)};
-    const {service,archive}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches));t.after(()=>service.close());
+    const {service,archive}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches),undefined,undefined,undefined,f.authority);t.after(()=>service.close());
     const event='mixed-archive-window';
     await service.append({...raw(Buffer.alloc(1024),false,event),media_type:'livekit_tracks'},trusted,{track_id:'mic',stream_epoch:'new-epoch',seq:0,
         modality:'audio',format:'pcm_s16le:16000:1',source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'new-epoch',start_ms:0,end_ms:32}});
@@ -262,4 +275,39 @@ test('composition defers Debian decoder and its runtime directory until an origi
     await assert.rejects(fs.stat(join(f.storage.root,'runtime')),{code:'ENOENT'});
     await service.close();
     await assert.rejects(fs.stat(join(f.storage.root,'runtime')),{code:'ENOENT'});
+});
+
+
+test('Windows vision startup pins authority route/key; restart applies settings and requires matching observed evidence',async t=>{
+    const f=await fixture(t);delete f.config.audio;f.config.windows_vision={config:vision,verified_record:await visionEvidence(f.root)};
+    const requests:{url:string;key:string;model:string}[]=[],nextModel='changed-model',nextBase='https://changed-vision.invalid/v1';
+    const transport:typeof fetch=async(url,init)=>{
+        const address=String(url),model=address.startsWith(nextBase)||address.startsWith('https://changed-vision.invalid/health')?nextModel:visionRoute.model;
+        if(address.endsWith('/health'))return Response.json({status:'ok',loaded_model:model,loading_model:null,last_error:''});
+        if(address.endsWith('/models'))return Response.json({data:[{id:model}]});
+        const body=JSON.parse(String(init!.body));requests.push({url:address,key:(init!.headers as Record<string,string>).Authorization!,model:body.model});
+        return Response.json({model,choices:[{finish_reason:'stop',message:{role:'assistant',content:'Visible test frame'}}]});
+    };
+    const open=()=>configureMediaReplay(f.storage,f.config,65536,transport,undefined,undefined,undefined,f.authority);
+    const processFrame=async(service:Awaited<ReturnType<typeof open>>['service'],id:string)=>{
+        const saved=await service.append(raw(png,true,id),trusted,{track_id:'camera',stream_epoch:'cam-epoch',seq:0,modality:'visual',format:'png',
+            source_range:{kind:'instant',timebase_id:'frame',stream_epoch:'cam-epoch',at_ms:0}});
+        return service.process(trusted.principal_id,{raw_ref:saved.event.raw_ref,archive_revision:saved.event.archive_revision,
+            time_range:{kind:'instant',timebase_id:'common',at_ms:0},clock_maps:[{modality:'visual',track_id:'camera',stream_epoch:'cam-epoch',
+                source_timebase_id:'frame',target_timebase_id:'common',offset_ms:0,drift_ppm:0,uncertainty_ms:1,basis_ref:'controlled-camera'}]});
+    };
+    const first=await open();
+    const actor={principal_id:'owner',device_id:'phone'},snapshot=f.authority.readRevision(1).snapshot;
+    let draft=f.authority.draft(actor,{expected_revision:1,providers:[{...snapshot.providers[0]!,base_url:nextBase}],roles:[{...snapshot.roles[0]!,model_id:nextModel}]});
+    f.authority.commitDraft(actor,draft.draft_id,'windows-route');await f.authority.activateIdle('brain',true);
+    draft=f.authority.keyDraft(actor,{expected_revision:2,credential_ref:'windows-key',key:'changed-key'});
+    f.authority.commitDraft(actor,draft.draft_id,'windows-key');await f.authority.activateIdle('brain',true);
+    await processFrame(first.service,'old-snapshot');await first.service.close();
+    const unverified=await open();await assert.rejects(processFrame(unverified.service,'unverified-switch'),/NO_COMPLIANT_MEDIA_CAPABILITY/);await unverified.service.close();
+    const proof=join(f.root,'changed-proof.json');await fs.writeFile(proof,JSON.stringify({model:nextModel,
+        validation:{image_data_png_nonempty_correct:true,image_counterfactual_correct:true}}));
+    f.config.windows_vision.verified_record={path:proof,sha256:sha256(await fs.readFile(proof))};
+    const restarted=await open();await processFrame(restarted.service,'changed-snapshot');await restarted.service.close();
+    assert.deepEqual(requests,[{url:visionRoute.base_url+'/chat/completions',key:'Bearer fixture-windows-key',model:visionRoute.model},
+        {url:nextBase+'/chat/completions',key:'Bearer changed-key',model:nextModel}]);
 });

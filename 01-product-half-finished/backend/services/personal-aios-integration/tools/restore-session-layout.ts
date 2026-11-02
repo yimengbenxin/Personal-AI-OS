@@ -13,9 +13,11 @@ export async function restoreSessionLayout(root:string,options:RestoreOptions={}
   const report={mode:options.apply?'apply':'dry-run',sessions:0,files:0,bytes:0,restored_files:0,restored_bytes:0,already_present:0};
   try{const ledger=await fs.lstat(join(root,'session-records.sqlite'));check(ledger.isFile()&&!ledger.isSymbolicLink(),'UNSAFE_STORAGE_OBJECT');}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return report;throw error;}
+  const inspect=new PosixStorage(root,{read_only:true});
+  try{check(!await inspect.hasRecordLayout(),'RECORDS_LAYOUT_DOWNGRADE_UNSUPPORTED');}finally{await inspect.close();}
   // The normal reader owns decoding. Preview it on a scratch ledger so WAL/schema setup never touches ROOT.
   const scratch=options.apply?undefined:await fs.mkdtemp(join(tmpdir(),'paios-restore-preview-'));
-  const storage=new PosixStorage(scratch??root),seen=new Set<string>();
+  const storage=new PosixStorage(scratch??root,{layout:'files'}),seen=new Set<string>();
   try {
     const readPhysical=async(namespace:string,key:string)=>{
       check(/^[a-z][a-z0-9-]{0,40}$/u.test(namespace)&&/^[a-f0-9]{64}$/u.test(key),'INVALID_SESSION_RECORD_REFERENCE');

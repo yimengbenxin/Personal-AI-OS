@@ -8,6 +8,7 @@ import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/realtime-public-cont
 import { canonical, type ProcessedEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';
+import {waitForCondition as eventually,TEST_HANG_TIMEOUT_MS} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import { RunAdmission } from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import { OutputAuthority } from '../../../services/personal-aios-integration/src/output.ts';
 import { OutputTargetAuthority } from '../../../services/personal-aios-integration/src/routing.ts';
@@ -36,9 +37,6 @@ function fixture() {
     sameRef:(a,b)=>canonical(a)===canonical(b),now:()=>Date.parse(now),resolveSource:async()=>({device_type:'phone',channel:'rtc_typed_text',consent_ref:'submit-consent',route_version:route,output_modes:['text','voice']})});
   return {input,current,authority,setRoute:(value:string)=>{route=value;},setFail:()=>{fail=true;}};
 }
-// Wait for durable asynchronous boundaries within the enclosing test's timeout.
-async function eventually(predicate:()=>boolean|Promise<boolean>){const deadline=performance.now()+5000;while(performance.now()<deadline){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('TEST_TIMEOUT');}
-
 import { inspectWav } from '../../../services/personal-aios-integration/src/tts.ts';
 import { createAppleCyclingTypedSourceResolver } from '../src/personal-aios-formal-source.ts';
 function wav() {
@@ -114,7 +112,7 @@ test('registered speaker capability controls formal reply modes independently of
   assert.deepEqual((await playback(owner,f.current,f.input)).output_modes,['text','voice']);
  }
 });
-test('original OUT WAV uses directed same-room SDK stream; real played ACK suppresses confirmed replay',{timeout:10000},async t=>{
+test('original OUT WAV uses directed same-room SDK stream; real played ACK suppresses confirmed replay',{timeout:TEST_HANG_TIMEOUT_MS},async t=>{
  const f=await voiceFixture(t);await f.streamClosed;const stream=f.streams[0]!;
  const envelope=JSON.parse(stream.options.attributes.out);assert.equal(envelope.operation,'voice_chunk');
  assert.equal(envelope.event_id,f.submit.event_id);assert.deepEqual(stream.options.destinationIdentities,['terminal']);
@@ -133,7 +131,7 @@ test('original OUT WAV uses directed same-room SDK stream; real played ACK suppr
  const fixture={trusted_binding:{session_id:'continuity',device_id:'phone-voice',connection_epoch:'1',expected_gateway_identity:'controlled-source-gateway',max_packet_bytes:12288,voice_transport:'wav_byte_stream_v1'},submit:f.submit,accepted:f.accepted,header:f.packets.find(x=>x.operation==='result_header'&&x.voice_status==='ready')??f.header,text_chunks:f.chunks,voice:envelope,ack,ack_receipt:receipt,wav_base64:wav().toString('base64')};
  if(process.env.PAIOS_FORMAL_VOICE_FIXTURE_OUT)await fs.writeFile(process.env.PAIOS_FORMAL_VOICE_FIXTURE_OUT,JSON.stringify(fixture,null,2)+'\n');
 });
-test('TTS failure keeps text; formal retry reuses OUT and original native run',{timeout:10000},async t=>{
+test('TTS failure keeps text; formal retry reuses OUT and original native run',{timeout:TEST_HANG_TIMEOUT_MS},async t=>{
  const f=await voiceFixture(t,{failFirst:true});await eventually(()=>f.packets.some(x=>x.operation==='result_header'&&x.voice_status==='failed'));
  assert.equal(f.streams.length,0);f.send({operation:'retry_voice',control_id:'retry-original-voice',processed_event_id:f.accepted.processed_event_id});
  await f.streamClosed;assert.deepEqual(f.counts(),{creates:1,syntheses:2});
@@ -149,7 +147,7 @@ test('blocked SDK writer does not block playback cancel; owner disconnect releas
  await f.participant.disconnect();await closing;assert.equal(joined,true);assert.equal(f.streams[0]!.closed,true);assert.deepEqual(f.counts(),{creates:1,syntheses:1});
 });
 
-test('voice-only authorized OUT sends original WAV without a caption or a second native run',{timeout:10000},async t=>{
+test('voice-only authorized OUT sends original WAV without a caption or a second native run',{timeout:TEST_HANG_TIMEOUT_MS},async t=>{
  const f=await voiceFixture(t,{mode:'voice'});await f.streamClosed;
  assert.equal(f.packets.filter(x=>x.operation==='text_chunk').length,0);
  assert.equal(f.header.text_chunk_count,0);assert.equal(f.header.voice_transport,'wav_byte_stream_v1');

@@ -201,7 +201,7 @@ export class ContinuousMediaSource {
   }
   private async detect(state:StreamState,event:ArchivedEvent,chunk:TrackChunk,context:ContinuousContext,group?:{frames:unknown[];remaining:number}) {
     check(!state.abort.signal.aborted,'CONTINUOUS_CANCELLED',409);
-    const selected=await this.options.archive.readExactChunk(event,chunk,this.options.budget.max_chunk_bytes);
+    const selected=await this.options.archive.readExactChunk(event,chunk,this.options.budget.max_chunk_bytes,{read_purpose:'system'});
     check(selected.chunk.seq===chunk.seq&&selected.chunk.stream_epoch===chunk.stream_epoch&&
       canonical(selected.chunk.source_range)===canonical(chunk.source_range),'CONTINUOUS_SOURCE_SELECTION');
     if(!state.detector){state.detector=await this.options.detector.open(state.abort.signal);

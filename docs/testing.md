@@ -36,16 +36,14 @@ For a native Python or cross-runtime case, first use the environment paths assig
 
 ## Package commands
 
-These are the package's actual test entrypoints. Optional database, model and platform tests retain their prerequisite gates. Context Engine, Connector Runtime and Realtime Core share Gateway's development tools for **typechecking**. Integration declares its own TypeScript and Node types; that does not change the test commands below.
+These are the package's actual test entrypoints. Optional database, model and platform tests retain their prerequisite gates. Connector Runtime and Realtime Core share Gateway's development tools for **typechecking**. Integration declares its own TypeScript and Node types; that does not change the test commands below.
 
 | Package / 目录（backend 内为相对路径） | Command after dependencies are installed / 测试命令 |
 | --- | --- |
 | `phase0/gateway` | `npm test` in that package; use the public CI selector above when required fixtures are absent. |
 | `services/personal-aios-integration` | `npm test` in that package; same prerequisite selector rule. |
 | `services/connector-runtime` | `npm test` in that package. |
-| `services/context-engine` | `npm test` in that package; runs `backend/tests/context/activity-acceptance.test.ts`. |
 | `services/memory-os` | Install its `pnpm-lock.yaml` dependencies with pnpm 11.9.0, then `npm test` in that package. |
-| `services/public-rtc` | `npm test` in that package. |
 | `services/realtime-core` | `npm test` in that package. |
 | `services/platform-data` | Install its `pnpm-lock.yaml` dependencies. Use `node --test --experimental-strip-types tests/*.test.ts` in that package; PostgreSQL cases require an isolated disposable database and their documented environment variables. `npm run test:pg` selects the database cases. Never use a production database. |
 | `services/qwen-embedded` | No package test script is declared. Gateway's embedded-voice contract tests cover the consumer. Do not report a nonexistent test script as a passing suite. |
@@ -55,7 +53,7 @@ These are the package's actual test entrypoints. Optional database, model and pl
 
 ## What CI omits and why
 
-Run `python3 ci/public-tests.py list` for the exact versioned inventory. The runner prints each explicit omission before execution. Node omissions match exact test names and leave other tests in the same file enabled. Some tests need deployment profiles, application sources, audio assets or producer provenance not included in this repository. Four named functions in `test_cloud_init.py` need such external fixtures; the other cloud-init tests still run. Runtime contract documents are included: a missing runtime input is a failure.
+Run `python3 ci/public-tests.py list` for the exact versioned inventory. The runner prints each explicit omission before execution. Node omissions match exact test names and leave other tests in the same file enabled. Some tests need deployment profiles, application sources, audio assets or producer provenance not included in this repository. Four named functions in `test_cloud_init.py` need such external fixtures; the other cloud-init tests still run. Two Mac model-settings test files (`test_mac_model_settings_first_import_continuity.py` and `test_mac_model_settings_owner_preservation.py`) read the Mac launcher, which is not exported, and are omitted as whole files. Runtime contract documents are included: a missing runtime input is a failure.
 
 Six compatibility comparisons need predecessor Git objects outside this repository: three Integration comparisons, one Hermes endpoint comparison and two single-test executor modules (`test_payment_privacy` and `test_payment_release_equality`). Public CI omits those comparisons. Current payment, voiceprint, deployment, archive and reset tests still run. Test processes do not search parent repositories for missing history.
 

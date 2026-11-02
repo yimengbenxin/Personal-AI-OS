@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {existsSync, readdirSync, readFileSync} from 'node:fs';
-import {chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile} from 'node:fs/promises';
+import {chmod, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -69,18 +69,15 @@ test('the archived patch is the single producer source and carries every contrac
   assert.match(createdFile('agent/final_response_evidence.py'),/"native_final_response"/u);
   assert.match(addedText('agent/turn_finalizer.py'),/result\["native_final_response"\] = proof/u);
   assert.doesNotMatch(publisher,/memory_receipt_source|begin_memory_effect_run|read_memory_effects/u);
-  // The speaker run scope the consumer sends for unverified voices is validated, isolated and enforced at dispatch.
-  const scope=createdFile('gateway/run_scope.py');
-  assert.match(scope,/def run_scope_request\(body\)/u); assert.match(scope,/def guest_session_id\(conversation_session_id, guest_key\)/u);
-  for(const literal of ['run_scope_request(body)','guest_session_id(conversation_session_id, guest_key)','run_scope=run_scope'])
-    assert.ok(publisher.includes(literal),`publisher hunk lacks ${literal}`);
-  assert.match(scope,/def action_grants/u);
-  assert.match(scope,/def bind_action_grants/u);
-  assert.match(publisher,/granted_toolsets=granted_toolsets/u);
-  assert.match(addedText('tools/environments/ssh.py'),/current_action_grants\(\) &/u);
-  assert.match(addedText('agent/tool_executor.py'),/tool_block\(agent, ref\.name\)/u);
-  assert.match(addedText('agent/conversation_loop.py'),/restrict_agent\(agent, getattr\(agent, "_paios_run_scope", None\)\)/u);
-  assert.match(addedText('gateway/platforms/api_server.py'),/restrict_agent\(agent, run_scope\)/u);
+  // The native producer publishes primitives; platform admission owns privacy and action grants.
+  const shape=JSON.parse(createdFile(lock.producer.shape_schema));
+  for(const field of ['run_scope','grant_toolsets','granted_toolsets','care_decision','guest_key'])
+    assert.equal(Object.hasOwn(shape.$defs.run.properties,field),false,field);
+  for(const path of ['gateway/run_scope.py','gateway/platforms/api_run_reporting.py','gateway/platforms/api_run_selfcheck.py','tools/personal_aios_dispatch.py'])
+    assert.equal(files.has(path),false,`${path} must stay outside the native patch`);
+  for(const path of ['agent/tool_executor.py','agent/conversation_loop.py','gateway/platforms/api_server.py'])
+    assert.doesNotMatch(addedText(path),/restrict_agent|_paios_run_scope|bind_action_grants/u);
+
 });
 
 const upstreamSource=process.env.PAIOS_HERMES_UPSTREAM_SOURCE ?? '/opt/personal-aios-runtime/hermes-agent';
@@ -128,15 +125,17 @@ test('image inventories accept only exact build paths, including ignored files a
   const parent=await mkdtemp(join(tmpdir(),'paios-image-inventory-')); t.after(()=>rm(parent,{recursive:true,force:true}));
   const kept=join(parent,'hermes'), fixtureLock=join(parent,'producer.lock.json');
   const built=verify('--source',upstreamSource,'--keep',kept); assert.equal(built.status,0,built.stderr);
+  assert.ok(process.env.PAIOS_HERMES_PYTHON,'PAIOS_HERMES_PYTHON must name the public-suite interpreter');
+  const interpreter=await realpath(process.env.PAIOS_HERMES_PYTHON);
   await mkdir(join(kept,'.venv/bin'),{recursive:true});
-  await symlink('/usr/bin/python3',join(kept,'.venv/bin/python'));
+  await symlink(interpreter,join(kept,'.venv/bin/python'));
   await writeFile(join(kept,'manifest.json'),'{}\n');
   await writeFile(join(parent,lock.patch.path),patchBytes);
   const inventory=(entries:string[][])=>({path_count:entries.length,paths_sha256:sha256(JSON.stringify(entries))});
   await writeFile(fixtureLock,JSON.stringify({...lock,build_products:{
     dockerfile_sha256:sha256(readFileSync(join(kept,'Dockerfile'))),paths:[
       {path:'.venv',reason:'Fixture of the upstream dependency environment.',...inventory([
-        ['.venv','directory',''],['.venv/bin','directory',''],['.venv/bin/python','120000','/usr/bin/python3']])},
+        ['.venv','directory',''],['.venv/bin','directory',''],['.venv/bin/python','120000',interpreter]])},
       {path:'manifest.json',reason:'Fixture of the upstream image assembler output.',...inventory([
         ['manifest.json','100644','']])}]}}));
   const check=()=>verify('--check-running',kept,'--lock',fixtureLock);
@@ -154,7 +153,7 @@ test('image inventories accept only exact build paths, including ignored files a
   await symlink('/tmp/replacement-python',join(kept,'.venv/bin/python'));
   assert.equal(check().status,1);
   await unlink(join(kept,'.venv/bin/python'));
-  await symlink('/usr/bin/python3',join(kept,'.venv/bin/python'));
+  await symlink(interpreter,join(kept,'.venv/bin/python'));
   await unlink(join(kept,'manifest.json'));
   assert.match(check().stderr,/BUILD_PRODUCT_INVENTORY_MISMATCH/u);
   await writeFile(join(kept,'manifest.json'),'{}\n');

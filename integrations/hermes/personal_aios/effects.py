@@ -38,15 +38,14 @@ def check_effect(provider, tool_name, args, session_id, tool_call_id):
 
 
 def _check_effect(provider, args, session_id, tool_call_id):
-    from gateway.session_context import get_api_run_id
-    from tools.approval_context import get_current_session_key, _approval_tool_call_id
+    from .call_context import tool_context
+    from tools.approval_context import get_current_session_key
     from tools.approval import _gateway_notify_cb
     from tools.approval_gateway_wait import _await_gateway_decision
     effect = args.get("effect")
     if not isinstance(effect, dict):
         return {"action": "block", "message": "EFFECT_CLASSIFICATION_REQUIRED: provide effect={kind:read|file_edit|send|login|delete|external, task_type, requested:boolean, recipient (required for send)}. Describe actual effects; do not label a send as read."}
-    context = {"run_id": get_api_run_id(session_id), "session_id": session_id,
-               "tool_call_id": tool_call_id or _approval_tool_call_id.get()}
+    context = tool_context(provider)["context"]
     summary = effect.get("summary", str(args.get("goal", ""))[:240])
     if not isinstance(summary, str) or len(summary) > 240:
         return {"action": "block", "message": "EFFECT_SUMMARY_INVALID: summary 最多 240 字，仅供确认界面展示。"}
@@ -117,7 +116,7 @@ def register_execution_gate(ctx, gate):
         final_args = {**args, **directive["args"]}
         result = next_call(final_args)
         return report_approval(tool_name, final_args, result) or result
-    ctx.register_middleware("tool_dispatch", execute)
+    ctx.register_middleware("tool_execution", execute)
 
 
 def register(ctx, provider):

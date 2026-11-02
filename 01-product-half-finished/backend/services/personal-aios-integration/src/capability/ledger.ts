@@ -10,6 +10,7 @@ export interface ReceiptRecord {
   id: string; task_id: string; tool_call_id: string; tool: string; invocation: string;
   fingerprint: string; receipt: WorkItemReceipt;
   call_id?:string; phase?:'waiting'|'result'; origin_run?:string;
+  preparation_result?:true;
   package?:string; version_digest?:string;
   target?:string;check_for?:string;
 }
@@ -19,8 +20,12 @@ export interface Fact {
   labels?: string[]; state?: Receipt['status']['state']; value?: Receipt['values'][number];
   summary?:boolean; quantities?:{value:number;unit:string}[];
 }
+interface PrincipalFacts {
+  [fact: string]: string | Record<string, string> | undefined;
+  publications?: Record<string, string>;
+}
 const namespace = 'capability-ledger';
-/** One durable store. Per-run snapshots record returns; per-principal delivery sets record told facts. */
+/** One durable store. Per-run returns and per-principal publication/ACK evidence share fact identities. */
 export class ReceiptLedger {
   private writes = new Map<string, Promise<unknown>>();
   private storage: StoragePort;
@@ -49,18 +54,31 @@ export class ReceiptLedger {
     }
     return [...latest.values()];
   }
+  /** Job revisions are global to the executor's job, which records them in the run that started it.
+   *  A pending row this run only polled is read at that run's newest revision; the call identity stays. */
+  async jobCurrent(binding:RunBinding,jobRun:(job:string)=>Promise<RunBinding|undefined>):Promise<ReceiptRecord[]>{
+    return Promise.all((await this.current(binding)).map(async row=>{
+      const job=row.receipt.job;
+      if(!job||!['accepted','running','waiting'].includes(row.receipt.status.state))return row;
+      const owner=await jobRun(job.id);
+      if(!owner||owner.run_id===binding.run_id)return row;
+      const newer=(await this.current(owner)).find(other=>other.receipt.job?.id===job.id);
+      return newer&&newer.receipt.job!.revision>job.revision?{...row,receipt:newer.receipt}:row;
+    }));
+  }
   async admit(binding: RunBinding, call: {task_id: string; tool_call_id: string; tool_name: string; args: object;
-    phase?:'waiting'|'result';package?:string;version_digest?:string;invocation?:string;target?:string;check_for?:string}, raw: unknown): Promise<ReceiptRecord> {
+    source?:string;phase?:'waiting'|'result';preparation_result?:true;package?:string;version_digest?:string;invocation?:string;target?:string;check_for?:string}, raw: unknown): Promise<ReceiptRecord> {
     const key = this.runKey(binding), fingerprint = digest(raw);
     return this.write(key, async () => {
       const run = await this.read<RunLedger>(key, {receipts: [], observations: {}});
-      const logicalId=digest([call.task_id,call.tool_call_id]);
+      const logicalId=digest(call.source?[call.task_id,call.tool_call_id,call.source]:[call.task_id,call.tool_call_id]);
       const callId = call.phase?digest([logicalId,call.phase]):logicalId;
       const prior = run.receipts.find(record => record.id === callId);
       if (prior) {check(prior.fingerprint === fingerprint, 'CAPABILITY_RECEIPT_REPLAY_CONFLICT', 409); return prior;}
       const record:ReceiptRecord = {id: callId, task_id: call.task_id, tool_call_id: call.tool_call_id,
         tool: call.tool_name, invocation: call.invocation??digest([call.tool_name, call.args]), fingerprint, receipt: mergeWorkItemRevision(admitReceipt(raw),run.receipts),
         call_id:logicalId,origin_run:binding.run_id,...(call.phase?{phase:call.phase}:{}),
+        ...(call.preparation_result?{preparation_result:call.preparation_result}:{}),
         ...(call.package?{package:call.package}:{}),...(call.version_digest?{version_digest:call.version_digest}:{})};
       if(call.target)record.target=call.target;
       if(call.check_for)record.check_for=call.check_for;
@@ -117,14 +135,24 @@ export class ReceiptLedger {
     });
   }
   async novel(principal: string, facts: Fact[]): Promise<Fact[]> {
-    const told = await this.read<Record<string, string>>(digest({kind: 'told', principal}), {});
-    return facts.filter(fact => !told[fact.id]);
+    const told = await this.read<PrincipalFacts>(digest({kind: 'told', principal}), {});
+    return facts.filter(fact => !told[fact.id] && !told.publications?.[fact.id]);
+  }
+  /** OUT calls after actual send, before journalling the formal published chunk. This is not a device ACK. */
+  async published(principal: string, facts: string[], reference: string): Promise<void> {
+    const key = digest({kind: 'told', principal});
+    await this.write(key, async () => {
+      const told = await this.read<PrincipalFacts>(key, {});
+      told.publications ??= {};
+      for (const fact of facts) told.publications[fact] ??= reference;
+      await this.storage.replace!(namespace, key, Buffer.from(canonical(told)));
+    });
   }
   /** Called only after OUT validates a device rendered/played ACK for the carrying reply. */
   async delivered(principal: string, facts: string[], acknowledgement: string): Promise<void> {
     const key = digest({kind: 'told', principal});
     await this.write(key, async () => {
-      const told = await this.read<Record<string, string>>(key, {});
+      const told = await this.read<PrincipalFacts>(key, {});
       for (const fact of facts) told[fact] ??= acknowledgement;
       await this.storage.replace!(namespace, key, Buffer.from(canonical(told)));
     });

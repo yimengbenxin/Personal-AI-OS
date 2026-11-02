@@ -24,6 +24,7 @@ if __name__ == "__main__":
     if len(sys.argv)>2:
         delivered=json.loads(Path(sys.argv[2]).read_text())
         samples.append({"id":"acked_followup","text":delivered["rendered_text"],"owner_input":"跟进同一任务。",
-                        "receipts":[delivered["receipt"]],"acknowledged_fact_ids":delivered["acknowledged_fact_ids"],
+                        "receipts":[delivered["receipt"]],"record_binding":delivered["record_binding"],
+                        "acknowledged_fact_ids":delivered["acknowledged_fact_ids"],
                         "source":"source-regression:P1-ledger-rendered-fixture"})
     Path(sys.argv[1]).write_text(json.dumps(samples, ensure_ascii=False, indent=2) + "\n")

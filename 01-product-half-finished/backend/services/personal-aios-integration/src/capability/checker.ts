@@ -3,9 +3,12 @@ import type {Fact} from './ledger.ts';
 import {displayUnit, renderFacts, receiptFacts,unitAliases,quantity,factText,projectFacts,MAX_RENDERED_FACTS,MAX_FACT_CHARACTERS} from './renderer.ts';
 import {resultFacts} from '../../../../../../capability/sdk/ts/result-values.ts';
 
+// Send-completion phrases are succeeded claims for every capability.
+const sendCompletion=['已发送', '已经发送', '发送成功', '已发出', '已经发出', '发出去了', '发过去了', '发好了', '已发给', '已经发给'];
 // One lexicon per status class, independent of capability identity.
 export const statusLexicon: Record<State, string[]> = {
-  succeeded: ['办好了', '办完了', '办成了', '流程走完了', '关好了', '打开了', '已完成', '完成了', '全部完成', '已经完成', '已经成功', '成功了', '已记下', '记下了', '已保存', '保存好了', '已记录', '记住了', '留着了', '已关闭', '已打开', '已设置', '已连接'],
+  succeeded: ['办好了', '办完了', '办成了', '流程走完了', '关好了', '打开了', '已完成', '完成了', '全部完成', '已经完成', '已经成功', '成功了', '已记下', '记下了', '已保存', '保存好了', '已记录', '记住了', '留着了', '已关闭', '已打开', '已设置', '已连接',
+    ...sendCompletion],
   partial: ['部分完成', '完成了一部分', '只完成了一部分', '只成了一半'],
   failed: ['失败了', '失败', '未办成', '没办成', '没成', '操作失败'],
   unknown: ['结果未知', '结果还不清楚', '结果尚未核实', '尚不清楚', '不能确认完成', '无法确认完成'],
@@ -18,7 +21,16 @@ const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 const mentions=(text:string,label:string)=>{
   const at=text.indexOf(label);return at>=0&&!/[A-Za-z_.\[]/u.test(text[at+label.length]??'');
 };
-const asserted = (text:string) => text.replace(/没有失败|并未失败|并非失败|不代表失败|不能说失败/gu,'');
+const sendWords=sendCompletion.map(escape).join('|');
+// Only a negation or doubt directly on the send verb, or confirmation material sent to the owner, asserts no outcome.
+const notSent=new RegExp(`(?:(?:没有|没能|并未|尚未|未)(?:能|被|成功)?|是否|可能|不确定|不能确认|无法确认|不知道|不清楚)(?:${sendWords})`,'gu');
+const toOwner='(?:你|您)(?:的(?:手机|微信|邮箱))?',material='确认卡|确认请求|验证码';
+const sendClaim=new RegExp(sendWords,'u');
+// Delivery to the owner in the conversation (发给你) is not a send to a third party.
+const toOwnerOnly=new RegExp(`(?:${sendWords})(?:给|到)?${toOwner}`,'u');
+const confirmationCard=new RegExp(`(?:已经|已)?(?:发送给|发送到|发给|发到)${toOwner}(?:一张|一条|一个)?(?:${material})|`+
+  `(?:${material})(?:已经|已)?(?:发送给|发送到|发给|发到)${toOwner}`,'gu');
+const asserted = (text:string) => text.replace(/没有失败|并未失败|并非失败|不代表失败|不能说失败/gu,'').replace(notSent,'').replace(confirmationCard,'');
 const phrases = Object.entries(statusLexicon).flatMap(([state, words]) => words.map(word => ({state: state as State, word}))).sort((a, b) => b.word.length - a.word.length);
 function statusClaims(text:string):State[] {
   let rest=asserted(text);const states:State[]=[];
@@ -122,6 +134,9 @@ export function checkReport(text: string, receipts: Receipt[], ownerInput: strin
     }
     if (/再(?:次|来|做|试|执行)|重新(?:执行|操作|尝试)|重做|重试/gu.test(sentence) &&
         !/不用|无需|不必|不要|禁止/gu.test(sentence) && relevant.some(receipt => receipt.next.retry === 'forbidden')) reasons.push('retry_forbidden');
+    // A send to a third party needs a send-class effect that the transport or a check acknowledged in this round.
+    if (sendClaim.test(asserted(sentence)) && !toOwnerOnly.test(asserted(sentence)) && !relevant.some(receipt => receipt.effects.some(effect =>
+        effect.kind === 'send' && ['verified', 'service_ack'].includes(effect.verification)))) reasons.push('effect_unproven');
     if (/已记下|记下了|已保存|保存好了|已记录|记住了|留着了/gu.test(sentence) && !relevant.some(receipt => receipt.effects.some(effect =>
         ['owner_data', 'workspace'].includes(effect.kind) && ['verified', 'service_ack'].includes(effect.verification)))) reasons.push('effect_unproven');
     const claimed=allFacts.filter(fact=>factCarried(fact,sentence,outlet,allFacts));

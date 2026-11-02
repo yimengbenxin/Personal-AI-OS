@@ -9,7 +9,7 @@ metadata:
   hermes:
     tags: [errand, wechat, message, file, mac]
     category: errands
-    related_skills: [local-tools, code-batch-operation]
+    related_skills: [personal_aios:local-tools, personal_aios:code-batch-operation]
 ---
 
 # Mac 微信：读消息、发文字、发文件
@@ -24,11 +24,13 @@ Mac 的开启范围已经授权本轮整理，无需再索取读通知或整理�
 
 ## 按需操作微信
 
-先理解主人要读、发文字还是发文件，读目标 Mac 的带日期能力库存；缺少或过期时按 `local-tools` 刷新。优先复用依米自己的缓存微信原语；AX 内容不足时，用自己的截图 helper、`owner_mac.fetch` 和 `vision_analyze` 观察。用 `code-batch-operation` 合批；本技能的身份、确认和恢复现场规则继续适用。
+先理解主人要读、发文字还是发文件，读目标 Mac 的带日期能力库存；缺少或过期时按 `personal_aios:local-tools` 刷新。优先复用依米自己的缓存微信原语；AX 内容不足时，用自己的截图 helper、`owner_mac.fetch` 和 `vision_analyze` 观察。用 `personal_aios:code-batch-operation` 合批；本技能的身份、确认和恢复现场规则继续适用。
 
 微信只在主人 Mac 上，通过 `owner_mac` 执行。云手机微信已退役，绝不调用 `phone_task(app="微信")`，也不因 Mac 离线改走云手机。先检查 owner_mac 的真实可用状态；不可用就报告电脑未连接或操作已暂停。
 
-主人明确要求本次发送时，允许短暂把微信置前，完成后恢复原前台 App。读取指定聊天也会用到前台切换，先说明这一点；没有读取授权就不查看聊天。在 prepare 内检测 AX；无内容时由依米用自己的截图 helper 加 vision 或原生 `computer_use` 观察并定位，不能盲猜坐标。macOS 的辅助功能权限仍须授予实际负责执行的依米 App；脚本不能绕过系统权限。系统权限弹窗（「想要控制」「允许访问」之类）是主人的决定：允许和不允许都不替他点，停下并告诉他是哪个 App 要什么权限。
+启用 `wechat-mac` 能力包时，发送入口以该包技能为准：文字/回复提交 `text`，文件提交 Mac 绝对 `path`，同时提交 `recipient`；不提交 shell `command` 或身份元数据。主人选择精确显示名核对：只有完整、当前的实际联系人列表证明唯一时才沿用同人同类首发确认。缓存及主人别名不能证明唯一；当前 Mac 观察不提供完整联系人列表，所以每次单独确认，卡片注明歧义。平台冻结收件人、显示名、类别与内容，`ax-send` 在输入前和最终发送前核对精确标题。读不到标题或标题不符就拒绝；无送达证据仍为 unknown。以下旧原语批次不是该包的发送接口；通用 Mac 操作按主人 B 决定保留。
+
+主人明确要求本次发送时，允许短暂把微信置前，完成后恢复原前台 App。读取和核对不抢前台：只用 `ax-read`、`screenshot` 或 `wechat_read_recent` 在微信原来的位置观察，不 activate、不点击、不按键、不粘贴；要读的聊天不在当前窗口里，先说明需要把微信切到前台打开它，主人同意后才按发送时的前台规则打开；没有读取授权就不查看聊天。任务交代只在后台、不抢焦点或不动鼠标时，整个任务只做这些观察，需要前台才能继续就停下，报告卡在哪一步。在 prepare 内检测 AX；无内容时由依米用自己的截图 helper 加 vision 或原生 `computer_use` 观察并定位，不能盲猜坐标。macOS 的辅助功能权限仍须授予实际负责执行的依米 App；脚本不能绕过系统权限。系统权限弹窗（「想要控制」「允许访问」之类）是主人的决定：允许和不允许都不替他点，停下并告诉他是哪个 App 要什么权限。
 
 **正常文字发送只安排两批 Mac 调用：prepare 和 send，服务器确认在中间。** 已有设备库存从 memory 读，不另发一次 Mac 命令盘点。缓存检查、activate、AX 探测、搜索、稳定身份核实都在 prepare 内；粘贴、发送一次、核验和 finally 都在 send 内。不要把这些子步骤再列成独立 `owner_mac.exec`，也不在结束后另调 Mac 做 cleanup。只有首次安装、身份拿不到、工具不可用或结果未知时报告明确例外，不能把例外路线记成已验证的两批快路径。
 
@@ -45,15 +47,15 @@ Mac 的开启范围已经授权本轮整理，无需再索取读通知或整理�
 
 ## 3. 缓存短动作，两批完成普通文字发送
 
-先按 local-tools 核对设备库存和应用自己的真实接口，再用本技能已有 helper；需要通用视觉操作时读 owner-mac-computer-use，用依米自己的原生 `computer_use`。不调用 Codex、OpenCode 或另一个 AI 代操作或测试。发送继续先通过 paios_effect_check。登录或重新登录提示立即停止，由主人处理。
+先按 personal_aios:local-tools 核对设备库存和应用自己的真实接口，再用本技能已有 helper；需要通用视觉操作时读 personal_aios:owner-mac-computer-use，用依米自己的原生 `computer_use`。不调用 Codex、OpenCode 或另一个 AI 代操作或测试。发送继续先通过 paios_effect_check。登录或重新登录提示立即停止，由主人处理。
 
 流程由你根据当前界面判断。每个脚本只做一个短动作，没有 `send-to` 路由。在 prepare 这一批内检查 owner_mac 实际可用状态和 `/Applications/WeChat.app/Contents/Info.plist` 的版本，不为这两项另开 Mac 调用。权限与 AX 内容须以本次结果为准，不因版本相同就假定可用。
 
-先调用 `skill_view(name="wechat", file_path="references/scripts.md")`。这份[脚本索引](references/scripts.md)在 `linked_files.references` 中；当前加载器不枚举 `.swift`，不能据此认定脚本不存在。只有首次安装、源码补丁或排错时，才按索引用 `skill_view(name="wechat", file_path="scripts/Support.swift")` 等读取源码。缓存命中时不逐文件重读或传送。不要另写 click/key/paste，不用 terminal、search_files 或全盘 find 找它们。
+先调用 `skill_view(name="personal_aios:wechat", file_path="references/scripts.md")`。这份[脚本索引](references/scripts.md)在 `linked_files.references` 中；当前加载器不枚举 `.swift`，不能据此认定脚本不存在。只有首次安装、源码补丁或排错时，才按索引用 `skill_view(name="personal_aios:wechat", file_path="scripts/Support.swift")` 等读取源码。缓存命中时不逐文件重读或传送。不要另写 click/key/paste，不用 terminal、search_files 或全盘 find 找它们。
 
 ### 一次安装，按源码版本复用
 
-先用 `skill_view(name="wechat", file_path="references/cache-key.txt")` 取本版源码 key。读设备库存里的缓存路径；正常 prepare 的第一条命令检查 `$HOME/Library/Application Support/PersonalAIOS/wechat/<key>/activate` 等本次入口是否存在。命中就直接运行，**不传源码、不编译、不重新计算源码哈希**。
+先用 `skill_view(name="personal_aios:wechat", file_path="references/cache-key.txt")` 取本版源码 key。读设备库存里的缓存路径；正常 prepare 的第一条命令检查 `$HOME/Library/Application Support/PersonalAIOS/wechat/<key>/activate` 等本次入口是否存在。命中就直接运行，**不传源码、不编译、不重新计算源码哈希**。
 
 只有本版缓存缺失才安装：`umask 077; mktemp -d /tmp/yimi-wechat-install.XXXXXX`，按[脚本索引](references/scripts.md)用 `owner_mac.put` 复制 `scripts/` 中的 11 个 Swift 源码、`install.py` 和 `references/wechat-bridge-mac-LICENSE`，保留目录结构。`skill_dir` 是云端路径；terminal 在工坊，不能用来找云端技能或当作 Mac 路径。随后在 Mac 运行：
 
@@ -68,7 +70,7 @@ python3 '<安装临时目录>/scripts/install.py' --key '<cache-key.txt 中的 k
 | 入口与参数 | 单次动作和结果 |
 | --- | --- |
 | `activate` | 激活已运行微信；无可见窗口先用 `open -a WeChat` 重开；返回 `previous_pid` 和 `windows[{window_id,title,frame}]`。保存第一次的 previous_pid（激活失败但返回了 PID 也保留它用于恢复），后续激活不能覆盖它。多个窗口由你看标题、尺寸和截图选择，脚本不猜主窗口。 |
-| `ax-read` | 读取微信当前 AX 窗口、`chat_titles`、输入框、最近最多 10 条可见消息及带坐标的节点；`content_exposed:false` 表示没暴露聊天内容。节点截断会明示，不是完整历史。 |
+| `ax-read` | 微信在后台也能读，不激活、不改变前台。读取微信当前 AX 窗口、`chat_titles`、输入框、最近最多 10 条可见消息及带坐标的节点；`content_exposed:false` 表示没暴露聊天内容。节点截断会明示，不是完整历史。 |
 | `ax-write search '搜索' '<搜索词>'` | 找唯一同标题 AXTextArea，直接写 AXValue 并逐字回读。忽略“不可写”的声明；实际写入/回读失败会报错。 |
 | `ax-write input '<精确聊天标题>' '<正文>'` | 同上，仅写草稿。写之前先检查原草稿，不能覆盖主人已有内容。 |
 | `click <屏幕逻辑x> <屏幕逻辑y>` | 在微信窗口范围内发一次真实 CGEvent 点击；不是 AXPress。不自动选人或点击发送。 |
@@ -79,7 +81,7 @@ python3 '<安装临时目录>/scripts/install.py' --key '<cache-key.txt 中的 k
 | `screenshot <window-id> <新PNG绝对路径>` | 仅截选定的微信窗口 `screencapture -x -o -l`，返回路径、窗口 frame 和字节数；不截整个桌面，不覆盖已有文件。 |
 | `restore <previous-pid>` | 恢复第一次激活前的 App；原 App 已退出则如实报告。 |
 
-`click`、`paste`、`key`、AX 操作要求微信仍在前台。前台与原 App 的 PID 由 `NSWorkspace.shared.frontmostApplication` 确认；系统未返回前台 App 时才用 `CGWindowList` 最前层普通窗口的 owner PID。微信 4.1.15 的系统 AX 焦点查询会返回 -25204，不能再把它当作输入前提。AX 聊天内容为空也不代表 Mac 未解锁或缺少授权。主人正在输入、切换 App 或要求暂停时，停止输入，不竞争焦点。不要通过修改 AXManualAccessibility/AXEnhancedUserInterface、系统权限或网络设置去强开能力。
+`click`、`paste`、`key`、`ax-write` 要求微信仍在前台；`ax-read` 和 `screenshot` 不要求，也不改变前台。前台与原 App 的 PID 由 `NSWorkspace.shared.frontmostApplication` 确认；系统未返回前台 App 时才用 `CGWindowList` 最前层普通窗口的 owner PID。微信 4.1.15 的系统 AX 焦点查询会返回 -25204，不能再把它当作输入前提。AX 聊天内容为空也不代表 Mac 未解锁或缺少授权。主人正在输入、切换 App 或要求暂停时，停止输入，不竞争焦点。不要通过修改 AXManualAccessibility/AXEnhancedUserInterface、系统权限或网络设置去强开能力。
 
 原语报告系统权限弹窗，或看图发现系统权限弹窗时，立即把当前项记为 blocked，停止所有 GUI 输入，进入第 3.5 节收尾。逐字告诉主人等待处理的请求，例如「Mac 上有“依米”想要控制“访达”的系统权限弹窗，正在等你本人决定」。检查本身失败时报告实际错误，不编造弹窗内容。不点击允许、不允许、打开设置，也不按 Return/Escape 关闭。不要重写脚本绕过拒绝。主人处理后重新读取焦点、窗口和画面，再决定是否继续。
 
@@ -144,15 +146,17 @@ AX 有输入框时写 AXValue 并逐字回读；无 AX 时按新截图点击输�
 
 开始操作时就把收尾列入 todo；收尾在该批 finally 内，不新增 Mac 调用。每批执行脚本用 `try/finally` 或 `trap`，在 finally 中分别尝试 `clipboard restore <备份>` 和 `restore <最初 previous_pid>`；只有已成功保存的剪贴板或已返回的 PID 才恢复。第一次激活失败但返回了 PID 也要恢复。一个恢复失败仍执行其余收尾，逐项输出实际结果，原业务错误不能被清理成功覆盖。系统权限弹窗不由收尾动作关闭；主人已接管剪贴板或前台时不覆盖，记录未恢复原因。
 
+结构化 ax-send 的准备冻结源文件身份、摘要和以 preparation_id 命名的副本路径（满 32 份或合计超过 1 GiB 时在批准前拒绝并列出占用者；已执行发送的副本 24 小时后自动释放），批准后才物化并封存副本，避免准备回执丢失留下副本。它沿用 click 与 System Events 粘贴；可读输入须恰好一个附件叶且叶名为原文件名，并在发送前再次核对同一聊天。内容或聊天不符、部分可读或 AX 查询失败时不再发送，保留草稿并返回 unknown。输入框下已有任何子节点就按草稿不空拒绝；只有输入值不暴露且没有任何子节点时保留 N15 路径，结果注明 input_unexposed_n15_floor；这不表示已核对附件内容。粘贴可能直接发送，新附件消息出现后不再按发送。排队消费及最后核对至 AXPress 仍有竞争窗口；原生完成和标题匹配都不能证明已发送。自动只读 after-check 未确认时，沿用现有截图和 vision_analyze 对账，不再次粘贴。平台自动释放拒绝、取消、发送前失败及 input_posted:false 的资源。after-check 看到原聊天里本次文件已发出且不在上传中，就按回执的 preparation_confirmation_id 调用 wechat_release_settled_attachment，无需主人卡；这不是送达证据。其余占用的副本由主人确认读完或安全丢弃后，用一次 wechat_release_attachment 的 confirmation_ids 批量释放。不能按 TTL 清理，不能提交副本身份或改换 Mac。详见 references/scripts.md。
+
 跨工具的看图与确认也属于整个任务的 `try/finally`：成功、失败、blocked、拒绝确认、fetch/vision 出错都进入同一收尾，不先发最终回复。截图限本次 `0700` 私有目录，每批脚本都先 `umask 077`，图片写出后立即 `chmod 600`，不在 `/tmp` 根目录留图。fetch 完成后删除 Mac 原图；看图后不再留图作证据，结果未知只保留必要的文字观察与未核对项。需要重看时重新只读观察，不复用旧坐标。
 
-最后删除本次私有目录中的截图、正文临时副本、剪贴板备份，再删除该目录；按源码 key 保存的助手缓存、已保存的技能修复不在清理范围。不删除主人原附件或本次正式产物。核对本次目录确已移除，分别记录剪贴板、前台恢复和截图清理是否完成。连接断开时如实报告哪些收尾未执行，不把业务已发送说成现场已恢复。
+最后删除本次私有目录中的截图、正文临时副本、剪贴板备份，再删除该目录；按源码 key 保存的助手缓存、已保存的技能修复不在清理范围。结构化 ax-send 创建的受保护附件副本也不在 finally 清理范围；按 references/scripts.md 的显式释放合同处理，unknown 时保留。不删除主人原附件或本次正式产物。核对本次目录确已移除，分别记录剪贴板、前台恢复和截图清理是否完成。连接断开时如实报告哪些收尾未执行，不把业务已发送说成现场已恢复。
 
 社区依据：[jsf9789/wechat-bridge-mac](https://github.com/jsf9789/wechat-bridge-mac)，`docs/EXPLORATION_NOTES.md` 与 `wechat_ax.py`，MIT（[原许可证](references/wechat-bridge-mac-LICENSE)）。仅移植短动作与已测接口特征；社区 Terminal 测试不证明 owner_mac 的 AX 可用，不继承其自动重试或模糊匹配流程。
 
 ## 4. 回复用户和结果核对
 
-输入结果未知，或失败、超时、重启中断时，只经 owner_mac 只读核对原聊天的收件人、正文或文件名、时间和发送状态；不输入、不发送。告诉用户“上次消息有没有发出还没确认，我先核对聊天”。确认已发出就汇报；确认未发出才按原授权继续；仍在发送或查不清就说未确认，不重复发送。工具可重试不代表发送可以重做。
+输入结果未知，或失败、超时、重启中断时，只用 `wechat_read_recent`（或 `ax-read`、`screenshot`）在后台只读核对原聊天的收件人、正文或文件名、时间和发送状态；不 activate、不点击、不输入、不发送，也不为核对切换聊天，看不到就如实说未核实。告诉用户“上次消息有没有发出还没确认，我先核对聊天”。确认已发出就汇报；确认未发出才按原授权继续；仍在发送或查不清就说未确认，不重复发送。工具可重试不代表发送可以重做。
 
 发完按实际证据说“Mac 微信里已出现发给<聊天名>的消息／文件”；只有对方收件证据才说“对方已收到”。没办成说明卡在哪里，不能把脚本返回、粘贴成功或确认通过说成发送成功。
 读到的消息用口语概括谁说了什么、是否要回。先调用 paios_open_reply 声明回复，再写正文。

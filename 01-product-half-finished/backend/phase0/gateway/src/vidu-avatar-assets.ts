@@ -7,13 +7,14 @@ export interface ViduAvatarAssets {
   get(id:string):Promise<ViduAvatarAsset>;
 }
 /** HTTP field conversion only. Submission recovery and retry belong to the profile owner. */
-export function createViduAvatarAssets(input:{base_url:string;api_key_file:string;fetch?:typeof fetch}):ViduAvatarAssets {
-  const origin=new URL(input.base_url);
-  if(origin.protocol!=='https:'||origin.origin!==input.base_url)throw new Error('AVATAR_VIDU_ORIGIN_INVALID');
-  const key=readFileSync(input.api_key_file,'utf8').trim();
-  if(!key)throw new Error('AVATAR_VIDU_KEY_EMPTY');
+export function createViduAvatarAssets(input:{base_url?:string;api_key_file?:string;apiKey?:()=>string;endpoint?:()=>string;fetch?:typeof fetch}):ViduAvatarAssets {
+  const origin=input.base_url===undefined?undefined:new URL(input.base_url);
+  if(origin&&(origin.protocol!=='https:'||origin.origin!==input.base_url)||!origin&&!input.endpoint)throw new Error('AVATAR_VIDU_ORIGIN_INVALID');
+  const staticKey=input.api_key_file===undefined?undefined:readFileSync(input.api_key_file,'utf8').trim();
+  if(!input.apiKey&&!staticKey)throw new Error('AVATAR_VIDU_KEY_EMPTY');
   const request=async(path:string,body?:unknown):Promise<ViduAvatarAsset>=>{
-    const response=await(input.fetch??fetch)(origin.origin+'/live/v1/avatars'+path,{
+    const endpoint=input.endpoint?new URL(input.endpoint()):origin!,key=input.apiKey?input.apiKey():staticKey!;
+    const response=await(input.fetch??fetch)(endpoint.origin+'/live/v1/avatars'+path,{
       method:body===undefined?'GET':'POST',headers:{Authorization:'Token '+key,'Content-Type':'application/json'},
       ...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(30_000),redirect:'error',
     });

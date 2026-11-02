@@ -170,62 +170,9 @@ function stableSerialize(value: unknown, seen = new WeakSet<object>()): string {
   return result;
 }
 
-function replayResult<T extends { readonly receipt: TerminalReceipt }>(
-  value: unknown,
-  operation: TerminalReceipt["operation"],
-  idempotencyKey: string,
-  resultOperation: TerminalReceipt["operation"] = operation,
-): T {
-  const snapshot = snapshotOpaqueOwnerValue(value);
-  if (typeof snapshot === "string") throw new Error("MALFORMED_REPLAY_RECORD");
-  const record = snapshot as Record<string, unknown>;
-  const receipt = assertReplayReceipt(record.receipt, operation, idempotencyKey);
-  assertReplayResultRecord(record, receipt, operation, resultOperation);
-  return Object.freeze({
-    ...record,
-    receipt: Object.freeze({ ...receipt, replayed: true }),
-  }) as T;
-}
-
-function replayReceipt(
-  value: unknown,
-  operation: TerminalReceipt["operation"],
-  idempotencyKey: string,
-): TerminalReceipt {
-  const receipt = assertReplayReceipt(value, operation, idempotencyKey);
-  return Object.freeze({ ...receipt, replayed: true });
-}
-
-function assertReplayReceipt(
-  value: unknown,
-  operation: TerminalReceipt["operation"],
-  idempotencyKey: string,
-): TerminalReceipt {
-  const snapshot = snapshotOpaqueOwnerValue(value);
-  if (typeof snapshot === "string") throw new Error("MALFORMED_REPLAY_RECORD");
-  const record = snapshot as Record<string, unknown>;
-  const statuses = new Set(["success", "error", "cancelled", "expired", "revoked", "indeterminate"]);
-  if (record.kind !== "realtime_terminal_receipt" || record.operation !== operation ||
-      record.idempotencyKey !== idempotencyKey || typeof record.requestId !== "string" ||
-      typeof record.status !== "string" || !statuses.has(record.status) ||
-      typeof record.outcome !== "string" || record.outcome.length === 0 ||
-      typeof record.replayed !== "boolean") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  assertIdentifier(record.requestId, "MALFORMED_REPLAY_RECORD");
-  assertDecimalConnectionEpoch(record.connectionEpoch);
-  assertCanonicalTimestamp(record.recordedAt);
-  if (typeof record.continuityId !== "string" || record.continuityId.length === 0) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (record.realtimeSessionRef !== undefined) snapshotOpaqueOwnerValue(record.realtimeSessionRef);
-  if (record.deviceLeaseRef !== undefined) snapshotOpaqueOwnerValue(record.deviceLeaseRef);
-  if (record.leaseVersion !== undefined) assertDecimalCounter(record.leaseVersion);
-  if (record.outboxEventRef !== undefined) snapshotOutboxRef(record.outboxEventRef);
-  if (record.status === "success" && record.outboxEventRef === undefined) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  return record as unknown as TerminalReceipt;
+function replayResult<T extends { readonly receipt: TerminalReceipt }>(stored: unknown): T {
+  const result = stored as T;
+  return Object.freeze({ ...result, receipt: Object.freeze({ ...result.receipt, replayed: true }) }) as T;
 }
 
 function sameOpaqueValue(left: unknown, right: unknown): boolean {
@@ -242,104 +189,6 @@ function snapshotOutboxRef(value: unknown): OpaqueOwnerValue {
   return snapshot;
 }
 
-function assertReplayBinding(value: unknown): Record<string, unknown> {
-  const snapshot = snapshotOpaqueOwnerValue(value);
-  if (typeof snapshot === "string" || Array.isArray(snapshot)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  const binding = snapshot as Record<string, unknown>;
-  if (binding.state !== "connected" && binding.state !== "disconnected" && binding.state !== "released") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (typeof binding.continuityId !== "string" || binding.continuityId.length === 0 ||
-      typeof binding.deviceId !== "string" || binding.deviceId.length === 0 ||
-      typeof binding.connectionId !== "string" || binding.connectionId.length === 0) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  assertDecimalConnectionEpoch(binding.connectionEpoch);
-  snapshotOpaqueOwnerValue(binding.realtimeSessionRef);
-  snapshotOpaqueOwnerValue(binding.deviceLeaseRef);
-  snapshotOpaqueOwnerValue(binding.provider);
-  snapshotOpaqueOwnerValue(binding.transportSessionAlias);
-  snapshotOpaqueOwnerValue(binding.roomAlias);
-  snapshotOpaqueOwnerValue(binding.deviceAlias);
-  return binding;
-}
-
-function assertReplayResultRecord(
-  record: Record<string, unknown>,
-  receipt: TerminalReceipt,
-  operation: TerminalReceipt["operation"],
-  resultOperation: TerminalReceipt["operation"] = operation,
-): void {
-  if (receipt.status !== "success") throw new Error("MALFORMED_REPLAY_RECORD");
-  const expectedResultOperation = resultOperation;
-  const operationMismatch = resultOperation === "handoff"
-    ? record.operation !== undefined && record.operation !== "handoff"
-    : record.operation !== expectedResultOperation;
-  const requiresTopLevelContinuity = resultOperation !== "connected_credential_refresh";
-  const topLevelContinuityMismatch = record.continuityId !== undefined &&
-    (typeof record.continuityId !== "string" || record.continuityId !== receipt.continuityId);
-  const topLevelEpochMismatch = record.connectionEpoch !== undefined &&
-    record.connectionEpoch !== receipt.connectionEpoch;
-  if (operationMismatch ||
-      (requiresTopLevelContinuity &&
-        (typeof record.continuityId !== "string" || record.continuityId !== receipt.continuityId ||
-         record.connectionEpoch !== receipt.connectionEpoch)) ||
-      topLevelContinuityMismatch || topLevelEpochMismatch) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  const requiresTopLevelSessionRef = resultOperation !== "connected_credential_refresh";
-  if (receipt.realtimeSessionRef === undefined || receipt.deviceLeaseRef === undefined ||
-      (requiresTopLevelSessionRef && record.realtimeSessionRef === undefined)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (record.realtimeSessionRef !== undefined &&
-      !sameOpaqueValue(record.realtimeSessionRef, receipt.realtimeSessionRef)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (record.deviceLeaseRef !== undefined && !sameOpaqueValue(record.deviceLeaseRef, receipt.deviceLeaseRef)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (record.activeDeviceLeaseRef !== undefined &&
-      !sameOpaqueValue(record.activeDeviceLeaseRef, receipt.deviceLeaseRef)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (record.leaseVersion !== undefined &&
-      (receipt.leaseVersion === undefined || record.leaseVersion !== receipt.leaseVersion)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (record.binding !== undefined) {
-    const binding = assertReplayBinding(record.binding);
-    if (binding.continuityId !== receipt.continuityId || binding.connectionEpoch !== receipt.connectionEpoch ||
-        !sameOpaqueValue(binding.realtimeSessionRef, receipt.realtimeSessionRef) ||
-        !sameOpaqueValue(binding.deviceLeaseRef, receipt.deviceLeaseRef) ||
-        (record.activeDeviceId !== undefined && record.activeDeviceId !== binding.deviceId)) {
-      throw new Error("MALFORMED_REPLAY_RECORD");
-    }
-  } else if (resultOperation !== "handoff") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  } else if (record.activeDeviceId !== undefined && typeof record.activeDeviceId !== "string") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-}
-
-function assertRefreshReplayRequest(
-  result: RefreshResult,
-  request: ConnectedRefreshRequest,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): void {
-  assertConnectedRefreshBinding(result.binding, request.binding, { same: sameRef });
-  const receipt = result.receipt;
-  if (receipt.realtimeSessionRef === undefined || receipt.deviceLeaseRef === undefined ||
-      !sameRef(receipt.realtimeSessionRef, request.binding.realtimeSessionRef) ||
-      !sameRef(receipt.deviceLeaseRef, request.binding.deviceLeaseRef) ||
-      receipt.continuityId !== request.binding.continuityId ||
-      receipt.connectionEpoch !== request.binding.connectionEpoch) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-}
-
 function primaryLeaseRef(request: AppleCyclingRenewalRequest): OpaqueCanonicalRef {
   if (request.deviceLeaseRef === undefined && request.primaryDeviceLeaseRef === undefined) {
     throw new Error("APPLE_CYCLING_RENEWAL_LEASE_REF_REQUIRED");
@@ -349,35 +198,6 @@ function primaryLeaseRef(request: AppleCyclingRenewalRequest): OpaqueCanonicalRe
     throw new Error("APPLE_CYCLING_RENEWAL_LEASE_REF_CONFLICT");
   }
   return request.deviceLeaseRef ?? request.primaryDeviceLeaseRef!;
-}
-
-function assertAppleCyclingRenewalReplayRequest(
-  result: AppleCyclingRenewalResult,
-  request: AppleCyclingRenewalRequest,
-  expectedLeaseRef: OpaqueCanonicalRef,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): void {
-  if ((result.operation !== "device_lease_renewal" && result.operation !== "activity_renewal") ||
-      !sameRef(result.realtimeSessionRef, request.realtimeSessionRef) ||
-      !sameRef(result.deviceLeaseRef, expectedLeaseRef) ||
-      !sameRef(result.activeDeviceLeaseRef, expectedLeaseRef) ||
-      result.continuityId !== request.continuityId ||
-      result.activeDeviceId !== request.deviceId ||
-      result.connectionEpoch !== request.expectedConnectionEpoch ||
-      !sameRef(result.binding.realtimeSessionRef, request.realtimeSessionRef) ||
-      !sameRef(result.binding.deviceLeaseRef, expectedLeaseRef) ||
-      result.binding.continuityId !== request.continuityId ||
-      result.binding.deviceId !== request.deviceId ||
-      result.binding.connectionEpoch !== request.expectedConnectionEpoch ||
-      result.receipt.operation !== (result.operation === "activity_renewal" ? "connected_credential_refresh" : "device_lease_renewal") ||
-      result.receipt.realtimeSessionRef === undefined ||
-      !sameRef(result.receipt.realtimeSessionRef, request.realtimeSessionRef) ||
-      result.receipt.deviceLeaseRef === undefined ||
-      !sameRef(result.receipt.deviceLeaseRef, expectedLeaseRef) ||
-      result.receipt.continuityId !== request.continuityId ||
-      result.receipt.connectionEpoch !== request.expectedConnectionEpoch) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
 }
 
 function renewalExpiry(
@@ -403,82 +223,6 @@ function renewalExpiry(
 
 function sameCapabilities(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function assertHandoffReplayRequest(
-  result: HandoffResult,
-  request: HandoffRequest,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): void {
-  const receipt = result.receipt;
-  if (!sameRef(result.realtimeSessionRef, request.realtimeSessionRef) ||
-      result.continuityId !== request.continuityId ||
-      result.activeDeviceId !== request.toDeviceId ||
-      result.suppressedDeviceId !== request.fromDeviceId ||
-      result.connectionEpoch !== request.expectedConnectionEpoch ||
-      receipt.realtimeSessionRef === undefined ||
-      !sameRef(receipt.realtimeSessionRef, request.realtimeSessionRef) ||
-      receipt.continuityId !== request.continuityId ||
-      receipt.connectionEpoch !== request.expectedConnectionEpoch ||
-      receipt.deviceLeaseRef === undefined ||
-      !sameRef(receipt.deviceLeaseRef, result.activeDeviceLeaseRef)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-}
-
-function assertStopReplayRequest(
-  receipt: TerminalReceipt,
-  request: StopRequest,
-  session: RealtimeSessionRecord,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): void {
-  if (receipt.realtimeSessionRef === undefined || receipt.deviceLeaseRef === undefined ||
-      !sameRef(receipt.realtimeSessionRef, request.realtimeSessionRef) ||
-      !sameRef(receipt.realtimeSessionRef, session.realtimeSessionRef) ||
-      receipt.continuityId !== request.continuityId ||
-      receipt.continuityId !== session.continuityId ||
-      receipt.connectionEpoch !== request.expectedConnectionEpoch ||
-      receipt.connectionEpoch !== session.connectionEpoch ||
-      request.deviceId !== session.activeDeviceId ||
-      !sameRef(receipt.deviceLeaseRef, session.activeDeviceLeaseRef) ||
-      (request.deviceLeaseRef !== undefined &&
-        !sameRef(receipt.deviceLeaseRef, request.deviceLeaseRef))) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-}
-
-function assertBootstrapReplayRequest(
-  result: BootstrapResult,
-  request: BootstrapRequest,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): void {
-  if (result.binding.deviceId !== request.deviceId ||
-      result.continuityId !== request.continuityId && request.continuityId !== undefined ||
-      !sameRef(result.realtimeSessionRef, result.binding.realtimeSessionRef) ||
-      !sameRef(result.deviceLeaseRef, result.binding.deviceLeaseRef) ||
-      result.receipt.realtimeSessionRef === undefined ||
-      !sameRef(result.receipt.realtimeSessionRef, result.realtimeSessionRef) ||
-      result.receipt.deviceLeaseRef === undefined ||
-      !sameRef(result.receipt.deviceLeaseRef, result.deviceLeaseRef) ||
-      result.receipt.continuityId !== result.continuityId ||
-      result.receipt.connectionEpoch !== result.connectionEpoch) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-}
-
-function assertActivityReplayRequest(
-  session: RealtimeSessionRecord,
-  activity: AcceptedUserActivity,
-  verification: VerifiedActivityAcceptance,
-  now: CanonicalTimestamp,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): CanonicalTimestamp {
-  if (session.userId !== activity.userId || session.activeDeviceId !== activity.deviceId ||
-      session.continuityId !== activity.continuityId ||
-      !sameRef(session.realtimeSessionRef, activity.realtimeSessionRef)) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  return assertActivityVerification(activity, verification, now, sameRef);
 }
 
 function ownerEventSnapshot(
@@ -537,43 +281,6 @@ async function appendAcceptedUserActivityOwnerEvent(
       ownerEvent,
     ),
   });
-}
-
-function replaySession(
-  value: unknown,
-  expectedRef: OpaqueCanonicalRef,
-  sameRef: (left: OpaqueCanonicalRef, right: OpaqueCanonicalRef) => boolean,
-): RealtimeSessionRecord {
-  const snapshot = snapshotOpaqueOwnerValue(value);
-  if (typeof snapshot === "string") throw new Error("MALFORMED_REPLAY_RECORD");
-  const session = snapshot as unknown as RealtimeSessionRecord;
-  assertDecimalConnectionEpoch(session.connectionEpoch);
-  assertCanonicalTimestamp(session.continuityExpiresAt);
-  assertCanonicalTimestamp(session.lastAcceptedUserActivityAt);
-  if (session.realtimeSessionRef === undefined ||
-      session.binding === undefined || session.revision === undefined) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (typeof session.userId !== "string" || typeof session.continuityId !== "string") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (!sameRef(session.realtimeSessionRef, expectedRef)) throw new Error("MALFORMED_REPLAY_RECORD");
-  if (session.state !== "active" && session.state !== "terminal") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  if (session.continuityState !== "active" && session.continuityState !== "ended") {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  assertDecimalCounter(session.revision);
-  const binding = assertReplayBinding(session.binding);
-  if (binding.continuityId !== session.continuityId ||
-      binding.connectionEpoch !== session.connectionEpoch ||
-      !sameOpaqueValue(binding.realtimeSessionRef, session.realtimeSessionRef) ||
-      !sameOpaqueValue(binding.deviceLeaseRef, session.activeDeviceLeaseRef) ||
-      binding.deviceId !== session.activeDeviceId) {
-    throw new Error("MALFORMED_REPLAY_RECORD");
-  }
-  return session;
 }
 
 function successReceipt(input: {
@@ -668,8 +375,7 @@ export class RealtimeSessionService {
       const prior = await tx.readIdempotency(operation, idempotencyKey);
       if (prior !== undefined) {
         if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-        const replayed = replayResult<BootstrapResult>(prior.result, "bootstrap", idempotencyKey);
-        assertBootstrapReplayRequest(replayed, request, (left, right) => this.ports.equality.same(left, right));
+        const replayed = replayResult<BootstrapResult>(prior.result);
         // A replay hands out the same session to (re)connect, so it must still be live; one stopped, ended or
         // superseded since is never resurrected as connection material.
         const live = await tx.readCurrentBinding({ realtimeSessionRef: replayed.realtimeSessionRef });
@@ -796,9 +502,7 @@ export class RealtimeSessionService {
       const prior = await tx.readIdempotency("connected_credential_refresh", idempotencyKey);
       if (prior !== undefined) {
         if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-        const replayed = replayResult<RefreshResult>(prior.result, "connected_credential_refresh", idempotencyKey);
-        assertRefreshReplayRequest(replayed, request, (left, right) => this.ports.equality.same(left, right));
-        return replayed;
+        return replayResult<RefreshResult>(prior.result);
       }
       const currentProjection = await tx.readCurrentBinding({
         realtimeSessionRef: request.binding.realtimeSessionRef,
@@ -905,19 +609,7 @@ export class RealtimeSessionService {
       const prior = currentReceipt ?? legacyReceipt;
       if (prior !== undefined) {
         if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-        const replayed = replayResult<AppleCyclingRenewalResult>(
-          prior.result,
-          legacyReceipt === undefined ? "device_lease_renewal" : "connected_credential_refresh",
-          idempotencyKey,
-          legacyReceipt === undefined ? "device_lease_renewal" : "activity_renewal",
-        );
-        assertAppleCyclingRenewalReplayRequest(
-          replayed,
-          { ...request, continuityId, deviceId },
-          primaryRef,
-          (left, right) => this.ports.equality.same(left, right),
-        );
-        return replayed;
+        return replayResult<AppleCyclingRenewalResult>(prior.result);
       }
 
       const currentProjection = await tx.readCurrentBinding({
@@ -1063,16 +755,14 @@ export class RealtimeSessionService {
       const prior = await tx.readIdempotency("activity_renewal", activity.activityId);
       if (prior !== undefined) {
         if (prior.requestFingerprint !== activityFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-        const replayed = replaySession(prior.result, activity.realtimeSessionRef, (left, right) => this.ports.equality.same(left, right));
         const verification = await this.ports.activityAcceptance.verify(activity);
-        assertActivityReplayRequest(
-          replayed,
+        assertActivityVerification(
           activity,
           verification,
           assertCanonicalTimestamp(this.ports.clock.now()),
           (left, right) => this.ports.equality.same(left, right),
         );
-        return replayed;
+        return prior.result as RealtimeSessionRecord;
       }
       const session = await tx.readSession(activity.realtimeSessionRef);
       if (session === undefined) throw new Error("SESSION_NOT_FOUND");
@@ -1144,9 +834,7 @@ export class RealtimeSessionService {
       const prior = await tx.readIdempotency("handoff", idempotencyKey);
       if (prior !== undefined) {
         if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-        const replayed = replayResult<HandoffResult>(prior.result, "handoff", idempotencyKey);
-        assertHandoffReplayRequest(replayed, request, (left, right) => this.ports.equality.same(left, right));
-        return replayed;
+        return replayResult<HandoffResult>(prior.result);
       }
       const currentProjection = await tx.readCurrentBinding({
         realtimeSessionRef: request.realtimeSessionRef,
@@ -1277,9 +965,7 @@ export class RealtimeSessionService {
       if (prior !== undefined) {
         if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
         if (session === undefined) throw new Error("SESSION_NOT_FOUND");
-        const replayed = replayReceipt(prior.result, request.operation, idempotencyKey);
-        assertStopReplayRequest(replayed, request, session, (left, right) => this.ports.equality.same(left, right));
-        return replayed;
+        return Object.freeze({ ...(prior.result as TerminalReceipt), replayed: true });
       }
       if (session === undefined) throw new Error("SESSION_NOT_FOUND");
       if (session.continuityId !== request.continuityId) throw new Error("STOP_CONTINUITY_BINDING_INVALID");

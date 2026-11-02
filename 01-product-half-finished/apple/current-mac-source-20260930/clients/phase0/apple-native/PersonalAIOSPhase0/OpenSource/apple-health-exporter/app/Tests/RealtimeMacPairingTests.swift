@@ -63,6 +63,29 @@ final class RealtimeMacPairingTests: XCTestCase {
         MacPairingURLProtocol.handler = { _ in Data("{\"status\":\"approved\"}".utf8) }
         try await RealtimeMacPairingAPI.approve(request, pairing: pairing(), ownerProof: [:], session: session)
     }
+
+    func testPairingReadersSkipUnknownKeysButKeepRequiredFields() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MacPairingURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); MacPairingURLProtocol.handler = nil }
+        let valid: [String: Any] = ["schema": RealtimeMacPairingQR.schema, "origin": origin, "nonce": String(repeating: "a", count: 43),
+                                    "public_key_sha256": String(repeating: "b", count: 64), "expires_at": expiry]
+        var extended = valid; extended["added_by_a_newer_server"] = ["n": 1]
+        XCTAssertNoThrow(try RealtimeMacPairingQR.decode(JSONSerialization.data(withJSONObject: extended), origin: origin))
+        var missing = valid; missing.removeValue(forKey: "nonce")
+        XCTAssertThrowsError(try RealtimeMacPairingQR.decode(JSONSerialization.data(withJSONObject: missing), origin: origin))
+        extended["poll_token"] = String(repeating: "c", count: 43)
+        XCTAssertThrowsError(try RealtimeMacPairingQR.decode(JSONSerialization.data(withJSONObject: extended), origin: origin), "a poll credential in the QR is an error, not an unknown field")
+        MacPairingURLProtocol.handler = { _ in try JSONSerialization.data(withJSONObject: extended) }
+        let created = try await RealtimeMacPairingAPI.create(origin: origin, registration: ["public_sha256": String(repeating: "b", count: 64)], session: session)
+        XCTAssertEqual(created.pollToken, String(repeating: "c", count: 43))
+        MacPairingURLProtocol.handler = { _ in Data(#"{"status":"pending","expires_at":"2099-01-01T00:00:00.000Z","added":1}"#.utf8) }
+        let pending = try await RealtimeMacPairingAPI.exchange(created, session: session)
+        XCTAssertNil(pending)
+        MacPairingURLProtocol.handler = { _ in Data(#"{"status":"approved","added":1}"#.utf8) }
+        try await RealtimeMacPairingAPI.approve(created.qr, pairing: pairing(), ownerProof: [:], session: session)
+    }
 }
 
 private final class MacPairingURLProtocol: URLProtocol {

@@ -132,27 +132,22 @@ enum RealtimeControlValidationError: Error, Equatable, Sendable {
 }
 
 enum RealtimeControlValidation {
-    static func validateFormalWatch(_ formal: RealtimeFormalWatchBinding, raw: [String: Any], binding: RealtimeEnrollmentBinding, now: Date, allowRevoked: Bool = false) throws {
-        let keys: Set<String> = ["bindingId", "canonicalPayloadSha256", "expiresAt", "idempotencyKey", "iphone", "issuedAt", "kind", "objectVersion", "realtimeSessionRef", "requestFingerprintSha256", "requestId", "watch", "pairVersion", "installationId", "userId", "principalRef", "status"]
+    static func validateFormalWatch(_ formal: RealtimeFormalWatchBinding, raw: [String: Any], allowRevoked: Bool = false) throws {
+        let keys: Set<String> = ["bindingId", "canonicalPayloadSha256", "idempotencyKey", "iphone", "issuedAt", "kind", "objectVersion", "requestFingerprintSha256", "requestId", "watch", "pairVersion", "installationId", "userId", "principalRef", "status"]
         let uuid7 = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
-        guard Set(raw.keys) == keys, formal.kind == "t02.apple.watch-binding.v1", formal.status == "active" || (allowRevoked && formal.status == "revoked"),
-              (allowRevoked && formal.status == "revoked") || (formal.realtimeSessionRef == binding.realtimeSessionRef && formal.iphone.deviceLeaseRef == binding.deviceLeaseRef),
+        guard keys.isSubset(of: raw.keys), formal.kind == "t02.apple.watch-binding.v2", formal.status == "active" || (allowRevoked && formal.status == "revoked"),
               [formal.bindingId, formal.userId, formal.iphone.deviceId, formal.iphone.clientInstanceId, formal.watch.deviceId, formal.watch.clientInstanceId].allSatisfy({ $0.range(of: uuid7, options: .regularExpression) != nil }),
               formal.pairVersion.range(of: "^[1-9][0-9]{0,37}$", options: .regularExpression) != nil,
-              let expiry = parseTimestamp(formal.expiresAt), expiry > now || (allowRevoked && formal.status == "revoked"),
-              let issued = parseTimestamp(formal.issuedAt), issued < expiry,
-              formal.origin != nil else { throw RealtimeControlValidationError.invalidReference }
+              parseTimestamp(formal.issuedAt) != nil, formal.origin != nil else { throw RealtimeControlValidationError.invalidReference }
         for name in ["iphone", "watch"] {
-            guard let endpoint = raw[name] as? [String: Any], Set(endpoint.keys) == Set(["deviceId", "clientInstanceId", "deviceLeaseRef"]),
-                  let reference = endpoint["deviceLeaseRef"] as? [String: Any], Set(reference.keys) == RealtimeCanonicalReference.wireFieldNames else { throw RealtimeControlValidationError.invalidReference }
+            guard let endpoint = raw[name] as? [String: Any], Set(["deviceId", "clientInstanceId"]).isSubset(of: endpoint.keys) else {
+                throw RealtimeControlValidationError.invalidReference
+            }
         }
-        try validateReference(formal.realtimeSessionRef, expectedType: "RealtimeSession")
-        try validateReference(formal.iphone.deviceLeaseRef, expectedType: "DeviceLease")
-        try validateReference(formal.watch.deviceLeaseRef, expectedType: "DeviceLease")
         var body = raw
         body.removeValue(forKey: "canonicalPayloadSha256")
         let canonical = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
-        let domain = Data("paios.t02.apple-watch-binding.receipt.v1\n".utf8)
+        let domain = Data("paios.t02.apple-watch-binding.receipt.v2\n".utf8)
         guard RealtimeEnrollmentDigest.hex(domain + canonical) == formal.canonicalPayloadSha256 else {
             throw RealtimeControlValidationError.invalidReference
         }
@@ -893,7 +888,7 @@ private enum RealtimeE2EEHPKE {
             "expires_at", "cipher_suite", "encapsulated_key", "ciphertext",
             "aad_sha256", "governance"
         ])
-        guard Set(response.keys) == expectedKeys,
+        guard expectedKeys.isSubset(of: response.keys),
               string(response["operation"]) == operation,
               string(response["status"]) == "key_resolved",
               string(response["cipher_suite"]) == suiteName,
@@ -1534,16 +1529,22 @@ actor ProductionRealtimePublicControlProvider:
         retainedBinding != nil && !formalWatchMutationPending
     }
 
+    private func currentPairing(for formal: RealtimeFormalWatchBinding? = nil) throws -> RealtimeDevicePairing {
+        guard let paired = credentialStore as? PairedRealtimeCredentialStore,
+              let bytes = try paired.store.loadPairingData() else { throw WatchCredentialError.staleAuthority }
+        let pairing = try RealtimeDevicePairing.decode(bytes)
+        if let formal {
+            guard pairing.userID == formal.userId, pairing.deviceID == formal.iphone.deviceId else {
+                throw WatchCredentialError.staleAuthority
+            }
+        }
+        return pairing
+    }
+
     func watchBindingIsCurrent() -> Bool {
-        guard let current = retainedBinding?.binding, let formal = formalWatchOverride,
+        guard retainedBinding != nil, let formal = formalWatchOverride,
               !formalWatchMutationPending, formal.status == "active",
-              formal.realtimeSessionRef == current.realtimeSessionRef,
-              formal.iphone.deviceLeaseRef == current.deviceLeaseRef,
-              let expiry = RealtimeControlValidation.parseTimestamp(formal.expiresAt), expiry > Date(),
-              let paired = credentialStore as? PairedRealtimeCredentialStore,
-              let bytes = try? paired.store.loadPairingData(),
-              let pairing = try? RealtimeDevicePairing.decode(bytes),
-              pairing.userID == formal.userId, pairing.deviceID == formal.iphone.deviceId,
+              let pairing = try? currentPairing(for: formal),
               RealtimePairingSessionIdentity.shared.matches(CentralOwnerDataIdentity.pairing(pairing)) else { return false }
         return true
     }
@@ -1554,96 +1555,74 @@ actor ProductionRealtimePublicControlProvider:
               let paired = credentialStore as? PairedRealtimeCredentialStore,
               let pairingData = try paired.store.loadPairingData() else { throw WatchCredentialError.staleAuthority }
         let pairing = try RealtimeDevicePairing.decode(pairingData)
-        let initialRevision = formalWatchRevision
-        do {
-            let pair = try await readFormalWatchPairState(notifyCredentialAuthority: false)
-            guard retainedBinding == snapshot, !formalWatchMutationPending,
-                  try paired.store.loadPairingData() == pairingData else { throw WatchCredentialError.staleAuthority }
-            guard pair.status == "active", !pair.requiresRebind else {
-                try await prepare(nil)
-                throw WatchCredentialError.staleAuthority
-            }
-            guard let formal = formalWatchOverride,
-                  formal.userId == pairing.userID, formal.iphone.deviceId == pairing.deviceID,
-                  retainedBinding == snapshot, formal.status == "active",
-                  formal.iphone.deviceLeaseRef == snapshot.binding.deviceLeaseRef,
-                  try paired.store.loadPairingData() == pairingData else { throw WatchCredentialError.staleAuthority }
-            let revision = formalWatchRevision
-            let scope = try JSONDecoder().decode(WatchBindingScope.self, from: JSONSerialization.data(withJSONObject: [
-                "watch_device_id": formal.watch.deviceId, "pair_version": formal.pairVersion]))
-            let authority = WatchCredentialAuthority(scope: scope, principal: pairing.userID,
-                pairingIdentity: CentralOwnerDataIdentity.pairing(pairing))
-            try await prepare(authority)
-            let body = try WatchCredentialWire.request(action: action, binding: formal, requestID: requestID)
-            var request = try await makeRequest(.watchBinding,
-                context: RealtimeCanonicalRequestContext(operation: .watchBinding, localBinding: requestID), preservedBody: body)
-            request.url = request.url!.appendingPathComponent("credential")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            defer { request.httpBody = nil; request.setValue(nil, forHTTPHeaderField: "Authorization") }
-            guard retainedBinding == snapshot, formalWatchRevision == revision, formalWatchOverride == formal, !formalWatchMutationPending,
-                  try paired.store.loadPairingData() == pairingData else { throw WatchCredentialError.staleAuthority }
-            let reply = try await sendOnce(request)
-            guard retainedBinding == snapshot, formalWatchRevision == revision, formalWatchOverride == formal,
-                  !formalWatchMutationPending, try paired.store.loadPairingData() == pairingData else {
-                throw WatchCredentialError.staleAuthority
-            }
-            let credential = try WatchCredentialWire.response(reply.data, action: action, binding: formal,
-                server: try requestOrigin(reply.request)!, now: Date())
-            acceptRoute(reply)
-            return credential
-        } catch {
-            // A failed operation cannot extend a validated formal receipt beyond its own expiry.
-            if let formal = formalWatchOverride, formalWatchRevision == initialRevision,
-               retainedBinding == snapshot, !formalWatchMutationPending,
-               formal.userId == pairing.userID, formal.iphone.deviceId == pairing.deviceID,
-               formal.iphone.deviceLeaseRef == snapshot.binding.deviceLeaseRef,
-               formal.realtimeSessionRef == snapshot.binding.realtimeSessionRef,
-               let expiry = RealtimeControlValidation.parseTimestamp(formal.expiresAt), expiry <= Date(),
-               try paired.store.loadPairingData() == pairingData {
-                try await prepare(nil)
-                throw WatchCredentialError.staleAuthority
-            }
-            throw error
+        let pair = try await readFormalWatchPairState(notifyCredentialAuthority: false)
+        guard retainedBinding == snapshot, !formalWatchMutationPending,
+              try paired.store.loadPairingData() == pairingData else { throw WatchCredentialError.staleAuthority }
+        guard pair.status == "active", !pair.requiresRebind else {
+            try await prepare(nil)
+            throw WatchCredentialError.staleAuthority
         }
+        guard let formal = formalWatchOverride,
+              retainedBinding == snapshot, formal.status == "active",
+              try paired.store.loadPairingData() == pairingData else { throw WatchCredentialError.staleAuthority }
+        _ = try currentPairing(for: formal)
+        let revision = formalWatchRevision
+        let scope = try JSONDecoder().decode(WatchBindingScope.self, from: JSONSerialization.data(withJSONObject: [
+            "watch_device_id": formal.watch.deviceId, "pair_version": formal.pairVersion]))
+        let authority = WatchCredentialAuthority(scope: scope, principal: pairing.userID,
+            pairingIdentity: CentralOwnerDataIdentity.pairing(pairing))
+        try await prepare(authority)
+        let body = try WatchCredentialWire.request(action: action, binding: formal, requestID: requestID)
+        var request = try await makeRequest(.watchBinding,
+            context: RealtimeCanonicalRequestContext(operation: .watchBinding, localBinding: requestID), preservedBody: body)
+        request.url = request.url!.appendingPathComponent("credential")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        defer { request.httpBody = nil; request.setValue(nil, forHTTPHeaderField: "Authorization") }
+        guard retainedBinding == snapshot, formalWatchRevision == revision, formalWatchOverride == formal, !formalWatchMutationPending,
+              try paired.store.loadPairingData() == pairingData else { throw WatchCredentialError.staleAuthority }
+        let reply = try await sendOnce(request)
+        guard retainedBinding == snapshot, formalWatchRevision == revision, formalWatchOverride == formal,
+              !formalWatchMutationPending, try paired.store.loadPairingData() == pairingData else {
+            throw WatchCredentialError.staleAuthority
+        }
+        let credential = try WatchCredentialWire.response(reply.data, action: action, binding: formal,
+            server: try requestOrigin(reply.request)!, now: Date())
+        acceptRoute(reply)
+        return credential
     }
 
     func currentFormalWatchOrigin() async throws -> CyclingWatchOriginBinding? {
         guard let snapshot = retainedBinding, !formalWatchMutationPending else { return nil }
         if !formalWatchOverrideSet { _ = try await readFormalWatchPairState() }
-        guard let formal = formalWatchOverride, formal.status == "active",
-              let expiry = RealtimeControlValidation.parseTimestamp(formal.expiresAt), expiry > Date(),
-              formal.realtimeSessionRef == retainedBinding?.binding.realtimeSessionRef,
-              formal.iphone.deviceLeaseRef == retainedBinding?.binding.deviceLeaseRef else { return nil }
+        guard let formal = formalWatchOverride, formal.status == "active" else { return nil }
+        let pairing = try currentPairing(for: formal)
 #if canImport(WatchConnectivity) && os(iOS)
         guard let channel = formalWatchChannel,
               let observation = await channel.requestInstallationIdentity(nonce: UUID().uuidString.lowercased()),
               observation.localClientInstanceID == formal.installationId else { return nil }
 #endif
         guard retainedBinding == snapshot, formalWatchOverride == formal, !formalWatchMutationPending else { return nil }
+        guard try currentPairing(for: formal) == pairing else { throw WatchCredentialError.staleAuthority }
         return formal.origin
     }
 
     func readFormalWatchPairState(notifyCredentialAuthority: Bool = true) async throws -> RealtimeFormalWatchPairState {
         guard let snapshot = retainedBinding else { throw RealtimePublicControlAdapterError.missingCanonicalContext }
-        let revision = formalWatchRevision, current = snapshot.binding
-        let binding = RealtimeEnrollmentBinding(realtimeSessionRef: current.realtimeSessionRef,
-            deviceLeaseRef: current.deviceLeaseRef, continuityID: current.continuityID, connectionEpoch: current.connectionEpoch)
-        let encoder = JSONEncoder()
-        let body: [String: Any] = ["operation": "watch_binding",
-            "realtime_session_ref": try JSONSerialization.jsonObject(with: encoder.encode(binding.realtimeSessionRef)),
-            "iphone_device_lease_ref": try JSONSerialization.jsonObject(with: encoder.encode(binding.deviceLeaseRef))]
+        let pairing = try currentPairing()
+        let revision = formalWatchRevision
+        let body = ["operation": "watch_binding"]
         var request = try await makeRequest(.watchBinding,
             context: RealtimeCanonicalRequestContext(operation: .watchBinding, localBinding: "watch-pair-read"),
             preservedBody: JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes]))
         request.url = request.url!.appendingPathComponent("read")
         defer { request.httpBody = nil; request.setValue(nil, forHTTPHeaderField: "Authorization") }
-        guard retainedBinding == snapshot else { throw RealtimePublicControlAdapterError.staleBinding }
+        guard retainedBinding == snapshot, try currentPairing() == pairing else { throw RealtimePublicControlAdapterError.staleBinding }
         let reply = try await sendOnce(request)
         let data = reply.data
-        guard retainedBinding == snapshot, revision == formalWatchRevision else { throw RealtimePublicControlAdapterError.staleBinding }
+        guard retainedBinding == snapshot, revision == formalWatchRevision, try currentPairing() == pairing else { throw RealtimePublicControlAdapterError.staleBinding }
         guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(response.keys) == Set(["operation", "pair_state", "binding"]), response["operation"] as? String == "watch_binding",
-              let rawPair = response["pair_state"] as? [String: Any], Set(rawPair.keys) == RealtimeFormalWatchPairState.wireFieldNames else {
+              Set(["operation", "pair_state", "binding"]).isSubset(of: response.keys), response["operation"] as? String == "watch_binding",
+              let rawPair = response["pair_state"] as? [String: Any], RealtimeFormalWatchPairState.wireFieldNames.isSubset(of: rawPair.keys) else {
             throw RealtimeControlValidationError.invalidEnvelope
         }
         let pair = try JSONDecoder().decode(RealtimeFormalWatchPairState.self, from: JSONSerialization.data(withJSONObject: rawPair))
@@ -1654,7 +1633,8 @@ actor ProductionRealtimePublicControlProvider:
         let formal: RealtimeFormalWatchBinding?
         if let raw = response["binding"] as? [String: Any] {
             let receipt = try JSONDecoder().decode(RealtimeFormalWatchBinding.self, from: JSONSerialization.data(withJSONObject: raw))
-            try RealtimeControlValidation.validateFormalWatch(receipt, raw: raw, binding: binding, now: Date())
+            try RealtimeControlValidation.validateFormalWatch(receipt, raw: raw)
+            _ = try currentPairing(for: receipt)
             guard pair.status == "active", !pair.requiresRebind, pair.pairVersion == receipt.pairVersion else {
                 throw RealtimeControlValidationError.invalidEnvelope
             }
@@ -1676,38 +1656,32 @@ actor ProductionRealtimePublicControlProvider:
     // Called only for explicit user registration/replacement/revocation, never from metric delivery.
     func mutateFormalWatch(action: String, observedInstallationID: String?, expectedPairVersion: String,
         requestID: String, idempotencyKey: String) async throws -> RealtimeFormalWatchBinding {
-        // The watch binds to the iPhone's live session and lease.
+        // The Watch binds to the authenticated iPhone pairing.
         guard ["register", "replace", "revoke"].contains(action), let snapshot = retainedBinding else {
             throw RealtimePublicControlAdapterError.missingCanonicalContext
         }
-        let current = snapshot.binding
-        let binding = RealtimeEnrollmentBinding(realtimeSessionRef: current.realtimeSessionRef,
-            deviceLeaseRef: current.deviceLeaseRef, continuityID: current.continuityID, connectionEpoch: current.connectionEpoch)
-        let encoder = JSONEncoder()
-        let reference: (RealtimeCanonicalReference) throws -> Any = { try JSONSerialization.jsonObject(with: encoder.encode($0)) }
+        let pairing = try currentPairing()
         var body: [String: Any] = ["operation": "watch_binding", "action": action, "request_id": requestID,
-            "idempotency_key": idempotencyKey, "expected_pair_version": expectedPairVersion,
-            "realtime_session_ref": try reference(binding.realtimeSessionRef),
-            "iphone_device_lease_ref": try reference(binding.deviceLeaseRef)]
+            "idempotency_key": idempotencyKey, "expected_pair_version": expectedPairVersion]
         if action != "revoke" {
             guard let observation = observedInstallationID else { throw RealtimePublicControlAdapterError.missingCanonicalContext }
             body["installation_id"] = observation
-            body["ttl_seconds"] = 600
         } else if observedInstallationID != nil { throw RealtimePublicControlAdapterError.missingCanonicalContext }
         let bytes = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
         var request = try await makeRequest(.watchBinding, context: RealtimeCanonicalRequestContext(operation: .watchBinding, localBinding: requestID), preservedBody: bytes)
         defer { request.httpBody = nil; request.setValue(nil, forHTTPHeaderField: "Authorization") }
-        guard retainedBinding == snapshot else { throw RealtimePublicControlAdapterError.staleBinding }
+        guard retainedBinding == snapshot, try currentPairing() == pairing else { throw RealtimePublicControlAdapterError.staleBinding }
         let reply = try await sendOnce(request)
         let result = reply.data
-        guard retainedBinding == snapshot else { throw RealtimePublicControlAdapterError.staleBinding }
-        guard let response = try JSONSerialization.jsonObject(with: result) as? [String: Any], Set(response.keys) == Set(["operation", "binding"]),
+        guard retainedBinding == snapshot, try currentPairing() == pairing else { throw RealtimePublicControlAdapterError.staleBinding }
+        guard let response = try JSONSerialization.jsonObject(with: result) as? [String: Any], Set(["operation", "binding"]).isSubset(of: response.keys),
               response["operation"] as? String == "watch_binding", let raw = response["binding"] as? [String: Any] else {
             throw RealtimeControlValidationError.invalidEnvelope
         }
         let formalBytes = try JSONSerialization.data(withJSONObject: raw)
         let formal = try JSONDecoder().decode(RealtimeFormalWatchBinding.self, from: formalBytes)
-        try RealtimeControlValidation.validateFormalWatch(formal, raw: raw, binding: binding, now: Date(), allowRevoked: action == "revoke")
+        try RealtimeControlValidation.validateFormalWatch(formal, raw: raw, allowRevoked: action == "revoke")
+        _ = try currentPairing(for: formal)
         guard raw["requestId"] as? String == requestID, raw["idempotencyKey"] as? String == idempotencyKey,
               formal.status == (action == "revoke" ? "revoked" : "active"),
               action == "revoke" || formal.installationId == observedInstallationID else { throw RealtimeControlValidationError.invalidEnvelope }
@@ -1936,7 +1910,7 @@ actor ProductionRealtimePublicControlProvider:
             validatedMapping = mapping
             try validateBootstrapCompletion(generation)
             formalWatchOverride = nil
-            formalWatchOverrideSet = false // a new session supersedes the prior watch-binding projection
+            formalWatchOverrideSet = false // Re-read pairing authority after every new session.
 
             try pendingStopDatabase?.completeStopReplay(operationID: intent.operationID.rawValue, kind: "bootstrap", supersedingControl: true)
             pendingBootstrap = nil

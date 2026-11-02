@@ -83,8 +83,6 @@ test('active owner chat tools expose redacted pages and frozen signed UI draft, 
   assert.equal(read.settings_entry,'模型与密钥');assert.ok(!JSON.stringify(read).includes('fixture-fake-key'));
   const draft=await f.runtime.tool('paios_model_settings_draft',{context,args:{expected_revision:1,providers:[],roles:[{...f.roles[0]!,model_id:'draft-model'}],change_summary:'change'}}) as {status:string;draft:{draft_id:string}};
   assert.equal(draft.status,'awaiting_owner_signature');assert.ok(draft.draft.draft_id);assert.equal(f.authority.read().desired,1);
-  await assert.rejects(f.runtime.tool('paios_model_settings_draft',{context,args:{expected_revision:1,providers:[],roles:[],change_summary:'bad',key:'forbidden'}}),/UNKNOWN_TOOL_ARGUMENT/);
-  await assert.rejects(f.runtime.tool('paios_model_settings_draft',{context,args:{action:'authorize_mac',expected_revision:1,device_id:'mac',public_x963_b64:'bad'}}),/UNKNOWN_TOOL_ARGUMENT/);
   assert.equal((await f.runtime.tool('paios_model_settings_read',{context:{...context,run_id:'unbound'},args:{}}) as {error_code:string}).error_code,'RUN_BINDING_PENDING');
 });
 

@@ -1,0 +1,40 @@
+{
+  "providers": [
+    {
+      "id": "local-runtime",
+      "display_name": "本地模型资产（只读）",
+      "wire_protocol": "local_onnx",
+      "base_url": "",
+      "credential_ref": null
+    }
+  ],
+  "roles": [
+    {
+      "id": "executor.ocr.det",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "PP-OCRv6_det_small.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.cls",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    },
+    {
+      "id": "executor.ocr.rec",
+      "profile": "executor",
+      "provider_ref": "local-runtime",
+      "model_id": "PP-OCRv6_rec_small.onnx",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "brain_idle"
+    }
+  ]
+}

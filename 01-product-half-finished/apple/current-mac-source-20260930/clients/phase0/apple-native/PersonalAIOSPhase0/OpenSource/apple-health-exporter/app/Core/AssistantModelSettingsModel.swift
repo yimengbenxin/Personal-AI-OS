@@ -21,6 +21,7 @@ final class AssistantModelSettingsModel: ObservableObject {
     @Published private(set) var undoSnapshot: ModelSettingsSnapshot?
     private(set) var binding: CentralTransportBinding?
     var signer: Signer?
+    var clientModelsObserver: ((AssistantModelSettingsWire.State, CentralTransportBinding) -> Void)?
     var canWrite: Bool { connected && authorized && !busy }
     private var send: Sender?
     private var events: Task<Void, Never>?
@@ -111,13 +112,18 @@ final class AssistantModelSettingsModel: ObservableObject {
     }
 
     private func accept(_ value: AssistantModelSettingsWire.State) {
+        guard value.client_models == nil || value.client_models?.revision == value.desired else {
+            reportError(CentralTextError.invalidPacket); return
+        }
         if let snapshot, snapshot.environment_id != value.environment_id || value.desired < snapshot.desired { return }
         if let state, state.environment_id != value.environment_id || value.desired < state.desired { return }
         stateVersion += 1
         state = value
+        if let binding { clientModelsObserver?(value, binding) }
         if snapshot != nil {
             snapshot?.desired = value.desired
             snapshot?.groups = value.groups
+            snapshot?.integrity = value.integrity
         }
     }
 
@@ -307,7 +313,7 @@ final class AssistantModelSettingsModel: ObservableObject {
             let page: AssistantModelSettingsWire.Page = try await result("read", request: request)
             if snapshot == nil {
                 snapshot = ModelSettingsSnapshot(environment_id: page.environment_id, revision: page.revision,
-                    desired: page.desired, groups: page.groups, usage: page.usage)
+                    desired: page.desired, groups: page.groups, usage: page.usage, integrity: page.integrity)
                 frozen = page.draft
             }
             guard snapshot?.revision == page.revision, snapshot?.environment_id == page.environment_id else { throw CentralTextError.invalidPacket }
@@ -329,6 +335,7 @@ final class AssistantModelSettingsModel: ObservableObject {
            state.desired > snapshot.desired || (state.desired == snapshot.desired && stateVersion != stateAtRead) {
             snapshot.desired = state.desired
             snapshot.groups = state.groups
+            snapshot.integrity = state.integrity
         }
         return (snapshot, count, frozen)
     }

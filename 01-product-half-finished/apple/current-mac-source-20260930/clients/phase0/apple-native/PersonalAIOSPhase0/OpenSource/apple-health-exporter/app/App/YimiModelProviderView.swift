@@ -4,6 +4,7 @@ struct YimiModelProviderView: View {
     @ObservedObject var model: AssistantModelSettingsModel
     @State var provider: ModelSettingsProvider
     @State private var key = ""
+    @State private var creating = false
     var body: some View {
         Form {
             if let current = model.snapshot?.providers.first(where: { $0.id == provider.id }) {
@@ -16,14 +17,28 @@ struct YimiModelProviderView: View {
                 }
             }
             Section("服务商草稿") {
+                if creating { TextField("标识", text: $provider.id).textInputAutocapitalization(.never).autocorrectionDisabled() }
                 TextField("名称", text: $provider.display_name)
                 Picker("接口协议", selection: $provider.wire_protocol) {
                     Text("Chat Completions").tag("chat_completions")
                     Text("Responses").tag("codex_responses")
+                    Text("OpenAI Live").tag("openai_live")
+                    Text("DashScope Realtime").tag("dashscope_realtime")
+                    Text("DashScope TTS").tag("dashscope_tts")
                     Text("Anthropic Messages").tag("anthropic_messages")
                     if provider.wire_protocol == "local_onnx" { Text("本地 ONNX · 只读").tag("local_onnx") }
                 }
                 TextField("服务地址", text: $provider.base_url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("密钥引用", text: Binding(get: { provider.credential_ref ?? "" }, set: { provider.credential_ref = $0.isEmpty ? nil : $0 }))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                if provider.wire_protocol == "openai_live" {
+                    TextField("出站代理 URL（留空使用服务器环境策略）", text: Binding(get: { provider.egress_proxy ?? "" }, set: { provider.egress_proxy = $0.isEmpty ? nil : $0 }))
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                TextField("区域", text: Binding(get: { provider.region ?? "" }, set: { provider.region = $0.isEmpty ? nil : $0 }))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("模型目录能力", text: Binding(get: { provider.catalog_capability ?? "" }, set: { provider.catalog_capability = $0.isEmpty ? nil : $0 }))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
                 Button("查看服务商更改") {
                     Task { await model.prepareRoutes(providers: [provider], summary: "修改服务商 \(provider.display_name)") }
                 }.frame(minHeight: 44)
@@ -49,6 +64,10 @@ struct YimiModelProviderView: View {
             }
             if let error = model.error { Section { Text(error).foregroundStyle(Yimi.danger) } }
         }.navigationTitle(provider.display_name).navigationBarTitleDisplayMode(.inline).tint(Yimi.klein)
+            .onAppear { creating = provider.id.isEmpty }
+            .onChange(of: provider.wire_protocol) { _, protocolName in
+                if protocolName != "openai_live" { provider.egress_proxy = nil }
+            }
             .onDisappear { key = "" }
     }
 }

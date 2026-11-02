@@ -18,14 +18,13 @@ class FakeNative implements NativeClient {
   readonly keys: string[] = [];
   readonly stops: string[] = [];
   creates = 0; logicalRuns = 0; lost = false; busy = 0;
-  async create(body: {input: string; session_id: string; care_decision?: true}, key: string): Promise<NativeRun> {
+  async create(body: {input: string; session_id: string}, key: string): Promise<NativeRun> {
     this.creates++;
     this.keys.push(key);
     const previous = this.runs.get(key);
     if (previous) return {...previous, replayed: true};
     if (this.busy-- > 0) throw new NativeNotAcceptedError('gateway_draining');
     const run: NativeRun = {run_id: `run-${++this.logicalRuns}`, session_id: body.session_id, conversation_session_id: body.session_id, status: 'running'};
-    if (body.care_decision) {run.session_id = `paios-care-${run.run_id}`; }
     this.runs.set(key, run); this.inputs.push(JSON.parse(body.input).processed_event_id);
     if (this.lost) {this.lost = false; throw new Error('RESPONSE_LOST');}
     return {...run};
@@ -74,15 +73,18 @@ function scheduled(d: ProcessedEvent): ProcessedEvent {
 }
 
 for (const boundary of ['cancel', 'deadline', 'retention'] as const)
-test(`owner grant preparation observes ${boundary} before native create`, async t => {
+test(`frozen owner grant preparation observes ${boundary} before native create`, async t => {
   const f = await fixture(t, {max_event_age_ms: 60000,
     ...(boundary === 'retention' ? {native_idempotency_retention_ms: 10000} : {})});
   const a = f.admission(), original = await f.d(`grant-${boundary}`), d = scheduled(original), g = gate();
-  let resolves = 0;
-  a.setOwnerOrigin(async () => {
-    if (++resolves === (boundary === 'retention' ? 2 : 1)) await g.block();
-    return original;
-  });
+  let resolves = 0, preparations = 0;
+  a.setOwnerOrigin(async () => {resolves++; return original;});
+  const publish = f.storage.publish.bind(f.storage);
+  f.storage.publish = async (space, key, bytes) => {
+    const saved = await publish(space, key, bytes);
+    if (space === 'run-attempts' && ++preparations === (boundary === 'retention' ? 2 : 1)) await g.block();
+    return saved;
+  };
   t.after(() => g.release());
   if (boundary === 'retention') f.native.busy = 1;
   const admitted = await a.admit(d, 'session', 'skill');
@@ -94,6 +96,9 @@ test(`owner grant preparation observes ${boundary} before native create`, async 
     await a.admit(d, 'session', 'skill');
   }
   await g.entered;
+  assert.equal(resolves, 1, 'owner grants freeze once before the execution attempt');
+  const pending = JSON.parse(Buffer.from(await f.storage.read('admission-inputs', f.key(d.processed_event_id))).toString());
+  assert.deepEqual(pending.native_binding.grant_toolsets, ['desktop', 'terminal', 'file']);
   let cancelling: ReturnType<RunAdmission['cancel']> | undefined;
   if (boundary === 'cancel') {
     cancelling = a.cancel('owner', 'session', d.processed_event_id);
@@ -111,24 +116,27 @@ test(`owner grant preparation observes ${boundary} before native create`, async 
   assert.equal(ended?.retry_reason, boundary === 'cancel' ? 'cancelled_before_send' : `${boundary}_exhausted`);
 });
 
-test('owner grant preparation failure creates no attempt and manual recovery retains the native key', async t => {
+test('owner grant preparation failure rejects admission before any attempt and resubmission retains the native key', async t => {
   const f = await fixture(t, {native_retry: {max_attempts: 2, initial_backoff_ms: 1, max_backoff_ms: 1}});
   const a = f.admission(), original = await f.d('grant-failed'), d = scheduled(original);
   let fail = true, resolutions = 0;
   a.setOwnerOrigin(async () => {resolutions++; if (fail) throw new Error('ORIGIN_UNAVAILABLE'); return original;});
-  const admitted = await a.admit(d, 'session', 'skill');
-  await until(() => a.get('owner', 'session', d.processed_event_id)?.state === 'reconcile_required');
+  await assert.rejects(a.admit(d, 'session', 'skill'), /ORIGIN_UNAVAILABLE/);
+  assert.equal(a.get('owner', 'session', d.processed_event_id), undefined);
   await a.close();
   assert.equal(f.native.creates, 0);
   assert.deepEqual(await f.storage.list('run-attempts'), []);
+  assert.deepEqual(await f.storage.list('admissions'), []);
+  assert.deepEqual(await f.storage.list('admission-inputs'), []);
   assert.equal(resolutions, 1, 'grant failure does not consume native retries');
   assert.equal(a.get('owner', 'session', d.processed_event_id)?.retry_reason, undefined);
   fail = false;
   const recovered = f.admission(); recovered.setOwnerOrigin(async () => original);
   await recovered.recover();
-  await recovered.reconcile('owner', 'session', d.processed_event_id);
+  const admitted = await recovered.admit(d, 'session', 'skill');
   await until(() => recovered.get('owner', 'session', d.processed_event_id)?.state === 'running');
   assert.equal(recovered.get('owner', 'session', d.processed_event_id)?.idempotency_key, admitted.idempotency_key);
+  assert.equal(admitted.idempotency_key, `paios:${f.key(d.processed_event_id)}`);
   assert.deepEqual([...f.native.runs.keys()], [admitted.idempotency_key]);
 });
 

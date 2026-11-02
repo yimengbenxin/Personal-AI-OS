@@ -234,7 +234,7 @@ test('A6 read budget: oversized stream without revision reads only the bounded s
   assert.deepEqual(payloadReads, [32768], 'metadata lookup adds no payload I/O to the one overlapping chunk');
   assert.ok(header.total_bytes > 32768);
   // An unavailable chunk outside the selected span must not prevent verification.
-  await unlink(join(f.storage.root, 'objects', header.manifest.chunks[1]!.object_hash)); payloadReads.length = 0;
+  await f.storage.removeOriginals([{namespace:'objects',key:header.manifest.chunks[1]!.object_hash}]); payloadReads.length = 0;
   assert.equal((await verifier.verifyInitiating('owner', window)).verdict, 'pass');
   assert.deepEqual(payloadReads, [32768]);
 });
@@ -243,7 +243,7 @@ test('A6 missing selected chunk: unavailable audio returns audio_missing before 
   const f = await fixture(t), u = await f.record(pcm(1000, 2400));
   const header = await f.options.archive.readRecord(u.raw_ref, 'owner', u.archive_revision!, {proof_only: true});
   assert.equal(header.kind, 'stream'); if (header.kind !== 'stream') return;
-  await unlink(join(f.storage.root, 'objects', header.manifest.chunks[0]!.object_hash));
+  await f.storage.removeOriginals([{namespace:'objects',key:header.manifest.chunks[0]!.object_hash}]);
   const result = await f.verifier.verifyInitiating('owner', u);
   assert.deepEqual([result.verdict, result.reason], ['unavailable', 'audio_missing']);
   assert.equal(f.embedded.length, 0);

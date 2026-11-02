@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from native_tool_fixture import register_cron
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "integrations/hermes"))
 
@@ -91,7 +92,7 @@ def test_stage_native_override_rejects_bypass_and_keeps_fixed_reminders(monkeypa
     script = tmp_path / "scripts/personal-aios-reminder.py"
     script.parent.mkdir()
     script.write_text('raise RuntimeError("copied owner script must not execute")\n')
-    cron.register(ctx, provider)
+    register_cron(ctx, provider)
     assert script.read_text() == 'print("personal-aios-reminder")\n'
     assert not json.loads(handler[0]({"action": "create", "script": "send.py"}))["success"]
     assert written == []
@@ -133,7 +134,7 @@ def test_committed_reminder_survives_sync_failure(monkeypatch, tmp_path):
                           register_platform_handler=lambda *args, **kwargs: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        cron.register(ctx, SimpleNamespace(_request=request))
+        register_cron(ctx, SimpleNamespace(_request=request))
         result = json.loads(handler[0]({"action": "create", "schedule": "in 5m", "reminder_text": "喝水"}))
         assert result["success"] and result["warning"]
         assert get_job(result["job_id"])["name"] == "喝水"
@@ -161,7 +162,7 @@ def test_reminder_update_requires_reasoning_authority_and_keeps_task_admission(m
         register_platform_handler=lambda *args, **kwargs: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        cron.register(ctx, SimpleNamespace(_request=lambda *args: owner))
+        register_cron(ctx, SimpleNamespace(_request=lambda *args: owner))
         manage = lambda args: json.loads(handlers[0](args))
         created = manage({"action": "create", "schedule": "in 5m", "reminder_text": "喝水"})
         assert created["success"]
@@ -205,7 +206,7 @@ async def test_manual_recurring_occurrences_deliver_distinct_ids(monkeypatch, tm
     from datetime import datetime, timezone
     from types import SimpleNamespace
     from cron.jobs import claim_job_for_fire, create_job
-    from cron.executions import get_execution
+    from cron.executions import create_execution, get_execution, mark_execution_running
     from cron.scheduler import run_one_job
     from gateway.config import Platform, PlatformConfig
     from gateway.platform_registry import PlatformEntry, platform_registry
@@ -225,7 +226,7 @@ async def test_manual_recurring_occurrences_deliver_distinct_ids(monkeypatch, tm
         register_platform_handler=lambda *args, **kwargs: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        cron.register(ctx, provider)
+        register_cron(ctx, provider)
         (tmp_path / 'config.yaml').write_text('cron: {wrap_response: false}\nplatforms: {personal_aios: {enabled: true}}\n')
         adapter = platform_registry.create_adapter("personal_aios", PlatformConfig(enabled=True))
         job = create_job(prompt="喝水", name="喝水", schedule="0 9 * * *", deliver=cron.target(owner),
@@ -245,10 +246,12 @@ async def test_manual_recurring_occurrences_deliver_distinct_ids(monkeypatch, tm
         expected = datetime.fromisoformat(get_execution(occurrence)["started_at"]).astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         assert deliveries[0]["captured_at"] == expected
         result = await adapter.send(cron.target(owner).split(":", 1)[1], "personal-aios-task" if reasoning else "personal-aios-reminder",
-            metadata={"job_id": job["id"], "occurrence_id": occurrence})
+            metadata={"job_id": job["id"], "execution_id": occurrence, "for_failure": False})
         assert result.success and deliveries[2] == deliveries[0]
         # Native scheduled slots are ISO instants, including '+00:00', not product identifiers.
-        metadata = {"job_id": job["id"], "occurrence_id": "2026-10-14T07:41:38.655883+00:00"}
+        scheduled = create_execution(job["id"], source="fixture", scheduled_instant="2026-10-14T07:41:38.655883+00:00")
+        assert mark_execution_running(scheduled["id"])
+        metadata = {"job_id": job["id"], "execution_id": scheduled["id"], "for_failure": False}
         for _ in range(2):
             assert (await adapter.send(cron.target(owner).split(":", 1)[1],
                 "personal-aios-task" if reasoning else "personal-aios-reminder", metadata=metadata)).success
@@ -257,7 +260,7 @@ async def test_manual_recurring_occurrences_deliver_distinct_ids(monkeypatch, tm
         if reasoning:
             assert deliveries[-1]["origin_processed_event_id"] == "d:owner-request"
         before = len(deliveries)
-        missing = await adapter.send(cron.target(owner).split(":", 1)[1], "personal-aios-reminder", metadata={"job_id": job["id"], "occurrence_id": "missing-execution"})
+        missing = await adapter.send(cron.target(owner).split(":", 1)[1], "personal-aios-reminder", metadata={"job_id": job["id"], "execution_id": "missing-execution", "for_failure": False})
         assert not missing.success and len(deliveries) == before
         import re
         contract = json.loads((Path(__file__).parents[2] / "integrations/contracts/formal-message.v1.json").read_text())
@@ -302,7 +305,7 @@ async def test_monitor_uses_native_gate_then_admitted_reasoning(monkeypatch, tmp
         register_platform_handler=lambda *args, **kwargs: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        cron.register(ctx, provider)
+        register_cron(ctx, provider)
         (tmp_path / 'config.yaml').write_text('cron: {wrap_response: false}\nplatforms: {personal_aios: {enabled: true}}\n')
         script = tmp_path / 'scripts/monitor.py'
         script.write_text('print("state A")\n')
@@ -372,7 +375,7 @@ async def test_monitor_retries_pending_admission_with_original_occurrence(monkey
         register_platform_handler=lambda *args, **kwargs: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        cron.register(ctx, SimpleNamespace(_request=request))
+        register_cron(ctx, SimpleNamespace(_request=request))
         (tmp_path / 'config.yaml').write_text('cron: {wrap_response: false}\nplatforms: {personal_aios: {enabled: true}}\n')
         created = json.loads(handlers[0]({"action": "create", "schedule": schedule, "repeat": 1, "prompt": "Review changes",
                                          "monitor_url": "https://example.com/status"}))
@@ -434,7 +437,7 @@ def test_restored_monitor_reasoning_is_converted_before_scheduler(monkeypatch, t
         ctx = SimpleNamespace(register_tool=lambda *args, **kwargs: handlers.append(args[3]) or True,
             register_platform=lambda *args, **kwargs: None,
             register_platform_handler=lambda *args, **kwargs: None)
-        cron.register(ctx, SimpleNamespace(_request=lambda *args: owner))
+        register_cron(ctx, SimpleNamespace(_request=lambda *args: owner))
         restored = get_job(job["id"])
         assert restored["no_agent"] and restored["script"] == cron.TASK_SCRIPT
         assert restored["monitor_url"] == job["monitor_url"]

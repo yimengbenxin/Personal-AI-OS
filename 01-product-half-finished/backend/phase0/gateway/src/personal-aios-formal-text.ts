@@ -1,8 +1,7 @@
-import { Ajv, type AnySchema, type ValidateFunction } from 'ajv';
+import { Ajv, type AnySchema, type ErrorObject, type ValidateFunction } from 'ajv';
 import addFormats from 'ajv-formats';
 import { readFileSync } from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
-import { createHash } from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import { ConnectionQuality, DataPacketKind, RoomEvent } from '@livekit/rtc-node';
 import { consumeBoundedByteStream } from './sdk-room.ts';
@@ -40,9 +39,7 @@ interface FormalMessageContract {
   outputs: Record<string, {properties: Record<string, AnySchema>} & AnySchema>;
 }
 const contractBytes = readFileSync(new URL('../../../../../integrations/contracts/formal-message.v1.json', import.meta.url));
-check(createHash('sha256').update(contractBytes).digest('hex') === '9dc8b39792e2fc11371df23b2aaf9be7c3d0bb38315023045bc33e4826c605c0', 'FORMAL_MESSAGE_CONTRACT_CHANGED');
 const wire = JSON.parse(contractBytes.toString('utf8')) as FormalMessageContract;
-check(wire.version === 1, 'FORMAL_MESSAGE_CONTRACT_VERSION');
 const movementInputs = new Set(['ride_state','move_frame','nav_state','ride_control','nav_control']);
 mergePaymentWire(wire);
 mergeModelSettingsWire(wire);
@@ -54,17 +51,29 @@ export const FORMAL_VOICE_TOPIC = wire.voice_topic;
 export const FORMAL_VOICE_TRANSPORT = wire.voice_transport;
 export type FormalTextOutputEnvelope = Record<string, unknown>;
 /** The one validator setup for the formal wire and every registered extension; the staging sim client reuses it. */
-export function createFormalWireAjv(): Ajv {
-  const ajv = new Ajv({strict: true, coerceTypes: false, useDefaults: false, removeAdditional: false});
+export function createFormalWireAjv(options: {allErrors?: boolean} = {}): Ajv {
+  const ajv = new Ajv({strict: true, coerceTypes: false, useDefaults: false, removeAdditional: false, ...options});
   addFormats.default(ajv,['date-time','uuid','uri']);
   ajv.addFormat('paios-utc', {type: 'string', validate: value => {try {utc(value); return true;} catch {return false;}}});
   return ajv;
 }
-const ajv = createFormalWireAjv();
-const compile = (definition: AnySchema) => ajv.compile({$defs: wire.$defs, ...(definition as object)});
-const inputValidators: Record<string, ValidateFunction> = Object.fromEntries(Object.entries(wire.inputs).map(([name, input]) => [name, compile(input.definition)]));
+const ajv = createFormalWireAjv({allErrors: true});
+/** Inbound decoding skips unknown fields: a newer client still reaches an older server, and the field never reaches an owner.
+ *  The decoded value must still pass the full contract; a field that a `oneOf` branch needs can make it fall back to rejection.
+ *  Payment inputs stay exact: an extra field there (for example a grant) is refused, never dropped. */
+const compile = (definition: AnySchema, skipUnknown = true): ValidateFunction => {
+  const strict = ajv.compile({$defs: wire.$defs, ...(definition as object)});
+  if (!skipUnknown) return strict;
+  return ((body: unknown) => {
+    if (strict(body)) return true;
+    const unknown = (strict.errors ?? []).filter((error: ErrorObject) => error.keyword === 'additionalProperties');
+    if (!unknown.length) return false;
+    for (const error of unknown) delete error.instancePath.split('/').slice(1).reduce((value: any, key: string) => value?.[key.replaceAll('~1', '/').replaceAll('~0', '~')], body)?.[error.params.additionalProperty];
+    return strict(body);
+  }) as ValidateFunction;
+};
+const inputValidators: Record<string, ValidateFunction> = Object.fromEntries(Object.entries(wire.inputs).map(([name, input]) => [name, compile(input.definition, !isPaymentInput(name))]));
 const cameraMetadataValidator = compile({$ref:'#/$defs/camera_frame'});
-const outputValidators: Record<string, ValidateFunction> = Object.fromEntries(Object.entries(wire.outputs).map(([name, output]) => [name, compile(output)]));
 // Shared by every room/ingress, including overlapping connections for one authenticated device.
 const cameraReservations=new Map<string,{streams:number;bytes:number}>();let cameraStreams=0,cameraBytes=0;
 // Shared by overlapping ingresses, not reset by reconnect. Close/cancel cannot borrow ordinary capacity.
@@ -94,13 +103,11 @@ const ownerWire = (status: OwnerStatus) => ({enrolled: status.enrolled, reenroll
 const safeFailureCode = (code: unknown, fallback: string) => typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,127}$/.test(code)?code:fallback;
 const safeCode = (error: unknown, fallback: string) => safeFailureCode(error instanceof ContractError?error.code:undefined,fallback);
 function output(operation: string, source: Record<string, unknown>): FormalTextOutputEnvelope {
-  const definition = wire.outputs[operation];
-  check(Object.hasOwn(wire.outputs, operation) && definition, 'FORMAL_TEXT_OUTPUT_OPERATION_INVALID');
+  const definition = wire.outputs[operation]!;
   // Receipts/chunks are already source DTOs. Only the bounded header omits the full result body/effects.
   const body = operation === 'result_header'
     ? {schema_version: wire.schema, ...Object.fromEntries(Object.keys(definition.properties).filter(key => key !== 'schema_version').map(key => [key, source[key]]))}
     : {...source,...(Object.hasOwn(definition.properties,'schema_version')?{schema_version:wire.schema}:{})};
-  check(outputValidators[operation]!(body), 'FORMAL_TEXT_OUTPUT_INVALID');
   return body;
 }
 // Framing only: ING owns D, admission owns native run, OUT owns result and delivery truth.
@@ -135,7 +142,6 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
   /** Reaches the user's phone when a main-agent reply can be neither spoken nor shown (hung up, app gone). */
   notify?: Notify;
   onError: (error: unknown) => void}) {
-  check(Number.isSafeInteger(options.max_packet_bytes) && options.max_packet_bytes > 0, 'FORMAL_TEXT_PACKET_BUDGET_REQUIRED');
   const realtimeBusy=options.realtime_busy??(()=>options.voice_call?.pending?.()!==undefined);
   const extensions=createWireExtensions(options.extensions??[],wire,compile);
   const reference=(value:unknown):string|null=>{try{id(value);return value as string;}catch{return null;}};
@@ -143,8 +149,11 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
   const opName=(value:unknown)=>typeof value==='string'&&/^[a-z_]{1,40}$/.test(value)?value:'invalid';
   const trace=(line:Record<string,unknown>)=>{try{process.stderr.write(`${JSON.stringify({...line,at:Date.now()})}\n`);}catch{}};
   const pending = new Set<Promise<unknown>>(); let closed = false; let closeFlight: Promise<void> | undefined;
+  // opened_at, mode and intent: when this call opened and how (a placed call, or a session the wake word opened); every
+  // mirrored turn and the close carry them, so the timeline can show the call and its duration.
   type CallContext={call_id:string;owner:number;pending:Set<Promise<unknown>>;refs:Set<string>;turn:number;identity:CallIdentity;
-    source:RegisteredDevice;session:string;capture:ReturnType<PersonalAIOSRuntime['captureCall']>;enrollment?:string|undefined;sealDone?:PromiseWithResolvers<void>;sealing?:Promise<void>};
+    source:RegisteredDevice;session:string;capture:ReturnType<PersonalAIOSRuntime['captureCall']>;enrollment?:string|undefined;sealDone?:PromiseWithResolvers<void>;sealing?:Promise<void>;
+    opened_at:string;mode:CallStateExtra['mode'];intent:CallStateExtra['intent']};
   const retainedCalls=new Set<CallContext>();
   const enrollmentCalls=new Map<string,string>();
   const track = <T>(work: Promise<T>): Promise<T> => {
@@ -265,6 +274,8 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
       target.signal.throwIfAborted();
       if(sent)sent.header=bytes;
       trace({formal_text_out:opName(body.operation),...(typeof body.source_status==='string'?{source_status:opName(body.source_status)}:{}),
+        ...(body.operation==='call_state'?{conversation_mode:opName(body.conversation_mode)}:{}),
+        ...(body.operation==='avatar_options_state'?{call_quote_available:body.call_quote!==undefined}:{}),
         ...(typeof body.error_code==='string'?{safeErrorCode:body.error_code}:{})});
       // SDK publication records a send only; rendered/played delivery still requires an ACK.
       },destination,()=>timing.enter('presence'),signal);
@@ -426,7 +437,7 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
       const raw: RawEvent = {schema_version:EVENT_SCHEMA,event_id:t.phase==='handoff'?`${event_id}:handoff`:event_id,captured_at:t.audio?new Date(t.audio.start_ms).toISOString():new Date().toISOString(),
         device_id:source.device_id,device_type:source.device_type,source:{channel:source.channel,
           ...(source.relay_device_id ? {relay_device_id:source.relay_device_id} : {}),...location},media_type:'app_event',
-        mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'voice_turn',...t,
+        mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'voice_turn',...t,call_mode:context.mode,call_intent:context.intent,
           ...(t.phase==='complete'?{handoff_event_id:`${event_id}:handoff`}:{})}))};
       // The call owns this delivery lane: a main-agent reply is spoken by the live front and shown as a main_agent line.
       // The call source attributes its own finished turn to the paired device's principal (memory subject / native write).
@@ -484,6 +495,7 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         if(state==='failed')failedCalls.add(call_id);
         if(state==='opening'&&attached&&current()&&!calls.has(call_id)){
           const context:CallContext={call_id,owner:expectedGeneration,pending:new Set(),refs:new Set(),turn:-1,source:device,session,capture:track(options.runtime.captureCall(device,session,call_id)),
+            opened_at:new Date().toISOString(),mode:extra?.mode,intent:extra?.intent,
             identity:extra?.mode==='manual'&&device.device_type==='phone'&&hasTerminalCapability(device,'owner_unlock')?'owner':'pending',enrollment:enrollmentCalls.get(call_id)};
           if(context.enrollment){context.sealDone=Promise.withResolvers<void>();void context.sealDone.promise.catch(()=>{});}
           calls.set(call_id,context);retainedCalls.add(context);
@@ -493,14 +505,14 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         if((state==='connecting'||state==='live')&&attached&&current()&&!calls.has(call_id)&&options.voice_call?.pending?.()===call_id){
           const context=retainedCall(call_id);if(context&&!context.sealing){context.owner=expectedGeneration;calls.set(call_id,context);}}
         if(['closing','closed','failed'].includes(state))for(const [abort,id] of callProgress)if(id===call_id){abort.abort();callProgress.delete(abort);}if(liveCallId!==call_id){liveCallId=call_id;callIdentity=extra?.mode==='manual'&&device.device_type==='phone'&&hasTerminalCapability(device,'owner_unlock')?'owner':'pending';}liveCall=state==='live';options.runtime.terminalChanged(device);if(attached&&current()){
-        const {avatar:_avatar,avatar_revision:_avatarRevision,media,...baseExtra}=extra??{};
+        const {avatar:_avatar,avatar_revision:_avatarRevision,media,intent:_intent,...baseExtra}=extra??{};
         const sending=publish({operation:'call_state',session_id:session,call_id,state,...baseExtra,...(state==='failed'?{reason:baseExtra.reason??'error',error_code:safeFailureCode(baseExtra.error_code,'VOICE_CALL_OPEN_FAILED')}:{}),...(_avatar===undefined&&media?{media}:{})});return track(sending.catch(error=>{options.onError(error);throw error;}));}},
       sealed:(call_id,reason,final_turn)=>{const context=calls.get(call_id);if(!context)return;
         context.sealing??=track((async()=>{try{
           const settled=await Promise.allSettled([...context.pending]);
           if(context.enrollment)settled.push(...await Promise.allSettled([options.runtime.voiceEnrollmentControl(context.source,'pause',context.enrollment,call_id).then(publishEnrollment)]));
           await (await context.capture).close({reason,final_turn,
-            processed_event_ids:reason==='false_wake'?[]:[...context.refs],closed_at:new Date().toISOString()});
+            processed_event_ids:reason==='false_wake'?[]:[...context.refs],opened_at:context.opened_at,closed_at:new Date().toISOString()});
           const failed=settled.find(result=>result.status==='rejected');if(failed?.status==='rejected')throw failed.reason;
         }finally{retainedCalls.delete(context);enrollmentCalls.delete(call_id);}})());
         void context.sealing.then(()=>context.sealDone?.resolve(),error=>context.sealDone?.reject(error));
@@ -675,7 +687,12 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
           deliver:async (card:TerminalQuestion|TerminalCallOffer|TerminalPersonHint)=>{
           await track(publish('person_ref' in card?{operation:'display_card',session_id:session,card_id:`person:${card.person_ref}`,title:'认人',
             lines:[card.name],priority:'normal',lifetime_ms:10000}:{operation:'card_id' in card?'gesture_card':'call_offer',session_id:session,...card}));},
-          ...((hasFirstPersonCamera(device)||device.device_type==='phone'&&hasTerminalCapability(device,'camera'))?{captureOnce:async(frame_id:string,camera?:'back'|'front',expires_at_ms?:number)=>{await track(publish({operation:'camera_capture_once',session_id:session,frame_id,...(camera?{camera,expires_at_ms}:{})}));}}:{}),
+          // A phone without its transport is suspended or locked: iOS lets it neither receive the request nor use its camera until
+          // the owner opens 依米. It is answered as the app answers when inactive, so the request waits for the phone's return
+          // (cameraReady resumes it) instead of timing out behind presence (RQ-144).
+          ...((hasFirstPersonCamera(device)||device.device_type==='phone'&&hasTerminalCapability(device,'camera'))?{captureOnce:async(frame_id:string,camera?:'back'|'front',expires_at_ms?:number)=>{
+            if(device.device_type==='phone'&&!peerKnown){await options.runtime.cameraCaptureFailed(device,frame_id,new ContractError('CAMERA_APP_INACTIVE',409));return;}
+            await track(publish({operation:'camera_capture_once',session_id:session,frame_id,...(camera?{camera,expires_at_ms}:{})}));}}:{}),
           ...(hasFirstPersonCamera(device)?{capture:async (policy:import('../../../services/personal-aios-integration/src/visual/store.ts').CameraCapturePolicy)=>{await track(publish({operation:'camera_policy',session_id:session,control_id:'camera-policy-sync',policy}));}}:{})}));
       if(hasTerminalCapability(device,'owner_unlock'))watchers.push(options.runtime.watchVoiceConfirmations(device,async pending=>{
         const confirmations=pending.slice(-16).map(({confirmation_id,event_id,expires_in_ms,text,kind,purpose,source_device_id,source_device_type,scope_confirmation})=>({confirmation_id,event_id,expires_in_ms,

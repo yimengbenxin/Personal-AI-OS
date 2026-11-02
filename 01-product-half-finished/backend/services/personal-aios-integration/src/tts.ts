@@ -102,24 +102,40 @@ export async function* coalesceTts(source: AsyncIterable<TtsAudio>): AsyncIterab
   }
 }
 
+type SynthesisConfiguration={model:string;voice:string;sample_rate:number;endpoint?:string;instruction?:string};
+export interface TtsSelection {generation:number;configuration:QwenVoiceConfiguration;synthesis:SynthesisConfiguration}
+
 // One provider owner serializes both APIs and reuses completed-task connections.
 export class DashScopeTts implements TtsPort {
-  readonly model: string;
-  readonly voice: string;
-  readonly sampleRate: number;
+  model: string;
+  voice: string;
+  sampleRate: number;
   /** Optional natural-language tone instruction (config); the provider applies it to delivery, never to the text. */
-  readonly instruction: string | undefined;
+  instruction: string | undefined;
   private readonly callTts:()=>TtsPort;private readonly callPorts=new Map<string,DashScopeTts>();
-  private readonly createSocket: () => QwenTtsSocket;
+  private createSocket: () => QwenTtsSocket;
+  private generation:number|undefined;
+  private readonly selection:(()=>TtsSelection)|undefined;
   private socket: QwenTtsSocket | undefined;
   private tail: Promise<void> = Promise.resolve();
   private closed = false;
   private stop: ((error: unknown) => void) | undefined;
-  constructor(configuration: QwenVoiceConfiguration, synthesis: {model: string; voice: string; sample_rate: number; endpoint?: string; instruction?: string}) {
-    this.callTts=()=>{const voice=configuration.call?.voice??configuration.voice;check(voice,'TTS_CALL_VOICE_UNAVAILABLE');
+  constructor(configuration: QwenVoiceConfiguration, synthesis:SynthesisConfiguration,
+    selection?:()=>TtsSelection,callSelection?:()=>TtsSelection) {
+    this.selection=selection;
+    this.callTts=()=>{if(callSelection){let port=this.callPorts.get('authority-call');
+      if(!port){const selected=callSelection();port=new DashScopeTts(selected.configuration,selected.synthesis,callSelection);this.callPorts.set('authority-call',port);}return port;}
+      const voice=configuration.call?.voice??configuration.voice;check(voice,'TTS_CALL_VOICE_UNAVAILABLE');
       if(voice===this.voice)return this;let port=this.callPorts.get(voice);if(!port){port=new DashScopeTts(configuration,{...synthesis,voice});this.callPorts.set(voice,port);}return port;};
     this.model = synthesis.model; this.voice = synthesis.voice; this.sampleRate = synthesis.sample_rate; this.instruction = synthesis.instruction;
     this.createSocket = createQwenTtsTransport(configuration, synthesis.endpoint);
+  }
+  private refresh():void {
+    if(!this.selection)return;const selected=this.selection();if(this.generation===selected.generation)return;
+    this.socket?.terminate();this.socket=undefined;
+    this.model=selected.synthesis.model;this.voice=selected.synthesis.voice;this.sampleRate=selected.synthesis.sample_rate;
+    this.instruction=selected.synthesis.instruction;
+    this.createSocket=createQwenTtsTransport(selected.configuration,selected.synthesis.endpoint);this.generation=selected.generation;
   }
   forCall():TtsPort {return this.callTts();}
   close(): void {
@@ -129,9 +145,9 @@ export class DashScopeTts implements TtsPort {
     this.socket?.terminate(); this.socket = undefined;
   }
   async synthesize(text: string, requestId: string, signal?: AbortSignal): Promise<TtsAudio> {
-    const parts: Buffer[] = [];
-    for await (const audio of this.stream(text, requestId, signal)) parts.push(Buffer.from(audio.bytes).subarray(44));
-    return pcmWav(Buffer.concat(parts), this.sampleRate);
+    const parts: Buffer[] = [];let sampleRate=0;
+    for await (const audio of this.stream(text, requestId, signal)){sampleRate=audio.sample_rate;parts.push(Buffer.from(audio.bytes).subarray(44));}
+    return pcmWav(Buffer.concat(parts),sampleRate);
   }
   async *stream(text: string, _requestId: string, signal?: AbortSignal): AsyncIterable<TtsAudio> {
     check(typeof text === 'string' && text.trim().length > 0 && text.length <= 200000, 'TTS_TEXT_INVALID');
@@ -147,6 +163,7 @@ export class DashScopeTts implements TtsPort {
     finally {abort.removeEventListener('abort', waitingAbort);}
     let socket: QwenTtsSocket;
     try {
+      this.refresh();
       socket = this.socket?.readyState === 1 ? this.socket : this.createSocket();
       if (socket !== this.socket) socket.on('error', error => {
         if (this.socket === socket) {this.stop?.(error); socket.terminate(); this.socket = undefined;}

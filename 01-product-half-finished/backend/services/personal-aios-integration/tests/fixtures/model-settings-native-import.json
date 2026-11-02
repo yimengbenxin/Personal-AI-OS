@@ -38,13 +38,6 @@
           }
         },
         "session_affinity_header": "x-opencode-session"
-      },
-      "siliconflow-paios": {
-        "api": "https://api.siliconflow.cn/v1",
-        "transport": "chat_completions",
-        "extra_body": {
-          "max_tokens": 8192
-        }
       }
     },
     "fallback_providers": [
@@ -108,9 +101,9 @@
         "model_upgrade_enabled": false
       },
       "vision": {
-        "provider": "siliconflow-paios",
-        "model": "zai-org/GLM-5.3-Flash",
-        "base_url": "https://api.siliconflow.cn/v1",
+        "provider": "opencode-paios",
+        "model": "glm-5.3-flash",
+        "base_url": "https://opencode.ai/zen/go/v1",
         "api_mode": "chat_completions",
         "extra_body": {
           "max_tokens": 8192
@@ -326,7 +319,8 @@
           }
         },
         "fallback_chain": [],
-        "role_id": "auxiliary.background_review"
+        "role_id": "auxiliary.background_review",
+        "include_delegated": true
       },
       "moa_reference": {
         "provider": "deepseek-paios",
@@ -411,7 +405,10 @@
       "context_length": 262144,
       "fallback_providers": [],
       "model_provider": "deepseek-paios",
-      "enabled": true
+      "enabled": true,
+      "failure_delivery": {
+        "personal_aios": "raw_always"
+      }
     }
   },
   "workshop": {
@@ -741,7 +738,8 @@
           }
         },
         "fallback_chain": [],
-        "role_id": "auxiliary.background_review"
+        "role_id": "auxiliary.background_review",
+        "include_delegated": true
       },
       "moa_reference": {
         "provider": "deepseek-paios",
@@ -798,7 +796,10 @@
       "context_length": 262144,
       "fallback_providers": [],
       "model_provider": "deepseek-paios",
-      "enabled": true
+      "enabled": true,
+      "failure_delivery": {
+        "personal_aios": "raw_always"
+      }
     }
   },
   "builder": {
@@ -837,7 +838,10 @@
         "personal-aios-reminder.py",
         "personal-aios-task.py"
       ],
-      "enabled": false
+      "enabled": false,
+      "failure_delivery": {
+        "personal_aios": "raw_always"
+      }
     },
     "auxiliary": {
       "transient_retries": 2,
@@ -894,7 +898,8 @@
         "enabled": false
       },
       "background_review": {
-        "enabled": false
+        "enabled": false,
+        "include_delegated": true
       },
       "moa_reference": {
         "enabled": false

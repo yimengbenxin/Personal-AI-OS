@@ -230,6 +230,7 @@ services:
       - ${PAIOS_SECRETS_DIR:?}/payment-executor.key:/run/secrets/payment-executor.key:ro
       - ${PAIOS_SECRETS_DIR:?}/deepseek.key:/run/secrets/deepseek.key:ro
       - ${PAIOS_SECRETS_DIR:?}/siliconflow.key:/run/secrets/siliconflow.key:ro
+      - ${PAIOS_SECRETS_DIR:?}/opencode.key:/run/secrets/opencode.key:ro
       - ${PAIOS_SECRETS_DIR:?}/model-settings-service.key:/run/secrets/model-settings-service.key:ro
       - ${PAIOS_SECRETS_DIR:?}/tavily.key:/run/secrets/tavily.key:ro
       - ${PAIOS_SECRETS_DIR:?}/agentbay.key:/run/secrets/agentbay.key:ro
@@ -349,8 +350,9 @@ services:
       - "${PAIOS_TURN_RELAY_START:-25600}-${PAIOS_TURN_RELAY_END:-25699}:${PAIOS_TURN_RELAY_START:-25600}-${PAIOS_TURN_RELAY_END:-25699}/udp"
     volumes:
       - ${PAIOS_SECRETS_DIR:?}/nginx-attestation.conf:/run/secrets/nginx-attestation.conf:ro
-      - ./.build/front.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./.build/paios_roaming_guard.js:/etc/paios-roaming/paios_roaming_guard.js:ro
+      # A host-owned directory (release.py front-rebind) keeps front from pinning the release it was created from.
+      - ${PAIOS_FRONT_LIVE_DIR:-./.build}/front.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${PAIOS_FRONT_LIVE_DIR:-./.build}/paios_roaming_guard.js:/etc/paios-roaming/paios_roaming_guard.js:ro
       - ${PAIOS_TLS_DIR:?}:/etc/paios-tls:ro
   owner-mac-relay-staging:
     <<: *owner-mac-relay
@@ -441,6 +443,7 @@ services:
       - ${PAIOS_STAGING_SECRETS_DIR:?}/payment-executor.key:/run/secrets/payment-executor.key:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/deepseek.key:/run/secrets/deepseek.key:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/siliconflow.key:/run/secrets/siliconflow.key:ro
+      - ${PAIOS_STAGING_SECRETS_DIR:?}/opencode.key:/run/secrets/opencode.key:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/model-settings-service.key:/run/secrets/model-settings-service.key:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/tavily.key:/run/secrets/tavily.key:ro
     depends_on:
@@ -523,8 +526,8 @@ services:
       - "${PAIOS_STAGING_TURN_RELAY_START:-25700}-${PAIOS_STAGING_TURN_RELAY_END:-25799}:${PAIOS_STAGING_TURN_RELAY_START:-25700}-${PAIOS_STAGING_TURN_RELAY_END:-25799}/udp"
     volumes:
       - ${PAIOS_STAGING_SECRETS_DIR:?}/nginx-attestation.conf:/run/secrets/nginx-attestation.conf:ro
-      - ./.build/front-staging.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./.build/paios_roaming_guard-staging.js:/etc/paios-roaming/paios_roaming_guard.js:ro
+      - ${PAIOS_FRONT_LIVE_DIR:-./.build}/front-staging.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${PAIOS_FRONT_LIVE_DIR:-./.build}/paios_roaming_guard-staging.js:/etc/paios-roaming/paios_roaming_guard.js:ro
       - ${PAIOS_TLS_DIR:?}:/etc/paios-tls:ro
 networks:
   cold: {}

@@ -12,7 +12,6 @@ import {
 import { assertSha256, canonicalRefKey, createCanonicalObjectVersionRef } from "../../../services/memory-os/src/canonical-ref.ts";
 import { createPostgresPool, closePostgresPool, isPostgresConfigured } from "../src/postgres-pool.ts";
 import { createMemoryAuthorityRepository } from "../src/memory-authority-repository.ts";
-import { createMemoryDeletionRebuildRepository } from "../src/memory-deletion-rebuild-repository.ts";
 import type { MemoryCanonicalReceiptCodec } from "../src/memory-persistence-primitives.ts";
 
 const RUN_REQUESTED = process.env.PAIOS_RUN_PG_RESTART === "1" && process.env.PAIOS_RUN_PG_INTEGRATION === "1";
@@ -72,8 +71,6 @@ test("independent child and PostgreSQL stop/start retain append-only heads and r
     const candidateCreate = issuer.issueCandidate({ candidate: item, context: { systemTime: "2026-08-23T00:00:00.000000Z" } });
     const candidateSuccessor = issuer.issueCandidateSuccessor({ previous: candidateCreate, status: "accepted", context: { systemTime: "2026-08-23T00:00:00.000000Z", reviewedAt: "2026-08-23T00:00:01.000Z" } });
     const memoryCreate = issuer.issueMemory({ candidate: item, candidateReceipt: candidateSuccessor, resolvedContent: "User prefers tea", context: { systemTime: "2026-08-23T00:00:00.000000Z", createdAt: "2026-08-23T00:00:00.000000Z", updatedAt: "2026-08-23T00:00:01.000Z" } });
-    const deletionCandidateSuccessor = issuer.issueCandidateSuccessor({ previous: candidateSuccessor, status: "accepted", context: { systemTime: "2026-08-23T00:00:00.000000Z", reviewedAt: "2026-08-23T00:00:02.000Z" } });
-    const deletionMemorySuccessor = issuer.issueMemorySuccessor({ previous: memoryCreate, candidate: item, candidateReceipt: deletionCandidateSuccessor, resolvedContent: "User prefers tea", status: "deleted", context: { systemTime: "2026-08-23T00:00:00.000000Z", createdAt: "2026-08-23T00:00:00.000000Z", updatedAt: "2026-08-23T00:00:02.000Z" } });
     const repository = createMemoryAuthorityRepository(pool, { canonicalCodec: t05Codec });
     assert.equal((await repository.appendCanonical({ idempotencyKey: "restart-003-candidate", fingerprint: assertSha256(createHash("sha256").update("restart-003-candidate").digest("hex")), receipt: candidateCreate })).ok, true);
     assert.equal((await repository.appendCanonical({ idempotencyKey: APPEND_KEY, fingerprint: assertSha256(createHash("sha256").update(APPEND_KEY).digest("hex")), receipt: memoryCreate })).ok, true);
@@ -179,53 +176,6 @@ test("independent child and PostgreSQL stop/start retain append-only heads and r
       [String(replayLedger.idempotency_key)],
     );
     assert.equal(persistedOutbox.rows[0]?.count, "1");
-    const deletionRepository = createMemoryDeletionRebuildRepository(afterPool, { canonicalCodec: t05Codec });
-    const deletionJobRef = createCanonicalObjectVersionRef({ refType: "DeletionJob", refId: "01900000-0000-7000-8000-000000004099", objectVersion: "1", canonicalPayloadSha256: assertSha256(HASH) });
-    const missingKey = "restart-003-deletion-missing-successor";
-    const missingBefore = await afterPool.query("SELECT (SELECT count(*)::text FROM memory_deletion_mutations WHERE idempotency_key = $1) AS mutations, (SELECT count(*)::text FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key = $1) AS ledger, (SELECT count(*)::text FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1) AS outbox", [missingKey]);
-    assert.deepEqual(missingBefore.rows[0], { mutations: "0", ledger: "0", outbox: "0" });
-    const missing = await deletionRepository.applyDeletionMutations({
-      idempotencyKey: missingKey,
-      fingerprint: assertSha256(createHash("sha256").update(missingKey).digest("hex")),
-      projections: [{ deletionJobRef, targetRef: memoryCreate.memoryRef!, targetStatus: "deleted", targetCurrent: false, deleted: true, suppressed: true, tombstone: true, nonResurrection: true, authorityWatermark: { authority_seq: "1" } }],
-    });
-    assert.equal(missing.ok, false);
-    if (!missing.ok) assert.equal(missing.error.code, "DELETION_SUCCESSOR_REQUIRED");
-    const missingAfter = await afterPool.query("SELECT (SELECT count(*)::text FROM memory_deletion_mutations WHERE idempotency_key = $1) AS mutations, (SELECT count(*)::text FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key = $1) AS ledger, (SELECT count(*)::text FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1) AS outbox", [missingKey]);
-    assert.deepEqual(missingAfter.rows[0], missingBefore.rows[0]);
-    const deletionKey = "restart-003-deletion-composite";
-    const deletionInput = {
-      idempotencyKey: deletionKey,
-      fingerprint: assertSha256(createHash("sha256").update(deletionKey).digest("hex")),
-      projections: [{ deletionJobRef, targetRef: memoryCreate.memoryRef!, targetStatus: "deleted" as const, targetCurrent: false, deleted: true, suppressed: true, tombstone: true, nonResurrection: true, authorityWatermark: { authority_seq: "1" } }],
-      successors: [{ targetRef: memoryCreate.memoryRef!, receipt: deletionMemorySuccessor }],
-    };
-    const deletionBefore = await afterPool.query("SELECT (SELECT count(*)::text FROM memory_deletion_mutations WHERE idempotency_key = $1) AS mutations, (SELECT count(*)::text FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key = $1) AS ledger, (SELECT count(*)::text FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1) AS outbox", [deletionKey]);
-    assert.deepEqual(deletionBefore.rows[0], { mutations: "0", ledger: "0", outbox: "0" });
-    const deletion = await deletionRepository.applyDeletionMutations(deletionInput);
-    assert.equal(deletion.ok, true);
-    const deletionCommitted = await afterPool.query("SELECT (SELECT count(*)::text FROM memory_deletion_mutations WHERE idempotency_key = $1) AS mutations, (SELECT count(*)::text FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key = $1) AS ledger, (SELECT count(*)::text FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1) AS outbox", [deletionKey]);
-    assert.deepEqual(deletionCommitted.rows[0], { mutations: "1", ledger: "1", outbox: "1" });
-    const deletionReplay = await deletionRepository.applyDeletionMutations(deletionInput);
-    assert.equal(deletionReplay.ok, true);
-    const deletedHead = (await afterPool.query("SELECT h.memory_ref_type, h.memory_ref_id, h.memory_object_version, h.memory_payload_sha256 FROM memory_slot_heads h WHERE h.user_id = $1 AND h.slot = $2", [USER, SLOT])).rows[0];
-    assert.ok(deletedHead !== undefined, "deletion successor must become the durable head");
-    assert.equal(deletedHead.memory_ref_type, deletionMemorySuccessor.memoryRef!.refType);
-    assert.equal(deletedHead.memory_ref_id, deletionMemorySuccessor.memoryRef!.refId);
-    assert.equal(String(deletedHead.memory_object_version), deletionMemorySuccessor.memoryRef!.objectVersion);
-    assert.equal(String(deletedHead.memory_payload_sha256).trim(), deletionMemorySuccessor.memoryRef!.canonicalPayloadSha256);
-    const deletedRead = await afterRepository.readVersionByRef({ ref: deletionMemorySuccessor.memoryRef! });
-    assert.ok(deletedRead.ok, "deletion successor must be readable after replay");
-    if (!deletedRead.ok) throw new Error("DELETION_SUCCESSOR_READ_FAILED");
-    assert.equal(deletedRead.value.receipt.canonicalPayloadJcs, deletionMemorySuccessor.canonicalPayloadJcs);
-    assert.equal(deletedRead.value.receipt.canonicalPayloadSha256, deletionMemorySuccessor.canonicalPayloadSha256);
-    assert.deepEqual(deletedRead.value.receipt.memoryRef, deletionMemorySuccessor.memoryRef);
-    assert.deepEqual(deletedRead.value.receipt.previousRef, deletionMemorySuccessor.previousRef);
-    assert.deepEqual(deletedRead.value.receipt.candidateReceipt, deletionMemorySuccessor.candidateReceipt);
-    assert.equal(deletedRead.value.payload.status, "deleted");
-    const deletionAfter = await afterPool.query("SELECT (SELECT count(*)::text FROM memory_deletion_mutations WHERE idempotency_key = $1) AS mutations, (SELECT count(*)::text FROM idempotency_ledger WHERE scope = 'memory.deletion' AND idempotency_key = $1) AS ledger, (SELECT count(*)::text FROM outbox_events WHERE idempotency_scope = 'memory.outbox' AND idempotency_key = $1) AS outbox", [deletionKey]);
-    assert.deepEqual(deletionAfter.rows[0], deletionCommitted.rows[0]);
-    assert.deepEqual(deletionAfter.rows[0], { mutations: "1", ledger: "1", outbox: "1" });
     await closePostgresPool(afterPool);
   } finally {
     // The pool may already be closed after the deliberate PostgreSQL restart.

@@ -11,19 +11,25 @@ import {provisionCentralResources, createMainStop, type CentralProvisionConfigur
 import {createPersonalAIOSAssembly} from '../src/assembly.ts';
 import {DashScopeTts, inspectWav} from '../src/tts.ts';
 import {EVENT_SCHEMA, sha256} from '../src/contracts.ts';
+import {fixtureVoiceSettings} from './model-settings-voice-fixture.ts';
+import {authorityTtsSelection,dashScopeVoiceConfiguration} from '../src/model-settings-voice-runtime.ts';
 
 const KEY='controlled-resource-fixture-only-123456';
 const TEXT='这是固定测试原文，不是模型回答。';
 async function fixture(t:test.TestContext, enable=true) {
   const root=await fs.mkdtemp(join(tmpdir(),'tts-resource-'));
-  let completed=false,creates=0,grants:string[]=[];
+  let completed=false,creates=0;
   const server=createServer(async(req,res)=>{
     assert.equal(req.headers.authorization,`Bearer ${KEY}`);
     if(req.method==='GET'&&req.url?.startsWith('/api/sessions')){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({data:[]}));return;}
-    if(req.method==='POST'&&req.url==='/v1/runs') {creates++;let body='';for await(const chunk of req)body+=chunk;grants=JSON.parse(body).grant_toolsets;}
+    if(req.method==='POST'&&req.url==='/v1/runs') {creates++;let body='';for await(const chunk of req)body+=chunk;JSON.parse(body);}
     res.writeHead(200,{'Content-Type':'application/json'});
-    res.end(JSON.stringify({...nativeVersionFixtures.tts[completed?'completed':'running'],granted_toolsets:grants}));
+    res.end(JSON.stringify(nativeVersionFixtures.tts[completed?'completed':'running']));
   });
+  let release:ReturnType<typeof createMainStop>|undefined;
+  t.after(async()=>{try{await release?.();}finally{
+    await new Promise<void>(resolve=>{server.close(()=>resolve());server.closeAllConnections();});
+    await fs.rm(root,{recursive:true,force:true});}});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const address=server.address();assert.ok(address&&typeof address!=='string');
   await fs.writeFile(join(root,'key'),KEY,{mode:0o600});await fs.writeFile(join(root,'skill'),'controlled fixed skill');
@@ -32,6 +38,7 @@ async function fixture(t:test.TestContext, enable=true) {
     native_request_timeout_ms:1000,http_request_timeout_ms:1000,max_request_bytes:8192,max_event_bytes:8192,max_read_bytes:8192,
     admission:{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,
       native_idempotency_retention_ms:100000,policy_version:'controlled-tts-resource'},...(enable?{tts:{provider:'dashscope',model:'qwen-audio-3.0-tts-plus',voice:'longanlingxin',sample_rate:22050},voice_frontend:{provider:'dashscope',model:'qwen3.8-omni-flash-realtime',region:'cn-beijing',endpoint:'wss://synthetic.invalid/realtime',key_file:join(root,'key'),voice:'Tina',instructions:'candidate',call:{model:'qwen3.8-omni-flash-realtime',voice:'longanlingxin'}}}:{})};
+  if(enable)config.model_settings=await fixtureVoiceSettings(root,config,KEY);
   const provision=await provisionCentralResources(config);
   const {tts,voice:_voice,...central}=provision.resources;
   if(enable)assert.ok(tts instanceof DashScopeTts);else assert.equal(tts,undefined);
@@ -41,7 +48,7 @@ async function fixture(t:test.TestContext, enable=true) {
     ...(tts?{output:{tts}}:{})});
   let poolEnds=0;
   const close=createMainStop(assembly,{close:async()=>{poolEnds++;}},provision.release);
-  t.after(async()=>{await close();await new Promise<void>(resolve=>server.close(()=>resolve()));await fs.rm(root,{recursive:true,force:true});});
+  release=close;
   const source=await assembly.runtime.authenticate(KEY);
   const submitted=await assembly.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'fixture-event',device_id:'fixture-mac',device_type:'mac',
     captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',
@@ -113,16 +120,21 @@ test('same assembly synthesis abort and join precede borrowed pool close and pro
   } finally {gate.resolve();await f.close();}
 });
 
-test('a separate TTS key uses the existing protected-file contract without changing the realtime key',async t=>{
+test('a separate authority TTS credential keeps the realtime key and protected service-file contract',async t=>{
   const f=await fixture(t);await f.close();
-  const path=join(f.root,'tts-key');
+  const path=join(f.root,'rotated-model-service');
   await fs.writeFile(path,'controlled-separate-tts-fixture-123456',{mode:0o644});
-  const config={...f.config,tts:{...f.config.tts!,key_file:path}};
+  const config={...f.config,model_settings:{...f.config.model_settings!,service_key_file:path}};
   await assert.rejects(provisionCentralResources(config),/UNSAFE_KEY_FILE/);
   await fs.chmod(path,0o600);await fs.writeFile(path,'short');
   await assert.rejects(provisionCentralResources(config),/INVALID_KEY/);
   await fs.writeFile(path,'controlled-separate-tts-fixture-123456');
   const provision=await provisionCentralResources(config);
-  assert.ok(provision.resources.tts instanceof DashScopeTts);
-  await provision.release();
+  try{
+    assert.ok(provision.resources.tts instanceof DashScopeTts);
+    const owner=provision.resources.model_settings!.authority;
+    assert.ok(owner);
+    assert.equal(dashScopeVoiceConfiguration(owner,'voice.frontend',{instructions:'fixture'}).apiKey,KEY);
+    assert.equal(authorityTtsSelection(owner,'fixture').configuration.apiKey,KEY+'-tts');
+  }finally{await provision.release();}
 });

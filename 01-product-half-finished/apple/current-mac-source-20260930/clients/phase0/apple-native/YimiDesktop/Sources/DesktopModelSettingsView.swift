@@ -46,17 +46,33 @@ struct DesktopModelSettingsView: View {
                         if let group = snapshot.groups[key] {
                             LabeledContent(key, value: "已保存 \(group.desired) · 已生效 \(group.effective)")
                             Text(group.status).font(.caption).foregroundStyle(Yimi.ink2)
-                            if let error = group.error { Text("应用失败，仍用原设置：" + error).foregroundStyle(Yimi.danger) }
+                            if let error = group.failureText { Text(error).foregroundStyle(Yimi.danger) }
+                        }
+                    }
+                }
+                if let integrity = snapshot.integrity {
+                    Section("存储审计") {
+                        Text(integrity.notice).foregroundStyle(Yimi.danger)
+                        Text("共隔离 \(integrity.object_count) 项，显示 \(integrity.objects.count) 项").font(.caption)
+                        ForEach(integrity.objects) { object in
+                            Text("\(object.kind) \(object.object_id) · \(object.code) · \(object.paths)").font(.caption).textSelection(.enabled)
                         }
                     }
                 }
                 Section("日常角色") {
                     ForEach(snapshot.roles.filter(isDaily), id: \.key) { item in roleRow(item) }
+                    if !snapshot.roles.contains(where: \.isCallVoice) {
+                        Button("添加通话语音角色…") { role = .optionalCallVoice }
+                            .disabled(!model.canWrite || model.busy)
+                    }
                     DisclosureGroup("更多角色", isExpanded: $more) {
                         ForEach(snapshot.roles.filter { !isDaily($0) }, id: \.key) { item in roleRow(item) }
                     }
                 }
                 Section("服务商与密钥") {
+                    Button("添加服务商…") {
+                        provider = ModelSettingsProvider(id: "", display_name: "", wire_protocol: "chat_completions", base_url: "", credential_ref: nil)
+                    }.disabled(!model.canWrite || model.busy)
                     ForEach(snapshot.providers, id: \.id) { item in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {

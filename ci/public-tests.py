@@ -67,6 +67,10 @@ PYTHON_OMISSIONS = {
         'Requires a separately supplied Mac profile for the skill-discovery comparison.',
     'tests/hermes/test_cloud_init.py::test_mac_staging_launcher_isolates_authority_before_start':
         'Requires a separately supplied Mac staging launcher.',
+    'tests/hermes/test_mac_model_settings_first_import_continuity.py':
+        'Needs deploy/mac-product, which is not exported; runs in the private Mac suite.',
+    'tests/hermes/test_mac_model_settings_owner_preservation.py':
+        'Needs deploy/mac-product, which is not exported; runs in the private Mac suite.',
 }
 EXECUTOR_OMISSIONS = {
     'test_payment_privacy':

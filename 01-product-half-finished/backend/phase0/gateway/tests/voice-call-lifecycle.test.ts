@@ -1,11 +1,24 @@
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import type {AddressInfo} from 'node:net';
+import type {IncomingMessage} from 'node:http';
+import {createServer as createNetServer} from 'node:net';
 import {createVoiceCallSession,FIRST_AUDIO_CONFIRM_MS,type FrontSession} from '../src/voice-call-session.ts';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {LocalSpeechEngine} from '../../../services/personal-aios-integration/src/voiceprint/engine.ts';
+import {createGptLiveSession} from '../../../services/personal-aios-integration/src/voice/gpt-live-session.mjs';
 import {realModelsPresent,realSpeechConfig,silence,synthesize} from '../../../services/personal-aios-integration/tests/speech-fixture.ts';
 const settle=async()=>{for(let i=0;i<32;i++)await Promise.resolve();};
+type LiveTestSocket={send(data:string):void;close():void;terminate():void;on(event:'message',listener:(raw:unknown)=>void):LiveTestSocket};
+type LiveTestServer={address():AddressInfo|string|null;clients:Set<LiveTestSocket>;
+  on(event:'connection',listener:(socket:LiveTestSocket,request:IncomingMessage)=>void):LiveTestServer;
+  once(event:'listening',listener:()=>void):LiveTestServer;once(event:'error',listener:(error:Error)=>void):LiveTestServer;
+  close(callback:(error?:Error)=>void):void};
+const {WebSocketServer}=createRequire(new URL('../../../services/personal-aios-integration/package.json',import.meta.url))('ws') as {
+  WebSocketServer:new(options:object)=>LiveTestServer;
+};
 const asset={path:'/synthetic',sha256:'0'.repeat(64)};
 const managedTurns={config:{enabled:true,model:asset,thinking_sound:{...asset,model:'test',voice:'test'}},score:async()=>1,thinking:new Int16Array(480)};
 function archivedSpeech(source:{principal_id:string;device_id:string;device_type:import('../../../services/personal-aios-integration/src/contracts.ts').DeviceType},seq:number):Promise<import('../src/personal-aios-formal-pcm.ts').PcmArchiveSnapshot> {
@@ -789,7 +802,8 @@ function managedSession(overrides:Partial<Parameters<typeof createVoiceCallSessi
       commitInput:()=>{f.emit({type:'input_audio_buffer.committed',item_id:`${fronts.length===1?'':`front-${fronts.length}-`}input-${++f.commits}`});},requestReply:async isCurrent=>{if(!isCurrent||isCurrent())f.requests++;return outcome;},
       respond:async()=>({completed:true}),context:async()=>{},cancel:async()=>{},discardReply:()=>{},close:()=>{}};},
     onState:()=>{},onTranscript:()=>{},onTurn:turn=>{users.push(turn.user);},onError:error=>errors.push(error),...overrides});
-  const speech=async()=>{for(let i=0;i<20;i++){call.pushPcm(new Int16Array(512).fill(1000));await settle();}call.pushPcm(new Int16Array(512));await settle();};
+  const speech=async(beforeEnd?:()=>void|Promise<void>)=>{for(let i=0;i<20;i++){call.pushPcm(new Int16Array(512).fill(1000));await settle();}
+    await beforeEnd?.();call.pushPcm(new Int16Array(512));await settle();};
   const complete=async(id:string,audible=true)=>{const f=fronts.at(-1)!;f.emit({type:'response.created',response:{id}});if(audible)f.emit(audio(id));
     f.emit({type:'response.done',response:{id,status:'completed'}});await new Promise(resolve=>setTimeout(resolve,0));await settle();};
   return {call,fronts,errors,users,speech,complete,outcome:(value:unknown)=>{outcome=value;},failAsr:(value:boolean)=>{failAsr=value;}};
@@ -855,6 +869,21 @@ test('thinking audio and first reply share the publisher; her reply skips the re
     assert.equal(skips,1,'her first reply audio skips the rest of the hum');
     for(let i=0;i<17;i++){h.call.pushPcm(new Int16Array(512).fill(1000));await settle();}
     assert.equal(cuts,video?0:1,'verified owner resumption cuts the voice clip; avatar output is not interrupted');
+    await h.call.closeAll();
+  }
+});
+
+test('a call opened on a voice without a thinking sound runs without it; a call on a voice with one plays it, bound when it opens',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
+  let sound:Int16Array|undefined;
+  const turns={...managedTurns,get thinking(){return sound;}};
+  for(const atOpen of [undefined,new Int16Array(480)]){
+    const audio:number[]=[];sound=atOpen;
+    const h=managedSession({turns,createPlayout:()=>({open:async()=>{},push:pcm=>audio.push(pcm[0]!),playedSamples:()=>0,skip:()=>0,
+      interrupt:()=>{},drain:async()=>{},close:async()=>{}})});t.after(()=>h.call.closeAll());await h.call.open('thinking');
+    sound=atOpen?undefined:new Int16Array(480);// a settings change while the call runs does not rebind its sound
+    await h.speech();t.mock.timers.tick(2000);await settle();
+    assert.deepEqual(audio,atOpen?[0]:[],atOpen?'the sound plays on the voice it was rendered for':'no sound on a voice without one');
     await h.call.closeAll();
   }
 });
@@ -1606,4 +1635,404 @@ test('a late approval from a superseded utterance cannot take the newer turn',as
     assert.deepEqual(h.commits,[]);approvals[1]!.resolve(true);await settle();await settle();
     assert.deepEqual(h.utterances,['新请求']);assert.deepEqual(h.errors,[]);
   }finally{for(const approval of approvals)approval.resolve(false);await h.manager.close();}
+});
+
+test('Live continuous audio reaches call playout and reports completion only after local drain',async t=>{
+  const drains:ReturnType<typeof Promise.withResolvers<void>>[]=[],drained:{turn:number;played:boolean;outputId?:string}[]=[],audio:number[]=[],turns:unknown[]=[],segments:string[]=[];
+  let emit!:(event:Record<string,unknown>)=>void;
+  const h=managedSession({createFront:callbacks=>{emit=callbacks.onEvent;return {continuous:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
+    context:async()=>{},hear:async()=>{},requestReply:async()=>({completed:true}),respond:async()=>({completed:true}),cancel:async()=>{},discardReply:()=>{},
+    outputDrained:(turn,played,outputId)=>{drained.push({turn,played,...(outputId?{outputId}:{})});},close:()=>{}};},
+    createPlayout:()=>({open:async()=>{},push:pcm=>audio.push(...pcm),playedSamples:()=>audio.length,interrupt:()=>{},
+      drain:async()=>{const gate=Promise.withResolvers<void>();drains.push(gate);await gate.promise;},close:async()=>{}}),
+    onVoiceAudio:(id,pcm)=>{if(pcm)segments.push(id);},onTurn:turn=>{turns.push(turn);}});
+  t.after(()=>h.call.closeAll());await h.call.open('live-output');
+  const output=(samples:number[],outputId:string)=>{const id=`segment:${outputId}`,context={output_id:outputId};
+    emit({type:'response.created',response:{id},__voiceContext:context,__voiceOrigin:'model'});
+    emit({type:'response.audio.delta',response_id:id,__voiceContext:context,delta:Buffer.from(new Int16Array(samples).buffer).toString('base64')});
+    setTimeout(()=>emit({type:'voice.output_idle',response_id:id,__voiceContext:context}),500).unref();};
+  output([11,12,13],'output-1');
+  await new Promise(resolve=>setTimeout(resolve,40));
+  assert.deepEqual(audio,[11,12,13],'native Live PCM enters the existing call playout');
+  assert.equal(drains.length,0,'output inactivity has not ended the local utterance yet');
+  assert.deepEqual(drained,[]);
+  await new Promise(resolve=>setTimeout(resolve,520));
+  assert.equal(drains.length,1,'the provider reports local output inactivity');
+  assert.deepEqual(drained,[],'the silence timer alone cannot claim that audio was heard');
+  output([21,22],'output-2');
+  for(let i=0;i<40&&segments.length<2;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(segments.length,2,'PCM that resumes during a blocked drain becomes a new local segment');
+  assert.notEqual(segments[0],segments[1],'resumed PCM gets a fresh response id');
+  assert.deepEqual(audio,[11,12,13,21,22],'the resumed PCM reaches the same existing playout');
+  for(let i=0;i<120&&drains.length<2;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(drains.length,2,'the resumed segment receives its own local idle and drain');
+  assert.deepEqual(drained,[],'neither segment completes before its playout drain');
+  drains[0]!.resolve();
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.deepEqual(drained,[],'the stale first drain cannot complete after a newer output segment begins');
+  drains[1]!.resolve();
+  for(let i=0;i<40&&drained.length<1;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(drained,[{turn:0,played:true,outputId:'output-2'}],'the resumed segment reports its own completed drain');
+  assert.deepEqual(turns,[],'output without a source transcript does not invent a completed user turn');
+});
+
+test('Live chat and thinking mode changes reconnect scoped fronts and roll back a rejected signed confirmation',async t=>{
+  const thinking_mode={enabled:true,reader_instructions:'仅阅读主脑原文',status_text:{greeting:'思考模式',waiting:'正在想',slow:'仍在想',failed:'主脑没连上',interrupted:'朗读已停',readout_mismatch:'请以文字为准'}};
+  const fronts:{mode:'chat'|'thinking';continuous:boolean;closed:boolean;onClose?:()=>void}[]=[],states:{state:string;mode?:string}[]=[];
+  const h=managedSession({thinking_mode,
+    createFront:callbacks=>{
+      const mode=callbacks.conversation_mode??'chat',front={mode,continuous:mode==='chat',closed:false,...(callbacks.onClose?{onClose:callbacks.onClose}:{})};fronts.push(front);
+      return {continuous:front.continuous,replaceOnModeChange:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
+        context:async()=>{},hear:async()=>{},requestReply:async()=>({completed:true}),respond:async()=>({completed:true}),cancel:async()=>{},discardReply:()=>{},
+        setInstructions:async()=>{},close:()=>{front.closed=true;}};
+    },
+    onState:(_id,state,extra)=>{states.push({state,...(extra?.conversation_mode!==undefined?{mode:extra.conversation_mode}:{})});}});
+  t.after(()=>h.call.closeAll());await h.call.open('live-mode');
+  assert.deepEqual(fronts.map(front=>[front.mode,front.continuous]),[['chat',true]],'chat starts on the Live continuous front');
+
+  await assert.rejects(h.call.setConversationMode('live-mode','thinking',{id:'signed-mode-rejected',authorize:async()=>{},confirmed:async()=>{
+    assert.equal(h.call.conversationMode('live-mode'),'chat','the source retains the current mode until signed confirmation');
+    assert.equal(fronts.at(-1)?.mode,'thinking','the candidate Qwen front connects before confirmation');
+    throw Error('SIGNED_MODE_CONFIRMATION_REJECTED');
+  }}),/SIGNED_MODE_CONFIRMATION_REJECTED/);
+  assert.equal(h.call.conversationMode('live-mode'),'chat');
+  assert.deepEqual(fronts.map(front=>[front.mode,front.continuous]),[['chat',true],['thinking',false],['chat',true]],
+    'failed signed confirmation reconnects the original Live chat front');
+  assert.ok(fronts[1]!.closed);
+  assert.equal(states.some(item=>item.mode==='thinking'),false,'an unconfirmed candidate is never announced as the active mode');
+
+  const confirmationEntered=Promise.withResolvers<void>(),releaseConfirmation=Promise.withResolvers<void>();
+  const closingCandidate=h.call.setConversationMode('live-mode','thinking',{id:'signed-mode-front-closed',authorize:async()=>{},confirmed:async()=>{
+    confirmationEntered.resolve();fronts.at(-1)?.onClose?.();await releaseConfirmation.promise;
+  }});
+  await confirmationEntered.promise;await settle();
+  assert.deepEqual(fronts.map(front=>front.mode),['chat','thinking','chat','thinking'],
+    'a candidate close during signed confirmation cannot trigger a reconnect using the old mode');
+  assert.equal(h.call.conversationMode('live-mode'),'chat');
+  releaseConfirmation.resolve();await assert.rejects(closingCandidate);
+  assert.equal(h.call.conversationMode('live-mode'),'chat');
+  assert.deepEqual(fronts.map(front=>front.mode),['chat','thinking','chat','thinking','chat'],
+    'the closed candidate rolls back to the prior Live chat scope');
+  assert.equal(states.some(item=>item.mode==='thinking'),false,'a closed candidate is not announced as active');
+
+  await h.call.setConversationMode('live-mode','thinking',{id:'signed-mode-accepted',authorize:async()=>{},confirmed:async()=>{
+    assert.equal(h.call.conversationMode('live-mode'),'chat');
+    assert.equal(fronts.at(-1)?.mode,'thinking');
+  }});
+  assert.equal(h.call.conversationMode('live-mode'),'thinking');
+  await h.call.setConversationMode('live-mode','chat',{id:'signed-mode-return',authorize:async()=>{},confirmed:async()=>{
+    assert.equal(h.call.conversationMode('live-mode'),'thinking');
+    assert.equal(fronts.at(-1)?.mode,'chat');
+  }});
+  assert.equal(h.call.conversationMode('live-mode'),'chat');
+  assert.deepEqual(fronts.map(front=>front.mode),['chat','thinking','chat','thinking','chat','thinking','chat']);
+});
+
+test('a mutable Qwen front that closes during mode confirmation reconnects the old scope',async t=>{
+  const reader='只阅读主脑原文',thinking_mode={enabled:true,reader_instructions:reader,
+    status_text:{greeting:'思考模式',waiting:'正在想',slow:'仍在想',failed:'主脑没连上',interrupted:'朗读已停',readout_mismatch:'请以文字为准'}};
+  const fronts:{mode:'chat'|'thinking';instructions:string;closed:boolean;onClose?:()=>void}[]=[],states:{state:string;mode?:string}[]=[];
+  const h=managedSession({thinking_mode,createFront:callbacks=>{
+    const front={mode:callbacks.conversation_mode??'chat',instructions:callbacks.instructions,closed:false,...(callbacks.onClose?{onClose:callbacks.onClose}:{})};fronts.push(front);
+    return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},context:async()=>{},hear:async()=>{},requestReply:async()=>({completed:true}),
+      respond:async()=>({completed:true}),cancel:async()=>{},discardReply:()=>{},setInstructions:async(instructions,_options)=>{front.instructions=instructions;},
+      close:()=>{front.closed=true;}};
+  },onState:(_id,state,extra)=>{states.push({state,...(extra?.conversation_mode!==undefined?{mode:extra.conversation_mode}:{})});}});
+  t.after(()=>h.call.closeAll());await h.call.open('qwen-mode-close');
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const changing=h.call.setConversationMode('qwen-mode-close','thinking',{id:'qwen-signed-mode-close',authorize:async()=>{},confirmed:async()=>{
+    assert.equal(fronts.length,1,'ordinary Qwen mode mutation keeps its current front while confirmation is pending');
+    assert.equal(fronts[0]!.instructions,reader,'the candidate reader scope was applied before confirmation');
+    assert.equal(h.call.conversationMode('qwen-mode-close'),'chat');
+    entered.resolve();fronts[0]!.onClose?.();await release.promise;
+  }});
+  await entered.promise;await settle();assert.equal(fronts.length,1,'a closed mutable candidate does not reconnect under the old mode early');
+  release.resolve();await assert.rejects(changing);
+  assert.equal(h.call.conversationMode('qwen-mode-close'),'chat');
+  assert.equal(fronts.length,2,'rollback creates a fresh front after the mutable socket closes');
+  assert.equal(fronts[1]!.mode,'chat');assert.notEqual(fronts[1]!.instructions,reader);
+  assert.equal(states.some(item=>item.mode==='thinking'),false,'failed confirmation never publishes the thinking mode');
+});
+
+test('Live client delegation reaches the owner handoff once without invented reasoning metadata',async t=>{
+  const bound:{id:string;turn:number}[]=[],turns:import('../src/voice-call-session.ts').CallTurn[]=[];let emit!:(event:Record<string,unknown>)=>void;
+  const h=managedSession({createFront:callbacks=>{emit=callbacks.onEvent;return {continuous:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
+    context:async()=>{},hear:async()=>{},requestReply:async()=>({completed:true}),respond:async()=>({completed:true}),cancel:async()=>{},discardReply:()=>{},
+    bindDelegation:(id,turn)=>bound.push({id,turn}),close:()=>{}};},onTurn:turn=>{turns.push(turn);}});
+  t.after(()=>h.call.closeAll());await h.call.open('live-owner');
+  assert.equal(await h.call.request('帮我查一条私人记录',{call_id:'live-owner',identity:'owner'}),true);
+  emit({type:'voice.delegation',delegation_id:'delegation-1'});await settle();
+  assert.equal(turns.length,1);assert.equal(turns[0]!.route,'handoff');assert.equal(turns[0]!.phase,'handoff');
+  assert.equal(turns[0]!.user,'帮我查一条私人记录');assert.equal(turns[0]!.assistant,'');
+  assert.equal(turns[0]!.handoff,undefined);assert.equal('difficulty' in turns[0]!,false);assert.equal('thinking' in turns[0]!,false);
+  assert.deepEqual(bound,[{id:'delegation-1',turn:0}]);assert.deepEqual(h.errors,[]);
+});
+
+test('Live local speech admission binds one delegated turn and waits for source audio drain',async t=>{
+  const server=new WebSocketServer({host:'127.0.0.1',port:0,path:'/v1/live/sessions'}),commands:Record<string,unknown>[]=[],inputAudio:string[]=[],startupAudio:string[]=[];
+  let delegated=false,commentaryCount=0;
+  const send=(socket:LiveTestSocket,event:Record<string,unknown>)=>socket.send(JSON.stringify(event));
+  server.on('connection',socket=>socket.on('message',raw=>{
+    const event=JSON.parse(String(raw)) as Record<string,unknown>;commands.push(event);
+    if(event.type==='session.start')send(socket,{type:'session.started',event_id:'server-started',client_event_id:event.event_id,session:{id:'local-live',model:'gpt-live-1'}});
+    else if(event.type==='session.input_audio.append'){
+      if(!Buffer.from(String(event.audio),'base64').some(Boolean)){startupAudio.push(String(event.audio));return;}
+      inputAudio.push(String(event.audio));
+      if(!delegated){delegated=true;const handoff={type:'session.delegation.created',event_id:'server-delegation',offset_ms:0,
+        delegation:{id:'delegation-local-speech',target:'client',type:'delegation'}};
+        send(socket,handoff);send(socket,{...handoff,event_id:'server-delegation-replay'});}
+    }else if(event.type==='session.thinking.append'||event.type==='session.commentary.append'){
+      const ackType=String(event.type).replace('.append','.appended');
+      send(socket,{type:ackType,event_id:`server-${ackType}-${commentaryCount}`,client_event_id:event.event_id,start_ms:0,end_ms:0});
+      if(event.type==='session.commentary.append'){
+        commentaryCount++;
+        send(socket,{type:'session.output_transcript.delta',event_id:`server-transcript-${commentaryCount}`,delta:String(event.content)});
+        send(socket,{type:'session.output_audio.delta',event_id:`server-audio-${commentaryCount}`,
+          delta:Buffer.from(new Int16Array(480).fill(900+commentaryCount).buffer).toString('base64')});
+      }
+    }
+  }));
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.once('listening',resolve);});
+  const address=server.address();assert.ok(address&&typeof address==='object');
+  t.after(async()=>{for(const client of server.clients)client.terminate();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+  const handoff=Promise.withResolvers<import('../src/voice-call-session.ts').CallTurn>(),turns:import('../src/voice-call-session.ts').CallTurn[]=[];
+  const drains:ReturnType<typeof Promise.withResolvers<void>>[]=[],drainReports:{turn:number;played:boolean;outputId?:string}[]=[],outputIds:string[]=[],played:number[]=[];
+  let live:ReturnType<typeof createGptLiveSession>|undefined;
+  const h=managedSession({createFront:callbacks=>{
+    live=createGptLiveSession({baseURL:`http://127.0.0.1:${address.port}/v1`,model:'gpt-live-1',voice:'cedar',apiKey:'fixture-live-key',
+      instructions:callbacks.instructions,delegationEnabled:callbacks.delegationEnabled,onEvent:event=>{
+        if(event.type==='response.audio.delta')outputIds.push(String((event.__voiceContext as Record<string,unknown>|undefined)?.output_id??''));
+        callbacks.onEvent(event);
+      },...(callbacks.onError?{onError:callbacks.onError}:{}),...(callbacks.onClose?{onClose:callbacks.onClose}:{})});
+    const outputDrained=live.outputDrained.bind(live);
+    live.outputDrained=(turn,played,outputId)=>{drainReports.push({turn,played,...(outputId?{outputId}:{})});outputDrained(turn,played,outputId);};
+    return live;
+  },createPlayout:()=>({open:async()=>{},push:pcm=>played.push(...pcm),playedSamples:()=>played.length,interrupt:()=>{},
+    drain:async()=>{const gate=Promise.withResolvers<void>();drains.push(gate);await gate.promise;},close:async()=>{}}),
+    onTurn:turn=>{turns.push(turn);if(turn.route==='handoff')handoff.resolve(turn);}});
+  t.after(async()=>{for(const gate of drains)gate.resolve();await h.call.closeAll();});
+  await h.call.open('live-local-speech');
+  for(let i=0;i<100&&startupAudio.length===0;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(startupAudio.length,1,'the provider clock starts with one source-owned silence frame');
+  assert.equal(Buffer.from(startupAudio[0]!,'base64').length,24000);assert.equal(Buffer.from(startupAudio[0]!,'base64').some(Boolean),false);
+  await h.speech(()=>assert.equal(inputAudio.length,0,'the Live front receives no speculative microphone audio before local speech admission'));
+  await live!.audioSent();
+  const admittedPcm=Buffer.concat(inputAudio.map(frame=>Buffer.from(frame,'base64')));
+  assert.deepEqual(admittedPcm,Buffer.from(new Int16Array(15360).fill(1000).buffer),'the admitted 640ms utterance arrives completely and in order at24kHz');
+  const turn=await handoff.promise;
+  assert.equal(turn.route,'handoff');assert.equal(turn.phase,'handoff');assert.equal(turn.speaker,'owner');assert.equal(turn.user,'本地识别');
+  assert.equal(turn.handoff,undefined);assert.equal('difficulty' in turn,false);assert.equal('thinking' in turn,false);
+  assert.equal(turns.filter(item=>item.route==='handoff').length,1,'the same delegation replay cannot duplicate owner work');
+  await live!.context('主脑已开始核验。',{source_turn:turn.turn});
+  let progressSettled=false,finalSettled=false;
+  const progress=h.call.respond('主脑仍在核验。',{call_id:'live-local-speech',identity:'owner',turn:turn.turn,progress:true}).then(value=>{progressSettled=true;return value;});
+  const final=h.call.respond('核实后的主脑结果。',{call_id:'live-local-speech',identity:'owner',turn:turn.turn}).then(value=>{finalSettled=true;return value;});
+  const commentary=()=>commands.filter(event=>event.type==='session.commentary.append');
+  for(let i=0;i<100&&commentary().length<1;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(commentary().length,1,'the final commentary waits behind the active progress utterance');
+  assert.equal(commentary()[0]!.content,'主脑仍在核验。');
+  assert.deepEqual(commands.filter(event=>event.type==='session.thinking.append'||event.type==='session.commentary.append').map(event=>({
+    type:event.type,delegation_id:event.delegation_id,
+  })),[
+    {type:'session.thinking.append',delegation_id:'delegation-local-speech'},
+    {type:'session.commentary.append',delegation_id:'delegation-local-speech'},
+  ]);
+  for(let i=0;i<140&&played.length===0;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.ok(played.length>0,'native Live audio reaches the existing call playout');
+  for(let i=0;i<140&&drains.length<1;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(drains.length,1);assert.equal(progressSettled,false);assert.equal(finalSettled,false,'append acknowledgements do not complete spoken work');
+  assert.equal(outputIds.length,1);assert.ok(outputIds[0]);
+  drains[0]!.resolve();assert.equal(await progress,true,'progress completes after its own local drain');
+  for(let i=0;i<100&&commentary().length<2;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(commentary().length,2,'the final commentary starts after progress drains');
+  assert.equal(commentary()[1]!.content,'核实后的主脑结果。');
+  assert.equal(commentary()[1]!.delegation_id,'delegation-local-speech');
+  for(let i=0;i<140&&(outputIds.length<2||drains.length<2);i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(outputIds.length,2);assert.ok(outputIds[1]);assert.notEqual(outputIds[0],outputIds[1],'each spoken update keeps its own provider output context');
+  assert.equal(drains.length,2);assert.equal(finalSettled,false,'the progress drain cannot also settle the final answer');
+  assert.deepEqual(drainReports,[{turn:turn.turn,played:true,outputId:outputIds[0]}]);
+  drains[1]!.resolve();assert.equal(await final,true,'the final answer completes only after its own local drain');
+  assert.deepEqual(drainReports,[{turn:turn.turn,played:true,outputId:outputIds[0]},{turn:turn.turn,played:true,outputId:outputIds[1]}]);
+  assert.deepEqual(h.errors,[]);
+});
+
+test('Live reconnect does not replay microphone input after client delegation',async t=>{
+  const server=new WebSocketServer({host:'127.0.0.1',port:0,path:'/v1/live/sessions'}),inputAudio:string[]=[],turns:import('../src/voice-call-session.ts').CallTurn[]=[];
+  let connections=0,starts=0,delegationsSent=0;
+  const send=(socket:LiveTestSocket,event:Record<string,unknown>)=>socket.send(JSON.stringify(event));
+  server.on('connection',socket=>{
+    const connection=++connections;
+    socket.on('message',raw=>{
+      const event=JSON.parse(String(raw)) as Record<string,unknown>;
+      if(event.type==='session.start'){
+        starts++;send(socket,{type:'session.started',event_id:`server-started-${connection}`,client_event_id:event.event_id,session:{id:`local-live-${connection}`,model:'gpt-live-1'}});
+      }else if(event.type==='session.input_audio.append'){
+        if(!Buffer.from(String(event.audio),'base64').some(Boolean))return;
+        inputAudio.push(String(event.audio));
+        delegationsSent++;
+        send(socket,{type:'session.delegation.created',event_id:`server-delegation-${connection}`,offset_ms:0,
+          delegation:{id:`delegation-before-close-${connection}`,target:'client',type:'delegation'}});
+        if(connection===1){
+          socket.close();
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.once('listening',resolve);});
+  const address=server.address();assert.ok(address&&typeof address==='object');
+  t.after(async()=>{for(const client of server.clients)client.terminate();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+  const delegated=Promise.withResolvers<import('../src/voice-call-session.ts').CallTurn>();
+  const h=managedSession({createFront:callbacks=>createGptLiveSession({baseURL:`http://127.0.0.1:${address.port}/v1`,
+    model:'gpt-live-1',voice:'cedar',apiKey:'fixture-live-key',instructions:callbacks.instructions,delegationEnabled:callbacks.delegationEnabled,
+    onEvent:callbacks.onEvent,...(callbacks.onError?{onError:callbacks.onError}:{}),...(callbacks.onClose?{onClose:callbacks.onClose}:{})}),
+    onTurn:turn=>{turns.push(turn);if(turn.route==='handoff')delegated.resolve(turn);}});
+  t.after(()=>h.call.closeAll());await h.call.open('live-reconnect-handoff');await h.speech();
+  const turn=await delegated.promise;
+  for(let i=0;i<200&&starts<2;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(starts,2,'the disconnected Live front reconnects');
+  await new Promise(resolve=>setTimeout(resolve,50));await settle();
+  assert.equal(turn.route,'handoff');assert.equal(turn.phase,'handoff');assert.equal(turn.user,'本地识别');
+  assert.equal(turns.filter(item=>item.phase==='handoff').length,1,'the accepted delegation is admitted once');
+  assert.equal(inputAudio.length,1,'reconnect does not replay microphone input already delegated to the client');
+  assert.equal(delegationsSent,1,'the replacement Live session never receives the same delegated request again');
+  assert.deepEqual(h.errors.map(error=>error instanceof Error?error.message:String(error)),['GPT_LIVE_CONNECTION_CLOSED']);
+});
+
+test('Live client delegation is denied for pending, guest, thinking, and enrollment calls',async t=>{
+  const thinking_mode={enabled:true,reader_instructions:'只读原文',status_text:{greeting:'思考模式',waiting:'正在想',slow:'仍在想',failed:'主脑没连上',interrupted:'朗读已停',readout_mismatch:'请以文字为准'}};
+  const cases=[
+    {name:'pending identity',open:{mode:'ambient' as const,intent:'automatic' as const},identity:undefined,target:'client'},
+    {name:'guest identity',open:{mode:'ambient' as const,intent:'automatic' as const},identity:'guest' as const,target:'client'},
+    {name:'thinking mode',open:{conversation_mode:'thinking' as const},identity:undefined,target:'client'},
+    {name:'enrollment',open:{enrollment_instructions:'fixture enrollment'},identity:undefined,target:'client'},
+  ];
+  for(const scenario of cases){
+    const bound:string[]=[],turns:unknown[]=[];let emit!:(event:Record<string,unknown>)=>void;
+    const h=managedSession({thinking_mode,createFront:callbacks=>{emit=callbacks.onEvent;return {continuous:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
+      context:async()=>{},hear:async()=>{},requestReply:async()=>({completed:true}),respond:async()=>({completed:true}),cancel:async()=>{},discardReply:()=>{},
+      bindDelegation:id=>bound.push(id),close:()=>{}};},onTurn:turn=>{turns.push(turn);}});
+    try{
+      const id=`live-${scenario.name.replaceAll(' ','-')}`;await h.call.open(id,scenario.open);
+      if(scenario.identity)await h.call.identify(id,scenario.identity);
+      emit({type:'voice.delegation',delegation_id:'denied-delegation'});await settle();
+      assert.equal(turns.length,0,scenario.name);assert.deepEqual(bound,[],scenario.name);
+      assert.ok(h.errors.some(error=>String(error).includes('CALL_HANDOFF_DENIED')),scenario.name);
+    }finally{await h.call.closeAll();}
+  }
+});
+
+test('a closed Live front cannot deliver a delayed delegation into the replacement identity scope',async t=>{
+  const callbacks:((event:Record<string,unknown>)=>void)[]=[],bound:string[]=[],turns:unknown[]=[];
+  const h=managedSession({createFront:options=>{callbacks.push(options.onEvent);return {continuous:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
+    context:async()=>{},hear:async()=>{},requestReply:async()=>({completed:true}),respond:async()=>({completed:true}),cancel:async()=>{},discardReply:()=>{},
+    bindDelegation:id=>bound.push(id),close:()=>{}};},onTurn:turn=>{turns.push(turn);}});
+  t.after(()=>h.call.closeAll());await h.call.open('live-stale-scope',{mode:'ambient',intent:'automatic'});
+  const stale=callbacks[0]!;await h.call.identify('live-stale-scope','guest');assert.ok(callbacks.length>=2,'identity change creates a fresh front');
+  stale({type:'voice.delegation',delegation_id:'late-owner-delegation'});await settle();
+  assert.deepEqual(turns,[]);assert.deepEqual(bound,[]);assert.deepEqual(h.errors,[]);
+});
+
+test('prepare closes a real Live front without opening a billable session',async t=>{
+  let connections=0;
+  const server=createNetServer(socket=>{connections++;socket.destroy();});
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  t.after(async()=>{await new Promise<void>(resolve=>server.close(()=>resolve()));});
+  const address=server.address();assert.ok(address&&typeof address==='object');
+  const h=managedSession({createFront:callbacks=>createGptLiveSession({baseURL:`http://127.0.0.1:${address.port}/v1`,
+    model:'gpt-live-1',voice:'cedar',apiKey:'fixture-live-key',instructions:callbacks.instructions,delegationEnabled:callbacks.delegationEnabled,
+    onEvent:callbacks.onEvent,...(callbacks.onError?{onError:callbacks.onError}:{}),...(callbacks.onClose?{onClose:callbacks.onClose}:{})})});
+  t.after(()=>h.call.closeAll());h.call.prepare();
+  await new Promise(resolve=>setTimeout(resolve,80));
+  assert.equal(connections,0,'warm-up may construct and close the Live client but must not create a provider session');
+});
+
+for(const scenario of ['late','next','ambiguous'])test(`R3 late delegation retains its admitted source turn: ${scenario}`,async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
+  const turns:import('../src/voice-call-session.ts').CallTurn[]=[],bound:number[]=[];let emit!:(event:Record<string,unknown>)=>void,asr=0;
+  const h=managedSession({transcribeSpeech:async()=>++asr===1?'第一条已准入请求':'第二条已准入请求',
+    createFront:callbacks=>{emit=callbacks.onEvent;return {continuous:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
+      context:async()=>{},respond:async()=>({completed:true}),cancel:()=>{},bindDelegation:(_id,turn)=>bound.push(turn),close:()=>{}};},
+    onTurn:turn=>{turns.push(turn);}});
+  t.after(()=>h.call.closeAll());await h.call.open('late-source');await h.speech();
+  emit({type:'response.created',response:{id:'late-ack'}});
+  emit({type:'response.audio_transcript.delta',response_id:'late-ack',delta:'好的，我帮你核对。'});
+  emit(audio('late-ack',9));t.mock.timers.tick(0);await settle();t.mock.timers.tick(501);
+  emit({type:'voice.output_idle',response_id:'late-ack'});await settle();
+  assert.equal(turns.length,0,'local playback completion must not close the admitted input delegation window');
+  if(scenario!=='late')await h.speech();
+  emit({type:'voice.delegation',...(scenario==='next'?{source_turn:0}:{}),delegation_id:'late-valid'});await settle();
+  const delegated=turns.filter(turn=>turn.phase==='handoff');
+  if(scenario==='ambiguous'){
+    assert.deepEqual(delegated,[]);assert.deepEqual(bound,[]);
+    assert.deepEqual(h.errors.map(error=>(error as Error).message),['CALL_HANDOFF_CORRELATION_REQUIRED']);return;
+  }
+  assert.deepEqual(delegated.map(turn=>[turn.turn,turn.user]),[[0,'第一条已准入请求']]);
+  assert.deepEqual(turns.map(turn=>turn.phase),['handoff','complete'],'the same original record completes without an earlier front-only event conflict');
+  assert.equal(turns[1]!.assistant,'好的，我帮你核对。');
+  assert.deepEqual(bound,[0]);assert.deepEqual(h.errors,[]);
+});
+
+test('R3 two local interruptions reuse the same continuous frontend',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
+  const fronts:{emit:(event:Record<string,unknown>)=>void;cancelled:number}[]=[];
+  const h=managedSession({transcribeSpeech:async()=>'停',createFront:callbacks=>{
+    const front={emit:callbacks.onEvent,cancelled:0};fronts.push(front);
+    return {continuous:true,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},context:async()=>{},respond:async()=>({completed:true}),
+      cancel:()=>{front.cancelled++;},close:()=>{}};
+  }});
+  t.after(()=>h.call.closeAll());await h.call.open('reuse-paid-session');
+  for(let interruption=0;interruption<2;interruption++){
+    const front=fronts.at(-1)!;
+    const id=`speaking-${interruption}`;front.emit({type:'response.created',response:{id}});
+    front.emit({type:'response.audio_transcript.delta',response_id:id,delta:'这是一段仍在播报的内容。'});
+    front.emit(audio(id,3,72001));
+    t.mock.timers.tick(0);await settle();
+    for(let frame=0;frame<43;frame++){h.call.pushPcm(new Int16Array(512).fill(1000));await settle();}
+    h.call.pushPcm(new Int16Array(512));await settle();
+    assert.equal(fronts.length,1,'an interruption must not open another paid session');
+    assert.equal(fronts[0]!.cancelled,interruption+1);
+  }
+  assert.deepEqual(h.errors,[]);
+});
+
+test('R3 a front without vision receives no cached or streamed camera frames across turns',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
+  let emit!:(event:Record<string,unknown>)=>void,images=0,instructions='';
+  const h=managedSession({createFront:callbacks=>{emit=callbacks.onEvent;instructions=callbacks.instructionsFor?.(false)??callbacks.instructions;
+    return {continuous:true,vision:false,connect:async()=>{},appendAudio:()=>{},appendImage:()=>{images++;},context:async()=>{},
+      respond:async()=>({completed:true}),cancel:()=>{},close:()=>{}};}});
+  t.after(()=>h.call.closeAll());await h.call.open('audio-only-camera');
+  for(let turn=0;turn<2;turn++){
+    h.call.pushImage('fixture-camera-frame');await h.speech();
+    const id=`camera-answer-${turn}`;emit({type:'response.created',response:{id}});emit(audio(id));
+    t.mock.timers.tick(0);await settle();emit({type:'voice.output_idle',response_id:id});await settle();
+  }
+  assert.equal(images,0,'the selected front capability gates both caching and forwarding');
+  assert.match(instructions,/不接收摄像头画面，不能声称当下看见/);assert.deepEqual(h.errors,[]);
+});
+
+test('R3 avatar changes after reconnect history never mutate immutable frontend instructions',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
+  const fronts:{emit:(event:Record<string,unknown>)=>void;disconnect:()=>void;instructions:string}[]=[],avatars:boolean[]=[];
+  let mutations=0,played=0;
+  const h=managedSession({createFront:callbacks=>{fronts.push({emit:callbacks.onEvent,disconnect:()=>callbacks.onClose?.(),instructions:callbacks.instructions});
+    return {continuous:true,instructionsMutable:false,connect:async()=>{},appendAudio:()=>{},context:async()=>{},respond:async()=>({completed:true}),
+      setInstructions:()=>{mutations++;throw Error('GPT_LIVE_INSTRUCTIONS_IMMUTABLE');},cancel:()=>{},close:()=>{}};},
+    createPlayout:()=>({open:async()=>{},push:pcm=>{played+=pcm.length;},playedSamples:()=>played,interrupt:()=>{},drain:async()=>{},close:async()=>{},
+      setCallAvatar:async enabled=>{avatars.push(enabled);}})});
+  t.after(()=>h.call.closeAll());await h.call.open('immutable-avatar');await h.speech();const first=fronts[0]!;
+  first.emit({type:'response.created',response:{id:'history'}});first.emit({type:'response.audio_transcript.delta',response_id:'history',delta:'已收到。'});first.emit(audio('history'));
+  t.mock.timers.tick(0);await settle();first.emit({type:'voice.output_idle',response_id:'history'});await settle();
+  first.disconnect();await settle();assert.equal(fronts.length,2);assert.match(fronts[1]!.instructions,/本地识别/);
+  await h.call.setAvatar('immutable-avatar',true);await h.call.setAvatar('immutable-avatar',false);
+  assert.deepEqual(avatars,[true,false]);assert.equal(mutations,0);assert.deepEqual(h.errors,[]);
+});
+
+test('R3 provider fallback diagnostics distinguish settings failure from network reachability',async t=>{
+  for(const [reason,code] of [['configuration_unavailable','OPENAI_CONFIGURATION_UNAVAILABLE_USING_QWEN'],['unreachable','OPENAI_UNREACHABLE_USING_QWEN']]){
+    const diagnostics:Record<string,unknown>[]=[];
+    const h=managedSession({onDiagnostic:event=>diagnostics.push(event),createFront:callbacks=>({
+      connect:async()=>callbacks.onEvent({type:'voice.provider_fallback',reason}),appendAudio:()=>{},context:async()=>{},respond:async()=>({completed:true}),close:()=>{}})});
+    try{await h.call.open('fallback-reason');assert.equal(diagnostics[0]?.code,code);assert.deepEqual(h.errors,[]);}finally{await h.call.closeAll();}
+  }
 });

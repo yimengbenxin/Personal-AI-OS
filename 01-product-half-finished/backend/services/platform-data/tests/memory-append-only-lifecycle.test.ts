@@ -40,9 +40,8 @@ test("0004 is additive, preserves exact bytes, and installs only rebuildable hea
   assert.doesNotMatch(up, /DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM\s+memory_versions/iu);
   assert.doesNotMatch(down, /DROP\s+(TABLE|INDEX)|TRUNCATE|DELETE\s+FROM/iu);
   const authoritySource = await readFile(new URL("../src/memory-authority-repository.ts", import.meta.url), "utf8");
-  const deletionSource = await readFile(new URL("../src/memory-deletion-rebuild-repository.ts", import.meta.url), "utf8");
   const primitivesSource = await readFile(new URL("../src/memory-persistence-primitives.ts", import.meta.url), "utf8");
-  for (const source of [authoritySource, deletionSource, primitivesSource]) {
+  for (const source of [authoritySource, primitivesSource]) {
     assert.doesNotMatch(source, /import\s+\{[^}]*\}\s+from\s+"\.\.\/\.\.\/memory-os\/src\/canonical-issuer\.ts"/u);
     assert.doesNotMatch(source, /(?:assert|project|rehydrate)ProductionMemoryIssuerReceipt/u);
     assert.doesNotMatch(source, /canonicalPayloadHash/u);

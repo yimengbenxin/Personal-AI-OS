@@ -2,10 +2,11 @@ import AjvModule from 'ajv/dist/2020.js';
 import {readFileSync} from 'node:fs';
 import {canonical, check, digest} from '../contracts.ts';
 import type {StoragePort} from '../storage.ts';
-import {unknown} from '../../../../../../capability/sdk/ts/receipt.ts';
+import {unknown,to_mcp_result} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {ReceiptLedger, type RunBinding, type ReceiptRecord} from './ledger.ts';
 import {packageCatalog, type PackageTool} from './packages.ts';
-import {recordFacts, renderFacts} from './renderer.ts';
+import {recordFacts, projectFacts, renderFacts, MAX_RENDERED_FACTS} from './renderer.ts';
+import {nativeToolRefusal,type NativeToolPolicy} from './scope.ts';
 
 const contract = JSON.parse(readFileSync(new URL('../../../../../../capability/contracts/gateway-api.v1.json', import.meta.url), 'utf8'));
 const ajv = new AjvModule.default({strict: false});
@@ -15,9 +16,11 @@ export interface GatewayCall {
   tool_name: string; args: Record<string, unknown>; task_id: string; session_id: string;
   tool_call_id: string; turn_id: string; api_request_id: string|null; middleware_trace?: object[];
   result?: unknown; status?: string; duration_ms?: number; error_type?: string|null; error_message?: string|null;
-  prepared?:{target?:string;task_type?:string;summary?:string;preview_items?:string[];work_items?:import('../../../../../../capability/contracts/work-items.ts').WorkItem[]};
+  preparation?:{input:Record<string,unknown>;resource:Record<string,unknown>};
+  prepared?:{target?:string;task_type?:string;summary?:string;display_name?:string;force_once?:boolean;confirmation_reason?:string;
+    preview_items?:string[];work_items?:import('../../../../../../capability/contracts/work-items.ts').WorkItem[]};
 }
-export interface GatewayBinding extends RunBinding {session_id?:string; scope: string; invocation: 'interactive'|'background'|'cron'}
+export interface GatewayBinding extends RunBinding {session_id?:string; scope: string; invocation: 'interactive'|'background'|'cron';native?:NativeToolPolicy}
 export type GatewayDecision = {action: 'allow'} | {action: 'modify'; args: Record<string, unknown>} |
   {action: 'block'; message: string} | {action: 'approve'; message: string; rule_key: string};
 /** The platform's single consent authority, bound at composition; the gateway passes the manifest's class and target. */
@@ -58,6 +61,27 @@ export class CapabilityGateway {
     for(const [identity,tool] of this.tools)if(tool.aliases?.includes(name))return {identity,tool};
   }
   catalog() {return {tools: [...new Set([...this.tools].flatMap(([name,tool])=>[name,...tool.aliases??[]]))]};}
+  /** Provider wire definitions keep their bytes and order; admission supplies the policy. */
+  modelTools<T extends Record<string,any>>(binding:Pick<GatewayBinding,'principal_id'|'scope'|'native'>,tools:readonly T[]):T[]{
+    return tools.filter(definition=>{
+      const name=definition.function?.name??definition.name;
+      check(typeof name==='string'&&name.length>0,'CAPABILITY_TOOL_DEFINITION_INVALID');
+      const resolved=this.resolve(name);
+      return !nativeToolRefusal(binding,name,resolved?.tool)&&(!resolved||resolved.tool.scopes.includes(binding.scope)&&
+        (!resolved.tool.principal_id||resolved.tool.principal_id===binding.principal_id));
+    });
+  }
+  /** Read OUT's admitted/carried snapshot; actual publication retires facts without asserting device acknowledgement. */
+  async report(binding:RunBinding){
+    const records=await this.ledger.current(binding);
+    const facts=await this.ledger.novel(binding.principal_id,recordFacts(records,binding.run_id));
+    const projection=projectFacts(facts,'text'),visible=new Set(projection.visible.map(fact=>fact.id));
+    const refs=records.filter(record=>recordFacts([record],binding.run_id).some(fact=>visible.has(fact.id)))
+      .slice(0,MAX_RENDERED_FACTS).map(record=>({receipt_ref:record.id,call_id:record.call_id??record.id,
+        task_id:record.task_id,tool_call_id:record.tool_call_id,tool:record.tool,origin_run:record.origin_run??binding.run_id,
+        ...(record.receipt.job?{job_id:record.receipt.job.id,job_revision:record.receipt.job.revision}:{})}));
+    return {refs,deferred_count:projection.deferred.length,model_view:renderFacts(facts,'text')};
+  }
   invocation(call:GatewayCall,tool:PackageTool){
     const args={...call.args};
     for(const key of [...tool.context_inject??[],'owner_requested'])delete args[key];
@@ -81,6 +105,8 @@ export class CapabilityGateway {
   }
   async decide(binding: GatewayBinding, call: GatewayCall): Promise<GatewayDecision> {
     const tool = this.resolve(call.tool_name)?.tool;
+    const refusal=nativeToolRefusal(binding,call.tool_name,tool);
+    if(refusal)return {action:'block',message:refusal};
     if (!tool) return {action: 'allow'};
     if (!tool.scopes.includes(binding.scope)||tool.principal_id&&tool.principal_id!==binding.principal_id) return {action: 'block', message: '当前运行范围不能使用这项能力。'};
     const effect = toolEffect(tool, call.args);
@@ -131,6 +157,21 @@ export class CapabilityGateway {
       ...(toolEffect(tool,call.args)==='observe'&&typeof checkFor==='string'?{check_for:checkFor}:{}),
       ...(tool.version_digest?{version_digest:tool.version_digest}:{}),invocation:this.invocation(call,tool)}, raw);
     return this.view(binding,record);
+  }
+  /** A completed preparation uses the same result phase as a completed frozen call. */
+  async preparationResult(binding:GatewayBinding,call:GatewayCall,result?:unknown):Promise<GatewayDecision|undefined>{
+    const resolved=this.resolve(call.tool_name);check(resolved,'CAPABILITY_TOOL_NOT_ENABLED',404);
+    const {tool,identity}=resolved;
+    check(tool.scopes.includes(binding.scope)&&(!tool.principal_id||tool.principal_id===binding.principal_id),'CAPABILITY_SCOPE_DENIED',403);
+    const invocation=this.invocation(call,tool);
+    let record=(await this.ledger.current(binding)).find(row=>row.call_id===digest([call.task_id,call.tool_call_id])&&row.preparation_result);
+    if(record)check(record.tool===identity&&record.invocation===invocation,'CAPABILITY_RECEIPT_REPLAY_CONFLICT',409);
+    else if(result!==undefined){
+      const target=selected(call.args,tool.target);
+      record=await this.ledger.admit(binding,{...call,tool_name:identity,package:tool.package,phase:'result',preparation_result:true,invocation,
+        ...(typeof target==='string'?{target}:{}),...(tool.version_digest?{version_digest:tool.version_digest}:{})},result);
+    }
+    return record?{action:'block',message:JSON.stringify(to_mcp_result(record.receipt))}:undefined;
   }
   private async view(binding:GatewayBinding,record:ReceiptRecord){
     const facts = await this.ledger.novel(binding.principal_id, recordFacts([record],binding.run_id));

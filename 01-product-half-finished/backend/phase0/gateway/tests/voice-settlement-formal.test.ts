@@ -8,6 +8,7 @@ import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/realtime-public-cont
 import { canonical, type ProcessedEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';
+import {waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import { RunAdmission } from '../../../services/personal-aios-integration/src/admission.ts';
 import { OutputAuthority } from '../../../services/personal-aios-integration/src/output.ts';
 import { OutputTargetAuthority } from '../../../services/personal-aios-integration/src/routing.ts';
@@ -36,8 +37,6 @@ function fixture(modes=['text']) {
     sameRef:(a,b)=>canonical(a)===canonical(b),now:()=>Date.parse(now),resolveSource:async()=>({device_type:'mac',channel:'rtc_typed_text',consent_ref:'submit-consent',route_version:route,output_modes:modes})});
   return {input,current,authority,setRoute:(value:string)=>{route=value;},setFail:()=>{fail=true;}};
 }
-async function eventually(predicate:()=>boolean|Promise<boolean>){for(let i=0;i<200;i++){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('TEST_TIMEOUT');}
-
 import {inspectWav} from '../../../services/personal-aios-integration/src/tts.ts';
 function wavFixture(){const bytes=Buffer.alloc(48);bytes.write('RIFF');bytes.writeUInt32LE(40,4);bytes.write('WAVE',8);bytes.write('fmt ',12);bytes.writeUInt32LE(16,16);bytes.writeUInt16LE(1,20);bytes.writeUInt16LE(1,22);bytes.writeUInt32LE(24000,24);bytes.writeUInt32LE(48000,28);bytes.writeUInt16LE(2,32);bytes.writeUInt16LE(16,34);bytes.write('data',36);bytes.writeUInt32LE(4,40);return inspectWav(bytes);}
 for(const scenario of ['ready','failed','detach'] as const)test(`actual formal automatic text before TTS; independent ${scenario}`,async t=>{

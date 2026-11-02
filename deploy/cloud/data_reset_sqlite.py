@@ -1,4 +1,4 @@
-"""Counts and exact retained-row hashes; rebuild mixed SQLite without weakening audit triggers."""
+"""Counts and exact retained-row hashes; rebuild the mixed payment SQLite without weakening audit triggers."""
 import base64
 from contextlib import contextmanager
 import hashlib
@@ -89,40 +89,26 @@ def inventory(path, mixed=False, scratch=None, wal=True):
         return result
 
 
-def reset_payment(path, scratch=None, keep_from=None, keep_wal=True):
-    """Build one substrate: live settings plus either empty or cut history, then install atomically."""
+def reset_payment(path, scratch=None):
+    """Build the keep projection (settings rows only, from the DB and its WAL), then install one checkpointed DB."""
     path = Path(path)
     target = path.with_name('.reset-payment.sqlite')
     cleanup_payment_scratch(path)
     stat = path.stat()
     try:
-        with connect(path,scratch) as source, connect(keep_from or path,scratch,keep_wal) as live, sqlite3.connect(target) as out:
+        with connect(path, scratch) as source, sqlite3.connect(target) as out:
             objects = source.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL "
                                      "AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END").fetchall()
-            if keep_from:
-                require(source.execute('SELECT type,name,sql FROM sqlite_master ORDER BY type,name').fetchall() ==
-                        live.execute('SELECT type,name,sql FROM sqlite_master ORDER BY type,name').fetchall(),
-                        'RESET_ROLLBACK_MIXED_UNMERGEABLE_PAYMENT')
             for kind, name, sql in objects:
                 if kind == 'table':
                     out.execute(sql)
             for table in tables(source):
-                selections = [(live, predicate(table))]
-                if keep_from:
-                    selections.append((source, 'NOT ('+predicate(table)+')'))
-                for db, where in selections:
-                    for row in db.execute(f'SELECT * FROM {quote(table)} WHERE {where}'):
-                        out.execute(f'INSERT INTO {quote(table)} VALUES ({",".join("?" for _ in row)})', row)
-            if keep_from and source.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone():
-                for table, seq in live.execute('SELECT name,seq FROM sqlite_sequence'):
-                    prior = out.execute('SELECT seq FROM sqlite_sequence WHERE name=?', (table,)).fetchone()
-                    out.execute('DELETE FROM sqlite_sequence WHERE name=?', (table,))
-                    out.execute('INSERT INTO sqlite_sequence VALUES(?,?)', (table, max(seq, prior[0] if prior else 0)))
+                for row in source.execute(f'SELECT * FROM {quote(table)} WHERE {predicate(table)}'):
+                    out.execute(f'INSERT INTO {quote(table)} VALUES ({",".join("?" for _ in row)})', row)
             for kind, name, sql in objects:
                 if kind != 'table':
                     out.execute(sql)
-            require(out.execute('PRAGMA foreign_key_check').fetchall() == [],
-                    'RESET_ROLLBACK_MIXED_UNMERGEABLE_PAYMENT' if keep_from else 'RESET_SQLITE_FOREIGN_KEY')
+            require(out.execute('PRAGMA foreign_key_check').fetchall() == [], 'RESET_SQLITE_FOREIGN_KEY')
         out.close()
         os.chmod(target, stat.st_mode & 0o777)
         if os.geteuid() == 0:
@@ -134,9 +120,5 @@ def reset_payment(path, scratch=None, keep_from=None, keep_wal=True):
             companion.unlink(missing_ok=True)
         target.replace(path)
         sync_directory(path.parent)
-    except sqlite3.DatabaseError:
-        if keep_from:
-            raise ValueError('RESET_ROLLBACK_MIXED_UNMERGEABLE_PAYMENT') from None
-        raise
     finally:
         target.unlink(missing_ok=True)

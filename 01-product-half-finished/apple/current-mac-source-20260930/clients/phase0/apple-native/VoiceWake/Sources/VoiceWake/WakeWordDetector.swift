@@ -18,11 +18,20 @@ public final class WakeWordDetector {
     private var stream: OpaquePointer
     private var sampleRate = 0
 
-    public init() throws {
-        let names = ["encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-                     "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-                     "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-                     "tokens.txt", "keywords.txt"]
+    private struct Manifest: Decodable { let id: String; let `protocol`: String; let files: [String] }
+    private static func manifest() throws -> Manifest {
+        guard let url = Bundle.module.url(forResource: "manifest", withExtension: "json", subdirectory: "kws") else {
+            throw WakeWordError.missingAsset("manifest.json")
+        }
+        return try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+    }
+    public static func installedModelID() throws -> String { try manifest().id }
+    public init(modelID: String) throws {
+        let manifest = try Self.manifest()
+        guard manifest.id == modelID, manifest.protocol == "sherpa_zipformer_kws_v1", manifest.files.count == 5 else {
+            throw WakeWordError.missingAsset("installed model: " + modelID)
+        }
+        let names = manifest.files
         // Keep every C string alive through the C constructor, which copies config.
         let paths = try names.map { name -> String in
             guard let url = Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "kws") else {

@@ -25,7 +25,7 @@ fun wakeTaps(state: HudState, paying: Boolean = false): Boolean =
 enum class LocalWakeState { Off, Loading, WaitingForAudio, LocalReady, Unavailable }
 
 /** The existing SDK recorder supplies local-only samples. No standby samples are written or uploaded. */
-class WakeWord(private val assets: AssetManager, private val onWake: () -> Unit,
+class WakeWord(private val assets: AssetManager, private val modelID: String, private val onWake: () -> Unit,
     private val onState: (LocalWakeState) -> Unit = {}) : AudioTrackSink {
     private val lock = Object()
     private val ring = FloatArray(48000) // At most one second at supported WebRTC rates.
@@ -87,7 +87,7 @@ class WakeWord(private val assets: AssetManager, private val onWake: () -> Unit,
     private fun spot() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         val loading = SystemClock.elapsedRealtime()
-        val spotter = try { KeywordSpotter(assets, CONFIG) }
+        val spotter = try { KeywordSpotter(assets, configuration()) }
             catch (error: Throwable) {
                 synchronized(lock) { modelFailed = true; report() }
                 Log.w("Yimi", "wake_word unavailable ${error.message}"); return
@@ -135,14 +135,17 @@ class WakeWord(private val assets: AssetManager, private val onWake: () -> Unit,
         } finally { stream?.release(); spotter.release() }
     }
 
+    private fun configuration(): KeywordSpotterConfig {
+        val manifest = org.json.JSONObject(assets.open("kws/manifest.json").bufferedReader().use { it.readText() })
+        val files = installedWakeFiles(manifest, modelID)
+        return KeywordSpotterConfig(FeatureConfig(), OnlineModelConfig(OnlineTransducerModelConfig(
+            files[0], files[1], files[2]), tokens = files[3]),
+            maxActivePaths = 4, keywordsFile = files[4], keywordsScore = SCORE, keywordsThreshold = THRESHOLD, numTrailingBlanks = 1)
+    }
     private companion object {
         // The server's calibrated spotter (personal-aios-integration src/voiceprint/engine.ts, same pinned model files):
         // assets/kws/keywords.txt uses "y ī m ǐ @依米" with score 2.0 and threshold 0.15.
         const val SCORE = 2.0f
         const val THRESHOLD = 0.15f
-        val CONFIG = KeywordSpotterConfig(FeatureConfig(), OnlineModelConfig(OnlineTransducerModelConfig(
-            "kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx", "kws/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-            "kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"), tokens = "kws/tokens.txt"),
-            maxActivePaths = 4, keywordsFile = "kws/keywords.txt", keywordsScore = SCORE, keywordsThreshold = THRESHOLD, numTrailingBlanks = 1)
     }
 }

@@ -32,7 +32,14 @@ def _operations(name, files, previous):
 
 def _apply(payload):
     manager, _, _ = _native()
-    result = json.loads(manager.apply_skill_pending(payload, package_release=True))
+    from tools.skill_manager_batch import _BATCH_MAX_OPS
+    operations = payload.get('operations') or [payload]
+    contents = [op[key] for op in operations for key in ('content', 'file_content')
+                if isinstance(op.get(key), str)]
+    limits = {'content_chars': max([manager.MAX_SKILL_CONTENT_CHARS, *map(len, contents)]),
+              'file_bytes': max([manager.MAX_SKILL_FILE_BYTES, *(len(c.encode('utf-8')) for c in contents)]),
+              'batch_ops': max(_BATCH_MAX_OPS, len(operations))}
+    result = json.loads(manager.apply_skill_pending(payload, limits=limits))
     if not result.get('success'):
         raise ValueError(result.get('error', str(result)))
     return result
@@ -231,24 +238,43 @@ class ToolLifecycle:
             return self.registry('publish', {'candidate_id': pending_id})
         manager, ledger, approval = _native()
         record = self._pending(pending_id)
-        self._require_budget(record)
-        candidate, tested = record['tool_candidate'], record.get('tool_test', {})
-        if tested.get('payload') != record['payload'] or tested.get('candidate') != candidate:
-            raise ValueError('Candidate must pass testing before promotion')
-        name = candidate['name']
+        name = record['tool_candidate']['name']
         with manager._skill_mutation_lock(name):
+            record = self._pending(pending_id)
+            self._require_budget(record)
+            candidate, tested = record['tool_candidate'], record.get('tool_test', {})
+            if tested.get('payload') != record['payload'] or tested.get('candidate') != candidate:
+                raise ValueError('Candidate must pass testing before promotion')
             root = self._skill(name)
-            if _files(root) != candidate['previous']:
-                raise ValueError('Production changed since staging; stage a new candidate')
-            before = ledger.capture_before(root)
-            if before is None:
-                raise ValueError('Native rollback ledger is unavailable')
-            result = _apply(record['payload'])
-            release_id = ledger.record_mutation('tool-release', name, before=before,
-                after_root=self._skill(name), evidence={'pending_id': pending_id, 'verification': tested['result'],
-                                                       'budget': candidate.get('budget')})
+            current = _files(root)
+            intent = record.get('tool_promotion')
+            if intent is None:
+                if current != candidate['previous']:
+                    raise ValueError('Production changed since staging; stage a new candidate')
+                before = ledger.capture_before(root)
+                if before is None:
+                    raise ValueError('Native rollback ledger is unavailable')
+                intent = {'candidate': candidate, 'payload': record['payload'], 'before': before}
+                record['tool_promotion'] = intent
+                # Persist the preimage before native apply, including interruption before it returns.
+                self._save(record)
+                result = _apply(record['payload'])
+            else:
+                if intent['candidate'] != candidate or intent['payload'] != record['payload']:
+                    raise ValueError('Promotion intent changed; stage and pass testing again')
+                if current != candidate['files']:
+                    raise ValueError('Production changed after promotion intent; stage a new candidate')
+                # An existing intent may only finish the ledger; never repeat native apply.
+                result = {'success': True, 'recovered': True}
+            release_id = next((entry['id'] for entry in ledger.list_entries(skill=name)
+                if entry['action'] == 'tool-release'
+                and entry['evidence'].get('pending_id') == pending_id), None)
             if release_id is None:
-                raise RuntimeError('Skill promoted but release ledger failed; native per-operation backups remain')
+                release_id = ledger.record_mutation('tool-release', name, before=intent['before'],
+                    after_root=self._skill(name), evidence={'pending_id': pending_id, 'verification': tested['result'],
+                                                           'budget': candidate.get('budget')})
+            if release_id is None:
+                raise RuntimeError('Skill promoted but release ledger failed; retry this pending candidate to recover')
             approval.discard_pending(approval.SKILLS, pending_id)
         return {**result, 'release_id': release_id, 'name': name, 'budget': candidate.get('budget')}
 

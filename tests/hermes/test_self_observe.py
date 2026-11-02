@@ -14,6 +14,7 @@ spec.loader.exec_module(observe)
 def test_logs_redact_before_line_selection(tmp_path, monkeypatch):
     from agent.redact import redact_sensitive_text
     constants = ModuleType('hermes_constants')
+    constants.get_default_hermes_root = lambda: tmp_path
     constants.get_hermes_home = lambda: tmp_path
     constants.display_hermes_home = lambda: str(tmp_path)
     monkeypatch.setitem(sys.modules, 'hermes_constants', constants)
@@ -210,3 +211,21 @@ def test_log_filters_use_native_metadata_before_limit(tmp_path, monkeypatch):
     assert len(result['records']) == 1 and result['records'][0]['logger'] == 'tools.phone'
     assert result['metadata_unknown'] == 1 and 'synthetic-secret' not in str(result)
     assert observe.observe({'source': 'hermes_agent', 'service': 'gateway'})['records'] == []
+
+
+def test_release_observation_publishes_source_receipt_without_claiming_pending_rollback(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setenv('PAIOS_RELEASE_SPOOL', str(tmp_path))
+    (tmp_path / 'status').mkdir()
+    (tmp_path / 'rollback').mkdir()
+    (tmp_path / 'status/runtime.json').write_text(json.dumps({'current': {'commit': 'current-exact'}, 'previous': None}))
+    (tmp_path / 'rollback/000000000001.json').write_text('{}')
+    published = []
+    result = observe.observe({'source': 'release'}, 'owner', publish=lambda source, body: published.append((source, body)))
+    assert result['observation_facts']['rollback_effect'] == 'unknown'
+    source, body = published[0]
+    assert source == 'release:observation' and body['receipt'] == 1
+    evidence = json.dumps(body)
+    assert 'current-exact' in evidence and 'request_files_only' in evidence
+    assert any(fact['about'] == 'rollback_effect' for fact in body['unknowns'])
+    assert not any(effect['action'] == 'rollback' for effect in body['effects'])

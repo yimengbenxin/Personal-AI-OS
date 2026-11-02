@@ -9,4 +9,6 @@ export interface FrozenCall {
   package_digest?:string;
   package?:string;invocation?:string;
   send_identity?:SendIdentity;
+  preparation?:{input:Record<string,unknown>;resource:Record<string,unknown>};
+  retry?:'allowed';
 }

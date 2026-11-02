@@ -18,6 +18,18 @@ from PIL import Image, ImageDraw, ImageFont
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
 from payment_capture_fixture import frame
+from executor_models import prepare_ocr, ocr_scope
+from model_settings_fixture import snapshot
+
+
+def setUpModule():
+    global _ocr_scope
+    _ocr_scope = ocr_scope(prepare_ocr(snapshot()))
+    _ocr_scope.__enter__()
+
+
+def tearDownModule():
+    _ocr_scope.__exit__(None, None, None)
 
 W, H = 1264, 2780
 CJK_FONT = os.environ.get('PAIOS_TEST_CJK_FONT', '/System/Library/Fonts/Hiragino Sans GB.ttc')

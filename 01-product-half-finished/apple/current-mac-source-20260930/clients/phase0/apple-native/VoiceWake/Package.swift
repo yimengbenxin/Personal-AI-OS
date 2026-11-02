@@ -8,7 +8,7 @@ let kwsRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .appendingPathComponent("Sources/VoiceWake/Resources/kws")
 for artifact in ["encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
                  "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-                 "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx", "tokens.txt", "keywords.txt"] {
+                 "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx", "tokens.txt", "keywords.txt", "manifest.json"] {
     guard FileManager.default.fileExists(atPath: kwsRoot.appendingPathComponent(artifact).path) else {
         fatalError("Missing VoiceWake KWS asset \(artifact). Follow docs/clients.md, step C (KWS model).")
     }

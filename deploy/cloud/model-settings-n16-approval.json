@@ -1,0 +1,12 @@
+{
+  "schema": "paios.model-settings-migration-approval.v1",
+  "id": "RQ-143-N16-thorough-opencode",
+  "role": {"profile": "executor", "id": "executor.thorough", "model_id": "glm-5.3-flash"},
+  "provider_from": {"profile": "owner", "role": "auxiliary.vision"},
+  "provider": {
+    "wire_protocol": "chat_completions",
+    "base_url": "https://opencode.ai/zen/go/v1",
+    "credential_ref": "opencode",
+    "session_affinity": "x-opencode-session"
+  }
+}

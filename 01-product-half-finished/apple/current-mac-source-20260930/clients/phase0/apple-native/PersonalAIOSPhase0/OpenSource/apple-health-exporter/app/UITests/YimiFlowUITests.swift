@@ -57,6 +57,12 @@ final class YimiFlowUITests: XCTestCase {
         shot("02-chat-typed")
 
         button("语音通话").tap()
+#if targetEnvironment(simulator)
+        // The call can request location before its cover becomes accessible.
+        let allowLocation = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            .alerts.buttons["使用App时允许"]
+        if allowLocation.waitForExistence(timeout: 5) { allowLocation.tap() }
+#endif
         XCTAssertTrue(button("挂断").waitForExistence(timeout: 5), "voice call cover opens")
         shot("03-voice-call")
         button("收起通话").tap()

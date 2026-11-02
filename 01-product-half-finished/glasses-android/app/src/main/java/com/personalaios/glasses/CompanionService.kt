@@ -48,6 +48,13 @@ class CompanionService : Service() {
     private var session: LiveSession? = null
     private var inbox: HudCards? = null
     private var wake: WakeWord? = null
+    private var wakeCapable = false
+    private var wakeModelID: String? = null
+    private var wakeDesiredModelID: String? = null
+    private var wakeModelEpoch = 0
+    private var wakeSettingsDeviceID: String? = null
+    private var wakeSettingsUserID: String? = null
+    private var wakeSelectionInitialized = false
     private val phoneAudio by lazy { PhoneAudio(this) { active ->
         Log.i("Yimi", "phone_audio active=$active")
         state.value = state.value.copy(phoneAudio = active)
@@ -285,12 +292,12 @@ class CompanionService : Service() {
             { playing -> state.value = state.value.copy(callPlayback = playing && state.value.callId != null) })
         val capabilities = pair.optJSONArray("capabilities")
         if (capabilities != null && (0 until capabilities.length()).any { capabilities.getString(it) == "local_wake" }) {
-            val detector = wake ?: WakeWord(assets, ::heard, { availability ->
-                scope.launch { state.value = state.value.copy(localWake = availability) }
-            }).also { wake = it }
+            wakeCapable = true
+            wakeDesiredModelID = enrollment.clientWakeSnapshot()?.let(::clientWakeModel)
+            applyWakeModelIfIdle()
             session!!.hear(localAudioTap)
             wakeAudio.standby(wakeTaps(state.value, paying))
-            detector.listen(wakeTaps(state.value, paying)); session!!.localWake(localCaptureArmed(state.value))
+            wake?.listen(wakeTaps(state.value, paying)); session!!.localWake(localCaptureArmed(state.value))
         }
         driver = scope.launch {
             try {
@@ -306,6 +313,10 @@ class CompanionService : Service() {
                         val live = checkNotNull(session)
                         live.connect(binding)
                         live.awaitReady()
+                        wakeSettingsDeviceID = binding.deviceId
+                        wakeSettingsUserID = pair.getString("user_id")
+                        live.send(JSONObject().put("schema_version", "paios.central.text-envelope.v1")
+                            .put("session_id", binding.sessionId).put("operation", "model_settings_watch").put("control_id", "wake-settings"))
                         state.value = state.value.copy(ambientRequestedAt = monotonicMillis())
                         calls.ready()
                         live.send(JSONObject().put("operation", "turns_sync").put("request_id", UUID.randomUUID().toString()))
@@ -375,12 +386,19 @@ class CompanionService : Service() {
     }
     private suspend fun receive(message: JSONObject) {
         when (message.getString("operation")) {
+            "model_settings_state" -> {
+                acceptWakeSnapshot(message.getJSONObject("state"))
+            }
+            "model_settings_receipt" -> if (message.optString("control_id") == "wake-settings") {
+                check(message.getBoolean("ok")) { message.optString("error_code") }
+                acceptWakeSnapshot(message.getJSONObject("result"))
+            }
             "ready" -> {
                 val epoch = message.optString("history_epoch")
                 val history = getSharedPreferences("server-history", Context.MODE_PRIVATE)
                 if (epoch.isNotEmpty() && epoch != history.getString("epoch", null)) {
                     playback.retireHistory(); inbox?.clear()
-                    state.value = state.value.copy(backgroundWorkCount = 0, foregroundCalls = emptySet())
+                    state.value = state.value.copy(backgroundWorkCount = 0, foregroundCalls = emptySet(), companionReply = null)
                     snapshot()
                     check(history.edit().putString("epoch", epoch).commit())
                 }
@@ -617,7 +635,25 @@ class CompanionService : Service() {
     private suspend fun bounded(label: String, work: suspend () -> Unit) {
         if (withTimeoutOrNull(3000) { work(); true } == null) Log.w("Yimi", "$label timed out; abandoned old room")
     }
+    private fun applyWakeModelIfIdle() {
+        if (!wakeCapable || state.value.callId != null || state.value.callClosing || pendingWakeId != null || wakeCallId != null) return
+        if (wakeSelectionInitialized && wakeModelID == wakeDesiredModelID) return
+        wakeSelectionInitialized = true
+        wakeModelEpoch++; val epoch = wakeModelEpoch
+        wake?.close(); wake = null; wakeModelID = wakeDesiredModelID
+        wake = wakeModelID?.let { selected -> WakeWord(assets, selected, ::heard) { availability ->
+            scope.launch { if (wakeModelEpoch == epoch) state.value = state.value.copy(localWake = availability) }
+        } }
+        if (wake == null) state.value = state.value.copy(localWake = LocalWakeState.Unavailable)
+        wake?.listen(wakeTaps(state.value, paying))
+    }
+    private fun acceptWakeSnapshot(snapshot: JSONObject) {
+        val modelID = clientWakeModel(snapshot)
+        enrollment.saveClientWakeSnapshot(snapshot,checkNotNull(wakeSettingsDeviceID),checkNotNull(wakeSettingsUserID))
+        wakeDesiredModelID = modelID; applyWakeModelIfIdle()
+    }
     private fun snapshot() {
+        applyWakeModelIfIdle()
         state.value = state.value.copy(cards = inbox?.snapshot().orEmpty(), captions = inbox?.captions().orEmpty(),
             companionReply = if (inbox == null) null else inbox?.companionReply?.snapshot(monotonicMillis()) ?: state.value.companionReply,
             activities = inbox?.activities().orEmpty(), legacyProgressCovered = inbox?.legacyProgressCovered() ?: false,

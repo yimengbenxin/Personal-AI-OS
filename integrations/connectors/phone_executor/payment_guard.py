@@ -119,21 +119,12 @@ def _tree(runtime) -> list[tuple[str, int, int, int, int]]:
     return result
 
 
-_ocr = None
-
-
 def _screen_nodes(png: bytes, width: int, height: int) -> list[tuple[str, int, int, int, int]]:
     """(text, x0, y0, x1, y1) in device pixels, top-left origin; scale resized screenshots back to the device."""
-    global _ocr
-    import rapidocr
+    from executor_models import ocr_engine
     from PIL import Image
-    if _ocr is None:
-        models = Path(rapidocr.__file__).parent / "models"
-        _ocr = rapidocr.RapidOCR(params={"Det.model_path": str(models / "PP-OCRv6_det_small.onnx"),
-            "Cls.model_path": str(models / "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
-            "Rec.model_path": str(models / "PP-OCRv6_rec_small.onnx")})
     with Image.open(io.BytesIO(png)) as image:
-        found = _ocr(image)
+        found = ocr_engine()(image)
         sx, sy = width / image.width, height / image.height
     if found.txts is None:
         return []

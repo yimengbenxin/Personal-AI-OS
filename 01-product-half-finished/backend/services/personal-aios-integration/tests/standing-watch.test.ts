@@ -25,7 +25,7 @@ before(async()=>{
   if(!nativeAvailable)return;
   root=await mkdtemp(join(tmpdir(),'standing-watch-'));
   const {stdout}=await promisify(execFile)(python!,[join(repo,'tests/hermes/standing_watch_fixture.py'),join(root,'native')],{
-    env:{...process.env,PYTHONPATH:`${join(repo,'integrations/hermes')}:${fork}`,PYTHONDONTWRITEBYTECODE:'1',HERMES_DISABLE_LAZY_INSTALLS:'1'},timeout:20000,maxBuffer:262144});
+    env:{...process.env,PYTHONPATH:`${repo}:${join(repo,'integrations/hermes')}:${fork}`,PYTHONDONTWRITEBYTECODE:'1',HERMES_DISABLE_LAZY_INSTALLS:'1'},timeout:20000,maxBuffer:262144});
   const line=stdout.split('\n').find(line=>line.startsWith('WATCH_RESULT='));assert.ok(line,stdout);
   proof=JSON.parse(line.slice('WATCH_RESULT='.length));
   assert.equal(proof.query_calls,7);assert.equal(proof.tasks.length,8);assert.equal(proof.restarted,true);

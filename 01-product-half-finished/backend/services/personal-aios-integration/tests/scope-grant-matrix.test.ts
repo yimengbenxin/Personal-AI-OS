@@ -20,7 +20,7 @@ test('full protected matrix: grant never releases send/delete/payment/account/se
           await effectConsent(f.effectPorts,prior,{kind:'send',recipient:call.target,task_type:call.task_type,requested:true},true,false,request,
             {...f.approval.confirmation,confirmation_id:nativeApprovalId('owner',prior.run_id,request)});
         }
-        const result=await decideConsent(f.gates,call);
+        const result=await decideConsent(f.gates,call,undefined,`protected:${cases}`);
         assert.equal(result.action,['spend','self_change'].includes(effect)?'block':'approve',JSON.stringify({effect,requested,required,remembered,matchingKind}));
       }
   assert.equal(cases,96);assert.equal((await f.storage.list('scope-grants')).length,1);

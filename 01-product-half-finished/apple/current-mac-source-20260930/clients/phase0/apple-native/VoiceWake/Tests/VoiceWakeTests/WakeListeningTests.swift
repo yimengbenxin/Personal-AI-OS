@@ -2,8 +2,31 @@ import XCTest
 @testable import VoiceWake
 
 final class WakeListeningTests: XCTestCase {
+    func testAuthorityBundleIDLoadsInstalledModelAndRejectsUnknownSelection() throws {
+        XCTAssertThrowsError(try WakeWordDetector(modelID: "not-installed"))
+        let detector = try WakeWordDetector(modelID: WakeWordDetector.installedModelID())
+        XCTAssertFalse(detector.accept(samples: Array(repeating: 0, count: 16000), sampleRate: 16000))
+    }
+    func testModelReplacementWaitsForCallCloseAndSurfacesLoadFailure() {
+        let initial = expectation(description: "initial")
+        initial.assertForOverFulfill = false
+        let replacement = expectation(description: "replacement")
+        let failed = expectation(description: "failure")
+        let controller = WakeListeningController(factory: { FakeDetector() }, onWake: { _ in }, onState: { phase, _ in
+            if phase == .waitingForAudio { initial.fulfill() }
+            if phase == .unavailable { failed.fulfill() }
+        })
+        controller.setEnabled(true); wait(for: [initial], timeout: 2)
+        controller.setCallPhase(.active)
+        controller.replaceDetector { replacement.fulfill(); return FakeDetector() }
+        XCTAssertEqual(controller.phase, .inCall)
+        controller.setCallPhase(.closed); wait(for: [replacement], timeout: 2)
+        controller.replaceDetector { throw WakeWordError.creationFailed }
+        wait(for: [failed], timeout: 2)
+        XCTAssertEqual(controller.phase, .unavailable)
+    }
     func testNativeModelLoadsAcceptsSilenceAndChangesRate() throws {
-        let detector = try WakeWordDetector()
+        let detector = try WakeWordDetector(modelID: WakeWordDetector.installedModelID())
         XCTAssertFalse(detector.accept(samples: Array(repeating: 0, count: 16000), sampleRate: 16000))
         detector.reset()
         XCTAssertFalse(detector.accept(samples: Array(repeating: 0, count: 4800), sampleRate: 48000))

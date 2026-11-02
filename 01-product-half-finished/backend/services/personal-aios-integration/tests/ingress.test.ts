@@ -17,17 +17,17 @@ function raw(extra: Partial<RawEvent> = {}): RawEvent {
     captured_at: CAPTURED, source: {channel: 'text'}, media_type: 'text', mime: 'text/plain;charset=utf-8',
     representation: 'uploaded_original', payload: Buffer.from('记住：这是原始字节。\r\n'), ...extra};
 }
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext,layout?:'files') {
   const root = await fs.mkdtemp(join(tmpdir(), 'paios-ingress-'));
   t.after(() => fs.rm(root, {recursive: true, force: true}));
-  const storage = new PosixStorage(root);
+  const storage = new PosixStorage(root,layout?{layout}:{});
   const archive = new RawArchive(storage, 1024, () => CAPTURED);
   return {root, storage, archive, ingress: new UnifiedIngress(archive)};
 }
 for(const operation of ['publish','publishAliased','publishMany','replace'] as const)
   for(const stage of ['writeFile','sync','close'] as const)
     test(`POSIX ${operation} removes private pending bytes after ${stage} fails`,async t=>{
-      const {root,storage}=await fixture(t),bytes=Buffer.from('private partial publication'),key=sha256(bytes),open=fs.open;
+      const {root,storage}=await fixture(t,'files'),bytes=Buffer.from('private partial publication'),key=sha256(bytes),open=fs.open;
       t.mock.method(fs,'open',async(...args:Parameters<typeof fs.open>)=>{
         const handle=await open(...args);
         if(String(args[0]).includes('/.pending-')){
@@ -77,8 +77,8 @@ test('same finite ID retries after receive time and device fix changes retain th
   const reopenedArchive = new RawArchive(storage, 1024);
   assert.equal(await reopenedArchive.validateEvidence(first), true);
   assert.deepEqual((await reopenedArchive.readRecord(first.raw_ref, context.principal_id, first.archive_revision)).event.source.location, location);
-  assert.equal((await fs.readdir(join(root, 'manifests'))).length, 1);
-  assert.equal((await fs.readdir(join(root, 'objects'))).length, 1);
+  assert.equal((await storage.listHot('manifests')).length, 1);
+  assert.equal((await storage.listHot('objects')).length, 1);
   for (const changed of [{...moved, payload: Buffer.from('different')}, {...moved, captured_at: '2026-10-01T00:01:00.000Z'},
     {...moved, source: {...moved.source, app_id: 'different-app'}}])
     await assert.rejects(afterRestart.accept(changed, context), /EVENT_ID_PAYLOAD_CONFLICT/);
@@ -105,7 +105,7 @@ test('object published but manifest failed never yields B/D and the exact retry 
   }};
   const ingress = new UnifiedIngress(new RawArchive(fault, 1024, () => CAPTURED));
   await assert.rejects(ingress.accept(raw(), context), /INJECTED_INDEX_FAILURE/);
-  assert.equal((await fs.readdir(join(root, 'objects'))).length, 1);
+  assert.equal((await storage.listHot('objects')).length, 1);
   const d = await ingress.accept(raw(), context); assert.equal(d.archive_status, 'durable');
 });
 test('device impersonation, source relay drift, invalid timestamp and quota fail explicitly', async t => {
@@ -129,7 +129,7 @@ test('POSIX namespace symlink cannot redirect writes outside the controlled root
   assert.deepEqual(await fs.readdir(outside), []);
 });
 test('independent Node processes publish the same immutable original without lost indexing', async t => {
-  const {root} = await fixture(t);
+  const {root,storage} = await fixture(t);
   const moduleUrl = new URL('../src/storage.ts', import.meta.url).href;
   const script = `import {PosixStorage} from ${JSON.stringify(moduleUrl)};
     const s = new PosixStorage(process.argv[1]); await s.putObject(Buffer.from('same-original'));`;
@@ -139,7 +139,7 @@ test('independent Node processes publish the same immutable original without los
     p.on('error', reject); p.on('exit', code => code === 0 ? resolve() : reject(new Error(error)));
   });
   await Promise.all([child(), child(), child()]);
-  assert.equal((await fs.readdir(join(root, 'objects'))).length, 1);
+  assert.equal((await storage.listHot('objects')).length, 1);
 });
 
 for(const [media_type,mime,payload] of [['visual','image/png',Buffer.from([137,80,78,71,0,255])],['file','application/pdf',Buffer.from('%PDF-1.7\noriginal file')]] as const)

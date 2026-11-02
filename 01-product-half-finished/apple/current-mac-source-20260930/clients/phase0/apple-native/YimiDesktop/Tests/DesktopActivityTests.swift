@@ -188,3 +188,35 @@ private final class ActivityRenderingSecrets: DesktopPairingPersisting, DesktopR
     }
     func removeRecipientPrivateKey() throws { }
 }
+
+extension DesktopActivityTests {
+    func testActivityAnchoredInsideFoldedCallFollowsItsSection() async throws {
+        let (model, folder) = try model(); defer { try? FileManager.default.removeItem(at: folder) }
+        var state = try consumer()
+        try accept("single_running", into: &state); await model.accept(state)
+        let date = Date()
+        model.timeline = (0..<12).map { index in
+            YimiItem(id: "turn-\(index)", kind: .me, text: "fixture", date: date, via: "call", callID: "folded",
+                turn: index, role: "user", submissionProcessedID: index == 4 ? "processed-fixture-1" : nil)
+        }
+        model.timeline.append(YimiItem(id: "typed-after", kind: .me, text: "typed", date: date.addingTimeInterval(1), via: "text"))
+        XCTAssertEqual(model.chatEntries.map(\.id), ["call-folded", "activity-a:fixture-single", "message-typed-after"])
+        guard case .call(let section) = model.chatEntries[0] else { return XCTFail("Expected shared call section") }
+        XCTAssertFalse(section.displayedLines(expanded: false).contains { $0.id == "turn-4" })
+    }
+}
+
+
+extension DesktopActivityTests {
+    func testCallSectionsKeepServerOrderAcrossTypedTextDespiteEqualOrEarlierDates() throws {
+        let (model, folder) = try model(); defer { try? FileManager.default.removeItem(at: folder) }
+        let date = Date(timeIntervalSince1970: 1000)
+        for answerDate in [date, date.addingTimeInterval(-1)] {
+            model.timeline = [
+                YimiItem(id: "user", kind: .me, text: "call", date: date, via: "call", callID: "ordered", turn: 0, role: "user", seq: 1),
+                YimiItem(id: "typed", kind: .me, text: "typed", date: date, via: "text", seq: 2),
+                YimiItem(id: "main", kind: .her, text: "reply", date: answerDate, via: "call", callID: "ordered", turn: 0, role: "main_agent", seq: 3)]
+            XCTAssertEqual(model.chatEntries.map(\.id), ["call-ordered", "message-typed", "call-ordered/section-0-main_agent"])
+        }
+    }
+}

@@ -77,7 +77,8 @@ for (const name of packageNames) {
     const wire = new Ajv7Module.default({strict: false, validateFormats: false}).compile(host.tools().find(tool => tool.name === sample.tool)!.inputSchema);
     assert.equal(wire(call), true, JSON.stringify(wire.errors));
     const actual = await host.callTool(sample.tool, call);
-    assert.equal(actual.structuredContent.status.state, sample.expected.state, actual.content[0]!.text);
+    const first=actual.content[0];assert.ok(first?.type==='text');
+    assert.equal(actual.structuredContent.status.state, sample.expected.state, first.text);
     assert.equal(actual.content.length, 1);
     assert.equal(receiptValid(actual.structuredContent), true, ajv.errorsText(receiptValid.errors));
   });
@@ -167,10 +168,12 @@ test('model usage keeps currency, token units, estimate provenance and unknown c
 async function runtimeFixture(t: test.TestContext, scope = 'owner') {
   const folder = await mkdtemp(join(tmpdir(), 'ts-packages-')), storage = new PosixStorage(folder);
   const accepted = Promise.withResolvers<void>();
+  let reservedInput = '';
   const run: NativeRun = {run_id: 'run', session_id: scope === 'care' ? 'paios-care-run' : 'session',
     conversation_session_id: 'session', status: 'running'};
-  const native = {create: async (body: {run_scope?: 'owner_uncertain' | 'guest' | 'build'}) => {
-    if (body.run_scope) Object.assign(run, {run_scope: body.run_scope, session_id: `isolated-${scope}`});
+  const native = {create: async (body: {input: string; session_id:string}) => {
+    reservedInput = body.input;
+    run.session_id=body.session_id;run.conversation_session_id=body.session_id;
     accepted.resolve(); return run;}, status: async () => run, cancel: async () => ({...run, status: 'cancelled'})};
   const admission = new RunAdmission(storage, native, policy);
   const runtime = new PersonalAIOSRuntime({storage, archive: new RawArchive(storage, 8192), admission, native,
@@ -189,7 +192,7 @@ async function runtimeFixture(t: test.TestContext, scope = 'owner') {
   // The source callback resolves before admission finishes recording its native binding.
   for (let n = 0; !admission.find('run', 'session') && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(admission.find('run', 'session'));
-  return {runtime, admission};
+  return {runtime, admission, reservedInput};
 }
 
 for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 'cron']) test(`all 31 tools: actual runtime admission equivalence in ${scope}`, async t => {
@@ -217,7 +220,7 @@ for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 
 });
 
 test('real HTTP MCP shares runtime, preserves the central contract, rolls back by family, and requires internal auth', async t => {
-  const {runtime} = await runtimeFixture(t);
+  const {runtime, reservedInput} = await runtimeFixture(t);
   let current = catalogStub(['ts-memory', 'ts-delivery']);
   const server = createPersonalAIOSServer(runtime, {internal_token: 'fixture-internal-key-abcdefghijklmn', max_request_bytes: 262144,
     request_timeout_ms: 10000, capability_catalog: () => current});
@@ -241,7 +244,7 @@ test('real HTTP MCP shares runtime, preserves the central contract, rolls back b
     }
     if (process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT) {
       const probe = new URL('../../../../../tests/hermes/ts_packages_probe.py', import.meta.url);
-      const child = spawn(process.env.PAIOS_HERMES_PYTHON!, [fileURLToPath(probe), `${base}/internal/capability/mcp`, 'run', 'session'], {
+      const child = spawn(process.env.PAIOS_HERMES_PYTHON!, [fileURLToPath(probe), `${base}/internal/capability/mcp`, 'run', 'session', reservedInput], {
         env: {...process.env, HERMES_SOURCE: process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT, TS_PROBE_INTERNAL_KEY: 'fixture-internal-key-abcdefghijklmn'},
         stdio: ['ignore', 'pipe', 'pipe']});
       let stdout = '', stderr = '';

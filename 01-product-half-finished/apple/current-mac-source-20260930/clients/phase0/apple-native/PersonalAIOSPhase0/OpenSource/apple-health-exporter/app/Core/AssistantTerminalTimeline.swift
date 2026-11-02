@@ -23,8 +23,12 @@ struct CentralPendingConfirmation: Codable, Equatable, Identifiable, Sendable {
 struct CentralTerminalReceipt: Codable, Equatable, Sendable {
     let control_id: String; let ok: Bool; let error_code: String?
 }
+struct CentralTimelineCall: Codable, Equatable, Sendable {
+    let id: String; let turn: Int?; let role: String?; let duration_ms: Int?
+}
 struct CentralTimelineItem: Codable, Equatable, Sendable {
     let seq: Int; let item_id: String; let kind: String; let via: String; var text: String; let at: String
+    var call: CentralTimelineCall? = nil
     let source_class: String?; let part: Int?; let parts: Int?; let attachments: [CentralTimelineAttachment]?
 }
 
@@ -273,10 +277,15 @@ struct CentralTerminalState {
 
 extension YimiConversationTimeline {
     mutating func accept(_ item: CentralTimelineItem, ownerIdentity: String? = nil) {
+        guard ["owner", "yimi", "notice"].contains(item.kind),
+              item.call?.role.map({ ["user", "assistant", "main_agent"].contains($0) }) ?? true else { return }
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let fractional = formatter.date(from: item.at); formatter.formatOptions = [.withInternetDateTime]
         upsert(YimiItem(id: item.item_id, kind: item.kind == "owner" ? .me : .her, text: item.text,
-            date: fractional ?? formatter.date(from: item.at) ?? .distantPast, via: item.via, seq: item.seq, attachments: item.attachments, ownerIdentity: ownerIdentity))
+            date: fractional ?? formatter.date(from: item.at) ?? .distantPast, via: item.via,
+            callID: item.call?.id, turn: item.call?.turn, role: item.call?.role, seq: item.seq,
+            attachments: item.attachments, ownerIdentity: ownerIdentity,
+            sourceClass: item.source_class, callDuration: item.call?.duration_ms))
     }
 }
 

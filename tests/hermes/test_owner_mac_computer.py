@@ -15,8 +15,6 @@ def computer(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'integrations/hermes'))
     from personal_aios import owner_mac_computer, owner_mac
     from personal_aios import effects
-    import gateway.run_scope
-    monkeypatch.setattr(gateway.run_scope, 'current_scope', lambda: 'owner')
     monkeypatch.setattr(effects, 'check_effect', Mock(return_value=None))
     monkeypatch.setattr(owner_mac_computer, 'owner_mac', owner_mac, raising=False)
     return owner_mac_computer

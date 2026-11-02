@@ -6,30 +6,14 @@ import subprocess
 from urllib.parse import urlsplit
 
 from data_reset_cold import Cold
-from data_reset_policy import RESET_ID, require
+from data_reset_history import SELECTIVE_ROOTS
+from data_reset_policy import RESET_ID, appearance_directory, require
 from data_reset_postgres import Postgres
 
 
 def run_worker(settings, request):
-    command = settings['voice_command']
-    if command[:2] == ['docker', 'run']:
-        mounted = [Path(command[n+1].split(':')[1]) for n, value in enumerate(command) if value == '-v']
-        inputs = [Path(request['path'])]
-        if request.get('keep_from'):
-            inputs.append(Path(request['keep_from']))
-        if request.get('sqlite'):
-            wal = Path(request['path']+'-wal')
-            if wal.exists():
-                inputs.append(wal)
-        additions = []
-        for path in inputs:
-            if not any(path == root or path.is_relative_to(root) for root in mounted):
-                # Cut files live outside product mounts. Expose only the requested input, read-only.
-                additions += ['-v', str(path)+':'+str(path)+':ro']
-                mounted.append(path)
-        command = command[:-2] + additions + command[-2:]
-    return subprocess.run(command, input=json.dumps(request), text=True, capture_output=True)
-
+    """The release image's voiceprint worker, offline; mixed files and their stages live inside the owner mount."""
+    return subprocess.run(settings['voice_command'], input=json.dumps(request), text=True, capture_output=True)
 
 
 def volume_source(definition, mount):
@@ -48,6 +32,9 @@ def settings(host, release):
     definition, suffix = host.definition(release), host.suffix
     services = definition['services']
     gateway = services['gateway' + suffix]
+    # Avatar looks are kept where the Gateway is configured to store them, when that is inside the owner data.
+    appearance = appearance_directory(gateway.get('environment', {}).get('PAIOS_APPEARANCE_IMAGE_DIR') or '',
+                                      gateway.get('volumes', []))
 
     def source(service, target):
         candidates=[m for m in services[service + suffix]['volumes'] if target == m['target'] or target.startswith(m['target'].rstrip('/')+'/')]
@@ -87,20 +74,17 @@ def settings(host, release):
     for baseline in baselines:
         command += ['-v', baseline+':'+baseline+':ro']
     command += [gateway['image'], worker]
-    result = {**spec, 'roots': roots, 'voice_command': command, 'state_dir': str(state)}
+    result = {**spec, 'roots': roots, 'voice_command': command, 'state_dir': str(state), 'appearance_images': appearance,
+              'release': str(Path(release).resolve())}  # the release that runs the reset (keep snapshot lifetime)
     result['baselines'] = baselines
     result['guard_paths'] = [roots['owner'], str(state), source('postgres','/var/lib/postgresql')]
+    # The one list of what no host-tree deletion may touch (the kit's host path check reads it). A selective root
+    # (release_dumps is the release root itself) is cleared file by file and is not in it; releases/ is.
+    result['selective_roots'] = {role: path for role, path in roots.items() if role in SELECTIVE_ROOTS}
+    result['protected'] = sorted({*(path for role, path in roots.items() if role not in SELECTIVE_ROOTS), str(state),
+                                  str(host.root.resolve(strict=True) / 'releases'), *baselines, *result['guard_paths']})
     if snapshots.exists():
         result['snapshot_lock'] = snapshot_spec['lock']
-    # Include all Compose mount sources, including the watchdog and nested bind mounts.
-    mounts = set()
-    for service in services.values():
-        for mount in service.get('volumes', []):
-            if mount['type'] == 'bind':
-                mounts.add(str(Path(mount['source']).resolve(strict=True)))
-            elif mount['type'] == 'volume':
-                mounts.add(str(volume_source(definition,mount)))
-    result['mount_roots'] = sorted(mounts)
     Path(result['state_dir']).mkdir(mode=0o700, exist_ok=True)
     config = json.loads(Template(Path(source('gateway', '/etc/paios/cloud.json')).read_text()).substitute(gateway['environment']))
     cold = config.get('archive_tiering', {}).get('cold')
@@ -123,6 +107,8 @@ def postgres(host, release):
     return Postgres.local(prefix, arguments)
 
 
-def context(host, release):
+def context(host, release, cold=True):
+    """cold=False keeps the cold tier entirely out of the operation: it is neither listed nor touched."""
     value = settings(host, release)
-    return value, postgres(host, release), Cold(value['cold']) if value.get('cold') else None
+    require(not cold or value.get('cold'), 'RESET_COLD_NOT_CONFIGURED')
+    return value, postgres(host, release), Cold(value['cold']) if cold else None

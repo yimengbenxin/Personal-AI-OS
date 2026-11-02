@@ -56,7 +56,7 @@ async function fixture(t:test.TestContext,samples=16000,recording?:URL){
    stream_budget:{max_chunk_bytes:1000000,max_total_bytes:1000000,max_chunks:128,max_revisions:128,max_seq:128},
    processing:{policy_version:'watch-test',max_inflight:2,max_input_bytes:1000000,timeout_ms:timeout,allow_external:false,allow_replay:true,allow_partial:true},
    alignment:{max_chunks:128,max_visual_refs:1,max_frame_gap_ms:100,max_uncertainty_ms:1},max_segments:8,max_window_ms:100,
-   windows_vision:{config:{base_url:'https://fixture.invalid',model:'controlled',timeout_ms:1000,max_frames:1,max_input_bytes:1000000,max_tokens:32}}},1000000,fetch,undefined,
+   windows_vision:{config:{timeout_ms:1000,max_frames:1,max_input_bytes:1000000,max_tokens:32}}},1000000,fetch,undefined,
    {workers:new Map(),capabilities:async()=>[],vad:{candidates:async()=>[]},demux});
   const {archive,service:media}=configured;t.after(()=>execution.close());
   const formal=createFormalVoiceAuthority(storage);

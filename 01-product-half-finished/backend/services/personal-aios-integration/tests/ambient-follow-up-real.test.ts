@@ -79,8 +79,8 @@ test('real models: the owner is recognized through the app\'s chain by its own s
   const [wake,follow]=bodies.map(body=>({...body,d:JSON.parse(body.input) as ProcessedEvent}));
   const wakeRequest=wake!.d.content.wake_request as unknown as WakeRequest,followRequest=follow!.d.content.wake_request as unknown as FollowUpRequest;
   assert.deepEqual([wakeRequest.kind,runScope(wake!.d)],['ambient_wake','owner']);assert.match(wakeRequest.text,/下雨/u);
-  assert.deepEqual([followRequest.kind,followRequest.follows_processed_event_id,runScope(follow!.d),follow!.run_scope,follow!.session_id],
-    ['ambient_follow_up',wake!.d.processed_event_id,'owner',undefined,'continuity']);
+  assert.deepEqual([followRequest.kind,followRequest.follows_processed_event_id,runScope(follow!.d),follow!.native_binding!.scope,follow!.session_id],
+    ['ambient_follow_up',wake!.d.processed_event_id,'owner','owner','continuity']);
   assert.match(followRequest.text,/杭州/u);assert.equal(entries.at(-1)!.wake,null,'no wake word in the follow-up');
   assert.match(followRequest.context!.entries.map(e=>e.text).join(''),/下雨/u,'the owner\'s follow-up carries the conversation');
   t.diagnostic(`wake request: ${wakeRequest.text} | follow-up: ${followRequest.text}`);

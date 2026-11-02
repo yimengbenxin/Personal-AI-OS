@@ -137,3 +137,194 @@ extension YimiConversationStoreTests {
         XCTAssertTrue(queue.pending.isEmpty, "Same reply version is ACKed once")
     }
 }
+
+extension YimiConversationStoreTests {
+    private func callWire(_ role: String, seq: Int, callID: String = "placed") throws -> CentralTimelineItem {
+        let json: [String: Any] = ["seq": seq, "item_id": "server-\(seq)", "kind": role == "user" ? "owner" : "assistant",
+            "via": "call", "text": "server \(role)", "at": "2026-10-28T12:00:00Z", "source_class": "iphone",
+            "call": ["id": callID, "turn": 0, "role": role]]
+        return try JSONDecoder().decode(CentralTimelineItem.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    func testCallAuthorityReplacesLiveLinesInEitherArrivalOrderAndIncrementalMerge() throws {
+        let roles = ["user", "assistant", "main_agent"]
+        let call = CentralCall(id: "placed", state: "live", lines: roles.map {
+            .init(callID: "placed", turn: 0, role: $0, text: "live \($0)", interrupted: false)
+        })
+        for serverFirst in [false, true] {
+            var source = YimiConversationTimeline(), display = YimiConversationTimeline()
+            if !serverFirst { source.accept(call, ownerIdentity: "owner") }
+            display.merge(source, ownerIdentity: "owner")
+            for (offset, role) in roles.enumerated() {
+                source.accept(try callWire(role, seq: offset + 1), ownerIdentity: "owner")
+                display.merge(source, ownerIdentity: "owner")
+                XCTAssertNil(display.item(id: "call-placed/0-\(role)"), "Removal and insertion must share one source revision")
+            }
+            source.accept(call, ownerIdentity: "owner")
+            display.merge(source, ownerIdentity: "owner")
+            XCTAssertEqual(source.items.count, 4)
+            XCTAssertEqual(display.items.count, 4)
+            XCTAssertNotNil(source.item(id: "call-placed"), "Live state and its original clock anchor stay local")
+            for role in roles {
+                XCTAssertEqual(source.items.filter { $0.callID == "placed" && $0.turn == 0 && $0.role == role }.count, 1)
+            }
+            let restored = YimiConversationTimeline(items: try JSONDecoder().decode([YimiItem].self,
+                from: JSONEncoder().encode(source.items)))
+            XCTAssertEqual(restored.items, source.items)
+        }
+    }
+
+    func testCallEndMetadataDoesNotReplaceWatchLatestAndOldCacheStillDecodes() throws {
+        var timeline = YimiConversationTimeline()
+        timeline.accept(try callWire("assistant", seq: 1), ownerIdentity: "owner")
+        let endJSON = #"{"seq":2,"item_id":"server-end","kind":"notice","via":"call","text":"通话结束","at":"2026-10-28T12:01:00Z","source_class":"iphone","call":{"id":"placed","duration_ms":60000}}"#
+        timeline.accept(try JSONDecoder().decode(CentralTimelineItem.self, from: Data(endJSON.utf8)), ownerIdentity: "owner")
+        XCTAssertEqual(timeline.latestAssistantItem(ownerIdentity: "owner")?.id, "server-1")
+        XCTAssertEqual(timeline.callLines("placed").map(\.id), ["server-1"], "Call-end metadata is never a live caption")
+        let row = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(timeline.item(id: "server-end"))) as? [String: Any])
+        XCTAssertEqual(row["callDuration"] as? Int, 60000)
+        XCTAssertEqual(row["sourceClass"] as? String, "iphone")
+        let scope = WatchBindingScope(watch_device_id: "00000000-0000-4000-8000-000000000001", pair_version: "1")
+        let relay = WatchRelaySources(ownerIdentity: "owner", ownerPairingIdentity: "pair", items: timeline.items,
+            question: nil, errands: [], care: nil, payments: [], serverReachable: true)
+        let latest = relay.state(revision: 1, scope: scope, currentOwner: { _, _ in true }).latest
+        XCTAssertEqual(latest?.card_id, "server-1")
+        XCTAssertEqual(latest?.kind, .call)
+        let oldJSON = #"{"id":"old","kind":"her","text":"saved","lines":[],"date":0}"#
+        let old = try JSONDecoder().decode(YimiItem.self, from: Data(oldJSON.utf8))
+        XCTAssertEqual(old.id, "old")
+    }
+
+    func testServerCallClassificationUsesWireIntentAndExactIdentity() throws {
+        var timeline = YimiConversationTimeline()
+        timeline.accept(try callWire("assistant", seq: 1, callID: "ambient-placed"), ownerIdentity: "owner")
+        let restored = YimiConversationTimeline(items: timeline.items)
+        XCTAssertEqual(restored.items.first?.recordKind, .call, "Server intent wins over a legacy-looking call ID")
+        XCTAssertEqual(restored.chatItems.count, 1)
+        let other = CentralCall(id: "other", state: "live", lines: [
+            .init(callID: "other", turn: 0, role: "assistant", text: "other call", interrupted: false)])
+        timeline.accept(other)
+        XCTAssertNotNil(timeline.item(id: "call-other/0-assistant"))
+    }
+}
+
+
+extension YimiConversationStoreTests {
+    func testServerCallSequenceKeepsInterleavedTypedMessageBetweenSections() throws {
+        var timeline = YimiConversationTimeline()
+        timeline.upsert(YimiItem(id: "server-3", kind: .her, text: "main", date: Date(timeIntervalSince1970: 1793188800), via: "call", callID: "placed", turn: 0, role: "main_agent", seq: 3))
+        timeline.upsert(YimiItem(id: "typed", kind: .me, text: "typed", date: Date(timeIntervalSince1970: 1793188800), via: "text", seq: 2))
+        timeline.upsert(YimiItem(id: "server-1", kind: .her, text: "front", date: Date(timeIntervalSince1970: 1793188800), via: "call", callID: "placed", turn: 0, role: "assistant", seq: 1))
+        XCTAssertEqual(timeline.items.map(\.id), ["server-1", "typed", "server-3"])
+    }
+}
+
+extension YimiConversationStoreTests {
+    func testSourceNotesUseTheApprovedLabelsAndOnlyForeignDeviceNames() {
+        func note(_ via: String, _ kind: YimiItem.Kind = .me, _ device: String = "iphone", local: String = "iphone") -> String? {
+            YimiItem(id: "source", kind: kind, text: "fixture", date: Date(), via: via, sourceClass: device).sourceNote(localDevice: local)?.text
+        }
+        XCTAssertNil(note("text"))
+        XCTAssertEqual(note("text", .me, "mac"), "Mac")
+        XCTAssertEqual(note("text", .me, "iphone", local: "mac"), "iPhone")
+        XCTAssertEqual(note("ptt"), "按住说话")
+        XCTAssertEqual(note("ptt", .me, "watch"), "按住说话 · 手表")
+        XCTAssertEqual(note("ambient", .me, "glasses"), "随身模式 · 眼镜")
+        XCTAssertNil(note("ambient", .her, "glasses"), "Her ordinary reply does not repeat the owner's source")
+        XCTAssertEqual(note("proactive", .her), "她主动说")
+        XCTAssertEqual(note("errand", .her), "办事结果")
+        XCTAssertEqual(note("queue", .her), "排队的事")
+        XCTAssertEqual(note("queue", .me, "mac"), "排队的事 · Mac")
+        XCTAssertNil(note("call"))
+    }
+
+}
+
+extension YimiConversationStoreTests {
+    private func sectionLine(_ id: String, turn: Int, role: String, callID: String = "call-a") -> YimiItem {
+        YimiItem(id: id, kind: role == "user" ? .me : .her, text: "fixture \(id)",
+            date: Date(timeIntervalSince1970: 1_000 + Double(turn)), via: "call", callID: callID,
+            turn: turn, role: role, sourceClass: "glasses")
+    }
+
+    func testCallSectionsSplitAtTypedMessagesAndAttachOnlyTheirOwnEnd() throws {
+        let start = YimiItem(id: "call-call-a", kind: .call, text: "", date: Date(timeIntervalSince1970: 999), via: "call", callID: "call-a")
+        let typed = YimiItem(id: "typed", kind: .me, text: "typed", date: Date(timeIntervalSince1970: 1001), via: "text")
+        let end = YimiItem(id: "end", kind: .her, text: "通话结束", date: Date(timeIntervalSince1970: 1251),
+            via: "call", callID: "call-a", callDuration: 252000)
+        let rows = YimiChatRow.build([start, sectionLine("front", turn: 0, role: "assistant"),
+            sectionLine("user", turn: 0, role: "user"), typed,
+            sectionLine("main", turn: 1, role: "main_agent"), end])
+        XCTAssertEqual(rows.count, 3)
+        guard case .call(let first) = rows[0], case .message = rows[1], case .call(let second) = rows[2] else { return XCTFail("Typed text stays a bubble between two call sections") }
+        XCTAssertEqual(first.id, "call-call-a")
+        XCTAssertEqual(first.lines.map(\.id), ["user", "front"])
+        XCTAssertTrue(first.continues); XCTAssertNil(first.end)
+        XCTAssertTrue(second.resumed); XCTAssertEqual(second.end, end)
+        XCTAssertEqual(second.deviceName(localDevice: "iphone"), "眼镜")
+        XCTAssertEqual(YimiCallSection.durationLabel(252000), "4 分 12 秒")
+        XCTAssertTrue(second.accessibilityLabel(localDevice: "iphone", live: false).contains("通话继续，眼镜"))
+        XCTAssertTrue(second.accessibilityLabel(localDevice: "iphone", live: false).contains("4 分 12 秒，1句"))
+        let footer = YimiChatRow.build([typed, end])
+        guard case .call(let onlyEnd) = footer.last else { return XCTFail("A close after text is a footer-only row") }
+        XCTAssertTrue(onlyEnd.isFooterOnly)
+        XCTAssertEqual(onlyEnd.end, end)
+    }
+
+    func testLongCallFoldsOnlyAboveEightLinesAndKeepsOpeningAndLatest() throws {
+        let lines = (0..<12).map { sectionLine("line-\($0)", turn: $0 / 3, role: ["user", "assistant", "main_agent"][$0 % 3]) }
+        guard case .call(let section) = YimiChatRow.build(lines).first else { return XCTFail("Expected call section") }
+        XCTAssertEqual(section.foldedCount, 6)
+        XCTAssertEqual(section.displayedLines(expanded: false).map(\.id), ["line-0", "line-1", "line-8", "line-9", "line-10", "line-11"])
+        XCTAssertEqual(section.displayedLines(expanded: true), lines)
+        guard case .call(let eight) = YimiChatRow.build(Array(lines.prefix(8))).first else { return XCTFail("Expected eight-line section") }
+        XCTAssertEqual(eight.foldedCount, 0)
+        XCTAssertEqual(eight.displayedLines(expanded: false).count, 8)
+        guard case .call(let nine) = YimiChatRow.build(Array(lines.prefix(9))).first else { return XCTFail("Expected nine-line section") }
+        XCTAssertEqual(nine.foldedCount, 3)
+        let ordinary = YimiItem(id: "call-looking", kind: .me, text: "typed", date: Date(), via: "text")
+        guard case .message = YimiChatRow.build([ordinary]).first else { return XCTFail("IDs do not classify calls") }
+    }
+}
+
+
+extension YimiConversationStoreTests {
+    func testRetiringLocalCallRecordKeepsServerRetainedTurns() {
+        var timeline = YimiConversationTimeline()
+        let date = Date(timeIntervalSince1970: 1000)
+        timeline.upsert(YimiItem(id: "call-old", kind: .call, text: "", date: date, via: "call", callID: "old"))
+        timeline.upsert(YimiItem(id: "retained-turn", kind: .her, text: "reply", date: date, via: "call", callID: "old", turn: 0, role: "assistant", seq: 1))
+        for index in 0..<600 {
+            timeline.upsert(YimiItem(id: "call-local-\(index)", kind: .call, text: "", date: date.addingTimeInterval(Double(index + 1)),
+                via: "call", callID: "local-\(index)"))
+        }
+        XCTAssertNil(timeline.item(id: "call-old"))
+        XCTAssertNotNil(timeline.item(id: "retained-turn"), "Local record budget cannot retire shared server history")
+    }
+}
+
+
+extension YimiConversationStoreTests {
+    func testLateLiveMetadataDoesNotAddAnotherCallSectionAfterTypedText() throws {
+        let line = sectionLine("server-first", turn: 0, role: "assistant")
+        let typed = YimiItem(id: "typed", kind: .me, text: "typed", date: line.date.addingTimeInterval(1), via: "text")
+        let record = YimiItem(id: "call-call-a", kind: .call, text: "", date: line.date.addingTimeInterval(2), via: "call", callID: "call-a")
+        let rows = YimiChatRow.build([line, typed, record])
+        XCTAssertEqual(rows.count, 2)
+        guard case .call(let section) = rows[0] else { return XCTFail("Expected first call section") }
+        XCTAssertEqual(section.record, record)
+        XCTAssertEqual(section.date, line.date)
+    }
+}
+
+
+extension YimiConversationStoreTests {
+    func testLateLocalCallLineDoesNotMoveAcrossTypedText() {
+        var timeline = YimiConversationTimeline()
+        timeline.upsert(sectionLine("front", turn: 1, role: "assistant"))
+        timeline.upsert(YimiItem(id: "typed", kind: .me, text: "typed", date: Date(), via: "text"))
+        timeline.upsert(sectionLine("main-later", turn: 0, role: "main_agent"))
+        XCTAssertEqual(timeline.items.map(\.id), ["front", "typed", "main-later"])
+        XCTAssertEqual(YimiChatRow.build(timeline.chatItems).count, 3)
+    }
+}

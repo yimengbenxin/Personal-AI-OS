@@ -1,5 +1,5 @@
 import {sourceClient} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
-import {RawArchive} from '../../../services/personal-aios-integration/src/archive.ts';
+import {RawArchive,FOLD_UNREAD_MS} from '../../../services/personal-aios-integration/src/archive.ts';
 import {RunAdmission} from '../../../services/personal-aios-integration/src/admission.ts';
 import assert from 'node:assert/strict';
 import test, {after,type TestContext} from 'node:test';
@@ -477,9 +477,8 @@ test('capture modality denial invokes source cancellation while archived process
 test('maintenance folds a cancelled open route before archived reprocessing stats it',{timeout:10000},async t=>{
   const f=await fixture(t);await connect(f);f.feed();const archived=await latest(f),input=await request(f,archived);
   const key=digest([archived.event.principal_id,archived.event.device_id,archived.event.raw_ref]);
-  const target=join(await fs.realpath(f.storage.root),'audio-consumer-routes',key),open=fs.open,folded=latch();
-  const complete=f.storage.completeFinal.bind(f.storage);let held=false,links:number|undefined;
-  t.mock.method(f.storage,'completeFinal',async(rawRef:string)=>{await complete(rawRef);if(rawRef===archived.event.raw_ref)folded.release();});
+  const target=join(await fs.realpath(f.storage.root),'audio-consumer-routes',key),open=fs.open;
+  let held=false,links:number|undefined;
   t.mock.method(fs,'open',async(...args:Parameters<typeof fs.open>)=>{
     const handle=await open(...args);
     if(args[0]===target&&!held){held=true;const stat=handle.stat.bind(handle);
@@ -487,8 +486,9 @@ test('maintenance folds a cancelled open route before archived reprocessing stat
         f.revokeAudio();f.feed(waveform(4));
         await eventually(async()=>(await f.storage.list('session-ends')).includes(archived.event.raw_ref.slice(3)));
         await assertSessionEnded(f.storage,archived.event.raw_ref,'source_exhausted');
-        await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now(),{budget_ms:5000});
-        await folded.promise;
+        // Folding is eligible only after 24 h without normal-use reads.
+        await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
+        assert.ok(await f.storage.readFinal(archived.event.raw_ref),'eligible maintenance must fold before the route stat resumes');
         await assert.rejects(fs.lstat(target),{code:'ENOENT'});
         const result=await stat();links=result.nlink;return result;
       }) as typeof handle.stat;
@@ -926,7 +926,7 @@ test('continuous detector cancel does not cancel formal PCM reader; later chunk 
   assert(f.errors.some(e=>/CONTINUOUS_DETECTION_CANCELLED/.test(String(e))));assert.notEqual(first.event.archive_revision,next.event.archive_revision);assert.equal(next.processing_admission?.status,'failed');assert(next.processing_receipt_ref);
   f.end();await assert.rejects(f.owner.pcmIngress!.close(),/CONTINUOUS_DETECTION_CANCELLED/);
   await assertSessionEnded(f.storage,next.event.raw_ref,'source_exhausted');
-  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now(),{budget_ms:5000});
+  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
   assert.equal((await f.storage.readFinal(next.event.raw_ref))?.bytes,2048,'maintenance folds ended raw input despite detector cancellation');
 });
 
@@ -979,7 +979,7 @@ test('formal PCM uninferred EOF tail stays archived without invented speech or m
 test('formal PCM EOF on disabled continuous path adds no detector or automatic analysis',async t=>{
   const f=await fixture(t);await connect(f);f.feed();const snapshot=await latest(f);f.end();await f.owner.pcmIngress!.close();
   await assertSessionEnded(f.storage,snapshot.event.raw_ref,'source_exhausted');
-  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now(),{budget_ms:5000});
+  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
   const final=await f.storage.readFinal(snapshot.event.raw_ref);assert.equal(final?.bytes,640);assert.equal(final?.ended_by,'source_exhausted');
   assert.equal((await f.storage.list('media-detection-finished')).length,0);assert.equal(f.requests.length,0);assert.equal(f.nativeInputs.length,0);
 });
@@ -1004,7 +1004,7 @@ test('voice commit, voice cancel and hangup durably end their capture while the 
   assert.equal(f.cancels,0);assert.equal(f.streams,1);assert.deepEqual(f.errors,[]);
   f.end();await f.owner.pcmIngress!.close();assert.equal((await f.storage.list('session-ends')).length,4);
   assert.equal((await f.storage.list('session-finals')).length,0);
-  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now(),{budget_ms:5000});
+  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
   assert.equal((await f.storage.list('session-finals')).length,4);
 });
 test('explicit formal PCM span uses sealed owner anchor and retained per-track proof without changing default v1 callers',async t=>{
@@ -1156,7 +1156,7 @@ for(const partial of [false,true])test(`joined batch ${partial?'partly published
  assert.deepEqual(record.chunks.map(x=>x.chunk.seq),partial?[0,1]:[0]);assert.deepEqual(record.chunks.map(x=>x.bytes.length),partial?[1280,640]:[1920]);
  assert.deepEqual(Buffer.concat(record.chunks.map(x=>Buffer.from(x.bytes))),Buffer.concat(frames.map(pcmBytes)));
  await assertSessionEnded(storage,head!.raw_ref,'source_exhausted');
- await archive.maintenance(1,Date.now(),{budget_ms:5000});
+ await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
  assert.equal((await storage.pendingFinals()).length,0);assert.equal((await storage.readFinal(head!.raw_ref))?.bytes,1920);
  const ranges=record.chunks.map(x=>x.chunk.source_range as {start_ms:number;end_ms:number});assert.deepEqual(ranges.map(r=>[r.start_ms,r.end_ms]),partial?[[0,40],[40,60]]:[[0,60]]);
 });
@@ -1170,7 +1170,7 @@ test('shutdown seals the complete recovered session after a published batch and 
  const storage=new PosixStorage(f.storage.root),archive=new RawArchive(storage,4096,undefined,parseMediaReplayConfiguration(f.pcm.configuration,true).stream_budget);
  t.after(()=>archive.close());await archive.recover();await eventually(async()=>(await storage.list('raw-ingress')).length===0);
  await assertSessionEnded(storage,first.event.raw_ref,'source_exhausted');
- await archive.maintenance(1,Date.now(),{budget_ms:5000});assert.equal((await storage.pendingFinals()).length,0);
+ await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});assert.equal((await storage.pendingFinals()).length,0);
  const final=await storage.readFinal(first.event.raw_ref);assert.equal(final?.bytes,3840);assert.equal((await storage.list('raw-ingress')).length,0);
  const event=await archive.locate(first.event.raw_ref,'owner'),record=await archive.readRecord(event.raw_ref,'owner',event.archive_revision);
  assert.equal(record.kind,'stream');if(record.kind==='stream')assert.deepEqual(Buffer.concat(record.chunks.map(chunk=>Buffer.from(chunk.bytes))),Buffer.concat([...frames,...frames].map(pcmBytes)));
@@ -1210,6 +1210,12 @@ for(const {preparing,hangingUp,historyStalled} of [
    await eventually(()=>f.published.some((p:any)=>p.call_id==='shutdown-speaking'&&p.state==='closing'));}
  let historyReads=0;
  if(historyStalled){
+   // Native startup is not ready at this producer boundary. No durable send attempt may start during sealing.
+   const admit=RunAdmission.prototype.admit;
+   t.mock.method(RunAdmission.prototype,'admit',function(this:RunAdmission,...args:Parameters<typeof admit>){
+     if(args[0].content.app_event?.kind==='call_closed')this.setNativeReady(false);
+     return admit.apply(this,args);
+   });
    const stalled=async(_value:unknown,_limitOrSignal?:number|AbortSignal,signal?:AbortSignal)=>{
      historyReads++;const abort=signal??_limitOrSignal as AbortSignal;
      await new Promise<never>((_resolve,reject)=>{if(abort.aborted)reject(abort.reason);else abort.addEventListener('abort',()=>reject(abort.reason),{once:true});});
@@ -1244,12 +1250,16 @@ for(const {preparing,hangingUp,historyStalled} of [
    const retained=inputs.find(({input})=>input.d.processed_event_id===closed.processed_event_id);assert.ok(retained);
    assert.equal(retained.input.skill,f.options.central.skill);
    const saved=JSON.parse(Buffer.from(await f.storage.read('admissions',retained.key)).toString());assert.equal(saved.state,'pending');
+   const attempts=await Promise.all((await f.storage.list('run-attempts')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('run-attempts',key)).toString())));
+   assert.equal(attempts.some(attempt=>attempt.idempotency_key===saved.idempotency_key),false,'shutdown leaves the call close provably unsent');
    const restarted=new RunAdmission(new PosixStorage(f.storage.root),f.options.central.native,f.options.central.admission);
-   t.after(()=>restarted.close());await restarted.recover();
+   restarted.setNativeReady(false);t.after(()=>restarted.close());await restarted.recover();
    const recovered=restarted.get('owner',saved.session_id,closed.processed_event_id);
    assert.equal(recovered?.state,'pending');assert.equal(recovered?.idempotency_key,saved.idempotency_key);
    const originalInputs=f.nativeInputs.filter(input=>input.processed_event_id!==closed.processed_event_id).length;
    for(const run of f.runs.values())run.status='completed';
+   // The assembly starts recovery after native readiness; opening the gate alone does not pump pending work.
+   restarted.setNativeReady(true);await restarted.recover();
    await eventually(()=>f.nativeInputs.some(input=>input.processed_event_id===closed.processed_event_id));
    assert.equal(f.nativeInputs.filter(input=>input.processed_event_id===closed.processed_event_id).length,1);
    assert.equal(f.nativeInputs.filter(input=>input.processed_event_id!==closed.processed_event_id).length,originalInputs);
@@ -1279,7 +1289,7 @@ test('shutdown retains glasses ambient PCM with phone and Mac text connections o
  const rawRef=`l5:${digest({event_id:glasses.raws[0]!.event_id,principal_id:'owner',device_id:'glasses'})}`;
  await eventually(async()=>(await storage.list('raw-ingress')).length===0);
  await assertSessionEnded(storage,rawRef,'source_exhausted');
- await archive.maintenance(1,Date.now(),{budget_ms:5000});assert.equal((await storage.pendingFinals()).length,0);
+ await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});assert.equal((await storage.pendingFinals()).length,0);
  assert.equal((await storage.list('raw-ingress')).length,0);assert.equal(await committedCount(storage),1);
  assert.equal((await storage.readFinal(rawRef))?.bytes,frame.data.byteLength);
 });
@@ -1320,7 +1330,7 @@ if(process.env.FORMAL_FILE_COUNT_BENCH)for(const joined of [false,true])test(`fi
  f.end();await f.owner.pcmIngress!.drain();await f.owner.assembly.runtime.continuousMedia().drain();
  await waitBench(async()=>(await f.storage.list('raw-ingress')).length===0);
  const archive=f.owner.assembly.runtime.existingArchive();
- await waitBench(async()=>{await archive.maintenance(1,Date.now(),{budget_ms:5000});return archive.maintenanceSnapshot().phase==='idle';});
+ await waitBench(async()=>{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return archive.maintenanceSnapshot().phase==='idle';});
  const {spaces,total,data,fixed_reserve}=await physical(),hour=60/minutes;
  const scaled=Object.fromEntries(Object.entries(spaces).filter(([name,r])=>name!=='fixed_reserve'&&r.names).sort((a,b)=>b[1].inodes-a[1].inodes).map(([k,r])=>[k,{names_per_hour:Math.round(r.names*hour),inodes_per_hour:Math.round(r.inodes*hour),mib_per_hour:+(r.block_bytes*hour/1048576).toFixed(1)}]));
  const finals=await Promise.all((await f.storage.list('session-finals')).map(key=>f.storage.readFinal(`l5:${key}`)));
@@ -2313,11 +2323,12 @@ test('queued formal-owner call media keeps source receipt time and durably archi
   assert.equal((await f.storage.list('session-finals')).length,0);
   // This test checks folded content, not the maintenance scheduler's real-time slice under shared I/O.
   const maintenanceClock=t.mock.method(performance,'now',()=>0);
-  try{await archive.maintenance(1,Date.now(),{budget_ms:5000});}finally{maintenanceClock.mock.restore();}
+  try{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});}finally{maintenanceClock.mock.restore();}
   assert.equal((await f.storage.readFinal(mic.event.raw_ref))?.ended_by,'call_start');
   assert.equal((await f.storage.readFinal(inbound.event.raw_ref))?.ended_by,'call_hangup');
   assert.equal((await f.storage.readFinal(out.event.raw_ref))?.ended_by,'call_hangup');
-  assert.equal((await f.storage.list('session-finals')).length,3,'ambient prefix, inbound call and reply keep their distinct source axes');
+  assert.equal((await f.storage.readFinal(camera.event.raw_ref))?.ended_by,'idle_timeout');
+  assert.equal((await f.storage.list('session-finals')).length,4,'ambient prefix, inbound call, reply and idle camera keep their distinct source axes');
   const grouped=await archive.readCallTracks('archive-call','owner');
   assert.deepEqual(grouped.map(x=>x.track).sort(),['assistant_reply','microphone','pre_call_ambient']);
   assert.ok(grouped.every(x=>x.finalized));
@@ -2478,6 +2489,10 @@ test('disabled audio bootstrap creates no microphone reader or archive and enabl
   await f.owner.bridge.close?.();const transitions=logs.map(line=>JSON.parse(line));
   assert.ok(transitions.some(row=>row.reason==='audio_disabled'));assert.ok(transitions.some(row=>row.reason==='audio_enabled'));
   assert.ok(transitions.some(row=>row.formal_pcm_source==='reader_attached'));assert.ok(transitions.some(row=>row.formal_pcm_source==='reader_detached'));
+  // The release ICE gate binds the device to its LiveKit microphone track while the capture is still open.
+  const attached=transitions.filter(row=>row.formal_pcm_source==='reader_attached');
+  assert.ok(attached.length>0&&attached.every(row=>typeof row.track_id==='string'&&row.track_id.length>0&&typeof row.connection_epoch==='string'&&row.device_id===attached[0].device_id),JSON.stringify(attached));
+  assert.ok(transitions.filter(row=>row.formal_pcm_source!=='reader_attached'&&row.formal_pcm_source!=='capture_closed').every(row=>!('track_id' in row)));
   assert.equal(logs.join('').includes('controlled-principal'),false);assert.equal(logs.join('').includes('controlled-consent'),false);
 });
 
@@ -3086,3 +3101,32 @@ test('failed renderer retirement prevents repeated OFF and thinking-mode retries
   assert.equal(v.creates.length,1);assert.ok(f.errors.some(error=>String(error).includes('CLEANUP_FAILED')));
   f.sendText({operation:'call_close',call_id:'failed-retirement'});await eventually(()=>packets().some(p=>p.call_id==='failed-retirement'&&p.state==='closed'));
 });
+
+for(const failure of ['MODEL_SETTINGS_ROLE_UNKNOWN','MODEL_SETTINGS_VIDEO_ROUTE_UNSUPPORTED','MODEL_SETTINGS_KEY_REENTRY_REQUIRED']){
+  test(`plain voice survives unavailable video route ${failure} and retries only an explicit avatar request`,async t=>{
+    const f=await fixture(t,{voice:true}),v=await fakeVidu(t);let available=false,resolutions=0;
+    t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
+    Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'voice-only',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
+    const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+      classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
+    const {configuration,apiKey,...ports}=v.resources;
+    await f.create({videoCall:{...ports,resolve:()=>{resolutions++;if(!available)throw new ContractError(failure,409);
+      return {configuration:{...configuration,component_model:'selected-at-avatar-request'},apiKey,modelRevision:2};}},central:{...f.options.central,voice}});
+    t.mock.method(f.owner.assembly.runtime,'callContext',async()=> 'fixture context');await f.owner.bridge.onBootstrapConnected!(f.input);
+    f.sendText({operation:'call_open',call_id:'voice-without-video'});
+    await eventually(()=>f.published.some((p:any)=>p.call_id==='voice-without-video'&&p.state==='live'));
+    assert.equal(resolutions,0);assert.equal(v.creates.length,0);
+    f.sendText({operation:'call_avatar',call_id:'voice-without-video',avatar_revision:1,avatar:true});
+    await eventually(()=>f.errors.some(error=>String(error).includes(failure)));
+    assert.equal(resolutions,1);assert.equal(v.creates.length,0);
+    // The phone is told why the avatar did not open instead of waiting for it, and the voice call stays live.
+    await eventually(()=>f.published.some((p:any)=>p.call_id==='voice-without-video'&&p.state==='live'&&p.avatar===false&&p.error_code==='VIDU_COMPONENT_CREATE_FAILED'));
+    assert.equal(f.published.some((p:any)=>p.call_id==='voice-without-video'&&['closed','failed'].includes(p.state)),false);
+    available=true;
+    f.sendText({operation:'call_avatar',call_id:'voice-without-video',avatar_revision:2,avatar:true});
+    await eventually(()=>f.published.some((p:any)=>p.call_id==='voice-without-video'&&p.avatar===true));
+    assert.equal(resolutions,2);assert.equal(v.creates.length,1);assert.equal(v.creates[0].model,'selected-at-avatar-request');
+    f.sendText({operation:'call_close',call_id:'voice-without-video'});
+    await eventually(()=>f.published.some((p:any)=>p.call_id==='voice-without-video'&&p.state==='closed'));
+  });
+}

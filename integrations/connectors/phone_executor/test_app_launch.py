@@ -3,12 +3,16 @@ import contextlib
 import base64
 import json
 import unittest
+from unittest.mock import patch as patch_settings
 from unittest.mock import AsyncMock, Mock, patch
 from mobilerun_core_local.driver.base import DeviceDisconnectedError
 
 import server
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class AppLaunch(unittest.IsolatedAsyncioTestCase):
     async def test_headless_launch_does_not_require_monkey_physical_keys(self):
         @contextlib.asynccontextmanager

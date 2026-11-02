@@ -12,12 +12,21 @@ from capability.packages.messaging.server.server import prepare_call
 
 ROOT = Path(__file__).parents[2]
 DIRECTORY = {'platforms': {'wechat': [{'name': '测试·联系人'}, {'name': '另一个人'}]}}
+FILE_APPROVAL = {
+    'source': {'device': 1, 'inode': '23', 'size': 3, 'sha256': 'a' * 64},
+    'snapshot': {'device': 1, 'inode': '24', 'size': 3, 'sha256': 'a' * 64},
+    'snapshot_path': '/synthetic-owned-snapshot/uuid/fixture.pdf',
+}
 
 
 @pytest.fixture
 def directory(monkeypatch):
     from gateway import channel_directory
     monkeypatch.setattr(channel_directory, 'load_directory', lambda: DIRECTORY)
+    server = importlib.import_module('capability.packages.wechat-mac.server.server')
+    monkeypatch.setattr(server, 'contact_search', lambda args: None)
+    monkeypatch.setattr(server, 'execute', lambda args: {
+        'file_identity': FILE_APPROVAL, 'device_id': 'fixture_mac'})
 
 
 @pytest.mark.parametrize('reference', ['wechat:测试联系人', '测试·联系人', 'wechat: 测试 • 联系人 🌟'])
@@ -44,10 +53,34 @@ def test_channel_id_survives_renames_and_ambiguous_display_names_require_the_id(
 @pytest.mark.parametrize('tool,kind', [('wechat_send_text', 'message.text'), ('wechat_reply', 'message.text'), ('wechat_send_file', 'message.file')])
 def test_wechat_preparation_is_the_real_package_hook_and_kind_is_only_in_manifest(directory, tool, kind):
     server = importlib.import_module('capability.packages.wechat-mac.server.server')
-    args = {'recipient': '测试联系人', 'command': 'fixture', 'task_type': 'opposite-kind'}
-    assert server.prepare_call(tool, args) == prepare_wechat(args)
+    field, content = ('path', '/tmp/fixture.pdf') if tool == 'wechat_send_file' else ('text', 'fixture')
+    args = {'recipient': '测试联系人', field: content, 'context': {}, 'task_type': 'opposite-kind'}
+    prepared = server.prepare_call(tool, args)
+    frozen_file = {'file_identity': FILE_APPROVAL,
+                   'device_id': 'fixture_mac'} if tool == 'wechat_send_file' else {}
+    assert prepared['args'] == {**prepare_wechat(args)['args'], **frozen_file, 'chat_identity': {
+        'display_name': '测试·联系人', 'unique': False, 'source': 'directory'}}
+    assert prepared['consent']['target'] == 'wechat:name:测试联系人'
+    assert prepared['consent']['legacy_recipients'] == []
+    assert prepared['consent']['summary'] == content
+    assert prepared['consent']['force_once'] is True
+    assert '唯一性未核实' in prepared['consent']['confirmation_reason']
     manifest = json.loads((ROOT / 'capability/packages/wechat-mac/plugin.json').read_text())
     assert manifest['extensions']['ai.yimi.capability']['tools'][tool]['send_consent']['kind'] == kind
+
+
+def test_wechat_preparation_refuses_executable_code_before_recipient_lookup():
+    server = importlib.import_module('capability.packages.wechat-mac.server.server')
+    with pytest.raises(ValueError, match='WECHAT_EXECUTABLE_ARGUMENT_FORBIDDEN'):
+        server.prepare_call('wechat_send_text', {'recipient': 'wechat:id:fixture_a', 'command': 'printf synthetic_B'})
+
+
+def test_wechat_preview_obeys_platform_utf16_limit_without_changing_the_frozen_text(directory):
+    server = importlib.import_module('capability.packages.wechat-mac.server.server')
+    text = '🌟' * 200
+    prepared = server.prepare_call('wechat_send_text', {'recipient': '测试联系人', 'text': text, 'context': {}})
+    assert len(prepared['consent']['summary'].encode('utf-16-le')) <= 480
+    assert prepared['args']['text'] == text
 
 
 @pytest.mark.parametrize('args,kind', [

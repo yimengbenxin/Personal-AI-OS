@@ -7,7 +7,7 @@ const schema=JSON.parse(readFileSync(new URL('../../../../../capability/contract
 const valid=new AjvModule.default({strict:false}).compile(schema);
 const namespace='admission-hooks';
 type Fields=Record<string,any>;
-interface Row {kind:string;profile:string;owner?:string;owners?:string[];session?:string;task?:string;turn?:string;child?:string;input?:string}
+interface Row {kind:string;profile:string;owner?:string;owners?:string[];session?:string;task?:string;turn?:string;child?:string;parent?:string;input?:string;tools?:Record<string,any>[]}
 export interface PublicCall {session_id:string;task_id:string;turn_id:string}
 /** Durable correlation evidence owned by RunAdmission; principal/scope/run are never copied here. */
 export class AdmissionHooks {
@@ -60,10 +60,57 @@ export class AdmissionHooks {
   }
   private stopped(row:Row){return this.all('end').some(end=>end.turn===row.turn&&end.task===row.task)||
     Boolean(row.child&&this.all('stop').some(stop=>stop.child===row.child));}
-  resolve(call:PublicCall,execution=false){return this.own(async()=>{
+  private bound(call:PublicCall,execution=false){
     const row=call.turn_id&&call.task_id?this.turn(call.turn_id,call.task_id):undefined;
     check(row&&this.session(row,call.session_id),'CAPABILITY_RUN_BINDING_REQUIRED',403);
-    check(!execution||!this.stopped(row),'CAPABILITY_HOOK_TURN_ENDED',409);return row.owner!;
+    check(!execution||!this.stopped(row),'CAPABILITY_HOOK_TURN_ENDED',409);return row;
+  }
+  resolve(call:PublicCall,execution=false){return this.own(async()=>this.bound(call,execution).owner!);}
+  lineage(call:PublicCall,execution=false){return this.own(async()=>{
+    const row=this.bound(call,execution);return {owner:row.owner!,is_child:Boolean(row.child)};
+  });}
+  recordStop(call:PublicCall,childId:string){return this.own(async()=>{
+    const caller=this.bound(call,true),target=this.all('child').find(row=>row.child===childId&&row.owner===caller.owner);
+    check(target&&target.child!==caller.child,'CAPABILITY_CHILD_BINDING_REQUIRED',403);
+    let current:Row|undefined=target;
+    while(caller.child&&current&&current.child!==caller.child)current=this.all('child').find(row=>row.child===current?.parent&&row.owner===caller.owner);
+    check(!caller.child||current,'CAPABILITY_CHILD_BINDING_REQUIRED',403);
+    await this.put('stop_intent',childId,{owner:caller.owner!,child:childId});
+  });}
+  childIdentity(owner:string,session:string,childId?:string){return this.own(async()=>{
+    const children=this.all('child').filter(row=>row.owner===owner&&
+      (row.session===session||childId!==undefined&&row.child===childId||
+       this.all('turn').some(turn=>turn.child===row.child&&this.session(turn,session))));
+    check(children.length<=1,'CAPABILITY_CHILD_BINDING_AMBIGUOUS',403);
+    return children[0]?.child;
+  });}
+  stopRequested(owner:string,session:string,childId?:string){return this.own(async()=>{
+    const children=this.all('child').filter(row=>row.owner===owner&&
+      (row.session===session||childId!==undefined&&row.child===childId||
+       this.all('turn').some(turn=>turn.child===row.child&&this.session(turn,session))));
+    return children.some(child=>{
+      let current:Row|undefined=child;
+      while(current){
+        if(this.all('stop_intent').some(row=>row.owner===owner&&row.child===current!.child))return true;
+        current=this.all('child').find(row=>row.owner===owner&&row.child===current?.parent);
+      }
+      return false;
+    });
+  });}
+  prefetch(session:string,input:string){return this.own(async()=>{
+    const fingerprint=sha256(input),candidates=this.all('reservation').filter(row=>row.input===fingerprint&&
+      (this.session(row,session)||this.all('accepted').some(accepted=>accepted.owner===row.owner&&accepted.session===session)));
+    check(candidates.length<=1,'CAPABILITY_HOOK_AMBIGUOUS',403);return candidates[0]?.owner;
+  });}
+  modelCatalog(call:PublicCall,tools:Record<string,any>[],apiMode:string){return this.own(async()=>{
+    const row=this.bound(call),reservation=this.all('reservation').find(held=>held.owner===row.owner);
+    check(reservation,'CAPABILITY_RUN_BINDING_REQUIRED',403);
+    if(tools.length===0)return [];
+    const generation=[reservation.session,apiMode];
+    const key=digest([this.profile,'model_catalog',generation]);
+    const existing=this.rows.get(key);
+    if(existing)return structuredClone(existing.tools!);
+    return structuredClone((await this.put('model_catalog',generation,{session:reservation.session!,tools})).tools!);
   });}
   event(body:unknown):Promise<string|undefined>{return this.own(async()=>{
     check(valid(body),'CAPABILITY_HOOK_INPUT_INVALID');
@@ -98,7 +145,7 @@ export class AdmissionHooks {
       check(parent&&!this.stopped(parent)&&p.parent_session_id&&p.child_session_id&&p.child_subagent_id,
         'CAPABILITY_PARENT_BINDING_REQUIRED',403);
       await this.put('alias',[parent.turn,parent.task,p.parent_session_id],{owner:parent.owner!,turn:parent.turn!,task:parent.task!,session:p.parent_session_id});
-      return (await this.put('child',p.child_subagent_id,{owner:parent.owner!,session:p.child_session_id,child:p.child_subagent_id})).owner;
+      return (await this.put('child',p.child_subagent_id,{owner:parent.owner!,session:p.child_session_id,child:p.child_subagent_id,...(parent.child?{parent:parent.child}:{})})).owner;
     }
     if(hook==='subagent_stop'){
       const children=this.all('child').filter(row=>(!p.child_subagent_id||row.child===p.child_subagent_id)&&

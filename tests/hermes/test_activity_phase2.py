@@ -33,14 +33,12 @@ asyncio.run(main())
 @pytest.mark.asyncio
 async def test_real_stdio_mcp_progress_retains_parallel_call_identity(tmp_path, monkeypatch, native_run):
     import threading
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
     from agent.tool_executor import _dispatch_authorized_once, _ManagedToolResult, _ToolCallRef
     from agent.tool_guardrails import ToolCallGuardrailController
     from tools import mcp_tool
-    from tools.mcp_tool_loop import _run_on_mcp_loop
-    from tools.mcp_tool_handlers import _call_tool_racing_stdio_death
-    from tools.personal_aios_dispatch import current_tool_call
+    from tools.mcp_tool_discovery import register_mcp_servers
+    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from tools.registry import registry
 
     script = tmp_path / 'progress_server.py'
     script.write_text(SERVER)
@@ -55,10 +53,13 @@ async def test_real_stdio_mcp_progress_retains_parallel_call_identity(tmp_path, 
     loop.call_soon_threadsafe(ready.set)
     assert ready.wait(3)
     monkeypatch.setattr(mcp_tool, '_mcp_loop', loop)
+    monkeypatch.setattr(mcp_tool, '_mcp_thread', thread)
+    server_name = 'activity_progress_fixture'
 
     def invoke(label):
         def receive(event, tool, preview=None, args=None, **fields):
             if event == 'tool.progress':
+                assert threading.current_thread() is thread
                 emitted.append({'event': event, 'tool': tool, **fields})
             public(event, tool, preview, args, **fields)
         agent = SimpleNamespace(quiet_mode=True, tool_start_callback=None,
@@ -66,24 +67,19 @@ async def test_real_stdio_mcp_progress_retains_parallel_call_identity(tmp_path, 
             _touch_activity=lambda *_: None, _tool_guardrails=ToolCallGuardrailController(),
             _public_tool_intents={'call-' + label: '检查进度'})
 
-        async def call():
-            assert threading.current_thread() is thread
-            assert current_tool_call.get() == (agent, 'call-' + label, 'mcp_progress')
-            params = StdioServerParameters(command=sys.executable, args=['-B', str(script)])
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    result = await _call_tool_racing_stdio_death(
-                        SimpleNamespace(session=session), 'synthetic', 'progress', {'label': label})
-                    return result.content[0].text
-
-        ref = _ToolCallRef('mcp_progress', {}, 'task', 'call-' + label, [])
+        ref = _ToolCallRef(tool_name, {'label': label}, 'task', 'call-' + label, [])
         result = _dispatch_authorized_once(agent, _ManagedToolResult(None, {}, [], False, False),
-            ref, execute=lambda _: _run_on_mcp_loop(call, timeout=10), scope_block=None,
+            ref, execute=lambda args: registry.get_entry(tool_name).handler(args), scope_block=None,
             display_index=None, begin_execution=None, authorization_gate=None)
-        assert result == label and current_tool_call.get() is None
+        result = json.loads(result)['result']
+        assert result == label
 
     try:
+        registered = register_mcp_servers({server_name: {'command': sys.executable, 'args': ['-B', str(script)], 'timeout': 10}})
+        registered = [name for name in registered if mcp_tool._mcp_tool_server_names.get(name) == server_name]
+        assert len(registered) == 1, registered
+        tool_name = registered[0]
+        assert registry.get_entry(tool_name) is not None
         await asyncio.wait_for(asyncio.gather(asyncio.to_thread(invoke, 'a'),
                                               asyncio.to_thread(invoke, 'b')), 15)
         await asyncio.sleep(0)
@@ -100,10 +96,13 @@ async def test_real_stdio_mcp_progress_retains_parallel_call_identity(tmp_path, 
         stored = adapter._run_idempotency_store.status_for_run(scope, 'run')
         assert stored['status']['activity_events'] == activity
     finally:
-        loop.call_soon_threadsafe(loop.stop)
+        shutdown_mcp_servers(names={server_name})
+        if loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
         thread.join(3)
         assert not thread.is_alive()
-        loop.close()
+        if not loop.is_closed():
+            loop.close()
 
 
 @pytest.fixture
@@ -212,10 +211,9 @@ async def test_native_restart_denies_orphaned_approval_without_replaying_action(
         assert not restarted._active_run_agents and not restarted._active_run_tasks
 
 
-def test_native_dispatch_binds_same_name_intent_to_exact_call_and_resets_on_error():
+def test_native_dispatch_binds_same_name_intent_to_exact_call_ids():
     from agent.tool_executor import _dispatch_authorized_once, _ManagedToolResult, _ToolCallRef
     from agent.tool_guardrails import ToolCallGuardrailController
-    from tools.personal_aios_dispatch import current_tool_call
     observed = []
     agent = SimpleNamespace(quiet_mode=True, tool_start_callback=None,
         tool_progress_callback=lambda *args, **kw: observed.append((args, kw)),
@@ -225,7 +223,6 @@ def test_native_dispatch_binds_same_name_intent_to_exact_call_and_resets_on_erro
     for call_id in ('call-a', 'call-b'):
         ref = _ToolCallRef('mcp_progress', {}, 'task', call_id, [])
         def execute(_):
-            assert current_tool_call.get() == (agent, call_id, 'mcp_progress')
             if call_id == 'call-b':
                 raise RuntimeError('synthetic tool failure')
             return 'completed'
@@ -238,7 +235,6 @@ def test_native_dispatch_binds_same_name_intent_to_exact_call_and_resets_on_erro
                 dispatch()
         else:
             assert dispatch() == 'completed'
-        assert current_tool_call.get() is None
     assert [(kw['tool_call_id'], kw['public_intent']) for _, kw in observed] == [
         ('call-a', '检查第一份资料'), ('call-b', '检查第二份资料')]
 

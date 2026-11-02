@@ -1,6 +1,6 @@
 [中文](README.md) · **English**
 
-# Yimi · Personal AI OS (Personal Agent) 0.1.5
+# Yimi · Personal AI OS (Personal Agent) 0.1.6
 
 Everyone should have their own Yimi (依米).
 
@@ -8,11 +8,11 @@ Yimi is a personal assistant — your own Jarvis. She lives on your phone, glass
 
 She runs on a server you deploy, uses the models you choose, and uses connected data and devices within your authorization. Models can be changed through configuration; the memory you build up with her is not cleared when the model changes.
 
-Looking further ahead: once everyone has their own assistant, assistants could talk to each other directly, within what each user allows, to set up a dinner, find a time or split a bill. People would then need far fewer apps and platforms to get everyday things done. That is where we are heading; version 0.1.5 does not yet have complete A2A integration.
+Looking further ahead: once everyone has their own assistant, assistants could talk to each other directly, within what each user allows, to set up a dinner, find a time or split a bill. People would then need far fewer apps and platforms to get everyday things done. That is where we are heading; version 0.1.6 does not yet have complete A2A integration.
 
 The project started in October 2026 and is licensed under Apache-2.0.
 
-## What is new in 0.1.5
+## What was new in 0.1.5 (historical)
 
 - **Local models.** Once a local catalog is configured, settings can switch speech recognition, voice activity detection, voiceprint, wake-word and embedding models after a device-signed approval, and show the selected and effective versions, the previous version, progress and errors. The deployer must configure `local_catalog_file` and supply model files, absolute paths and trusted digests; this entry point does not download models. Changing a speech model requires a service restart; changing the voiceprint model also requires re-enrollment and calibration for each capture channel in use. Embedding models need their own runtime environment and take effect only after derived indexes are rebuilt. Face models are listed, but switching them goes through the face-enrollment flow.
 - **Voiceprints.** Voiceprint verification thresholds are persisted per capture channel, never decrease and have a floor of 0.65. Automatic gradual increases require enough confirmed samples from the same channel; restarting or lowering the configured value does not lower a saved threshold.
@@ -27,7 +27,7 @@ Version 0.0.2 organized what Yimi can do into uniform capability packages. Every
 
 - **Capability packages.** Mi Home, phone tasks, messaging, WeChat, desktop, Mac and built-in tools all connect as capability packages. Each package can be enabled and rolled back individually (single-host peripherals also need their corresponding switches enabled); actions that need consent share one consent contract, and results come back under one receipt contract. Capability packages are this project's layer on top of Hermes, not a change to upstream Hermes.
 - **Workshop.** The workshop handles discovery, building and self-tests. The platform capability registry owns registration checks, publication, monitoring and per-package rollback.
-- **Model settings.** Model settings have a single source of truth. A single-host deployment imports brain, vision and workshop configuration from `.env` on its first start; later starts keep the stored settings and credentials. See "Deploying" below.
+- **Model settings.** Model settings have a single source of truth. A single-host deployment imports configured model roles from `.env` on its first start; later starts keep the stored settings and credentials. See "Deploying" below.
 - **Usage records.** Model usage is recorded separately for input, output, cache reads and cache writes; estimates and unknown usage or costs remain marked as such.
 - **Memory.** On release startup, existing Hermes native core memories are imported into personal memory. After a release rollback, the older release reads a projection of the current core memory profile; a later upgrade imports only the entries added while the older release ran.
 - **Clients.** Phone, watch and Mac connection, audio and interface updates ship as source; third-party SDKs and model resources are obtained separately.
@@ -39,7 +39,7 @@ Take one example. Wearing the glasses, you say: "Yimi, tidy up the notes from to
 
 1. **Wake and transcribe.** The glasses hear "Yimi" with an on-device Sherpa keyword model and stream the audio to the server. On this input path, the Qwen realtime frontend only transcribes and extracts candidates; it never answers or acts. During calls, a separate voice session reads replies aloud.
 2. **Admission and identity.** The Gateway receives the input and hands it to Integration, which checks the speaker's voiceprint, confirms it is you, and writes the utterance to your personal timeline. Your phone and Mac can sync and display this timeline.
-3. **Think and delegate.** Yimi's "brain" is a [Hermes Agent](https://github.com/NousResearch/hermes-agent) instance running this project's `personal_aios` platform plugin and `yimi_gateway` capability gateway plugin. The runtime still carries a pinned temporary residual patch; removing it is in progress. For root agents configured with delegated toolsets, the patch applies a conversation-tool allowlist. The main agent talks, decides, reads memories needed for the conversation and manages delegation: she replies "OK, on it," then hands the work to a background subagent.
+3. **Think and delegate.** Yimi's "brain" is a [Hermes Agent](https://github.com/NousResearch/hermes-agent) instance running this project's `personal_aios` platform plugin and `yimi_gateway` capability gateway plugin. The runtime still carries a pinned temporary residual patch; removing it is in progress. The platform capability gateway decides conversation scope; the `yimi_gateway` model-request middleware filters the tool catalogue accordingly, and tool calls pass through the gate again. The main agent talks, decides, reads memories needed for the conversation and manages delegation: she replies "OK, on it," then hands the work to a background subagent.
 4. **Act.** The subagent calls tools: memory lookup, file reads, summarizing.
 5. **First-send confirmation.** Before sending to Lin, the server checks for a precedent. The first time the same user sends the same kind of task to the same recipient, you confirm it on a card. After that, the same kind of send goes through without asking; a new recipient or a new kind of task asks again.
 6. **Report back.** Yimi is instructed to say "sent" only after a real execution result comes back. Her reply goes to the timeline and syncs to your phone and Mac.
@@ -50,9 +50,9 @@ For a food order, step 4 goes to the phone executor instead. It opens the app on
 
 - **Skills.** A skill is a `SKILL.md` that teaches her how to combine existing tools. The repository ships skills for food delivery, ride hailing, the cloud phone, Mi Home, the Mac desktop, memory recap and more (`integrations/hermes/personal_aios/errands/` and `capability/packages/*/skills/`).
 - **Workshop.** When no tool fits, she finds, writes and tests a new skill in an isolated workshop container and publishes it only after the test passes; published skills can be reverted. The workshop runs in its own container and network and builds with a separate Hermes profile. It does not mount the everyday conversation and memory data volumes; workshop snapshots, configuration and desktop inputs remain available. New tools are built as capability packages; see [Adding capabilities](docs/skills-and-connectors.md).
-- **Fixing herself.** Tell her something isn't working. Things she can change herself — phrasing, habits, skills — she changes on the spot. For product code, she can hand the problem to a separate build service. The fixed version runs the regression suite on staging, then ships at an idle moment; say "undo that" and the previous version comes back. This path requires a separately configured builder, isolated staging, a candidate repository, a release runner, credentials, snapshots and rollback. Automatic self-repair release is off in the first-run single-host entry point; see the [first-run guide](docs/first-run.md).
+- **Fixing herself.** Tell her something isn't working. Things she can change herself — phrasing, habits, skills — she changes on the spot. For product code, she can hand the problem to a separate build service. The fixed version runs the regression suite on staging, then ships at an idle moment; for compatible releases, say "undo that" and the previous version comes back (see the 0.1.6 upgrade exception under Deployment). This path requires a separately configured builder, isolated staging, a candidate repository, a release runner, credentials, snapshots and rollback. Automatic self-repair release is off in the first-run single-host entry point; see the [first-run guide](docs/first-run.md).
 
-## What 0.1.5 contains
+## What 0.1.6 contains
 
 | Part | Delivered as | Notes |
 | --- | --- | --- |
@@ -130,17 +130,17 @@ For the module map and a reading order, see [the architecture guide](docs/archit
 
 ## Models are configuration
 
-Yimi is not tied to one model vendor. Each role is configured separately. Keys never go into source or images: deployment keys live in a secrets directory and are mounted read-only into containers under `/run/secrets/`, and the provider keys for brain, vision and workshop are imported into encrypted storage on first start.
+Yimi is not tied to one model vendor. Each role is configured separately. Keys never go into source or images: deployment keys live in a secrets directory and are mounted read-only into containers under `/run/secrets/`, and the provider keys for configured model roles are imported into encrypted storage on first start.
 
-The single-host entry point configures seven roles in `deploy/cloud/.env`. Only brain is required. The example uses the official DeepSeek API; any OpenAI-compatible Chat Completions endpoint can be configured instead. Vision, executor fast, executor thorough, realtime, TTS and workshop repair are off by default. When no separate repair role is set, the workshop uses the configured brain. Brain, vision and workshop settings are imported from `.env` only on first start; after that the stored settings apply, and you change them on the client's model and key settings page. The phone executor, realtime and TTS keep reading their own read-only deployment configuration. The table below lists underlying service configuration; see the [first-run guide](docs/first-run.md) for single-host roles and protocol requirements.
+The single-host entry point configures seven roles in `deploy/cloud/.env`. Only brain is required. The example uses the official DeepSeek API; any OpenAI-compatible Chat Completions endpoint can be configured instead. Vision, executor fast, executor thorough, realtime, TTS and workshop repair are off by default. When no separate repair role is set, the workshop uses the configured brain. Configured role settings are imported from `.env` only on first start; after that the stored settings apply, and you change them on the client's model and key settings page. The phone executor, realtime and TTS also read runtime configuration from the model-settings authority. The table below lists underlying service configuration; see the [first-run guide](docs/first-run.md) for single-host roles and protocol requirements.
 
 | Role | Where | Default |
 | --- | --- | --- |
 | Main conversation, background subagents | `brain` and `delegation` roles in model settings; Hermes reads their runtime projections | Instance settings; the import example uses DeepSeek |
 | Vision | `auxiliary.vision` in model settings | Instance settings; the import example uses SiliconFlow GLM, off by default in the single-host entry point |
-| Realtime voice and calls | `voice_frontend` in `deploy/cloud/cloud.json` | Qwen Omni realtime |
-| Read-aloud | `tts` in `cloud.json` | Qwen TTS |
-| Phone executor | `integrations/connectors/phone_executor/mobilerun-config.example.yaml` | DeepSeek + GLM |
+| Realtime voice and calls | `voice.frontend` and `call.qwen` in model settings | Instance settings; off by default in the single-host entry point |
+| Read-aloud | `reply.tts` in model settings | Instance settings; off by default in the single-host entry point |
+| Phone executor | Fast/thorough executor runtime snapshots from model settings | Instance settings; off by default in the single-host entry point |
 
 Yimi's voice comes from Qwen's speech models, called through Alibaba Cloud DashScope. This project did not train them. If you change the voice model or voice, check that the protocol and any saved voice resources still match.
 
@@ -169,9 +169,11 @@ sh deploy/cloud/build.sh --up
 
 This command builds images from public source, generates missing internal credentials and default self-signed TLS, applies migrations, creates the instance identity and starts seven core services. Text conversation is the default. Voice, peripherals, cold storage and avatar services need additional configuration from the guide. Existing credentials and certificates are preserved. `prepare-build.py` prepares build inputs, and `hermes-init.py` writes configured models, skill directories and MCP servers into Hermes configuration.
 
-Model configuration in `.env` is imported only on the first start: brain, vision and workshop settings, together with their provider keys, go into the model-settings authority. Later starts keep the stored settings and credentials, and editing `.env` does not overwrite them; change models or keys on the client's model and key settings page.
+Model configuration in `.env` is imported only on the first start: configured role settings, together with their provider keys, go into the model-settings authority. Later starts keep the stored settings and credentials, and editing `.env` does not overwrite them; change models or keys on the client's model and key settings page.
 
-Once running, `release.py` takes a new release through build, tests, staging, switch and rollback. Each host uses `current` and `previous` pointers for the current and previous releases. If a release that `release-watchdog` has taken over stays unhealthy or keeps restarting, the watchdog switches back to the previous one automatically. A rollback restores images and release files. So that the older release can still read your memory, the release rollback flow first projects the current core memory profile to it, and a later upgrade imports only the entries added during the rollback. Ordinary release rollback does not undo database migrations, client updates or external actions that already happened; if that release performed history isolation, rollback first restores its bound, completed and unexpired history cut, or resumes its bound unfinished recovery, while retaining current settings and other keep data. Back up your data before deploying (back up and restore the model-settings authority together with its master key) and rehearse a restore in an isolated environment.
+Once running, `release.py` takes a new release through build, tests, staging, switch and rollback. Each host uses `current` and `previous` pointers for the current and previous releases. For compatible releases, if a release that `release-watchdog` has taken over stays unhealthy or keeps restarting, the watchdog switches back to the previous one automatically. A rollback restores images and release files. So that the older release can still read your memory, the release rollback flow first projects the current core memory profile to it, and a later upgrade imports only the entries added during the rollback. Ordinary release rollback does not undo database migrations, client updates or external actions that already happened; if that release performed history isolation, rollback first restores its bound, completed and unexpired history cut, or resumes its bound unfinished recovery, while retaining current settings and other keep data. Back up your data before deploying (back up and restore the model-settings authority together with its master key) and rehearse a restore in an isolated environment.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 ## Where the code is
 
@@ -206,7 +208,7 @@ Except where individual files or [NOTICE](NOTICE) say otherwise, the code is lic
 
 To go deeper, read these three documents in order. They describe the same system: the technical plan covers the structure, the end-to-end flows walk through each process step by step, and the technical report explains why it is built this way and how well it works. The full texts are included below; expand a section to read it. The standalone files are [docs/en/technical-plan.md](docs/en/technical-plan.md), [docs/en/flows.md](docs/en/flows.md) and [docs/en/tech-report.md](docs/en/tech-report.md) (Chinese originals in `docs/`).
 
-Capabilities marked "in progress" are not live yet; everything else reflects the public 0.1.5 code, and historical measurements are labelled as such.
+Capabilities marked "in progress" are not live yet; everything else reflects the public 0.1.6 code, and historical measurements are labelled as such. All release-rollback descriptions below are subject to the forward-only 0.1.6 upgrade exception under Deployment.
 
 <details><summary><b>Technical plan</b></summary>
 
@@ -236,7 +238,7 @@ To get there, the assistant first has to be a complete, independent system that 
 | Safety through isolation, rollback and first-time confirmation, not refusal | Reads only check scope; external effects are confirmed the first time; every payment is confirmed | Gates and rollback (sections 5, 10, 12) |
 | Runs unchanged in the cloud | No mechanism specific to one personal computer on the product path | Container deployment (section 11) |
 
-What follows is based on the public 0.1.5 code. End-to-end capabilities marked "in progress" have not finished going live: code that is wired up is not the same as accepted in production.
+What follows is based on the public 0.1.6 code. End-to-end capabilities marked "in progress" have not finished going live: code that is wired up is not the same as accepted in production.
 
 ### 2 Overall structure
 
@@ -256,17 +258,17 @@ Hermes is pinned to upstream v0.22.5, commit `bf0203a` (`integrations/hermes/per
 
 | Attachment | What it does | Location |
 |---|---|---|
-| Thin plugin `yimi-gateway` | Registers three tool hooks, `pre_tool_call`, `transform_tool_result` and `post_tool_call`, plus nine lifecycle hooks; hands decisions to the platform and turns results into receipts; 133 lines | `integrations/hermes/yimi_gateway/` |
+| Thin plugin `yimi-gateway` | Registers three tool hooks, `pre_tool_call`, `transform_tool_result` and `post_tool_call`, plus nine lifecycle hooks and three middleware; hands decisions to the platform and turns results into receipts | `integrations/hermes/yimi_gateway/` |
 | Memory provider `personal_aios` | An upstream `MemoryProvider`; brings the platform-generated core profile into context every turn; native memory writes are off | `integrations/hermes/personal_aios/__init__.py` |
 | Package loading | At deploy time, validates each package's `plugin.json` and, from configuration and switches, generates Hermes's MCP server configuration and skill directories | `capability/packages/load.py`, `deploy/cloud/hermes-init.py` |
 
-During the transition there is also a residual patch marked temporary (`TEMPORARY`), `native-context.patch`. It still contains product logic such as run scopes and the main-agent division of labour; the goal is to remove it entirely (in progress). In addition, `personal_aios` still keeps some tool and middleware registrations.
+During the transition there is also a residual patch marked temporary (`TEMPORARY`), `native-context.patch`. The goal is to remove it entirely (in progress); conversation scope is owned by the platform capability gateway and thin-plugin middleware. In addition, `personal_aios` still keeps some tool and middleware registrations.
 
 #### 2.2 The main agent only talks; subagents do the work
 
 The main agent converses, judges, reads the memory the conversation needs and states goals. Anything that requires action, even a single tool, goes to a native asynchronous subagent.
 
-This division is implemented by the residual patch, not the thin plugin: in the patch, `CONVERSATION_TOOLS` and `restrict_agent` leave a root agent configured with a delegation toolset only a whitelist of conversation tools, and execution tools are invisible to it. The whole delegation tree of one run shares one tool-call budget (120 in the production configuration); at most 3 subagents run at once, and spawning goes at most 2 levels deep.
+The platform capability gateway decides this division in `scope.ts` and `gateway.ts`. The thin plugin's `llm_request` middleware filters the tool catalogue before model requests, and tool calls pass through the gate again. Conversation scope retains only allowed conversation tools; execution tools are invisible to it. The whole delegation tree of one run shares one tool-call budget (120 in the production configuration); at most 3 subagents run at once, and spawning goes at most 2 levels deep.
 
 ### 3 Platform services: the single authority
 
@@ -428,7 +430,9 @@ L5 processing and storage run on budgets: small archive batches, disk admission 
 - `workshop` lives in its own Docker network: read-only root filesystem, 256 MiB memory, 0.5 CPU, at most 128 processes; its management entry goes through `workshop-link`, and its egress is further constrained by the workshop policy.
 - Deployment secrets are mounted read-only under `/run/secrets/`, never in source or images; model-provider keys are stored encrypted by the model-settings authority, and package manifests contain only secret names.
 - The single-host entry starts 7 services by default: gateway, hermes, front, postgres, livekit, workshop, workshop-link.
-- Each host marks the current and previous versions with two pointers, `current` and `previous`, and the cleanup command keeps only those two. When `release-watchdog` finds a new version persistently unhealthy or restarting repeatedly, it switches back to the previous version.
+- Each host marks the current and previous versions with two pointers, `current` and `previous`, and cleanup preserves those two by default; it can retire the previous release when explicitly requested. For compatible releases, when `release-watchdog` finds a new version persistently unhealthy or restarting repeatedly, it switches back to the previous version.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 **Model roles.** Main conversation, background subagents, vision, the voice front end, read-aloud, and the fast and slow tiers of the phone executor are each configured separately. In the example configuration, the brain and subagents use DeepSeek, vision uses GLM hosted on SiliconFlow, and the phone executor uses DeepSeek plus GLM. The user can change the provider and model of the everyday roles in iPhone or Mac settings. A change is saved as a draft first; after biometric confirmation on the device it takes effect when the current task ends (Face ID on iPhone, Touch ID on an authorized Mac). Yimi can only read and draft, not change it directly. Once a local catalog is configured, settings can switch speech recognition, voice activity detection, voiceprint, wake-word and embedding models after a device-signed approval, and show the selected and effective versions, the previous version, progress and errors. The deployer must configure `local_catalog_file` and supply model files, absolute paths and trusted digests; this entry point does not download models. Changing a speech model requires a service restart; changing the voiceprint model also requires re-enrollment and calibration for each capture channel in use. Embedding models need their own runtime environment and take effect only after derived indexes are rebuilt. Face models are listed, but switching them goes through the face-enrollment flow.
 
@@ -476,7 +480,7 @@ For structure and terms see the [Technical plan](docs/en/technical-plan.md); for
 | F3 | First-time confirmation and payment confirmation | An action or payment that needs confirmation | Executed once, or truthfully cancelled |
 | F4 | Yimi building her own capability | A wish or a missing capability | The package goes live; per-package monitoring and rollback |
 | F5 | Self-repair and self-evolution of the kernel | A bug or an improvement | A new version goes live, or the attempt ends truthfully |
-| F6 | Platform release and rollback | A candidate version | The new version is stable, or the previous one is back |
+| F6 | Platform release and rollback | A candidate version | The new version is stable, or a compatible previous release is back (see F6) |
 | F7 | Memory: from raw records to recall | One record on a device | An accurate recall, or one L3 assertion forgotten |
 
 ### F1 One sentence to a reply on its originating device, with multi-device sync
@@ -582,7 +586,7 @@ This publishing flow for self-built packages does not go through staging and add
 | 6 Staging (in progress) | Release flow | Runs the full system on the latest snapshot, with every external action caught by stand-ins | Regression fails: rejected |
 | 7 Re-check | Production host | The base must equal the commit live right now | Not equal: void; redo the fix on the current live version |
 | 8 Wait for idle | Production host | No calls, no runs or background delegations, no session write leases or compression locks, no phone tasks, no fault logs in 5 minutes, no out-of-memory | Not idle: keep waiting |
-| 9 Switch | Production host | Back up the database → stop writes → switch the pointer → start → verify images and health | Verification fails: back to the previous version |
+| 9 Switch | Production host | Dump PostgreSQL → stop writes → back up timeline SQLite as required by the upgrade contract → switch the pointer → start → verify images and health | Verification fails: back to a compatible previous release; see the 0.1.6 exception in F6 |
 | 10 Watchdog and notice | Watchdog | Takes over watching the new version; a system message tells the user what was fixed | See F6 |
 
 ### F6 Platform release and rollback
@@ -595,13 +599,15 @@ This publishing flow for self-built packages does not go through staging and add
 |---|---|---|---|
 | 1 Candidate | Release flow | Builds an immutable image; offline tests show no new failures | Rejected |
 | 2 Re-check and wait for idle | Production host | Same as F5 steps 7 and 8 | Same as above |
-| 3 Switch | Production host | Back up the database, stop writes; `previous ← current`, `current ← candidate`; start and verify | Verification fails: back to the previous version |
-| 4 Watch | Watchdog (independent of Yimi) | Records the start of unhealthiness $t_b$ and the restart count $R_W$ within window $W$; notifies the user if it stays healthy | $t-t_b\ge U$ or $R_W\ge L$: write the rollback intent first, then switch back to the previous version, one attempt only |
+| 3 Switch | Production host | Dump PostgreSQL, stop writes, then back up timeline SQLite as required by the upgrade contract; `previous ← current`, `current ← candidate`; start and verify | Verification fails: back to a compatible previous release; see the 0.1.6 exception in F6 |
+| 4 Watch | Watchdog (independent of Yimi) | Records the start of unhealthiness $t_b$ and the restart count $R_W$ within window $W$; notifies the user if it stays healthy | For compatible releases, $t-t_b\ge U$ or $R_W\ge L$: write the rollback intent first, then switch back, one attempt only |
 | 5 Step aside | Watchdog | A third image appears, meaning a newer release has taken over | Stop this rollback; do not overwrite the newer release |
-| 6 User-requested rollback | Yimi → production host | `skills_hub(action="release_rollback")` with the user's own words as the reason; switches back at the next idle moment | The running version is not the one brought up by the latest switch: refused with the reason |
-| 7 Cleanup | Production host | The cleanup command keeps only the current and previous versions | — |
+| 6 User-requested rollback | Yimi → production host | `skills_hub(action="release_rollback")` with the user's own words as the reason; switches back to a compatible release at the next idle moment | The running version is not the one brought up by the latest switch: refused with the reason |
+| 7 Cleanup | Production host | Cleanup preserves current and previous by default; previous can be retired when explicitly requested | — |
 
 There are two boundaries. First, rollback swaps only programs and configuration; it does not restore the database or undo external actions that already happened. Second, $U$, $W$ and $L$ have no built-in defaults and must be configured from measured switch and health-check durations.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 ### F7 Memory: from raw records to recall
 
@@ -636,7 +642,7 @@ Yimi is a first step in that direction. She is a personal AI living in an iPhone
 
 The report has four parts. Part one is the skeleton: aiming not to modify the upstream kernel (in progress), capabilities in one format, "capability packages", and a structured receipt left by every call. Part two is always-on operation: recognising who is speaking, acting while talking, correctable memory, truthful reporting, and bounded data. Part three is self-growth: building her own tools, repairing herself, and learning from experience. The last part is what comes next. Each section starts with a scene, then goes into mechanisms, formulas and measured numbers.
 
-What follows is based on the public 0.1.5 code. Historical numbers are all labelled as early measurements; code that is wired up is not the same as accepted in production.
+What follows is based on the public 0.1.6 code. Historical numbers are all labelled as early measurements; code that is wired up is not the same as accepted in production.
 
 ### 1. A day with Yimi
 
@@ -670,11 +676,11 @@ We split the structure into three layers (Figure 1).
 
 **The kernel is the kernel.** Hermes is based on the pinned upstream v0.22.5 commit `bf0203a` and still carries a temporary residual patch. Capability packages and memory connect to the platform mainly through three attachments:
 
-1. The thin plugin `yimi-gateway` (133 lines), which registers three documented tool hooks (`pre_tool_call`, `transform_tool_result` and `post_tool_call`) plus nine lifecycle hooks;
+1. The thin plugin `yimi-gateway`, which registers three documented tool hooks (`pre_tool_call`, `transform_tool_result` and `post_tool_call`) plus nine lifecycle hooks and three middleware;
 2. The memory provider `personal_aios`, an upstream `MemoryProvider`, with platform memory as the single authority;
 3. Package loading: at deploy time, each package's manifest is turned into Hermes MCP server configuration.
 
-The transitional residual patch is marked temporary, and the goal is to remove it entirely (in progress); it still contains product logic such as run scopes and the main-agent division of labour. The patch is now 11,972 lines (actual changes +6,437/−964 lines across 151 files), 1,869 lines fewer than the 13,841 in the early record. The `personal_aios` attachment also still holds some tool and middleware registrations that have not all moved into the thin plugin yet.
+The transitional residual patch is marked temporary, and the goal is to remove it entirely (in progress); conversation scope is now owned by the platform capability gateway and thin-plugin middleware. The `personal_aios` attachment also still holds some tool and middleware registrations that have not all moved into the thin plugin yet.
 
 **The platform services are the single authority.** Identity and admission, consent and payment, timeline and memory, delivery, voice and activity cards all live in the platform services. The new "capability gateway" lives there too, handling call decisions, the receipt ledger, fact sentences and report checking.
 
@@ -700,7 +706,7 @@ The most important thing in a manifest is the **effect class** each tool declare
 
 #### 2.4 Where a call goes
 
-Figure 2 is the full sequence of one capability call. When a subagent decides to call a tool, Hermes first fires `pre_tool_call`, and the thin plugin passes the call over loopback to the gateway's `decide`, with a 3-second timeout. From the admission record, the gateway finds which user and scope this run belongs to, then decides in order:
+Figure 2 is the full sequence of one capability call. When a subagent decides to call a tool, Hermes first fires `pre_tool_call`, and the thin plugin passes the call over loopback to the gateway's `decide`. From the admission record, the gateway finds which user and scope this run belongs to, then decides in order:
 
 1. Scope: if the tool's manifest does not list the current scope (user, identity unconfirmed, guest, build, care), block;
 2. Repeats and unknowns: if the same call fingerprint has already succeeded and the receipt declares `retry=forbidden`, block and say "this operation already succeeded"; if the previous result was `unknown` or `partial` and requires checking first, block until a check with the read tool named in the receipt's `check_with`;
@@ -785,7 +791,7 @@ Our answer is "fast thinking × slow thinking" (Figure 6). The front end is Qwen
 
 The main brain is Hermes's main agent. It only converses, judges, reads the memory the conversation needs and states goals; anything that requires action, even a single tool, goes to a native asynchronous subagent.
 
-This division does not rely on the model's self-discipline. In the residual patch, the `CONVERSATION_TOOLS` whitelist and `restrict_agent` narrow the tool catalogue of a root agent configured with a delegation toolset, so execution tools are invisible to it; this is done by the residual patch, not the thin plugin. Once an asynchronous delegation is accepted, the main agent ends the turn with `delegation_waiting`. If the async pool is full, or the current session does not support async callbacks, the delegation runs synchronously instead.
+This division does not rely on the model's self-discipline. The platform capability gateway decides conversation scope in `scope.ts` and `gateway.ts`. The thin plugin's `llm_request` middleware filters the model tool catalogue accordingly, and tool calls pass through the gate again; execution tools are invisible in conversation scope. Once an asynchronous delegation is accepted, the main agent ends the turn with `delegation_waiting`. If the async pool is full, or the current session does not support async callbacks, the delegation runs synchronously instead.
 
 While waiting, the user's additions are forwarded to the original subagent via `delegate_task(action="steer")` and arrive at the next tool-result boundary; if the subagent finishes first, any undelivered additions come back with the completion result, and the main agent decides what to do next. Scale is capped: at most 3 subagents at once, and spawning at most 2 levels deep.
 
@@ -953,7 +959,7 @@ $$
 
 A non-zero exit code with no parsable failure names also counts as a failure. When Yimi changes the kernel, she must also first check whether staging and production match (code commit, native code tree, service images, skill directory, package registrations, configuration structure and data snapshot time); if not, she first syncs staging to match production, then runs the regression in staging on the latest snapshot (in progress).
 
-On the production host the candidate is checked again: its base must equal the commit live right now, otherwise it is voided and the fix is redone on the current live version. Then it waits for idle: no calls, no runs or background delegations in progress, no session write leases or session compression locks, no phone tasks in progress, no fault-rule hits in the logs of the last 5 minutes, and no out-of-memory marker on the containers. Only then does it back up the database, stop writes, switch the version pointer, start the new version, and verify that every service is running the accepted image and is healthy. After going live, the user gets a system message whose content is the first line of the fix commit (at most 200 characters), saying what was fixed.
+On the production host the candidate is checked again: its base must equal the commit live right now, otherwise it is voided and the fix is redone on the current live version. Then it waits for idle: no calls, no runs or background delegations in progress, no session write leases or session compression locks, no phone tasks in progress, no fault-rule hits in the logs of the last 5 minutes, and no out-of-memory marker on the containers. Only then does it dump PostgreSQL, stop writes, back up timeline SQLite as required by the upgrade contract, switch the version pointer, start the new version, and verify that every service is running the accepted image and is healthy. After going live, the user gets a system message whose content is the first line of the fix commit (at most 200 characters), saying what was fixed.
 
 A watchdog independent of Yimi then watches the new version (Figure 13). It records the start of persistent unhealthiness $t_b$ and the restart count $R_W(t)$ within time window $W$. Let the unhealthy threshold be $U$ and the restart limit $L$:
 
@@ -961,13 +967,15 @@ $$
 \bigl(t_b\ne\varnothing \land t-t_b\ge U\bigr)\ \lor\ R_W(t)\ge L
 $$
 
-When the condition holds, it rolls back, one attempt only: before acting it writes the rollback intent to a state file, and if the process restarts and reads it, it only keeps watching and notifying, without switching versions again; if a third image appears, a newer release has taken over and the watchdog does not overwrite it. $U$, $W$ and $L$ have no built-in defaults and must come from measured switch and health-check durations; the documentation uses $U=W=180$ s and $L=3$ as an example.
+For compatible releases, when the condition holds, it rolls back, one attempt only: before acting it writes the rollback intent to a state file, and if the process restarts and reads it, it only keeps watching and notifying, without switching versions again; if a third image appears, a newer release has taken over and the watchdog does not overwrite it. $U$, $W$ and $L$ have no built-in defaults and must come from measured switch and health-check durations; the documentation uses $U=W=180$ s and $L=3$ as an example.
 
 ![Platform release and rollback](docs/images/flow-06-release.svg)
 
 *Figure 13 | Platform release and rollback.*
 
-Undo does not rely on a fixed phrase. The user can say it any way, as long as he means he does not want this version. Yimi calls `skills_hub(action="release_rollback")`, the user's own words are queued as the reason, and the production host undoes the latest switch at the next idle moment. It runs only if the version currently running is exactly the one brought up by the latest switch; otherwise it refuses and says why, so that saying it twice does not switch back to the version just undone. Version rollback swaps only programs and configuration; it does not restore the database or undo external actions that already happened. The cleanup command keeps only two versions, the current one and the previous one.
+Undo does not rely on a fixed phrase. The user can say it any way, as long as he means he does not want this version. Yimi calls `skills_hub(action="release_rollback")`, the user's own words are queued as the reason, and, for compatible releases, the production host undoes the latest switch at the next idle moment. It runs only if the version currently running is exactly the one brought up by the latest switch; otherwise it refuses and says why, so that saying it twice does not switch back to the version just undone. Version rollback swaps only programs and configuration; it does not restore the database or undo external actions that already happened. Cleanup preserves the current and previous releases by default; it can retire the previous release when explicitly requested.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 #### 4.3 Learning from experience
 

@@ -217,14 +217,17 @@ def test_rollback_and_watchdog_failures_reuse_same_task_failure_id(tmp_path, mon
 def test_native_release_confirmation_asks_once_and_persists_actual_owner_choice(tmp_path, monkeypatch):
     sys.path.insert(0, str(Path(__file__).parents[2] / 'integrations/hermes'))
     from personal_aios.release_consent import release_decide
-    import gateway.run_scope as scope
+    from integrations.hermes import yimi_call_context as yimi_gateway
     import tools.approval as approval
     import tools.approval_gateway_wait as wait
     status = tmp_path / 'status/0123456789ab.json'
     status.parent.mkdir()
     release_build.write(status, {'state': 'awaiting_owner', 'base': 'b' * 40, 'commit': 'c' * 40,
                                 'protected_paths': ['deploy/cloud/release.py'], 'origin': ORIGIN})
-    monkeypatch.setattr(scope, 'current_scope', lambda: 'owner')
+    ids = {'session_id': 'session-original', 'task_id': 'task-original', 'turn_id': 'turn-original',
+           'tool_call_id': 'confirm-call', 'api_request_id': 'request-original'}
+    context = {'run_id': 'run-original', 'session_id': 'session-original', 'tool_call_id': 'confirm-call'}
+    monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
     monkeypatch.setattr(approval, '_gateway_notify_cb', lambda key: lambda value: None)
     questions = []
     def answer(key, notify, question):
@@ -237,9 +240,16 @@ def test_native_release_confirmation_asks_once_and_persists_actual_owner_choice(
     from types import SimpleNamespace
     import gateway.session_context as session_context
     import tools.approval_context as approval_context
-    monkeypatch.setattr(session_context, 'get_api_run_id', lambda sid: 'run-original')
     token = approval_context._approval_tool_call_id.set('confirm-call')
-    provider = SimpleNamespace(_request=lambda *a: {'allow_owner_mutation': True, 'principal_id': ORIGIN['principal_id']})
+    platform_calls, owner_calls = [], []
+    owner = {'allow_owner_mutation': True, 'principal_id': ORIGIN['principal_id']}
+    def gateway_request(path, body, **kwargs):
+        platform_calls.append((path, body))
+        return {'context': dict(context)}
+    def owner_request(path, body):
+        owner_calls.append((path, body))
+        return owner
+    provider = SimpleNamespace(_gateway_request=gateway_request, _request=owner_request)
     first = release_decide(tmp_path, '0123456789ab', provider, 'session-original')
     assert first['approved'] is True and first['principal_id'] == ORIGIN['principal_id']
     assert first['confirmed_by'] == ORIGIN['principal_id']
@@ -253,37 +263,34 @@ def test_native_release_confirmation_asks_once_and_persists_actual_owner_choice(
     second = release_decide(tmp_path, '0123456789ab', provider, 'session-original')
     assert second['commit'] == rebased['commit'] and not second['reused'] and len(questions) == 2
     assert (tmp_path / ('decisions/0123456789ab-' + first['commit'] + '.json')).exists()
-    provider._request = lambda *a: {'allow_owner_mutation': True, 'principal_id': 'different-owner'}
+    owner['principal_id'] = 'different-owner'
     with pytest.raises(ValueError, match='RELEASE_OWNER_MISMATCH'):
         release_decide(tmp_path, '0123456789ab', provider, 'session-original')
     assert questions[0]['allow_session'] is False and questions[0]['allow_permanent'] is False
-    provider._request = lambda *a: {'allow_owner_mutation': True, 'principal_id': ORIGIN['principal_id']}
+    owner['principal_id'] = ORIGIN['principal_id']
     (tmp_path / 'decisions/0123456789ab.json').unlink()
     for choice in ('once', 'deny'):
         monkeypatch.setattr(wait, '_await_gateway_decision', lambda *a: {'resolved': True, 'choice': choice})
         with pytest.raises(ValueError, match='RELEASE_CONFIRMATION_RECEIPT_REQUIRED'):
             release_decide(tmp_path, '0123456789ab', provider, 'session-original')
     assert not (tmp_path / 'decisions/0123456789ab.json').exists()
+    assert [action for action, _ in platform_calls] == [
+        'tool-context', 'source-receipt', 'tool-context', 'source-receipt',
+        'tool-context', 'source-receipt', 'tool-context', 'tool-context', 'tool-context']
+    assert [body for action, body in platform_calls if action == 'tool-context'] == [ids] * 6
+    decisions = [body for action, body in platform_calls if action == 'source-receipt']
+    for body, commit in zip(decisions, (first['commit'], first['commit'], second['commit']), strict=True):
+        assert set(body) == {*ids, 'source', 'receipt'}
+        assert {key: body[key] for key in ids} == ids and body['source'] == 'release:decision'
+        receipt = body['receipt']
+        assert receipt['status'] == {'state': 'succeeded', 'reason_code': 'owner_approved'}
+        assert receipt['effects'] == []  # Authorization does not claim a release was executed.
+        values = {item['key']: item['value'] for item in receipt['values']}
+        assert values['commit'] == commit and values['confirmed_by'] == ORIGIN['principal_id']
+        assert values['request_id'] == '0123456789ab' and values['decision'] == 'approved'
+        assert values['confirmation_id'] == 'native-card-1'
+    assert owner_calls == [('/internal/hermes/schedule-context', {'context': context})] * 6
     approval_context._approval_tool_call_id.reset(token)
-
-
-def test_native_ordinary_patch_and_lock_metadata_do_not_require_owner_baseline_consent(repo):
-    patch = repo.work / release_source.H / 'native-context.patch'
-    lock = repo.work / release_source.H / 'producer.lock.json'
-    patch.parent.mkdir(parents=True, exist_ok=True)
-    baseline = 'diff --git a/gateway/run_scope.py b/gateway/run_scope.py\n--- a/gateway/run_scope.py\n+++ b/gateway/run_scope.py\n@@ -1 +1 @@\n-old boundary\n+owner boundary\n'
-    patch.write_text(baseline)
-    release_build.write(lock, {'upstream': {'commit': 'b' * 40}, 'patch': {'path': 'native-context.patch'}, 'result_tree': 'old'})
-    git(repo.work, 'add', '.')
-    git(repo.work, 'commit', '-qm', 'native baseline')
-    base = git(repo.work, 'rev-parse', 'HEAD')
-    patch.write_text(baseline + 'diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py\n@@ -1 +1 @@\n-old prompt\n+new prompt\n')
-    release_build.write(lock, {'upstream': {'commit': 'b' * 40}, 'patch': {'path': 'native-context.patch'}, 'result_tree': 'new'})
-    git(repo.work, 'commit', '-qam', 'ordinary native feature')
-    assert release_source.protected_changes(repo.work, base, 'HEAD') == []
-    patch.write_text(patch.read_text().replace('+owner boundary', '+changed owner boundary'))
-    git(repo.work, 'commit', '-qam', 'native authority change')
-    assert release_source.protected_changes(repo.work, base, 'HEAD') == ['native:gateway/run_scope.py']
 
 
 def test_production_ignores_candidate_claimed_consent_and_ships_only_bound_owner_yes(tmp_path, monkeypatch, repo):

@@ -44,11 +44,18 @@ export interface MediaProviderPorts {
     detector?: VadStreamFactory;
 }
 export async function configureMediaReplay(storage: StoragePort, incoming: unknown, maxEventBytes: number,
-    fetcher: typeof fetch = fetch, source?: MediaCompositionSource, provided?: MediaProviderPorts, localModels?:ReturnType<typeof import('../model-settings-local-runtime.ts').localSpeechRuntime>) {
+    fetcher: typeof fetch = fetch, source?: MediaCompositionSource, provided?: MediaProviderPorts, localModels?:ReturnType<typeof import('../model-settings-local-runtime.ts').localSpeechRuntime>, modelSettings?:import('../model-settings.ts').ModelSettingsAuthority) {
     if(source?.continuous)source={...source,continuous:{...source.continuous,budget:{...source.continuous.budget}}};
-    if (source) check(typeof source.withAppendAdmission === 'function' && typeof source.authorizeClockMaps === 'function' &&
-        ['calibrated','receipt_estimated','synthetic'].includes(source.clockEvidence), 'PRODUCTION_MEDIA_AUTHORITY_NOT_CONFIGURED', 503);
     const config = parseMediaReplayConfiguration(incoming, !!source);
+    let windows:import('./windows-vision-worker.ts').WindowsVisionConfig|undefined,windowsKey:string|undefined;
+    if(config.windows_vision&&!provided){
+        check(modelSettings,'WINDOWS_VISION_MODEL_SETTINGS_REQUIRED',503);
+        const profile='owner',revision=modelSettings.read().groups.brain.effective,
+            route=modelSettings.resolve(modelSettings.environment_id,profile,'visual.windows',revision);
+        check(!route.disabled&&route.provider?.wire_protocol==='chat_completions'&&!route.ordered_fallbacks.length,'WINDOWS_VISION_ROUTE_UNSUPPORTED',409);
+        windows={...config.windows_vision.config,base_url:route.provider.base_url,model:route.model_id!};
+        windowsKey=route.credential_handle?modelSettings.credential({environment_id:modelSettings.environment_id,profile,revision,handle:route.credential_handle}):undefined;
+    }
     check(!source?.continuous||config.audio,'CONTINUOUS_AUDIO_CONFIGURATION_REQUIRED',503);
     check(!source || source.clockEvidence !== 'synthetic' || config.fixture_only,
         'SYNTHETIC_SOURCE_REQUIRES_FIXTURE_CONFIGURATION', 503);
@@ -86,14 +93,14 @@ export async function configureMediaReplay(storage: StoragePort, incoming: unkno
     if (config.audio) workers.set(LOCAL_SHERPA_AUDIO, new SherpaAudioWorker(speech, detector, source?.speakers));
     // The same engine and registry analyse a wake turn's request as one speaker turn.
     if (config.audio) workers.set(LOCAL_SHERPA_TURN, new SherpaAudioWorker(speech, detector, source?.speakers, 'turn'));
-    if (config.windows_vision) workers.set('windows-vision', new WindowsVisionWorker(config.windows_vision.config, fetcher));
+    if (windows) workers.set('windows-vision', new WindowsVisionWorker(windows, fetcher, windowsKey));
     const identityWorker=config.audio&&source?.speakers?new SherpaAudioWorker(speech,detector,source.speakers,'turn'):undefined;
     const voiceIdentity=provided?provided.voiceIdentity:identityWorker?async(request:import('./processing.ts').WorkerRequest,signal:AbortSignal)=>
         ({result:await identityWorker.analyzeIdentity(request,signal),capability:sherpaAudioCapability(await speech(),true,'turn')}):undefined;
     const processor = new MediaProcessor(storage, provided ? new Map(provided.workers) : workers, config.processing);
     async function availability(path: string) {
-        const url = new URL(path, config.windows_vision!.config.base_url.replace(/\/$/u,'')+'/');
-        const response = await fetcher(url, {redirect: 'error', signal: AbortSignal.timeout(5000)});
+        const url = new URL(path, windows!.base_url.replace(/\/$/u,'')+'/');
+        const response = await fetcher(url, {redirect: 'error',...(windowsKey?{headers:{Authorization:`Bearer ${windowsKey}`}}:{}), signal: AbortSignal.timeout(5000)});
         check(response.ok, 'WINDOWS_AVAILABILITY_FAILED', 503);
         const text = await response.text();
         check(Buffer.byteLength(text) <= 65536, 'AVAILABILITY_RESPONSE_BUDGET');
@@ -108,13 +115,13 @@ export async function configureMediaReplay(storage: StoragePort, incoming: unkno
             try { result.push(sherpaAudioCapability(await speech(), source?.speakers !== undefined)); }
             catch { /* Unverified, missing or closed local models remain unavailable to source selection. */ }
         }
-        if (required.has('visual') && config.windows_vision) {
+        if (required.has('visual') && config.windows_vision && windows) {
             let verified = false;
             try {
                 const evidence = config.windows_vision.verified_record ?
                     await readEvidenceFile(config.windows_vision.verified_record) as {model?: unknown;
                         validation?: {image_data_png_nonempty_correct?: unknown; image_counterfactual_correct?: unknown}} : undefined;
-                verified = evidence?.model === config.windows_vision.config.model &&
+                verified = evidence?.model === windows.model &&
                     evidence.validation?.image_data_png_nonempty_correct === true &&
                     evidence.validation?.image_counterfactual_correct === true;
             } catch { /* Unreadable or changed evidence cannot establish protocol support. */ }
@@ -126,7 +133,7 @@ export async function configureMediaReplay(storage: StoragePort, incoming: unkno
                 models: Array.isArray(models) ? models.flatMap((model: {id?: unknown} | null) =>
                     model && typeof model.id === 'string' ? [model.id] : []) : [],
                 verified_png: verified, verified_counterfactual: verified};
-            result.push(windowsVisionCapability(config.windows_vision.config, snapshot));
+            result.push(windowsVisionCapability(windows, snapshot));
         }
         return result;
     };

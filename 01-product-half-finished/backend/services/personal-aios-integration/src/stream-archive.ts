@@ -25,6 +25,7 @@ export interface JournalRevision {
   schema:'paios.stream.delta.v2'; raw_ref:string; revision:number; parent:string|null;
   event:BoundEvent; chunk:StoredChunk; total_bytes:number; payload_sha256:string;
 }
+interface HeadPreparation {active:boolean; legacy?:boolean; journal:JournalState; head:StreamManifest|null}
 interface JournalState {entries:JournalRevision[]; chunks:StoredChunk[]; slots:Map<string,JournalRevision>; tracks:Map<string,StoredChunk>; firsts:Map<string,{chunk:StoredChunk;revision:number}>}
 const slot=(c:TrackChunk)=>digest([c.track_id,c.stream_epoch,c.seq]);
 const track=(c:TrackChunk)=>digest([c.track_id,c.stream_epoch]);
@@ -63,6 +64,7 @@ export interface StreamReadSelection {
 }
 export interface VerifiedStreamRecord {manifest: StreamManifest; chunks: {chunk: StoredChunk; bytes: Uint8Array; source_ref: string}[];
   total_bytes: number; payload_sha256: string; selected_bytes: number; selection: StreamReadSelection}
+export interface StreamDeletionProof {revision:number;hashes:string[]}
 const bytes = (v: unknown): Uint8Array => new TextEncoder().encode(canonical(v));
 const parse = <T>(v: Uint8Array): T => JSON.parse(new TextDecoder().decode(v)) as T;
 const absent = (e: unknown): boolean => (e as NodeJS.ErrnoException).code === 'ENOENT';
@@ -123,12 +125,18 @@ export class StreamArchive {
     check(Object.values(budget).every(n => Number.isSafeInteger(n) && n > 0), 'INVALID_STREAM_BUDGET');
   }
   private readonly journals=new Map<string,JournalState>();
-  private journalTail:Promise<unknown>=Promise.resolve();
+  private readonly headPreparations=new Map<string,HeadPreparation>();
+  private readonly deletionPreparations=new WeakMap<StreamDeletionProof,JournalState>();
+  private readonly journalTails=new Map<string,Promise<unknown>>();
   private journalPending=0;
-  private journalWork<T>(run:()=>Promise<T>):Promise<T>{
+  private journalWork<T>(rawRef:string,run:()=>Promise<T>):Promise<T>{
     check(this.journalPending<this.budget.max_chunks,'STREAM_APPEND_CONTENTION',429);this.journalPending++;
-    const work=this.journalTail.then(run).finally(()=>this.journalPending--);
-    this.journalTail=work.catch(()=>undefined);return work;
+    // Only one raw source shares a mutable prefix. Unrelated capture lanes need not wait for its replay.
+    let tail:Promise<unknown>;
+    const work=(this.journalTails.get(rawRef)??Promise.resolve()).then(run).finally(()=>{
+      this.journalPending--;if(this.journalTails.get(rawRef)===tail)this.journalTails.delete(rawRef);
+    });
+    tail=work.catch(()=>undefined);this.journalTails.set(rawRef,tail);return work;
   }
   private async isLegacy(rawRef:string):Promise<boolean>{
     check(/^l5:[a-f0-9]{64}$/u.test(rawRef),'INVALID_RAW_REF');
@@ -137,13 +145,14 @@ export class StreamArchive {
     const m=parse<{schema:string}>(data);check(['paios.stream.v1','paios.stream.delta.v2'].includes(m.schema),'STREAM_REVISION_INTEGRITY',500);
     return m.schema==='paios.stream.v1';
   }
-  private async journal(rawRef:string,through=this.budget.max_revisions,checkpoint?:()=>Promise<void>):Promise<JournalState>{
+  private async journal(rawRef:string,through=this.budget.max_revisions,checkpoint?:()=>Promise<void>,prepared?:JournalState):Promise<JournalState>{
     check(/^l5:[a-f0-9]{64}$/u.test(rawRef),'INVALID_RAW_REF');
     // Least recently used lanes leave first. The bound is in entries, not lanes (~2 KB of heap each): 16 full lanes per
     // archive held ~190 MB, growing ~1 MiB/min per live 100 ms PCM lane. A re-read lane is re-verified.
-    let state:JournalState=(!checkpoint?this.journals.get(rawRef):undefined)??{entries:[],chunks:[],slots:new Map(),tracks:new Map(),firsts:new Map()};
+    let state:JournalState=prepared??(!checkpoint?this.journals.get(rawRef):undefined)??{entries:[],chunks:[],slots:new Map(),tracks:new Map(),firsts:new Map()};
     if(!checkpoint){this.journals.delete(rawRef);this.journals.set(rawRef,state);}
-    for(let n=state.entries.length+1;n<=through;n++){
+    const loaded=state.entries.length;
+    for(let n=loaded+1;n<=through;n++){
       await checkpoint?.();
       let data:Uint8Array;try{data=await this.storage.read('stream-revisions',this.key(rawRef,n));}
       catch(e){if(absent(e))break;throw e;}
@@ -153,6 +162,7 @@ export class StreamArchive {
         j.event.origin==='device_observation'&&j.event.user_identity==='unknown'&&
         rawRef===`l5:${digest({event_id:j.event.event_id,principal_id:j.event.principal_id,device_id:j.event.device_id})}`,
         'STREAM_REVISION_INTEGRITY',500);
+      if(prepared)await checkpoint?.();
       let object:Uint8Array;try{object=await this.storage.read('stream-revisions',digest(j));}
       catch(e){if(absent(e))check(false,'STREAM_REVISION_INTEGRITY',500);throw e;}
       check(canonical(parse(object))===canonical(j),'STREAM_REVISION_INTEGRITY',500);
@@ -163,6 +173,8 @@ export class StreamArchive {
         n<=this.budget.max_chunks&&j.payload_sha256===rolling(prior?.payload_sha256??null,c.object_hash),'STREAM_BUDGET_EXCEEDED',413);
       deepFreeze(j);if(!state.firsts.has(track(c)))state.firsts.set(track(c),{chunk:c,revision:n});
       state.entries.push(j);state.chunks.push(c);state.slots.set(slot(c),j);state.tracks.set(track(c),c);
+      // Records-layout reads resolve from synchronous SQLite; awaiting them alone can starve capture I/O.
+      if((n-loaded)%64===0)await new Promise<void>(resolve=>setImmediate(resolve));
     }
     if(checkpoint)return state;
     let cached=0;for(const lane of this.journals.values())cached+=lane.entries.length;
@@ -200,10 +212,11 @@ export class StreamArchive {
   }
   private async publishJournal(j:JournalRevision):Promise<JournalRevision>{
     const encoded=bytes(j),key=digest(j),alias=this.key(j.raw_ref,j.revision);
-    if(this.storage.publishAliased)return parse(await this.storage.publishAliased('stream-revisions',key,alias,encoded));
-    const commit=await this.storage.publish('stream-revisions',key,encoded);
-    check(canonical(parse(commit))===canonical(j),'STREAM_REVISION_INTEGRITY',500);
-    return parse(await this.storage.publish('stream-revisions',alias,encoded));
+    try{if(this.storage.publishAliased)return parse(await this.storage.publishAliased('stream-revisions',key,alias,encoded));
+      const commit=await this.storage.publish('stream-revisions',key,encoded);
+      check(canonical(parse(commit))===canonical(j),'STREAM_REVISION_INTEGRITY',500);
+      return parse(await this.storage.publish('stream-revisions',alias,encoded));
+    }finally{this.storage.noteTierProducer?.(j.raw_ref);}
   }
   private journalRecords(j:JournalRevision){return [digest(j),this.key(j.raw_ref,j.revision)].map(key=>({namespace:'stream-revisions',key}));}
   private receipt(j:JournalRevision):ArchivedEvent{return {...j.event,raw_ref:j.raw_ref,archive_revision:digest(j),
@@ -215,17 +228,84 @@ export class StreamArchive {
     if(end.pending?.some(p=>p.fingerprint===chunk.fingerprint))return;
     check(false,'STREAM_ALREADY_FINAL',409);
   }
-  async head(rawRef:string,options:{checkpoint?:()=>Promise<void>}={}):Promise<StreamManifest|null>{
+  /** Discard maintenance-only proof preparation, including an in-flight preparation. */
+  invalidateHead(rawRef:string):void{this.headPreparations.delete(rawRef);}
+  private async resumableHead(rawRef:string,checkpoint:()=>Promise<void>,deferred?:(error:unknown)=>boolean):Promise<StreamManifest|null>{
+    let preparation=this.headPreparations.get(rawRef);
+    check(!preparation?.active,'STREAM_HEAD_CONTENTION',429);
+    if(!preparation){
+      if(this.headPreparations.size>=JOURNAL_CACHE_LANES){
+        const idle=[...this.headPreparations].find(([,value])=>!value.active);
+        check(idle,'STREAM_HEAD_CONTENTION',429);this.headPreparations.delete(idle[0]);
+      }
+      preparation={active:false,journal:{entries:[],chunks:[],slots:new Map(),tracks:new Map(),firsts:new Map()},head:null};
+    }
+    const pending=preparation;
+    this.headPreparations.delete(rawRef);this.headPreparations.set(rawRef,pending);pending.active=true;
+    let checkpointFailed=false;
+    const tick=async()=>{try{await checkpoint();}catch(error){checkpointFailed=true;throw error;}
+      check(this.headPreparations.get(rawRef)===pending,'STREAM_HEAD_INVALIDATED',409);};
+    try{
+      await tick();
+      await requireRawAvailable(this.storage,rawRef);
+      const boundary=pending.legacy?pending.head:pending.journal.entries.at(-1);
+      if(boundary){
+        await tick();
+        let current:Uint8Array|undefined;
+        try{current=await this.storage.read('stream-revisions',this.key(rawRef,boundary.revision));}
+        catch(error){if(!absent(error))throw error;}
+        if(!current||digest(parse(current))!==digest(boundary)){
+          delete pending.legacy;pending.head=null;
+          pending.journal={entries:[],chunks:[],slots:new Map(),tracks:new Map(),firsts:new Map()};
+        }
+      }
+      if(pending.legacy===undefined){await tick();pending.legacy=await this.isLegacy(rawRef);}
+      let result:StreamManifest|null;
+      if(pending.legacy)result=await this.legacyHead(rawRef,tick,pending.head,m=>{pending.head=m;});
+      else{
+        const state=await this.journal(rawRef,undefined,tick,pending.journal);
+        result=state.entries.length?this.materialize(state,state.entries.length):null;
+      }
+      await tick();await requireRawAvailable(this.storage,rawRef);
+      check(this.headPreparations.get(rawRef)===pending,'STREAM_HEAD_INVALIDATED',409);
+      this.headPreparations.delete(rawRef);return result;
+    }catch(error){
+      if(!checkpointFailed&&!deferred?.(error)&&this.headPreparations.get(rawRef)===pending)this.headPreparations.delete(rawRef);
+      throw error;
+    }finally{pending.active=false;}
+  }
+  async head(rawRef:string,options:{checkpoint?:()=>Promise<void>;resume?:boolean;deferred?:(error:unknown)=>boolean}={}):Promise<StreamManifest|null>{
+    if(options.resume){check(options.checkpoint,'STREAM_HEAD_CHECKPOINT_REQUIRED');return this.resumableHead(rawRef,options.checkpoint,options.deferred);}
     await requireRawAvailable(this.storage,rawRef);
     if(await this.isLegacy(rawRef))return this.legacyHead(rawRef,options.checkpoint);
     if(options.checkpoint){const state=await this.journal(rawRef,undefined,options.checkpoint);return state.entries.length?this.materialize(state,state.entries.length):null;}
-    return this.journalWork(async()=>{const s=await this.journal(rawRef);return s.entries.length?this.materialize(s,s.entries.length):null;});
+    return this.journalWork(rawRef,async()=>{const s=await this.journal(rawRef);return s.entries.length?this.materialize(s,s.entries.length):null;});
+  }
+  /** Verify an immutable deletion snapshot without holding the append journal queue. */
+  async deletionProof(rawRef:string,principal:string,previous?:StreamDeletionProof):Promise<StreamDeletionProof|null>{
+    let steps=0;const checkpoint=async()=>{if(++steps%64===0)await new Promise<void>(resolve=>setImmediate(resolve));};
+    await requireRawAvailable(this.storage,rawRef);
+    if(await this.isLegacy(rawRef)){
+      const head=await this.legacyHead(rawRef,checkpoint);if(!head)return null;
+      const manifest=(await this.legacyReadRecord(rawRef,principal,streamManifestRevision(head),{proof_only:true})).manifest;
+      return {revision:manifest.revision,hashes:manifest.chunks.map(chunk=>chunk.object_hash)};
+    }
+    const state=(previous&&this.deletionPreparations.get(previous))??{entries:[],chunks:[],slots:new Map(),tracks:new Map(),firsts:new Map()};
+    const boundary=state.entries.at(-1);
+    if(boundary){
+      check(boundary.raw_ref===rawRef&&boundary.event.principal_id===principal,'RAW_ACCESS_DENIED',403);
+      check(digest(parse(await this.storage.read('stream-revisions',this.key(rawRef,boundary.revision))))===digest(boundary),'STREAM_REVISION_INTEGRITY',500);
+    }
+    await this.journal(rawRef,undefined,checkpoint,state);const first=state.entries[0];if(!first)return null;
+    check(first.event.principal_id===principal,'RAW_ACCESS_DENIED',403);
+    const proof={revision:state.entries.length,hashes:state.chunks.map(chunk=>chunk.object_hash)};
+    this.deletionPreparations.set(proof,state);return proof;
   }
   async readRecord(rawRef:string,principal:string,revision:string,options:StreamReadOptions={}):Promise<VerifiedStreamRecord>{
     options=structuredClone(options);
     await requireRawAvailable(this.storage,rawRef);
     if(await this.isLegacy(rawRef))return this.legacyReadRecord(rawRef,principal,revision,options);
-    const m=await this.journalWork(async()=>{
+    const m=await this.journalWork(rawRef,async()=>{
       const j=await this.pinned(rawRef,principal,revision),s=await this.journal(rawRef,j.revision);return this.materialize(s,j.revision);});
     check(streamManifestRevision(m)===revision,'STREAM_REVISION_INTEGRITY',500);
     if(options.source_range!==undefined){check(options.source_range!==null&&typeof options.source_range==='object'&&!Array.isArray(options.source_range),'INVALID_TIME_RANGE');validateRange(options.source_range);}
@@ -263,7 +343,7 @@ export class StreamArchive {
       const tracks=new Map<string,StoredChunk>();for(const c of record.manifest.chunks)if(!tracks.has(track(c)))tracks.set(track(c),c);
       return {event:archived,tracks:[...tracks.values()]};
     }
-    return this.journalWork(async()=>{
+    return this.journalWork(event.raw_ref,async()=>{
       const j=await this.pinned(event.raw_ref,event.principal_id,event.archive_revision),state=await this.journal(event.raw_ref,j.revision);
       check(state.entries.length>=j.revision&&canonical(this.receipt(j))===canonical(event),'STREAM_REVISION_INTEGRITY',500);
       return structuredClone({event:this.receipt(j),tracks:[...state.firsts.values()].filter(x=>x.revision<=j.revision).map(x=>x.chunk)});
@@ -277,7 +357,7 @@ export class StreamArchive {
       const r=await this.legacyReadRecord(event.raw_ref,event.principal_id,event.archive_revision,{source_range:chunk.source_range,track_ids:[chunk.track_id],maxReadBytes:maxBytes});
       check(r.chunks.length===1,'CONTINUOUS_EXACT_CHUNK_REQUIRED');return r.chunks[0]!;
     }
-    const selected=await this.journalWork(async()=>{
+    const selected=await this.journalWork(event.raw_ref,async()=>{
       const j=await this.pinned(event.raw_ref,event.principal_id,event.archive_revision),s=await this.journal(event.raw_ref,j.revision);
       check(canonical(this.receipt(j))===canonical(event)&&s.entries.length>=j.revision,'CONTINUOUS_SOURCE_SELECTION');
       // The requested frame must be the delta that the supplied durable receipt commits.
@@ -294,10 +374,9 @@ export class StreamArchive {
     return data;
   }
   private key(rawRef: string, revision: number): string {return digest([rawRef, revision]);}
-  private async legacyHead(rawRef: string,checkpoint?:()=>Promise<void>): Promise<StreamManifest | null> {
+  private async legacyHead(rawRef: string,checkpoint?:()=>Promise<void>,previous:StreamManifest|null=null,progress?:(head:StreamManifest)=>void): Promise<StreamManifest | null> {
     check(/^l5:[a-f0-9]{64}$/u.test(rawRef), 'INVALID_RAW_REF');
-    let previous: StreamManifest | null = null;
-    for (let n=1; n<=this.budget.max_revisions; n++) {
+    for (let n=(previous?.revision??0)+1; n<=this.budget.max_revisions; n++) {
       await checkpoint?.();
       let stored: Uint8Array;
       try {stored = await this.storage.read('stream-revisions', this.key(rawRef,n));}
@@ -305,7 +384,7 @@ export class StreamArchive {
       const manifest = parse<StreamManifest>(stored);
       check(manifest.schema === 'paios.stream.v1' && manifest.raw_ref === rawRef && manifest.revision === n &&
         manifest.parent === (previous ? digest(previous) : null), 'STREAM_REVISION_INTEGRITY', 500);
-      previous = manifest;
+      previous = manifest;progress?.(manifest);
     }
     return previous;
   }
@@ -313,7 +392,7 @@ export class StreamArchive {
     await requireRawAvailable(this.storage,rawRef);
     check(Number.isSafeInteger(n)&&n>0&&n<=this.budget.max_revisions,'INVALID_ARCHIVE_REVISION');
     if(await this.isLegacy(rawRef))return this.legacyRevision(rawRef,n);
-    return this.journalWork(async()=>{const state=await this.journal(rawRef,n);check(state.entries.length>=n,'ARCHIVE_REVISION_CONFLICT',409);return this.materialize(state,n);});
+    return this.journalWork(rawRef,async()=>{const state=await this.journal(rawRef,n);check(state.entries.length>=n,'ARCHIVE_REVISION_CONFLICT',409);return this.materialize(state,n);});
   }
   private async legacyRevision(rawRef: string, n: number): Promise<StreamManifest> {
     check(Number.isSafeInteger(n) && n > 0 && n <= this.budget.max_revisions, 'INVALID_ARCHIVE_REVISION');
@@ -415,36 +494,50 @@ export class StreamArchive {
   }
   async append(event: RawEvent, trusted: TrustedContext, receivedAt: string, chunk: TrackChunk): Promise<{event: ArchivedEvent; chunk: StoredChunk}> {
     ({event,trusted,chunk}=structuredClone({event,trusted,chunk}));
-    return this.storage.withOriginalWrite?this.storage.withOriginalWrite(()=>this.appendOwned(event,trusted,receivedAt,chunk)):this.appendOwned(event,trusted,receivedAt,chunk);
+    return this.appendOwned(event,trusted,receivedAt,chunk);
   }
   validateInput(event:RawEvent,trusted:TrustedContext,receivedAt:string,chunk:TrackChunk){this.prepare(event,trusted,receivedAt,chunk);}
   private async appendOwned(event:RawEvent,trusted:TrustedContext,receivedAt:string,chunk:TrackChunk):Promise<{event:ArchivedEvent;chunk:StoredChunk}>{
     const {bound,payload,rawRef,objectHash,record}=this.prepare(event,trusted,receivedAt,chunk);
     await requireRawAvailable(this.storage,rawRef);
-    return this.journalWork(async()=>{
+    return this.journalWork(rawRef,async()=>{
       if(await this.isLegacy(rawRef)){const legacy=await this.legacyAppend(event,trusted,receivedAt,chunk);
         const stored=legacy.manifest.chunks.find(c=>sameTrack(c,chunk)&&c.seq===chunk.seq)!;return {event:legacy.event,chunk:structuredClone(stored)};}
       for(let attempts=0;attempts<this.budget.max_revisions;attempts++){
-        const state=await this.journal(rawRef),previous=state.entries.at(-1);
-        if(previous)check(digest(identity(previous.event))===digest(identity(bound)),'STREAM_IDENTITY_CONFLICT',409);
-        const existing=state.slots.get(slot(record));
-        if(existing){check(existing.chunk.fingerprint===record.fingerprint,'CHUNK_IDENTITY_CONFLICT',409);
-          const committed=existing;
-          await this.storage.trackSessionRecords?.(rawRef,this.journalRecords(committed));
-          check(digest(await this.publishJournal(committed))===digest(committed),'STREAM_REVISION_INTEGRITY',500);
-          return {event:this.receipt(committed),chunk:structuredClone(existing.chunk)};}
-        const descriptor=state.tracks.get(track(record));if(descriptor)this.checkDescriptor(descriptor,record);
-        await this.requireOpen(rawRef,record);
-        const n=state.entries.length+1,total=(previous?.total_bytes??0)+record.bytes;
-        check(n<=this.budget.max_chunks&&total<=this.budget.max_total_bytes,'STREAM_BUDGET_EXCEEDED',413);
-        check(n<=this.budget.max_revisions,'STREAM_REVISION_BUDGET_EXCEEDED',413);
-        const j:JournalRevision={schema:'paios.stream.delta.v2',raw_ref:rawRef,revision:n,parent:previous?digest(previous):null,
-          event:previous?.event??bound,chunk:record,total_bytes:total,payload_sha256:rolling(previous?.payload_sha256??null,objectHash)};
-        await this.storage.trackSessionRecords?.(rawRef,[{namespace:'objects',key:objectHash},...this.journalRecords(j)]);
-        const object=await this.storage.publish('objects',objectHash,payload);check(sha256(object)===objectHash,'STREAM_OBJECT_INTEGRITY',500);
-        const winner=await this.publishJournal(j);
-        // Only the slot winner commits a revision. Losing content-addressed proposals remain unreferenced.
-        if(digest(winner)===digest(j)){await this.journal(rawRef,n);return {event:this.receipt(j),chunk:structuredClone(record)};}
+        const state=await this.journal(rawRef);
+        // Load the immutable prefix before taking the capture/publication fence. Reads take
+        // journalWork before pinRead's fence; all append paths must use the same lock order.
+        const result=await withRawPublication(this.storage,rawRef,async()=>{
+          const previous=state.entries.at(-1);
+          if(previous)check(digest(identity(previous.event))===digest(identity(bound)),'STREAM_IDENTITY_CONFLICT',409);
+          const existing=state.slots.get(slot(record));
+          if(existing){check(existing.chunk.fingerprint===record.fingerprint,'CHUNK_IDENTITY_CONFLICT',409);
+            const committed=existing;
+            await this.storage.trackSessionRecords?.(rawRef,this.journalRecords(committed));
+            // The verified slot and content already exist. Re-fence their durability without
+            // asking publishAliased to re-read a cold duplicate under the capture fence.
+            if(this.storage.flushNamespace)await this.storage.flushNamespace('stream-revisions');
+            else check(digest(await this.publishJournal(committed))===digest(committed),'STREAM_REVISION_INTEGRITY',500);
+            return {event:this.receipt(committed),chunk:structuredClone(existing.chunk)};}
+          const descriptor=state.tracks.get(track(record));if(descriptor)this.checkDescriptor(descriptor,record);
+          await this.requireOpen(rawRef,record);
+          const n=state.entries.length+1,total=(previous?.total_bytes??0)+record.bytes;
+          check(n<=this.budget.max_chunks&&total<=this.budget.max_total_bytes,'STREAM_BUDGET_EXCEEDED',413);
+          check(n<=this.budget.max_revisions,'STREAM_REVISION_BUDGET_EXCEEDED',413);
+          const j:JournalRevision={schema:'paios.stream.delta.v2',raw_ref:rawRef,revision:n,parent:previous?digest(previous):null,
+            event:previous?.event??bound,chunk:record,total_bytes:total,payload_sha256:rolling(previous?.payload_sha256??null,objectHash)};
+          await this.storage.trackSessionRecords?.(rawRef,[{namespace:'objects',key:objectHash},...this.journalRecords(j)]);
+          const object=await this.storage.publish('objects',objectHash,payload);check(sha256(object)===objectHash,'STREAM_OBJECT_INTEGRITY',500);
+          const winner=await this.publishJournal(j);
+          // Only the slot winner commits a revision. Losing content-addressed proposals remain unreferenced.
+          if(digest(winner)===digest(j))return {event:this.receipt(j),chunk:structuredClone(record)};
+          return null;
+        });
+        // Refresh winners outside the fence, including another process's winning slot.
+        if(result){
+          if(!state.slots.has(slot(record)))await this.journal(rawRef,state.entries.length+1);
+          return result;
+        }
       }
       throw new Error('STREAM_APPEND_CONTENTION');
     });
@@ -460,7 +553,7 @@ export class StreamArchive {
     const records=inputs.map(x=>this.prepare(x.event,x.trusted,x.received_at,x.chunk)),rawRef=records[0]!.rawRef;
     await requireRawAvailable(this.storage,rawRef);
     check(records.every(x=>x.rawRef===rawRef&&digest(identity(x.bound))===digest(identity(records[0]!.bound))),'STREAM_BATCH_IDENTITY_CONFLICT',409);
-    const work=()=>this.journalWork(async()=>{
+    return this.journalWork(rawRef,async()=>{
       await requireRawAvailable(this.storage,rawRef);
       if(await this.isLegacy(rawRef)){const results=[];for(const x of inputs){const value=await this.legacyAppend(x.event,x.trusted,x.received_at,x.chunk);
         results.push({event:value.event,chunk:value.manifest.chunks.find(c=>slot(c)===slot(x.chunk))!});}return results;}
@@ -468,40 +561,43 @@ export class StreamArchive {
       let objectsPublished=false;
       const results=new Map<number,{event:ArchivedEvent;chunk:StoredChunk}>();
       for(let attempt=0;attempt<Math.min(8,this.budget.max_revisions);attempt++){
-        const state=await this.journal(rawRef),tracks=new Map<string,StoredChunk>();
-        let previous=state.entries.at(-1);const proposals:{j:JournalRevision;indices:number[]}[]=[],bySlot=new Map<string,{j:JournalRevision;indices:number[]}>();
-        for(let index=0;index<records.length;index++){
-          if(results.has(index))continue;const x=records[index]!;
-          if(previous)check(digest(identity(previous.event))===digest(identity(x.bound)),'STREAM_IDENTITY_CONFLICT',409);
-          const duplicate=bySlot.get(slot(x.record))?.j??state.slots.get(slot(x.record));
-          if(duplicate){check(duplicate.chunk.fingerprint===x.record.fingerprint,'CHUNK_IDENTITY_CONFLICT',409);
-            const proposal=bySlot.get(slot(x.record));if(proposal)proposal.indices.push(index);else results.set(index,{event:this.receipt(duplicate),chunk:structuredClone(duplicate.chunk)});continue;}
-          const descriptor=tracks.get(track(x.record))??state.tracks.get(track(x.record));if(descriptor)this.checkDescriptor(descriptor,x.record);
-          await this.requireOpen(rawRef,x.record);
-          const n=(previous?.revision??0)+1,total=(previous?.total_bytes??0)+x.record.bytes;
-          check(n<=this.budget.max_chunks&&n<=this.budget.max_revisions&&total<=this.budget.max_total_bytes,'STREAM_BUDGET_EXCEEDED',413);
-          const j:JournalRevision={schema:'paios.stream.delta.v2',raw_ref:rawRef,revision:n,parent:previous?digest(previous):null,event:previous?.event??x.bound,
-            chunk:x.record,total_bytes:total,payload_sha256:rolling(previous?.payload_sha256??null,x.objectHash)};
-          const proposal={j,indices:[index]};proposals.push(proposal);bySlot.set(slot(x.record),proposal);tracks.set(track(x.record),x.record);previous=j;
-        }
-        await this.storage.trackSessionRecords?.(rawRef,[...(!objectsPublished?[...objects.keys()].map(key=>({namespace:'objects',key})):[]),
-          ...proposals.flatMap(({j})=>this.journalRecords(j))]);
-        if(!objectsPublished){
-          await this.storage.publishMany!('objects',[...objects].map(([key,bytes])=>({key,bytes})));objectsPublished=true;}
-        if(proposals.length)await this.storage.publishMany!('stream-revisions',proposals.map(x=>({key:digest(x.j),bytes:bytes(x.j)})));
-        const committed:{j:JournalRevision;indices:number[]}[]=[];
-        for(const proposal of proposals){
-          const {winner}=await this.storage.stageAlias!('stream-revisions',digest(proposal.j),this.key(rawRef,proposal.j.revision));
-          // A competing winner invalidates later precomputed parents. Never link those later slots.
-          if(digest(parse(winner))!==digest(proposal.j))break;committed.push(proposal);
-        }
-        await this.storage.flushNamespace!('stream-revisions');
-        for(const proposal of committed)for(const index of proposal.indices)results.set(index,{event:this.receipt(proposal.j),chunk:structuredClone(proposal.j.chunk)});
+        const state=await this.journal(rawRef);
+        await withRawPublication(this.storage,rawRef,async()=>{
+          const tracks=new Map<string,StoredChunk>();
+          let previous=state.entries.at(-1);const proposals:{j:JournalRevision;indices:number[]}[]=[],bySlot=new Map<string,{j:JournalRevision;indices:number[]}>();
+          for(let index=0;index<records.length;index++){
+            if(results.has(index))continue;const x=records[index]!;
+            if(previous)check(digest(identity(previous.event))===digest(identity(x.bound)),'STREAM_IDENTITY_CONFLICT',409);
+            const duplicate=bySlot.get(slot(x.record))?.j??state.slots.get(slot(x.record));
+            if(duplicate){check(duplicate.chunk.fingerprint===x.record.fingerprint,'CHUNK_IDENTITY_CONFLICT',409);
+              const proposal=bySlot.get(slot(x.record));if(proposal)proposal.indices.push(index);else results.set(index,{event:this.receipt(duplicate),chunk:structuredClone(duplicate.chunk)});continue;}
+            const descriptor=tracks.get(track(x.record))??state.tracks.get(track(x.record));if(descriptor)this.checkDescriptor(descriptor,x.record);
+            await this.requireOpen(rawRef,x.record);
+            const n=(previous?.revision??0)+1,total=(previous?.total_bytes??0)+x.record.bytes;
+            check(n<=this.budget.max_chunks&&n<=this.budget.max_revisions&&total<=this.budget.max_total_bytes,'STREAM_BUDGET_EXCEEDED',413);
+            const j:JournalRevision={schema:'paios.stream.delta.v2',raw_ref:rawRef,revision:n,parent:previous?digest(previous):null,event:previous?.event??x.bound,
+              chunk:x.record,total_bytes:total,payload_sha256:rolling(previous?.payload_sha256??null,x.objectHash)};
+            const proposal={j,indices:[index]};proposals.push(proposal);bySlot.set(slot(x.record),proposal);tracks.set(track(x.record),x.record);previous=j;
+          }
+          await this.storage.trackSessionRecords?.(rawRef,[...(!objectsPublished?[...objects.keys()].map(key=>({namespace:'objects',key})):[]),
+            ...proposals.flatMap(({j})=>this.journalRecords(j))]);
+          if(!objectsPublished){
+            await this.storage.publishMany!('objects',[...objects].map(([key,bytes])=>({key,bytes})));objectsPublished=true;}
+          const committed:{j:JournalRevision;indices:number[]}[]=[];
+          try{if(proposals.length)await this.storage.publishMany!('stream-revisions',proposals.map(x=>({key:digest(x.j),bytes:bytes(x.j)})));
+            for(const proposal of proposals){
+              const {winner}=await this.storage.stageAlias!('stream-revisions',digest(proposal.j),this.key(rawRef,proposal.j.revision));
+              // A competing winner invalidates later precomputed parents. Never link those later slots.
+              if(digest(parse(winner))!==digest(proposal.j))break;committed.push(proposal);
+            }
+            await this.storage.flushNamespace!('stream-revisions');
+          }finally{if(proposals.length)this.storage.noteTierProducer?.(rawRef);}
+          for(const proposal of committed)for(const index of proposal.indices)results.set(index,{event:this.receipt(proposal.j),chunk:structuredClone(proposal.j.chunk)});
+        });
         if(results.size===records.length){await this.journal(rawRef);return records.map((_,index)=>results.get(index)!);}
       }
       throw new Error('STREAM_APPEND_CONTENTION');
     });
-    return this.storage.withOriginalWrite?this.storage.withOriginalWrite(work):work();
   }
   private async legacyAppend(event: RawEvent, trusted: TrustedContext, receivedAt: string, chunk: TrackChunk): Promise<{event: ArchivedEvent; manifest: StreamManifest}> {
     const bound = parse<BoundEvent>(bytes(bindRaw(event, trusted, receivedAt)));
@@ -525,26 +621,31 @@ export class StreamArchive {
       bytes: m.chunks.reduce((sum,c)=>sum+c.bytes,0)}});
     for (let attempts=0; attempts<this.budget.max_revisions; attempts++) {
       const previous = await this.legacyHead(rawRef);
-      if (previous) check(digest(identity(previous.event)) === digest(identity(bound)), 'STREAM_IDENTITY_CONFLICT', 409);
-      const existing = previous?.chunks.find(c => sameTrack(c,chunk) && c.seq === chunk.seq);
-      if (existing) {check(existing.fingerprint === record.fingerprint, 'CHUNK_IDENTITY_CONFLICT', 409); return publishResult(previous!);}
-      const priorTrack = previous?.chunks.find(c=>sameTrack(c,chunk));
-      await this.requireOpen(rawRef,record);
-      if (priorTrack) check(priorTrack.clock_basis_ref === chunk.clock_basis_ref && priorTrack.modality === chunk.modality && priorTrack.format === chunk.format &&
-        priorTrack.source_range.timebase_id === chunk.source_range.timebase_id && priorTrack.mime === event.mime &&
-        priorTrack.representation === event.representation, 'TRACK_DESCRIPTOR_CHANGED_WITHOUT_EPOCH', 409);
-      const chunks = [...(previous?.chunks ?? []), record];
-      check(chunks.length <= this.budget.max_chunks && chunks.reduce((sum,c)=>sum+c.bytes,0) <= this.budget.max_total_bytes,
-        'STREAM_BUDGET_EXCEEDED', 413);
-      const n = (previous?.revision ?? 0)+1;
-      check(n <= this.budget.max_revisions, 'STREAM_REVISION_BUDGET_EXCEEDED', 413);
-      const m: StreamManifest = {schema:'paios.stream.v1', raw_ref: rawRef, revision:n,
-        parent: previous ? digest(previous) : null, event: previous?.event ?? bound, chunks, extents: extents(chunks)};
-      await this.storage.trackSessionRecords?.(rawRef,[{namespace:'objects',key:objectHash},{namespace:'stream-revisions',key:this.key(rawRef,n)}]);
-      const object = await this.storage.publish('objects',objectHash,payload);
-      check(sha256(object) === objectHash, 'STREAM_OBJECT_INTEGRITY', 500);
-      const winner = await this.storage.publish('stream-revisions',this.key(rawRef,n),bytes(m));
-      if (digest(parse(winner)) === digest(m)) return publishResult(m);
+      const result=await withRawPublication(this.storage,rawRef,async()=>{
+        if (previous) check(digest(identity(previous.event)) === digest(identity(bound)), 'STREAM_IDENTITY_CONFLICT', 409);
+        const existing = previous?.chunks.find(c => sameTrack(c,chunk) && c.seq === chunk.seq);
+        if (existing) {check(existing.fingerprint === record.fingerprint, 'CHUNK_IDENTITY_CONFLICT', 409); return publishResult(previous!);}
+        const priorTrack = previous?.chunks.find(c=>sameTrack(c,chunk));
+        await this.requireOpen(rawRef,record);
+        if (priorTrack) check(priorTrack.clock_basis_ref === chunk.clock_basis_ref && priorTrack.modality === chunk.modality && priorTrack.format === chunk.format &&
+          priorTrack.source_range.timebase_id === chunk.source_range.timebase_id && priorTrack.mime === event.mime &&
+          priorTrack.representation === event.representation, 'TRACK_DESCRIPTOR_CHANGED_WITHOUT_EPOCH', 409);
+        const chunks = [...(previous?.chunks ?? []), record];
+        check(chunks.length <= this.budget.max_chunks && chunks.reduce((sum,c)=>sum+c.bytes,0) <= this.budget.max_total_bytes,
+          'STREAM_BUDGET_EXCEEDED', 413);
+        const n = (previous?.revision ?? 0)+1;
+        check(n <= this.budget.max_revisions, 'STREAM_REVISION_BUDGET_EXCEEDED', 413);
+        const m: StreamManifest = {schema:'paios.stream.v1', raw_ref: rawRef, revision:n,
+          parent: previous ? digest(previous) : null, event: previous?.event ?? bound, chunks, extents: extents(chunks)};
+        await this.storage.trackSessionRecords?.(rawRef,[{namespace:'objects',key:objectHash},{namespace:'stream-revisions',key:this.key(rawRef,n)}]);
+        const object = await this.storage.publish('objects',objectHash,payload);
+        check(sha256(object) === objectHash, 'STREAM_OBJECT_INTEGRITY', 500);
+        let winner:Uint8Array;try{winner=await this.storage.publish('stream-revisions',this.key(rawRef,n),bytes(m));}
+        finally{this.storage.noteTierProducer?.(rawRef);}
+        if (digest(parse(winner)) === digest(m)) return publishResult(m);
+        return null;
+      });
+      if(result)return result;
     }
     throw new Error('STREAM_APPEND_CONTENTION');
   }

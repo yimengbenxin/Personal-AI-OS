@@ -70,11 +70,15 @@ test('attributed turns never request a native memory writer', async t => {
   await admission.recover();
   await admission.admit(await accept(raw('voice-turn:a', 'app_event', turn), 'owner_call_turn'), 's1', 'skill');
   await admission.admit(await accept(raw('typed-a', 'text', '记住'), 'explicit_text'), 's2', 'skill');
-  await admission.admit(await accept(raw('app-a', 'app_event', turn), 'observation'), 's3', 'skill');
+  const observation=await accept(raw('app-a', 'app_event', turn), 'observation');
+  await admission.admit(observation, 's3', 'skill');
+  const guest=admission.findNativeBinding('owner','s3',observation.processed_event_id)!;
+  assert.equal(guest.scope,'guest');assert.equal(guest.profile,'yimi-guest');
+  assert.notEqual(guest.requested_session_id,'s3');
   for (let i = 0; i < 400 && bodies.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 5));
   // Join owned admission work before the temporary storage root is removed.
   await admission.close();
-  assert.deepEqual(Object.fromEntries(bodies.map(b => [b.session, b.memory_write])), {s1: false, s2: false, s3: false});
+  assert.deepEqual(Object.fromEntries(bodies.map(b => [b.session, b.memory_write])), {s1: false, s2: false, [guest.requested_session_id]: false});
 });
 
 test('L3 subject port: an owner call turn may name the principal as known_person; an unattributed observation may not', async t => {

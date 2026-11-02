@@ -54,3 +54,33 @@ test('only independently labelled negative examples contribute to the impostor m
   assert.equal(result.channels.file!.labelled_impostors,1);assert.equal(result.channels.file!.impostor_margin,.07);
   await assert.rejects(evaluateAdaptiveRegistry(fixture() as any,{impostors:[{...sample,model_sha256:'b'.repeat(64)}]}),/OFFLINE_IMPOSTOR_LABEL_INVALID/);
 });
+
+test('replay selects exact model watermarks and retained samples without changing old records',async()=>{
+  const {evaluateAdaptiveRegistry}=await import('../tools/voiceprint-adaptive-replay.ts');
+  const doc=fixture(.8),current=doc.owner_sets[0]!;current.samples=current.samples.slice(-2);
+  const old=structuredClone(fixture().owner_sets[0]!);old.model={...model,id:'retired'};
+  Object.assign(old,{verified_threshold:.9});
+  Object.assign(doc,{conversation_owner:[old],verified_lines:[
+    {model,channel:'file',threshold:.7},{model:{...model,dim:24},channel:'file',threshold:.95},
+    {model:{...model,sha256:'b'.repeat(64)},channel:'file',threshold:.96},
+    {model,channel:'mac',threshold:.97}]});
+  const before=JSON.stringify(doc),result=await evaluateAdaptiveRegistry(doc as any,{model});
+  assert.equal(result.channels.file!.current_threshold,.7);assert.equal(result.channels.file!.confirmed_samples,2);
+  assert.equal(result.channels.file!.replayed_threshold,.65);assert.equal(result.gate,'pass');
+  assert.equal(result.current_line_added_false_rejects,0);assert.equal(JSON.stringify(doc),before);
+});
+
+test('replay rejects ambiguous or absent model selection instead of guessing the newest record',async()=>{
+  const {evaluateAdaptiveRegistry}=await import('../tools/voiceprint-adaptive-replay.ts');
+  const doc=fixture(),old=structuredClone(doc.owner_sets[0]!);old.model={...model,id:'retired'};
+  Object.assign(doc,{conversation_owner:[old]});
+  await assert.rejects(evaluateAdaptiveRegistry(doc as any),/OFFLINE_MODEL_SELECTION_REQUIRED/);
+  await assert.rejects(evaluateAdaptiveRegistry(doc as any,{model:{...model,dim:24}}),/OFFLINE_CURRENT_MODEL_MISMATCH/);
+});
+
+test('an archived exact-model line remains reportable after its samples are replaced',async()=>{
+  const {evaluateAdaptiveRegistry}=await import('../tools/voiceprint-adaptive-replay.ts');
+  const doc=fixture();doc.owner_sets=[];Object.assign(doc,{verified_lines:[{model,channel:'file',threshold:.75}]});
+  const result=await evaluateAdaptiveRegistry(doc as any,{model});
+  assert.equal(result.gate,'insufficient_data');assert.equal(result.channels.file!.current_threshold,.75);
+});

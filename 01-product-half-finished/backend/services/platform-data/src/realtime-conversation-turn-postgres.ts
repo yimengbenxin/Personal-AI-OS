@@ -566,7 +566,6 @@ async function selectLedger(client: PoolClient, key: string): Promise<Idempotenc
 }
 
 export function createRealtimeConversationTurnPostgres(pool: Pool): RealtimeConversationTurnPostgres {
-  if (!pool || typeof pool.connect !== "function") fail("CONVERSATION_TURN_POOL_REQUIRED");
   const beginClaim = async (raw: RealtimeConversationTurnClaimInput): Promise<RealtimeConversationTurnClaimResult> => {
     const input = normalizeClaim(raw);
     return withTransaction(pool, async (client) => {

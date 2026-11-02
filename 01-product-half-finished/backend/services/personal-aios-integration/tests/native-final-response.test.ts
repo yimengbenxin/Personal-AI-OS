@@ -60,20 +60,18 @@ test('unproven fallback remains explicitly unverified and preserves code or JSON
 });
 const changes:Record<string,(p:NativeFinalResponse)=>void>={hash:(p:NativeFinalResponse)=>p.sha256='0'.repeat(64),run:(p:NativeFinalResponse)=>p.run_id='other',session:(p:NativeFinalResponse)=>p.session_id='other',phase:(p:NativeFinalResponse)=>(p as {phase:string}).phase='stream',row:(p:NativeFinalResponse)=>p.message_id=0,turn:(p:NativeFinalResponse)=>p.turn_id='',open:(p:NativeFinalResponse)=>p.after_tool_call_id='other-open',toolname:(p:NativeFinalResponse)=>p.after_tool_name='paios_l5_read'};
 for(const status of ['completed','failed'])for(const [label,change] of Object.entries(changes)){
- test(`received ${label} drift fails ${status} reply without TTS`,async t=>{
-  let calls=0;const {out,ctx}=await fixture(t,{synthesize:async()=>{calls++;throw new Error('must not synthesize');}});
+ // L04: proof drift is a warning; a completed reply is still delivered, a turn-limited one still needs its proof.
+ test(`received ${label} drift: ${status} reply ${status==='completed'?'is delivered':'fails'} with a warning`,async t=>{
+  const {out,ctx}=await fixture(t);
   const run=structuredClone(fromNative);run.status=status;if(status==='failed')run.turn_exit_reason='max_iterations_reached(8/8)';change(run.native_final_response);const result=await out.seal(ctx,decodeNativeRun(run));
-  assert.equal(result.reply_status,['open','toolname'].includes(label)?'partial':'failed');assert.equal(result.reply_text,'');assert.equal(result.run_status,status);assert.equal(result.delivery_status,'unknown');assert.equal(calls,0);
-  assert.deepEqual(await out.chunks(ctx,decodeNativeRun(run)),[]);assert.equal(result.native_final_response,undefined);assert.ok(result.warnings.includes(['open','toolname'].includes(label)?'OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY':'NATIVE_FINAL_RESPONSE_BINDING_MISMATCH'));
+  assert.equal(result.reply_status,status==='completed'?'complete':'failed');assert.equal(result.reply_text,status==='completed'?run.output:'');assert.equal(result.run_status,status);
+  assert.equal(result.native_final_response,undefined);assert.ok(result.warnings.includes(['open','toolname'].includes(label)?'OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY':'NATIVE_FINAL_RESPONSE_BINDING_MISMATCH'));
  });
 }
-test('source revalidation failure cannot silently fall back',async t=>{
- const {out,ctx}=await fixture(t);const result=await out.seal(ctx,{...fromNative,native_final_response_error:'NATIVE_FINAL_RESPONSE_SOURCE_UNAVAILABLE'});
- assert.equal(result.reply_status,'failed');assert.equal(result.reply_text,'');
-});
-test('later OPEN epoch rejects earlier proven assistant',async t=>{
+test('later OPEN epoch still delivers the completed reply, without claiming the earlier proof',async t=>{
  const {out,ctx}=await fixture(t);await out.open({...ctx,tool_call_id:'open-later'},{reply_mode:'text'});
- const result=await out.seal(ctx,fromNative);assert.equal(result.reply_epoch,2);assert.equal(result.reply_phase,'interrupted');
+ const result=await out.seal(ctx,fromNative);assert.equal(result.reply_epoch,2);assert.equal(result.reply_phase,'sealed');
+ assert.equal(result.reply_text,fromNative.output);assert.equal(result.native_final_response,undefined);
 });
 test('cancelled epoch suppresses matching proof and body',async t=>{
  const {out,ctx}=await fixture(t);await out.cancel(ctx,1);const result=await out.seal(ctx,fromNative);
@@ -117,8 +115,8 @@ test('actual native OPEN/tool/interim sequences close old epoch at existing seal
   if(['parallel-read-open','open-read-reopen','parallel-two-open'].includes(sequence.case)){
    assert.equal(result.reply_status,'complete');assert.equal(result.native_final_response!.reply_epoch,2);assert.equal(result.reply_text,sequence.native.output);
   }else{
-   assert.equal(result.reply_phase,'interrupted');assert.equal(result.run_status,'completed');assert.equal(result.reply_text,'');assert.ok(result.warnings.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
-   const durable=await out.readFinalized(ctx);assert.equal(durable.result.reply_phase,'interrupted');assert.deepEqual(durable.chunks,[]);
+   assert.equal(result.reply_phase,'sealed');assert.equal(result.reply_text,sequence.native.output);assert.ok(result.warnings.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
+   const durable=await out.readFinalized(ctx);assert.equal(durable.chunks.map(c=>c.text).join(''),sequence.native.output);
   }
  }
 });

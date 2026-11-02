@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from test_cloud_init import INTEGRATION, PRODUCT_CONFIG, cloud, home, load
-from test_effect_gate import effects, gate
+from test_effect_gate import gate
+from test_provider_context import native_runtime
 
 
 @pytest.fixture(scope='module')
@@ -23,8 +24,7 @@ def schemas():
 
 @pytest.fixture(params=['production', 'staging'])
 def execution(request, home, monkeypatch, schemas, gate):
-    from agent.memory_manager import inject_memory_provider_tools
-    from gateway.run_scope import restrict_agent
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from tools.delegate_tool_toolsets import _resolve_child_toolsets
     from tools.registry import registry
@@ -37,39 +37,36 @@ def execution(request, home, monkeypatch, schemas, gate):
     config = load(home)
     token = set_hermes_home_override(home)
     monkeypatch.syspath_prepend(str(INTEGRATION.parent))
-    registrations = []
-
-    def register_tool(name, toolset, schema, handler, **kwargs):
-        previous = registry.snapshot_registration(name)
-        registry.register(name=name, toolset=toolset, schema=schema, handler=handler, override=True)
-        registrations.append((name, registry.snapshot_registration(name), previous))
-        return registrations[-1][1]
-
+    manager = PluginManager()
+    manager._discovered = True
+    context = PluginContext(PluginManifest(name='execution-fixture', source='bundled'), manager)
     try:
-        effects.register(SimpleNamespace(register_tool=register_tool, register_hook=lambda *args: None,
-                                         register_middleware=lambda *args: None), gate.provider)
-        from personal_aios.owner_mac_tools import register as register_owner_mac
-        monkeypatch.setattr(gate.provider, 'owner_mac_enabled', 'owner_mac' in config['mcp_servers'], raising=False)
-        register_owner_mac(SimpleNamespace(register_tool=register_tool, register_hook=lambda *args: None), gate.provider)
-        parent = SimpleNamespace(_paios_delegate_toolsets=config['personal_aios']['delegated_toolsets'],
-            enabled_toolsets=config['platform_toolsets']['api_server'],
+        import personal_aios
+        provider = personal_aios.PersonalAIOSProvider()
+        def source_request(path, body=None, **kwargs):
+            if path == '/internal/hermes/tool-contracts':
+                return schemas
+            return gate.provider._request(path, body)
+        provider._request = source_request
+        provider._gateway_request = gate.provider._gateway_request
+        monkeypatch.setattr(personal_aios, 'PersonalAIOSProvider', lambda: provider)
+        personal_aios.register(context)
+        parent = SimpleNamespace(enabled_toolsets=config['platform_toolsets']['api_server'],
             disabled_toolsets=config['agent'].get('disabled_toolsets', []))
         enabled, disabled = _resolve_child_toolsets(parent, None, 'leaf')
         names = {name for toolset in enabled for name in resolve_toolset(toolset)}
         names -= {name for toolset in disabled for name in resolve_toolset(toolset)}
-        child = SimpleNamespace(platform='subagent', _delegate_depth=1, enabled_toolsets=enabled,
-            disabled_toolsets=disabled, _paios_delegate_toolsets=parent._paios_delegate_toolsets,
-            _paios_tool_conversation='owner-fixture', tools=[{'type': 'function', 'function': {'name': name}}
+        child = SimpleNamespace(platform='subagent', _delegate_depth=1, enabled_toolsets=enabled, _skip_mcp_refresh=False,
+            disabled_toolsets=disabled, tools=[{'type': 'function', 'function': {'name': name}}
                                                          for name in names],
             _memory_manager=SimpleNamespace(get_all_tool_schemas=lambda: schemas))
-        inject_memory_provider_tools(child, inherit_from=parent)
-        restrict_agent(child, 'owner')
+        child.valid_tool_names = {tool['function']['name'] for tool in child.tools}
         native_names = {name for toolset in TOOLSETS for name in resolve_toolset(toolset)}
         yield SimpleNamespace(config=config, enabled=enabled, disabled=disabled, child=child,
-            native_names=native_names | {schema['name'] for schema in schemas}, registry=registry, parent=parent)
+            native_names=native_names | {schema['name'] for schema in schemas}, registry=registry, parent=parent,
+            scope=manager.scope_key)
     finally:
-        for registration in reversed(registrations):
-            assert registry.restore_registration(*registration)
+        manager.unload()
         reset_hermes_home_override(token)
 
 
@@ -102,7 +99,7 @@ def test_every_execution_skill_has_its_required_tools(execution):
                                                                   and 'messaging' not in execution.disabled)
 
 
-def test_wechat_execution_child_uses_the_existing_consent_authority(execution, gate):
+def test_wechat_execution_child_uses_the_existing_consent_authority(execution, gate, native_runtime):
     from tools.delegate_tool_toolsets import _resolve_child_toolsets
     from toolsets import resolve_toolset
     enabled, disabled = _resolve_child_toolsets(execution.parent, ['owner_mac', 'skills', 'vision', 'effects'], 'leaf')
@@ -110,25 +107,28 @@ def test_wechat_execution_child_uses_the_existing_consent_authority(execution, g
     narrowed -= {name for toolset in disabled for name in resolve_toolset(toolset)}
     assert 'paios_effect_check' in narrowed and 'memory' not in narrowed
     assert 'paios_effect_check' in execution.child.valid_tool_names
-    handler = execution.registry.get_entry('paios_effect_check').handler
+    handler = execution.registry.get_entry('paios_effect_check', scope=execution.scope).handler
     effect = {'kind': 'send', 'recipient': 'wechat:fixture_account', 'task_type': 'wechat_send_file',
               'requested': True, 'summary': 'fixture.xlsx'}
-    first = json.loads(handler({'effect': effect}, session_id='child-one', tool_call_id='send-file-one'))
+    first = json.loads(native_runtime.execute('paios_effect_check', {'effect': effect}, handler,
+        session_id='child-one', tool_call_id='send-file-one'))
     assert first['allowed'] is True and first['approval']['reused'] is False
     assert gate.calls[-1]['context'] == {'run_id': 'run-one', 'session_id': 'child-one',
                                         'tool_call_id': 'send-file-one'}
     assert gate.calls[-1]['effect'] == effect
     gate.run = 'run-two'
-    again = json.loads(handler({'effect': effect}, session_id='child-two', tool_call_id='send-file-two'))
+    again = json.loads(native_runtime.execute('paios_effect_check', {'effect': effect}, handler,
+        session_id='child-two', tool_call_id='send-file-two'))
     assert again == {'allowed': True, 'approval': {**first['approval'], 'reused': True}}
     assert len(gate.prompts) == len(gate.records) == 1
     for changed in ({'recipient': 'wechat:another_fixture'}, {'task_type': 'wechat_send_text'}):
-        assert json.loads(handler({'effect': {**effect, **changed}}, session_id='child-two'))['allowed'] is True
+        assert json.loads(native_runtime.execute('paios_effect_check', {'effect': {**effect, **changed}}, handler,
+            session_id='child-two', tool_call_id='changed-' + next(iter(changed))))['allowed'] is True
     assert len(gate.prompts) == len(gate.records) == 3
 
 
 @pytest.mark.parametrize('refusal', ['denied', 'unavailable', 'unverified_owner'])
-def test_wechat_child_cannot_obtain_consent_after_refusal(execution, gate, monkeypatch, refusal):
+def test_wechat_child_cannot_obtain_consent_after_refusal(execution, gate, monkeypatch, refusal, native_runtime):
     from tools import approval_gateway_wait
     if refusal == 'denied':
         monkeypatch.setattr(approval_gateway_wait, '_await_gateway_decision',
@@ -137,16 +137,9 @@ def test_wechat_child_cannot_obtain_consent_after_refusal(execution, gate, monke
         gate.provider._request.side_effect = ConnectionError('synthetic unavailable')
     else:
         gate.owner = False
-    handler = execution.registry.get_entry('paios_effect_check').handler
-    result = json.loads(handler({'effect': {'kind': 'send', 'recipient': 'wechat:fixture_account',
-        'task_type': 'wechat_send_file', 'requested': True}}, session_id='child-one', tool_call_id='send-file'))
+    handler = execution.registry.get_entry('paios_effect_check', scope=execution.scope).handler
+    result = json.loads(native_runtime.execute('paios_effect_check', {'effect': {
+        'kind': 'send', 'recipient': 'wechat:fixture_account', 'task_type': 'wechat_send_file', 'requested': True}},
+        handler, session_id='child-one', tool_call_id='send-file'))
     assert result['allowed'] is False
     assert not gate.records
-
-
-@pytest.mark.parametrize('scope', ['guest', 'owner_uncertain', 'care', 'build'])
-def test_effect_tool_visibility_preserves_admitted_scope(execution, scope):
-    from gateway.run_scope import restrict_agent, tool_block
-    restrict_agent(execution.child, scope)
-    assert 'paios_effect_check' not in execution.child.valid_tool_names
-    assert tool_block(execution.child, 'paios_effect_check')

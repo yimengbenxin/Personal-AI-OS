@@ -13,6 +13,9 @@ def mapped(raw, args):
             return receipt('succeeded', content=[{'key': 'targets', 'text': str(raw['targets']), 'provenance': 'observed'}])
         return receipt('failed', status={'reason_code': 'DIRECTORY_UNAVAILABLE'})
     target = args['target']
+    if raw.get('not_executed'):
+        # The sender's typed refusal before any transport attempt: nothing could have been delivered.
+        return receipt('failed', status={'reason_code': raw['not_executed']})
     if raw.get('skipped'):
         return receipt('cancelled', status={'reason_code': 'DUPLICATE_DELIVERY_SKIPPED'})
     if raw.get('success') is True or raw.get('partial_success') is True:

@@ -13,6 +13,8 @@ import {getHeapStatistics} from 'node:v8';
 import {speechResourcesSnapshot} from './voiceprint/engine.ts';
 import {emitRuntimeEvent} from './self-events.ts';
 import {createTSMcpHost, type CapabilityToolCatalog} from './capability/ts/host.ts';
+import {deriveNativeProfileKey} from './hermes-client.ts';
+import type {NativeProfile} from './owner-authority.ts';
 
 function send(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, {'Content-Type': 'application/json;charset=utf-8', 'Cache-Control': 'no-store'});
@@ -30,6 +32,13 @@ function bearer(request: IncomingMessage): string {
   const header = request.headers.authorization;
   check(typeof header === 'string' && header.startsWith('Bearer '), 'AUTHENTICATION_REQUIRED', 401);
   return header.slice(7);
+}
+function hermesProfile(request:IncomingMessage,token:string):NativeProfile {
+  const header=request.headers['x-yimi-profile'];
+  check(header===undefined||typeof header==='string','INTERNAL_AUTHENTICATION_REQUIRED',401);
+  const profile=(header??'default') as NativeProfile;
+  check(bearer(request)===deriveNativeProfileKey(token,profile),'INTERNAL_AUTHENTICATION_REQUIRED',401);
+  return profile;
 }
 // Internal enrollment/naming framing; the registry owns every rule. Enrollment without a channel is the CLI's WAV files.
 async function voiceprintRoute(registry: VoiceprintRegistry, method: string | undefined, path: string, body: () => Promise<Record<string, unknown>>) {
@@ -171,43 +180,52 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         send(response,200,await runtime.meetingCall(await json(request,options.max_request_bytes)));return;
       }
       if (url.pathname.startsWith('/internal/hermes/gateway/')) {
-        check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
-        const operation=url.pathname.slice('/internal/hermes/gateway/'.length);
+        const route=url.pathname.slice('/internal/hermes/gateway/'.length).split('/');
+        const profile=(route.length===1?'default':route[0]) as NativeProfile;
+        check(route.length<=2&&['default','yimi-guest','yimi-uncertain','yimi-care','yimi-build'].includes(profile),'ROUTE_NOT_FOUND',404);
+        check(bearer(request)===deriveNativeProfileKey(options.internal_token,profile),'INTERNAL_AUTHENTICATION_REQUIRED',401);
+        const operation=route.at(-1)!;
         if(operation==='catalog') {
           check(request.method==='GET','METHOD_NOT_ALLOWED',405);
           send(response,200,runtime.capabilityGateway.catalog());return;
         }
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);
         if(operation==='lifecycle'){
-          send(response,200,await runtime.capabilityHook(await json(request,options.max_request_bytes)));return;
+          send(response,200,await runtime.capabilityHook(await json(request,options.max_request_bytes),profile));return;
         }
+        if(operation==='model'){send(response,200,await runtime.capabilityModel(await json(request,options.max_request_bytes),profile));return;}
+        if(operation==='prefetch'){send(response,200,await runtime.capabilityPrefetch(await json(request,options.max_request_bytes),profile));return;}
+        if(operation==='source-receipt'){send(response,200,await runtime.capabilitySourceReceipt(await json(request,options.max_request_bytes),profile));return;}
+        if(operation==='tool-context'){send(response,200,await runtime.capabilityToolContext(await json(request,options.max_request_bytes),profile));return;}
         if(['find','check','publish','rollback','status','monitor'].includes(operation)){
-          send(response,200,await runtime.capabilityRegistryCall(operation as Parameters<PersonalAIOSRuntime['capabilityRegistryCall']>[0],await json(request,4<<20)));return;
+          send(response,200,await runtime.capabilityRegistryCall(operation as Parameters<PersonalAIOSRuntime['capabilityRegistryCall']>[0],await json(request,4<<20),profile));return;
         }
         check(operation==='decide'||operation==='receipt'||operation==='observe','ROUTE_NOT_FOUND',404);
-        const result=await runtime.capabilityCall(operation,await json(request,options.max_request_bytes));
+        const result=await runtime.capabilityCall(operation,await json(request,options.max_request_bytes),profile);
         if(operation==='observe'){response.writeHead(204);response.end();}else send(response,200,result);
         return;
       }
       if (url.pathname === '/internal/hermes/tool-contracts') {
         check(request.method === 'GET', 'METHOD_NOT_ALLOWED', 405);
-        check(bearer(request) === options.internal_token, 'INTERNAL_AUTHENTICATION_REQUIRED', 401);
+        hermesProfile(request,options.internal_token);
         send(response, 200, runtime.toolSchemas()); return;
       }
       if (url.pathname.startsWith('/internal/hermes/tools/')) {
         check(request.method === 'POST', 'METHOD_NOT_ALLOWED', 405);
-        check(bearer(request) === options.internal_token, 'INTERNAL_AUTHENTICATION_REQUIRED', 401);
+        const profile=hermesProfile(request,options.internal_token);
         const body = await json(request, options.max_request_bytes);
         check(body.context && body.args && typeof body.context === 'object' && typeof body.args === 'object',
           'TOOL_CONTEXT_REQUIRED');
+        runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile);
         const result = await runtime.tool(decodeURIComponent(url.pathname.slice('/internal/hermes/tools/'.length)),
           body as unknown as ToolCall);
         send(response, 200, result); return;
       }
       if(url.pathname==='/internal/hermes/effect-consent'){
-        check(request.method==='POST','METHOD_NOT_ALLOWED',405);check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);const profile=hermesProfile(request,options.internal_token);
         const body=await json(request,options.max_request_bytes);
         check(body.context&&body.effect&&typeof body.context==='object'&&typeof body.effect==='object','EFFECT_CLASSIFICATION_REQUIRED');
+        runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile);
         send(response,200,await runtime.effectConsent(body.context as ToolCall['context'],body.effect as Record<string,unknown>,body.approved===true,body.ride_ok===true,
           typeof body.approval_request_id==='string'?body.approval_request_id:'',body.confirmation as import('./hermes-client.ts').OwnerConfirmation|undefined));return;
       }
@@ -216,19 +234,19 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         const body=await json(request,options.max_request_bytes);check(typeof body.run_id==='string','RUN_BINDING_REQUIRED');
         send(response,200,runtime.paymentSource(body.run_id,typeof body.intent_id==='string'?body.intent_id:undefined));return;
       }
-      if(url.pathname==='/internal/hermes/errand-report-context') {
-        check(request.method==='POST','METHOD_NOT_ALLOWED',405);
-        check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
-        const body=await json(request,options.max_request_bytes);
-        check(body.context&&typeof body.context==='object'&&!Array.isArray(body.context),'TOOL_CONTEXT_REQUIRED');
-        send(response,200,await runtime.receiptErrandReportContext(body.context as {run_id:string;session_id:string},body.job_ids));return;
+      if(url.pathname==='/internal/hermes/turn-context'){
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
+        send(response,200,runtime.turnContext(await json(request,options.max_request_bytes)));return;
       }
       if(['/internal/hermes/phone-task-context','/internal/hermes/schedule-context','/internal/hermes/reminders-changed','/internal/hermes/scheduled-delivery','/internal/hermes/scheduled-task'].includes(url.pathname)) {
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);
-        check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
+        const contextRoute=url.pathname.endsWith('/schedule-context')||url.pathname.endsWith('/phone-task-context');
+        const profile=contextRoute?hermesProfile(request,options.internal_token):'default';
+        if(!contextRoute)check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
         const body=await json(request,options.max_request_bytes);
         if(url.pathname.endsWith('/schedule-context')||url.pathname.endsWith('/phone-task-context')) {
           check(body.context&&typeof body.context==='object','TOOL_CONTEXT_REQUIRED');
+          runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile);
           send(response,200,await (url.pathname.endsWith('/phone-task-context')?runtime.phoneTaskContext(body.context as ToolCall['context']):runtime.scheduleContext(body.context as ToolCall['context'])));
         } else if(url.pathname.endsWith('/reminders-changed')) {
           check(typeof body.principal_id==='string','PRINCIPAL_REQUIRED');await runtime.remindersChanged(body.principal_id);

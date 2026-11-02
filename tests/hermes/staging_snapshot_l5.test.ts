@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test,{describe} from 'node:test';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -7,7 +7,7 @@ import {createServer} from 'node:http';
 import {transferSession,verifySession} from '../../deploy/cloud/staging_snapshot_sessions.ts';
 import {exportL5,verifyL5} from '../../deploy/cloud/staging_snapshot_l5.ts';
 import {PosixStorage} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
-import {RawArchive} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/archive.ts';
+import {RawArchive,FOLD_UNREAD_MS} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/archive.ts';
 import {EVENT_SCHEMA,canonical,digest,sha256} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
 import type {RawEvent,TrustedContext} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
 import type {TrackChunk} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/stream-archive.ts';
@@ -19,6 +19,7 @@ const raw=(event_id:string):RawEvent=>({schema_version:EVENT_SCHEMA,event_id,dev
   source:{channel:'text'},media_type:'text',mime:'text/plain',representation:'uploaded_original',payload:Buffer.from(event_id)});
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch',seq,modality:'audio',format:'pcm_s16le:1000:1',
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:seq*100,end_ms:(seq+1)*100}});
+for(const layout of ['files','records'] as const)describe(`staging snapshot: ${layout}`,()=>{
 async function fixture(t:test.TestContext,cold=false){
   const root=await fs.mkdtemp(join(tmpdir(),'staging-l5-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const source=join(root,'source'),dest=join(root,'dest'),packs=new Map<string,Buffer>();
@@ -32,7 +33,7 @@ async function fixture(t:test.TestContext,cold=false){
   await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise<void>(r=>server.close(()=>r())));
   const password=join(root,'cold.password');await fs.writeFile(password,'fixture');
   const config={url:`http://127.0.0.1:${(server.address() as {port:number}).port}`,username:'fixture',password_file:password};
-  const storage=new PosixStorage(source,cold?{cold:config}:{});await fs.mkdir(source);
+  const storage=new PosixStorage(source,{layout,...(cold?{cold:config}:{})});await fs.mkdir(source);
   let clock=old;const archive=new RawArchive(storage,65536,()=>clock);
   t.after(async()=>{await archive.close();await storage.close();});
   const older=await archive.archive(raw('older'),owner);clock=now;const recent=await archive.archive(raw('recent'),owner);
@@ -65,7 +66,7 @@ for(const cold of [false,true])test(`recent48h exports exact original, quarantin
   await assert.rejects(verifyL5(f.dest),/L5_INVENTORY_INTEGRITY|ARCHIVE_OBJECT_INTEGRITY_FAILURE/);
 });
 test('recent stream missing parent alias fails rather than exporting a partial lane',async t=>{
-  const f=await fixture(t);await fs.unlink(join(f.source,'stream-revisions',digest([f.parent.event.raw_ref,1])));
+  const f=await fixture(t);await f.storage.removeOriginals([{namespace:'stream-revisions',key:digest([f.parent.event.raw_ref,1])}]);
   await assert.rejects(exportL5(f.source,f.dest,now),/L5_STREAM_HEAD_MISSING/);
   assert.ok(!(await fs.readdir(f.dest)).some(name=>name.startsWith('.cold-read-')));
 });
@@ -79,7 +80,7 @@ test('an uncommitted durable capture refuses a partial window rather than losing
   const bytes=Buffer.from(canonical({schema:'paios.raw-ingress.v1',record:{received_at:now},object_hash:hash,bytes:payload.length}));
   await f.storage.publishIngress(sha256(bytes),bytes,hash,payload);await f.archive.close();await f.storage.close();
   await assert.rejects(exportL5(f.source,f.dest,now),/RAW_INGRESS_PENDING/);
-  assert.deepEqual(Buffer.from(await fs.readFile(join(f.source,'objects',hash))),payload);
+  const reader=new PosixStorage(f.source,{read_only:true});try{assert.deepEqual(Buffer.from(await reader.readHot('objects',hash)),payload);}finally{await reader.close();}
 });
 test('unreferenced concurrent stream proposal does not invalidate its committed lane',async t=>{
   const f=await fixture(t),record=JSON.parse(Buffer.from(await f.storage.read('stream-revisions',f.head.event.archive_revision)).toString());
@@ -158,7 +159,7 @@ test('history enumeration never materializes an unbounded storage list',async t=
 
 test('old references use disk grouping and an exact count with a bounded sample',async t=>{
   const f=await fixture(t),record=JSON.parse(Buffer.from(await f.storage.read('manifests',f.older.raw_ref.slice(3))).toString());
-  for(let i=0;i<256;i++)await fs.writeFile(join(f.source,'manifests',digest(['old',i])),JSON.stringify(record));
+  for(let i=0;i<256;i++)await f.storage.publish('manifests',digest(['old',i]),Buffer.from(JSON.stringify(record)));
   const receipt=await exportL5(f.source,f.dest,now);
   assert.equal(receipt.excluded_history_count,257);assert.equal(receipt.excluded_history.length,128);
   assert.equal(receipt.sources.length,3);assert.ok(receipt.closure_policy.includes('sample'));
@@ -243,6 +244,7 @@ test('a 2050-revision folded lane exports all 4100 journal identities with its a
   }
   assert.equal((await f.storage.listHot('stream-revisions')).length,total*2);
   await f.archive.endSession(ref,'fixture-ended');assert.equal(await f.storage.readFinal(ref),null);
+  const ended=new Date(Date.now()-FOLD_UNREAD_MS-60000);await fs.utimes(join(f.source,'session-ends',ref.slice(3)),ended,ended);
   do{await f.archive.maintenance(1,Date.now(),{budget_ms:5000});}while(f.archive.maintenanceSnapshot().phase!=='idle');
   const final=await f.storage.readFinal(ref);assert.ok(final);
   assert.equal(final.records.filter(r=>r.namespace==='stream-revisions').length,total*2);
@@ -264,4 +266,6 @@ test('a 2050-revision folded lane exports all 4100 journal identities with its a
     const pinned=await reader.readRecord(ref,'owner',f.parent.event.archive_revision);assert.equal(pinned.kind,'stream');
     if(pinned.kind==='stream'){assert.equal(pinned.chunks.length,1);assert.deepEqual(pinned.chunks[0].bytes,Buffer.alloc(200));}
   }finally{await reader.close();await restored.close();}
+});
+
 });

@@ -8,6 +8,8 @@ import {checkReport, factCarried, type CheckDecision} from './capability/checker
 import {recordFacts} from './capability/renderer.ts';
 
 export interface OutputContext {
+  /** Frozen requested native transcript lineage supplied by RunAdmission; delivery keeps session_id. */
+  native_session_id?:string;
   /** Host delivery intent; does not change the immutable route or durable journal binding. */
   delivery?:'text_notification';
   speech_role?:'call';
@@ -105,9 +107,9 @@ export class OutputAuthority {
   private readonly storage: StoragePort;
   private readonly config: OutputConfig;
   private capability: CapabilityGateway | undefined;
-  setCapabilityGateway(gateway: CapabilityGateway): void {check(!this.capability, 'CAPABILITY_GATEWAY_OWNER_CONFLICT'); this.capability = gateway;}
+  setCapabilityGateway(gateway: CapabilityGateway): void {this.capability = gateway;}
   private timeline:((ctx:OutputContext,result:AgentResult)=>void)|undefined;
-  setTimeline(publish:(ctx:OutputContext,result:AgentResult)=>void):void {check(!this.timeline,'TIMELINE_OWNER_CONFLICT');this.timeline=publish;}
+  setTimeline(publish:(ctx:OutputContext,result:AgentResult)=>void):void {this.timeline=publish;}
   private readonly synthesis = new Map<string, {task: Promise<void>; admitted: Promise<void>; abort: AbortController; dequeue: (release?: boolean) => void; settled: boolean; owner: string}>();
   private closing?: Promise<void>;
   private activeVoice = 0;
@@ -118,8 +120,6 @@ export class OutputAuthority {
   private retainedBytes = 0;
   private voiceOwner?: (ctx: OutputContext, failure?: unknown) => Promise<void>;
   setVoiceOwner(owner: (ctx: OutputContext, failure?: unknown) => Promise<void>, budget?: number): void {
-    check(!this.voiceOwner, 'OUTPUT_VOICE_OWNER_CONFLICT');
-    check(budget === undefined || Number.isSafeInteger(budget) && budget > 0, 'INVALID_OUTPUT_CONFIG');
     this.voiceOwner = owner; if (budget !== undefined) this.voiceBudget = budget;
   }
   reserve(d: ProcessedEvent, bytes: number, kind: 'voice' | 'subscription'): () => void {
@@ -139,11 +139,11 @@ export class OutputAuthority {
     };
   }
   get maxTextBytes():number {return this.config.maxTextBytes??262144;}
+  /** The transcript names a tool by its transport (`mcp__platform_ts__paios_open_reply`); the package catalog names the tool. */
+  private toolName(transport:string):string|undefined {return this.capability?this.capability.resolve(transport)?.tool.name:transport;}
   constructor(storage: StoragePort, config: OutputConfig = {}) {
     this.storage = storage; this.config = config;
     this.capability = config.capability;
-    for (const n of [config.maxEpochs ?? 8, config.maxTextBytes ?? 262144,
-      config.chunkChars ?? 1024, config.maxAudioBytes ?? 33554432, config.maxJournalEntries ?? 1024]) check(Number.isSafeInteger(n) && n > 0, 'INVALID_OUTPUT_CONFIG');
   }
   private binding(ctx: OutputContext): string {
     id(ctx.principal_id); id(ctx.run_id); id(ctx.session_id); id(ctx.tool_call_id);
@@ -314,7 +314,7 @@ export class OutputAuthority {
     return {status: receipt.status, error_code: receipt.error_code};
   }
   private native(ctx: OutputContext, native: NativeRun): void {
-    check(native.run_id === ctx.run_id && nativeConversationSession(native) === ctx.session_id, 'OUTPUT_NATIVE_BINDING_MISMATCH', 403);
+    check(native.run_id === ctx.run_id && nativeConversationSession(native) === (ctx.native_session_id ?? ctx.session_id), 'OUTPUT_NATIVE_BINDING_MISMATCH', 403);
     check(NATIVE_TERMINAL_STATUSES.has(native.status), 'OUTPUT_NATIVE_NOT_TERMINAL', 409);
   }
   private allChunks(ctx: OutputContext, result: AgentResult, proof?: NativeFinalResponse): TextChunk[] {
@@ -461,16 +461,19 @@ export class OutputAuthority {
       const validText = typeof native.output === 'string' && native.output.trim().length > 0 &&
         Buffer.byteLength(native.output) <= (this.config.maxTextBytes ?? 262144);
       const suppliedProof = !silent && ('native_final_response' in native || 'native_final_response_error' in native);
-      const proof = silent ? undefined : (native.native_final_response_error ? undefined : native.native_final_response ?? undefined);
-      const proofMismatch = suppliedProof && !proof;
-      const phaseExpired = !state.entries.some(entry=>entry.operation==='admission-open') && open?.status === 'opened' && proof !== undefined &&
-        (proof.after_tool_name !== 'paios_open_reply' || active?.operation !== `open:${proof.after_tool_call_id}` ||
-          proof.previous_message_role !== 'tool' || proof.previous_message_id !== proof.last_tool_message_id);
-      const cancelled = phaseExpired || !!open && state.cancelled.includes(open.reply_epoch);
+      const supplied = silent ? undefined : (native.native_final_response_error ? undefined : native.native_final_response ?? undefined);
+      // The transcript proof is evidence only: a completed run with an opened reply and text is delivered (L04).
+      const proofMismatch = suppliedProof && !supplied;
+      const phaseExpired = !state.entries.some(entry=>entry.operation==='admission-open') && open?.status === 'opened' && supplied !== undefined &&
+        (this.toolName(supplied.after_tool_name) !== 'paios_open_reply' || active?.operation !== `open:${supplied.after_tool_call_id}` ||
+          supplied.previous_message_role !== 'tool' || supplied.previous_message_id !== supplied.last_tool_message_id);
+      if (proofMismatch || phaseExpired) console.warn('SEAL_PROOF_MISMATCH', ctx.run_id, proofMismatch ? 'binding' : 'phase');
+      const proof = phaseExpired ? undefined : supplied;
+      const cancelled = !!open && state.cancelled.includes(open.reply_epoch);
       const interrupted = cancelled || ['cancelled','canceled','interrupted'].includes(native.status);
       const turnLimited = native.status === 'failed' && /^max_iterations_reached\(\d+\/\d+\)$/u.test(native.turn_exit_reason ?? '');
       const success = !cancelled && (native.status === 'completed' && silent ||
-        (native.status === 'completed' || turnLimited && !!proof) && !proofMismatch && open?.status === 'opened' && validText);
+        (native.status === 'completed' || turnLimited && !!proof) && open?.status === 'opened' && validText);
       const services = receipts.services;
       const warnings = [proof ? 'FINAL_BUFFER_DURABLE_ASSISTANT_BOUNDARY' : 'FINAL_BUFFER_NO_VERIFIED_MESSAGE_BOUNDARY'];
       if (turnLimited) warnings.push('NATIVE_TURN_LIMIT_REACHED');
@@ -551,8 +554,26 @@ export class OutputAuthority {
   async textDelivery(ctx: OutputContext): Promise<TextDeliverySnapshot> {return this.textSnapshot(await this.state(ctx));}
   async textPublished(ctx:OutputContext,chunk:TextChunk):Promise<void> {
     await this.transact(ctx,`text-published:${chunk.reply_epoch}:${chunk.seq}`,digest(chunk),async state=>{
-      check(this.textChunksIn(state).some(value=>value.reply_epoch===chunk.reply_epoch&&value.seq===chunk.seq&&value.output_id===chunk.output_id),
+      const chunks = this.textChunksIn(state);
+      check(chunks.some(value=>value.reply_epoch===chunk.reply_epoch&&value.seq===chunk.seq&&value.output_id===chunk.output_id),
         'OUTPUT_CHUNK_NOT_FOUND',409);
+      if (this.capability && state.capabilityCheck) {
+        const published = new Set([chunk.seq, ...state.entries.flatMap(entry=>
+          entry.textPublished?.reply_epoch===chunk.reply_epoch?[entry.textPublished.seq]:[])]);
+        // Match complete facts only within contiguous published spans; never join across an unsent chunk.
+        const spans: string[] = [];
+        let previous = 0;
+        for (const formal of chunks.filter(value=>value.reply_epoch===chunk.reply_epoch && published.has(value.seq))) {
+          if (formal.seq !== previous + 1 || !spans.length) spans.push('');
+          spans[spans.length - 1] += formal.text;
+          previous = formal.seq;
+        }
+        const facts = state.capabilityCheck.facts;
+        const carried = facts.filter(fact=>spans.some(text=>factCarried(fact,text,'text',facts))).map(fact=>fact.id);
+        // Actual send precedes this trusted callback. Persist truth first: journal failure cannot undo publication.
+        if (carried.length) await this.capability.ledger.published(ctx.principal_id, carried, `out-publication:${digest({
+          run_id:ctx.run_id,output_id:chunk.output_id,reply_epoch:chunk.reply_epoch,seq:chunk.seq})}`);
+      }
       return {operation:'',fingerprint:'',binding:'',textPublished:{reply_epoch:chunk.reply_epoch,seq:chunk.seq}};
     });
   }
@@ -643,7 +664,9 @@ export class OutputAuthority {
     if (!this.capability || sealed.result?.reply_phase!=='sealed' || sealed.result.reply_mode==='none') return;
     const current=await this.state(ctx);
     if (current.capabilityCheck) return;
-    const records=await this.capability.ledger.current(ctx);
+    // A call that opened this reply is its carrier, not a fact it reports: identity from this journal, never the tool's name.
+    const carriers=new Set(current.entries.filter(entry=>entry.open&&!entry.admissionDefault).map(entry=>entry.operation.slice('open:'.length)));
+    const records=(await this.capability.ledger.current(ctx)).filter(record=>!carriers.has(record.tool_call_id));
     if (!records.length) return;
     const receipts=records.map(record=>record.receipt);
     const allFacts=recordFacts(records,ctx.run_id),facts=await this.capability.ledger.novel(ctx.principal_id,allFacts);

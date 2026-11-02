@@ -57,6 +57,14 @@ def test_raw_usage_protocol_priority(tmp_path, monkeypatch, case, async_mode):
             assert client.post(url, json={'model': 'fake-model'}).json() == case['response']
     assert len(facts) == 1 and facts[0]['status'] == 'completed'
     assert facts[0]['original_usage'] == case['expected_usage']
+    # Beside the normalized counters, the provider's own report survives verbatim: every numeric leaf by its path.
+    report = case['response'].get('usage') or case['response'].get('response', {}).get('usage') or case['response']['message']['usage']
+    leaves = lambda value, path='': {k: v for key, item in value.items() for k, v in (leaves(item, f'{path}{key}.').items()
+        if isinstance(item, dict) else [(path + key, item)] if type(item) in (int, float) else [])}
+    assert facts[0]['provider_usage'] == leaves(report)
+    if case['id'] == 'deepseek-flat':
+        assert facts[0]['provider_usage'] == {'prompt_tokens': 29960, 'completion_tokens': 210, 'prompt_cache_hit_tokens': 8704,
+                                             'prompt_cache_miss_tokens': 21256, 'reasoning_tokens': 7}
 
 
 def test_messages_partial_usage_keeps_earlier_counters_without_summing(tmp_path, monkeypatch):
@@ -431,20 +439,18 @@ assert json.loads(delegate_tool.delegate_task(goal='new paid child',parent_agent
     assert result.returncode == 0, result.stderr
 
 
-def test_duplicate_provider_urls_require_the_selected_native_identity(tmp_path, monkeypatch):
+def test_two_providers_on_one_host_are_recorded_by_native_provider_id(tmp_path, monkeypatch):
     facts = configure(tmp_path, monkeypatch)
     projection = Path(os.environ['PAIOS_MODEL_SETTINGS_PROJECTION'])
     value = json.loads(projection.read_text())
     value['config']['providers']['same-endpoint'] = {'api': 'https://primary.invalid/v1'}
     projection.write_text(json.dumps(value))
     client = usage.instrument(httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={'usage': {}}))))
-    import pytest
-    with pytest.raises(ValueError, match='PROVIDER_BINDING_REQUIRED'):
-        client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'})
     original = usage._context
-    monkeypatch.setattr(usage, '_context', lambda: {**original(), '_provider': 'same-endpoint'})
-    client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'})
-    assert facts[0]['provider_id'] == 'same-endpoint'
+    for provider in ('same-endpoint', 'fake-primary'):
+        monkeypatch.setattr(usage, '_context', lambda: {**original(), '_provider': provider})
+        assert client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'}).status_code == 200
+    assert [fact['provider_id'] for fact in facts] == ['same-endpoint', 'fake-primary']
     client.close()
 
 
@@ -483,7 +489,7 @@ def test_build_preflight_refusal_and_remote_context_preserve_the_admitted_source
         def __enter__(self): return self
         def __exit__(self, *args): return False
         def read(self, limit): return b'{"allowed":false,"status":"paused","settings_entry":"models"}'
-    def request_admission(request, timeout):
+    def request_admission(request):
         assert request.full_url == 'http://127.0.0.1:1/internal/model-settings/admission'
         assert json.loads(request.data) == {'run_id': 'native-run', 'session_id': 'admitted-session',
             'environment': 'staging', 'profile': 'owner', 'role': 'delegation'}
@@ -510,7 +516,6 @@ def test_build_preflight_refusal_and_remote_context_preserve_the_admitted_source
 def test_auxiliary_rpc_binds_existing_execution_and_journals_before_http_failure(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from urllib.error import URLError
-    from aiohttp import web
     from gateway.session_context import current_api_run_conversation
     from agent.model_usage import journal_context
     spec = importlib.util.spec_from_file_location('usage_bound_rpc', ROOT / 'integrations/hermes/personal_aios/run_api.py')
@@ -524,7 +529,7 @@ def test_auxiliary_rpc_binds_existing_execution_and_journals_before_http_failure
     monkeypatch.setattr(usage, '_projection', lambda: {'environment_id': 'staging', 'profile': 'owner',
         'revision': 4, 'group': 'brain', 'config': {'providers': {'fake-primary': {'api': 'https://primary.invalid/v1'}}}})
     failures = []
-    def down(request, timeout):
+    def down(request):
         failures.append(request)
         raise URLError('offline fixture')
     monkeypatch.setattr(usage, 'urlopen', down)
@@ -546,11 +551,10 @@ def test_auxiliary_rpc_binds_existing_execution_and_journals_before_http_failure
     assert all(fact['run_id'] == 'source-run' and fact['session_id'] == 'source-session' for fact in facts)
     assert len(failures) == 2
     assert current_api_run_conversation() is None and journal_context.get() is None
-    import pytest
-    for context, error in (({}, web.HTTPBadRequest), ({'run_id': 'source-run', 'session_id': 'other-owner'}, web.HTTPForbidden)):
-        with pytest.raises(error):
-            with rpc.auxiliary_execution(server, {'_model_context': context}, 'call.intent'):
-                raise AssertionError('unbound request reached paid inference')
+    # Attribution only records: an unknown or stale run still classifies, unbound.
+    for context in ({}, {'run_id': 'source-run', 'session_id': 'other-session'}, {'run_id': 'ended-run', 'session_id': 'source-session'}):
+        with rpc.auxiliary_execution(server, {'_model_context': context}, 'call.intent'):
+            assert current_api_run_conversation() is None and journal_context.get() is None
 
 
 def test_auxiliary_without_native_run_keeps_existing_front_inference_supported(monkeypatch):
@@ -574,7 +578,6 @@ def test_auxiliary_without_native_run_keeps_existing_front_inference_supported(m
 
 
 def test_nonrun_source_started_is_durable_before_wire_and_completion_reuses_uuid(tmp_path, monkeypatch):
-    import pytest
     import io
     from contextlib import nullcontext
     from urllib.error import HTTPError, URLError
@@ -595,7 +598,7 @@ def test_nonrun_source_started_is_durable_before_wire_and_completion_reuses_uuid
     monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', 'http://integration.invalid')
     wire = []
     reject = False
-    def receive(request, timeout):
+    def receive(request):
         fact = json.loads(request.data)
         if reject:
             raise reject if isinstance(reject, Exception) else URLError('fixture-start-unavailable')
@@ -612,19 +615,20 @@ def test_nonrun_source_started_is_durable_before_wire_and_completion_reuses_uuid
         assert facts[0]['attempt_id'] == facts[1]['attempt_id']
         assert facts[0]['input_tokens'] is None and facts[1]['input_tokens'] == 4
         assert facts[0]['source_context'] == origin
-        reject = True
-        with pytest.raises(RuntimeError, match='MODEL_USAGE_START_UNAVAILABLE'):
+    # Usage only records: a refusing or unreachable usage service and an unbound call never stop inference.
+    proceeded = []
+    with usage.instrument(httpx.Client(transport=httpx.MockTransport(
+            lambda request: proceeded.append(request) or httpx.Response(200, json={'usage': {}})))) as client:
+        for reject in (True, HTTPError('http://integration.invalid', 403, 'Forbidden', {},
+                                       io.BytesIO(b'{"error":{"code":"MODEL_USAGE_SOURCE_MISMATCH"}}'))):
             client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'})
-        reject = HTTPError('http://integration.invalid', 403, 'Forbidden', {},
-                           io.BytesIO(b'{"error":{"code":"MODEL_USAGE_SOURCE_MISMATCH"}}'))
-        with pytest.raises(RuntimeError, match='MODEL_USAGE_START_UNAVAILABLE 403 .*MODEL_USAGE_SOURCE_MISMATCH'):
-            client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'})
+        reject = False
         from agent import model_usage as native_usage
         monkeypatch.setattr(usage, 'journal_context', native_usage.journal_context)
         monkeypatch.setattr(usage, '_context', lambda: {'run_id': '', 'session_id': '', 'request_id': 'unbound', 'role': 'brain'})
-        with pytest.raises(RuntimeError, match='MODEL_USAGE_SOURCE_REQUIRED_RESCHEDULE'):
-            client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'})
-    assert len(wire) == 1
+        client.post('https://primary.invalid/v1/chat/completions', json={'model': 'fake-model'})
+    assert len(wire) == 1 and len(proceeded) == 3
+    assert facts[-1]['request_id'] == 'unbound' and facts[-1]['status'] == 'completed'
 
 
 def test_paid_cron_keeps_creator_execution_and_refuses_unknown_or_paused_source(tmp_path, monkeypatch):
@@ -647,10 +651,33 @@ def test_paid_cron_keeps_creator_execution_and_refuses_unknown_or_paused_source(
         reset_api_run_conversation(token)
         native_usage.origin_context.reset(origin)
     assert saved[0]['model_usage_source'] == source
-    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', 'enabled')
+    monkeypatch.delenv('PAIOS_MODEL_SETTINGS_PROJECTION', raising=False)
     monkeypatch.setattr(scheduler, '_resolve_job_workdir', lambda job, job_id: None)
+    monkeypatch.syspath_prepend(str(ROOT / 'integrations/hermes/personal_aios'))
+    monkeypatch.setitem(sys.modules, 'model_usage', usage)
+    admission_spec = importlib.util.spec_from_file_location('model_task_admission', ROOT / 'integrations/hermes/personal_aios/model_task_admission.py')
+    admission = importlib.util.module_from_spec(admission_spec)
+    admission_spec.loader.exec_module(admission)
+    monkeypatch.setattr(usage, '_projection', lambda: {'environment_id': 'staging', 'profile': 'owner'})
+    key = tmp_path / 'cron-service-token'
+    key.write_text('fixture-service-boundary')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_TOKEN_FILE', str(key))
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', 'http://127.0.0.1:1')
     calls = []
-    monkeypatch.setattr(native_usage, 'new_task_admission', lambda role: calls.append((role, native_usage.source_context.get())) or {'status': 'paused'})
+    class Reply:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self, limit): return b'{"allowed":false,"status":"paused","settings_entry":"models"}'
+    def request_admission(request):
+        body = json.loads(request.data)
+        assert request.full_url == 'http://127.0.0.1:1/internal/model-settings/admission'
+        assert body == {'run_id': source['run_id'], 'session_id': source['session_id'],
+                        'source_context': source, 'environment': 'staging', 'profile': 'owner', 'role': 'cron'}
+        calls.append((body['role'], native_usage.source_context.get()))
+        return Reply()
+    monkeypatch.setattr(admission, 'urlopen', request_admission)
+    monkeypatch.setattr(native_usage, 'new_task_admission', native_usage.new_task_admission)
+    admission.install()
     scope = scheduler._CronRunScope(job, job['id'], 'new-execution')
     try:
         with pytest.raises(RuntimeError, match='paused'):
@@ -665,6 +692,68 @@ def test_paid_cron_keeps_creator_execution_and_refuses_unknown_or_paused_source(
             legacy.enter()
     finally:
         legacy.exit()
+    assert calls == [('cron', source)], 'missing origin must be refused before the service request'
+
+
+def test_cron_default_admission_is_noop_without_product_configuration(tmp_path, monkeypatch):
+    from cron import scheduler
+    from agent import model_usage as native_usage
+    from tools import mcp_tool_costs
+    monkeypatch.delenv('PAIOS_MODEL_SETTINGS_PROJECTION', raising=False)
+    monkeypatch.setattr(scheduler, '_resolve_job_workdir', lambda job, job_id: None)
+    # Load the shipped generic callback itself, rather than a test lambda that merely returns None.
+    namespace = {}
+    exec(compile((NATIVE / 'agent/model_usage.py').read_text(), 'native-model-usage-default', 'exec'), namespace)
+    monkeypatch.setattr(native_usage, 'new_task_admission', namespace['new_task_admission'])
+    ambient = {'kind': 'run', 'run_id': 'ambient-run', 'session_id': 'ambient-session'}
+    token = native_usage.source_context.set(ambient)
+    spend = mcp_tool_costs._run_key.get()
+    scope = scheduler._CronRunScope({'id': 'unconfigured'}, 'unconfigured', 'default-execution')
+    try:
+        scope.enter()
+        assert native_usage.source_context.get() is None
+        assert mcp_tool_costs._run_key.get() == scope.task_id
+    finally:
+        scope.exit()
+        assert native_usage.source_context.get() == ambient
+        assert mcp_tool_costs._run_key.get() == spend
+        native_usage.source_context.reset(token)
+
+
+def test_cron_generic_callback_binds_concurrent_job_sources_without_product_selector(tmp_path, monkeypatch):
+    import concurrent.futures
+    from cron import scheduler
+    from agent import model_usage as native_usage
+    from tools import mcp_tool_costs
+    monkeypatch.delenv('PAIOS_MODEL_SETTINGS_PROJECTION', raising=False)
+    monkeypatch.setattr(scheduler, '_resolve_job_workdir', lambda job, job_id: None)
+    barrier = threading.Barrier(2)
+    seen = []
+    def admit(role):
+        source = native_usage.source_context.get()
+        barrier.wait(timeout=5)
+        assert native_usage.source_context.get() == source
+        seen.append((role, source))
+    monkeypatch.setattr(native_usage, 'new_task_admission', admit)
+    def enter(index):
+        source = {'kind': 'run', 'run_id': f'creator-{index}', 'session_id': f'owner-{index}'}
+        ambient = {'kind': 'run', 'run_id': f'ambient-{index}', 'session_id': f'ambient-owner-{index}'}
+        token = native_usage.source_context.set(ambient)
+        spend = mcp_tool_costs._run_key.get()
+        scope = scheduler._CronRunScope({'id': f'job-{index}', 'model_usage_source': source}, f'job-{index}', f'execution-{index}')
+        try:
+            scope.enter()
+            assert native_usage.source_context.get() == source
+            assert mcp_tool_costs._run_key.get() == scope.task_id
+        finally:
+            scope.exit()
+            assert native_usage.source_context.get() == ambient
+            assert mcp_tool_costs._run_key.get() == spend
+            native_usage.source_context.reset(token)
+        return source
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        sources = list(pool.map(enter, [1, 2]))
+    assert sorted(seen, key=lambda row: row[1]['run_id']) == [('cron', source) for source in sources]
 
 
 @pytest.mark.parametrize('task', ['vision', 'compression'])

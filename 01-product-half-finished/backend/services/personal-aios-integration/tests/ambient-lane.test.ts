@@ -67,13 +67,12 @@ async function fixture(t:test.TestContext,lines:Line[],turns:Turn[]=[],options:{
   const voice=new Float32Array(16);voice[5]=1;await registry.identify(voice,{speech_ms:3000,observed_at:new Date(T0).toISOString(),mode:'observe'});
   // Runs of one session are sequential: a run stays running (its tools callable) until the test finishes it.
   // A finished run may carry its final reply text (sealed by automatic output, as in production).
-  const bodies:{input:string;instructions:string;session_id:string;run_scope?:string;guest_key?:string;care_decision?:true;model_options?:{reasoning:{enabled:boolean}};run_id:string}[]=[],finished=new Map<string,string|undefined>();
+  const bodies:{input:string;instructions:string;session_id:string;model_options?:{reasoning:{enabled:boolean}};run_id:string}[]=[],finished=new Map<string,string|undefined>();
   const native:NativeClient={create:async(body,key)=>{const run_id=`run-${sha256(key).slice(0,12)}`;bodies.push({...structuredClone(body),run_id});
-    return {run_id,session_id:body.care_decision?`paios-care-${run_id}`:body.session_id,conversation_session_id:body.session_id,status:'running',
-      ...(body.care_decision?{}:{})};},
-    status:async id=>({run_id:id,session_id:'continuity',conversation_session_id:'continuity',status:finished.has(id)?'completed':'running',
+    return {run_id,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};},
+    status:async id=>({run_id:id,session_id:bodies.find(body=>body.run_id===id)!.session_id,conversation_session_id:bodies.find(body=>body.run_id===id)!.session_id,status:finished.has(id)?'completed':'running',
       ...(finished.get(id)?{output:finished.get(id)!}:{})}),
-    cancel:async id=>({run_id:id,session_id:'continuity',conversation_session_id:'continuity',status:'cancelled'})};
+    cancel:async id=>({run_id:id,session_id:bodies.find(body=>body.run_id===id)!.session_id,conversation_session_id:bodies.find(body=>body.run_id===id)!.session_id,status:'cancelled'})};
   const admission=new RunAdmission(storage,native,{max_pending_events:16,max_pending_bytes:4000000,max_event_age_ms:100000,poll_interval_ms:5,
     native_idempotency_retention_ms:86400000,policy_version:'controlled'});
   const device=(device_id:string,device_type:'glasses'|'phone')=>({principal_id:'owner',device_id,device_type,capabilities:device_type==='phone'?PHONE_CAPABILITIES:[...GLASSES_CAPABILITIES.filter(c=>options.wear||c!=='wear_state'),'location' as const,...(options.local_wake?['local_wake' as const]:[])],consent_ref:'fixture',channel:'fixture',
@@ -108,7 +107,8 @@ async function fixture(t:test.TestContext,lines:Line[],turns:Turn[]=[],options:{
     const length=samples(line.ms??1150);lineSpans.push({start_ms:T0+at/16,end_ms:T0+(at+length)/16,line});
     await append(marker(length,true));}await append(marker(samples(2000),false));await runtime.continuousMedia().drain();};
   const runs=async(count:number)=>{for(let i=0;i<400&&bodies.length<count;i++)await new Promise(r=>setTimeout(r,5));assert.equal(bodies.length,count);
-    return bodies.map(body=>({...body,d:JSON.parse(body.input) as ProcessedEvent}));};
+    return Promise.all(bodies.map(async body=>({...body,d:JSON.parse(body.input) as ProcessedEvent,
+      native_binding:await admission.getNativeBinding('owner','continuity',(JSON.parse(body.input) as ProcessedEvent).processed_event_id)})));};
   const tool=async(name:string,run_id:string,args:Record<string,unknown>)=>{
     for(let i=0;i<400;i++){const value=await runtime.tool(name,{context:{run_id,session_id:'continuity',tool_call_id:`tc-${i}`},args}) as {status?:string;error_code?:string};
       if(value.error_code!=='RUN_BINDING_PENDING')return value;await new Promise(r=>setTimeout(r,5));}
@@ -179,7 +179,7 @@ test('sound observations do not create runs beside an active owner conversation'
   const f=await fixture(t,[{text:'依米现在几点',speaker:'owner',wake:0.3},{text:'',event:'cough',ms:300},
     {text:'',event:'sneeze',ms:300,gap_ms:500}], [{text:'现在几点',speaker:'owner'}],{care:true});
   await f.hear(1);const [owner]=await f.runs(1);await f.hear(2);const runs=await f.runs(1);
-  assert.equal(runs[0]!.run_id,owner!.run_id);assert.equal(runs[0]!.care_decision,undefined);
+  assert.equal(runs[0]!.run_id,owner!.run_id);assert.equal(runs[0]!.native_binding!.scope,'owner');
   assert.equal(f.runtime.timeline!.observations('owner').length,2);
 });
 
@@ -255,7 +255,7 @@ test('ambient speech is journaled and never runs; a verified owner\'s wake turn 
   assert.equal(new Set(entries.map(e=>e.conversation_id)).size,1);
   const [run]=await f.runs(1);const d=run!.d;
   assert.deepEqual([d.revision,d.intent_class,d.reply_hint,d.processing.path_id],[2,'explicit_request','respond','ambient_wake_request']);
-  assert.deepEqual([runScope(d),principalAttribution(d),run!.run_scope,Object.hasOwn(run!,'memory_write'),run!.session_id],['owner','owner_voice',undefined,false,'continuity']);
+  assert.deepEqual([runScope(d),principalAttribution(d),run!.native_binding!.scope,Object.hasOwn(run!,'memory_write'),run!.session_id],['owner','owner_voice','owner',false,'continuity']);
   const wake=wakeOf(d);assert.equal(wake.text,'帮我查一下周末北京的天气');assert.equal(wake.wake,'依米');
   assert.equal(wake.wake_processed_event_id,entries[2]!.processed_event_id);
   assert.deepEqual(wake.context!.entries.map(e=>[e.speaker,e.text]),[['说话人#1','我们周末去爬山吧'],['主人','好啊，去香山']]);
@@ -313,7 +313,7 @@ test('another speaker addressing Yimi stays restricted without journal context a
   await f.hear(1);await f.runtime.ownerInput(f.phone);await f.hear(1);const [run]=await f.runs(1);
   await f.runtime.scheduledDelivery({captured_at:new Date().toISOString(),principal_id:'owner',device_id:'glasses',id:'guest-does-not-activate',text:'主人的提醒'});
   assert.deepEqual(outreach,['phone']);
-  assert.deepEqual([runScope(run!.d),run!.run_scope,Object.hasOwn(run!,'memory_write')],['owner_uncertain','owner_uncertain',false]);
+  assert.deepEqual([runScope(run!.d),run!.native_binding!.scope,Object.hasOwn(run!,'memory_write')],['owner_uncertain','owner_uncertain',false]);
   assert.equal(run!.guest_key,undefined);assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
   assert.equal(wakeOf(run!.d).text,'你好，今天几号');assert.equal(wakeOf(run!.d).context,undefined);
   assert.equal(run!.input.includes('银行'),false,'nothing of the owner\'s journal reaches a guest run');
@@ -344,7 +344,7 @@ test('an uncertain owner gets no context until "确认是我"; the confirmation 
   const f=await fixture(t,[{text:'老王说明天下午要下雨',speaker:'speaker:1'},{text:'依米，帮我把明天的会改到上午',speaker:'owner_uncertain',score:0.52,wake:0.25,ms:2400,gap_ms:1500}],
     [{text:'帮我把明天的会改到上午',speaker:'owner_uncertain',score:0.52}]);
   await f.hear();const [run]=await f.runs(1);
-  assert.deepEqual([runScope(run!.d),run!.run_scope],['owner_uncertain','owner_uncertain']);
+  assert.deepEqual([runScope(run!.d),run!.native_binding!.scope],['owner_uncertain','owner_uncertain']);
   assert.equal(wakeOf(run!.d).context,undefined);assert.equal(run!.input.includes('下雨'),false);
   const [pending]=await f.runtime.voiceConfirmations(f.phone);assert.equal(pending!.processed_event_id,run!.d.processed_event_id);
   const confirmed=await f.runtime.confirmVoice(f.phone,{confirmation_id:pending!.confirmation_id,auth:'face_id'});
@@ -355,7 +355,7 @@ test('an uncertain owner gets no context until "确认是我"; the confirmation 
   await f.registry.renameCluster('1',{display_name:'老王'});
   const again=await f.runtime.confirmVoice(f.phone,{confirmation_id:pending!.confirmation_id,auth:'face_id'});
   assert.deepEqual(again.processed_event,confirmed.processed_event);
-  f.finish(run!.run_id);const [, confirmation]=await f.runs(2);assert.equal(confirmation!.run_scope,undefined);
+  f.finish(run!.run_id);const [, confirmation]=await f.runs(2);assert.equal(confirmation!.native_binding!.scope,'owner');
   assert.equal(confirmation!.d.processed_event_id,(confirmed.processed_event as ProcessedEvent).processed_event_id);
 });
 
@@ -417,13 +417,13 @@ test('an uncertain owner\'s wake turn keeps the fix for "确认是我": withheld
   const newer={...sent,latitude:31.239701,observed_at:new Date().toISOString()};
   await f.runtime.locate(f.glasses,newer);assert.deepEqual(await f.runtime.locate(f.glasses,sent),newer);
   await f.hear();const [run]=await f.runs(1);
-  assert.deepEqual([runScope(run!.d),run!.run_scope],['owner_uncertain','owner_uncertain']);
+  assert.deepEqual([runScope(run!.d),run!.native_binding!.scope],['owner_uncertain','owner_uncertain']);
   assert.equal(run!.d.source.location,undefined);assert.equal(run!.input.includes(JSON.stringify(newer.latitude)),false,'a restricted run never reads the owner\'s location');
   const [pending]=await f.runtime.voiceConfirmations(f.phone);
   const confirmed=await f.runtime.confirmVoice(f.phone,{confirmation_id:pending!.confirmation_id,auth:'face_id'});
   assert.deepEqual((confirmed.processed_event as ProcessedEvent).source.location,newer);
   f.finish(run!.run_id);const [, confirmation]=await f.runs(2);
-  assert.equal(confirmation!.run_scope,undefined);assert.deepEqual((JSON.parse(confirmation!.input) as ProcessedEvent).source.location,newer);
+  assert.equal(confirmation!.native_binding!.scope,'owner');assert.deepEqual((JSON.parse(confirmation!.input) as ProcessedEvent).source.location,newer);
   await assert.rejects(f.runtime.locate(f.glasses,{...sent,datum:'gcj02'} as never),/INVALID_CAPTURE_LOCATION/);
 });
 
@@ -433,7 +433,7 @@ test('journal tools are owner-only: served in an owner run, refused in guest and
   [{text:'刚才那个人是老王',speaker:'owner'},{text:'帮我看看主人的日程',speaker:'speaker:1'},{text:'帮我看看日程',speaker:'owner_uncertain',score:0.5}]);
   assert.deepEqual(f.runtime.toolSchemas().map(s=>s.name).filter(n=>n.startsWith('paios_ambient')||n==='paios_speaker_name'),
     ['paios_ambient_journal_search','paios_speaker_name']);
-  await f.hear();const [owner]=await f.runs(1);assert.equal(runScope(owner!.d),'owner');
+  await f.hear(2);const [owner]=await f.runs(1);assert.equal(runScope(owner!.d),'owner');
   const found=await f.tool('paios_ambient_journal_search',owner!.run_id,{query:'周五一起'}) as {entries:{speaker:string;text:string}[]};
   assert.deepEqual(found.entries.map(e=>[e.speaker,e.text]),[['说话人#1','我是老王，周五一起吃饭吧']]);
   const secondVoice=new Float32Array(16);secondVoice[6]=1;
@@ -449,6 +449,7 @@ test('journal tools are owner-only: served in an owner run, refused in guest and
   await assert.rejects(f.tool('paios_ambient_journal_search',owner!.run_id,{limit:500}),/AMBIENT_SEARCH_INVALID/);
   f.finish(owner!.run_id);
   for(const [count,scope] of [[2,'owner_uncertain'],[3,'owner_uncertain']] as const){
+    await f.hear(1);
     const run=(await f.runs(count)).at(-1)!;assert.equal(runScope(run.d),scope);
     await assert.rejects(f.tool('paios_ambient_journal_search',run.run_id,{query:'老王'}),/RUN_SCOPE_TOOL_DENIED/);
     await assert.rejects(f.tool('paios_speaker_name',run.run_id,{speaker:'说话人#1',name:'老王'}),/RUN_SCOPE_TOOL_DENIED/);
@@ -468,7 +469,7 @@ test('after the reply, the asker goes on without the wake word: a follow-up turn
   const framing=follow!.d.content.wake_request as unknown as FollowUpRequest;
   assert.deepEqual([framing.kind,framing.text,framing.follows_processed_event_id,framing.opened_processed_event_id],
     ['ambient_follow_up','杭州',asked!.d.processed_event_id,entries[1]!.processed_event_id]);
-  assert.deepEqual([runScope(follow!.d),principalAttribution(follow!.d),follow!.run_scope,follow!.session_id],['owner','owner_voice',undefined,'continuity']);
+  assert.deepEqual([runScope(follow!.d),principalAttribution(follow!.d),follow!.native_binding!.scope,follow!.session_id],['owner','owner_voice','owner','continuity']);
   // Its audio opens with the replied request's speech (from where the wake word ends), its own words from the answer on.
   const asked_range=asked!.d.time_range as {end_ms:number};
   assert.deepEqual(f.turnWindows[1],{start_ms:Date.parse(wakeOf(asked!.d).heard_at),end_ms:entries[1]!.end_ms,
@@ -478,7 +479,7 @@ test('after the reply, the asker goes on without the wake word: a follow-up turn
   // conversation it was asked in.
   await f.reply(follow!,'杭州明天小雨，记得带伞。');
   await f.hear(1);const [,,chained]=await f.runs(3);
-  assert.deepEqual([runScope(chained!.d),chained!.run_scope,(chained!.d.content.wake_request as unknown as FollowUpRequest).follows_processed_event_id],
+  assert.deepEqual([runScope(chained!.d),chained!.native_binding!.scope,(chained!.d.content.wake_request as unknown as FollowUpRequest).follows_processed_event_id],
     ['owner_uncertain','owner_uncertain',follow!.d.processed_event_id]);
   assert.equal((chained!.d.content.wake_request as unknown as FollowUpRequest).context,undefined);
   const [pending]=await f.runtime.voiceConfirmations(f.phone);
@@ -496,7 +497,7 @@ test('another speaker follow-up stays restricted; unrelated speech first ends th
   [{text:'今天几号',speaker:'speaker:1'},{text:'那明天星期几',speaker:'speaker:1'}]);
   await f.hear(1);const [asked]=await f.runs(1);await f.reply(asked!,'今天是十月九号。');
   await f.hear(1);const [,follow]=await f.runs(2);
-  assert.deepEqual([runScope(follow!.d),follow!.run_scope,follow!.guest_key,Object.hasOwn(follow!,'memory_write')],['owner_uncertain','owner_uncertain',undefined,false]);
+  assert.deepEqual([runScope(follow!.d),follow!.native_binding!.scope,follow!.native_binding!.grant_toolsets,Object.hasOwn(follow!,'memory_write')],['owner_uncertain','owner_uncertain',[],false]);
   assert.equal((follow!.d.content.wake_request as unknown as FollowUpRequest).context,undefined);
   await f.reply(follow!,'明天是星期六。');
   await f.hear();await new Promise(resolve=>setTimeout(resolve,50));await f.runs(2);
@@ -758,7 +759,7 @@ for(const speaker of ['owner_uncertain','speaker:1',undefined])test(`directed wa
  await f.runtime.watchVoiceConfirmations(f.phone,async pending=>{prompts.push(pending);},error=>{throw error;});
  await f.runtime.watchAmbientVoice(f.glasses,'continuity',async()=>true,{active:()=>true,identified:async(_id,_d,identity)=>{identities.push(identity);return true;}});
  await f.hear();const [run]=await f.runs(1);
- assert.equal(runScope(run!.d),'owner_uncertain');assert.equal(run!.run_scope,'owner_uncertain');assert.equal(Object.hasOwn(run!,'memory_write'),false);
+ assert.equal(runScope(run!.d),'owner_uncertain');assert.equal(run!.native_binding!.scope,'owner_uncertain');assert.equal(Object.hasOwn(run!,'memory_write'),false);
  assert.equal(wakeOf(run!.d).context,undefined);assert.equal(run!.input.includes('私人的旁边聊天'),false);
  const fact=JSON.parse(run!.input).voice_confirmation;
  if(speaker!=='owner_uncertain'){

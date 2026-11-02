@@ -2,10 +2,33 @@ package com.personalaios.glasses
 
 import org.json.JSONObject
 import java.net.URI
+import java.io.IOException
 import java.time.Instant
 
 /** Runtime bootstrap/stop producers and their realtime response schemas own these wire contracts. */
 internal object ControlResponse {
+    /** HTTP errors carry only a code, not a verified terminal stop result. Receipt persistence and
+     * effect-authority failures remain recoverable with the exact same key and request. */
+    fun rejectHttp(status: Int, text: String, requestId: String, timeLearned: Boolean): Nothing {
+        val rejection = runCatching { JSONObject(text) }.getOrNull()
+        val code = rejection?.optString("error").orEmpty()
+        if (code in setOf("CONTROL_CAPABILITY_INVALID", "PAIRED_DEVICE_REVOKED", "CONTROL_CAPABILITY_DEVICE_MISMATCH", "PAIRED_DEVICE_BEARER_MISMATCH") ||
+            rejection?.optString("status") == "revoked" && rejection.optString("request_id") == requestId) {
+            throw PairingAuthenticationLost("眼镜配对已失效，请重新配对")
+        }
+        val message = "Gateway control HTTP $status $code"
+        if (code.isNotEmpty()) throw GatewayControlAnswered(message, code, timeLearned, status)
+        if (status >= 500 || status in 300..399) throw IOException(message)
+        throw GatewayControlRejected(message)
+    }
+
+    fun canRecover(slug: String, answered: GatewayControlAnswered): Boolean {
+        if (answered.code in setOf("PUBLIC_OPERATION_RECEIPT_UNSAVED", "PUBLIC_OPERATION_RECEIPT_IN_FLIGHT")) return true
+        // Only stop declares idempotent_effect_v1. A stored failed/unknown effect can be retried under its authority.
+        // Other controls retain their existing coded-refusal behavior (including stored bootstrap clock refusals).
+        return slug == "media-stop" && answered.status >= 500
+    }
+
     private fun same(a: JSONObject, b: JSONObject, vararg fields: String) = fields.forEach {
         require(canonicalJson(a.get(it)) == canonicalJson(b.get(it))) { "Control response binding mismatch: $it" }
     }
@@ -99,3 +122,8 @@ internal object ControlResponse {
         listOf("participant_cleanup", "track_cleanup", "room_cleanup").forEach { require(facts.getString(it) == "verified_absent") }
     }
 }
+
+internal class GatewayControlRejected(message: String) : Exception(message)
+/** A coded HTTP answer; only a nonrecoverable refusal retires its local replay duty. */
+internal class GatewayControlAnswered(message: String, val code: String, val timeLearned: Boolean,
+    val status: Int) : IOException(message)

@@ -11,7 +11,7 @@ import { loadMigrations, migrateDatabase } from "../src/schema-migrator.ts";
 // Disposable cluster only (never production): PAIOS_MIGRATOR_TEST_DATABASE_URL=postgresql://user@127.0.0.1:55439/postgres
 const url = process.env.PAIOS_MIGRATOR_TEST_DATABASE_URL;
 const MIGRATIONS = new URL("../../../migrations", import.meta.url).pathname;
-const HEAD = 21;
+const HEAD = 22;
 const skip = url ? false : "PAIOS_MIGRATOR_TEST_DATABASE_URL not set";
 if (url) { const u = new URL(url); assert.equal(u.hostname, "127.0.0.1"); assert.equal(u.port, "55439"); }
 
@@ -113,10 +113,11 @@ test("tampered ledger sha fails closed", { skip }, () => withDb(async pool => {
 }));
 
 test("ledger gap and ledger version unknown to the migrations directory fail closed", { skip }, () => withDb(async pool => {
+  const futureVersion = HEAD + 1;
   await migrateDatabase(pool, MIGRATIONS);
-  await pool.query("INSERT INTO paios_migrations.schema_migrations VALUES (22, 'future', repeat('1', 64), 'applied')");
-  await assert.rejects(migrateDatabase(pool, MIGRATIONS), /MIGRATION_LEDGER_UNKNOWN_VERSION:22/);
-  await pool.query("DELETE FROM paios_migrations.schema_migrations WHERE version IN (5, 22)");
+  await pool.query("INSERT INTO paios_migrations.schema_migrations VALUES ($1, 'future', repeat('1', 64), 'applied')", [futureVersion]);
+  await assert.rejects(migrateDatabase(pool, MIGRATIONS), new RegExp(`MIGRATION_LEDGER_UNKNOWN_VERSION:${futureVersion}`));
+  await pool.query("DELETE FROM paios_migrations.schema_migrations WHERE version IN (5, $1)", [futureVersion]);
   await assert.rejects(migrateDatabase(pool, MIGRATIONS), /MIGRATION_LEDGER_GAP:expected 5 found 6/);
 }));
 

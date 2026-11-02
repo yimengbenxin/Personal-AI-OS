@@ -689,9 +689,9 @@ actor AssistantSessionCoordinator {
     }
 
     // HEALTH uses the same encrypted formal transport, with one durable-receipt wait at a time.
-    private let healthStore = HKHealthStore()
+    private let healthStore: HKHealthStore
     private lazy var healthSync = AssistantHealthSync(query: HealthQueryService(healthStore: healthStore))
-    private lazy var healthObservers = AssistantHealthObservers(store: healthStore)
+    private let healthObservers: AssistantHealthObservers
     private var healthTask: Task<Void, Never>?
     private var healthTaskID: UUID?
     private var healthDirty = false
@@ -701,7 +701,7 @@ actor AssistantSessionCoordinator {
     private var ownerDataReceipts: [String: (chunk: CentralOwnerDataBatch, binding: CentralTransportBinding,
         continuation: CheckedContinuation<Void, Error>, timeout: Task<Void, Never>, publisher: Task<Void, Never>?)] = [:]
     private var healthStatus = "尚未开启健康同步"
-    private var healthObserverIdentity: String?
+    private var healthObserverRegistration: (identity: String, id: UUID)?
 
     func healthSnapshot() async -> (enabled: Bool, status: String) {
         guard let pairing = try? PairedRealtimeRequestBodyProvider().pairing() else {
@@ -719,15 +719,22 @@ actor AssistantSessionCoordinator {
         await healthSync.setEnabled(enabled, identity: identity)
         healthStatus = enabled ? "授权请求已完成。读取权限由健康 App 管理。" : "健康同步已关闭"
         if enabled { await prepareHealthObservers(identity: identity); scheduleHealthSync() }
-        else { healthObservers.stop(); healthObserverIdentity = nil }
+        else {
+            let registration = healthObserverRegistration
+            healthObserverRegistration = nil
+            if let registration { healthObservers.stop(registration: registration.id) }
+        }
     }
     func syncHealthNow() { scheduleHealthSync() }
-    private func prepareHealthObservers(identity: String) async {
-        guard healthObserverIdentity != identity else { return }
-        healthObserverIdentity = identity
-        await healthObservers.start { [weak self] metric in await self?.healthObserverChanged(identity: identity, metric: metric) }
-        // A revocation during registration must not leave observers active.
-        if healthObserverIdentity != identity { healthObservers.stop() }
+    func prepareHealthObservers(identity: String) async {
+        guard healthObserverRegistration?.identity != identity else { return }
+        let registration = healthObservers.beginRegistration()
+        healthObserverRegistration = (identity, registration)
+        await healthObservers.start(registration: registration) { [weak self] metric in
+            await self?.healthObserverChanged(identity: identity, registration: registration, metric: metric)
+        }
+        // A late completion can retire only the registration it created.
+        if healthObserverRegistration?.id != registration { healthObservers.stop(registration: registration) }
     }
     private var healthBulkPaused: Bool { ringing || recoveryCallID != nil || callEnding != nil }
     private func syncHealthCallState() {
@@ -735,14 +742,14 @@ actor AssistantSessionCoordinator {
         defer { healthWasPaused = paused }
         if healthWasPaused, !paused, healthDirty { scheduleHealthSync() }
     }
-    private func healthObserverChanged(identity: String, metric: HealthMetric) async {
+    private func healthObserverChanged(identity: String, registration: UUID, metric: HealthMetric) async {
         // Mark before HK completion. Falls bypass both the debounce and a stalled ordinary receipt/query.
-        guard healthObserverIdentity == identity else { return }
+        guard healthObserverRegistration?.identity == identity, healthObserverRegistration?.id == registration else { return }
         await healthSync.markObserverDirty(identity: identity)
-        guard healthObserverIdentity == identity else { return }
+        guard healthObserverRegistration?.identity == identity, healthObserverRegistration?.id == registration else { return }
         if metric == .numberOfTimesFallen {
             await healthSync.interruptForFall()
-            guard healthObserverIdentity == identity else { return }
+            guard healthObserverRegistration?.identity == identity, healthObserverRegistration?.id == registration else { return }
             cancelHealthRun()
             healthDirty = true; healthFallDirty = true
             scheduleHealthSync()
@@ -1019,6 +1026,7 @@ actor AssistantSessionCoordinator {
     private var wakePcmClosing = false
     private var wakePcmDrainWaiters: [CheckedContinuation<Void, Never>] = []
     private let localWakeCapture: (start: @Sendable () throws -> Void, stop: @Sendable () throws -> Void)
+    private let wakeModelPairingStore: (any RealtimeDevicePairingStoring)?
     private lazy var wakeListening = AssistantWakeListening(onWake: { [weak self] generation in
         Task { await self?.wakeFromKeyword(generation) }
     }, onState: { [weak self] phase, error in
@@ -1047,8 +1055,10 @@ actor AssistantSessionCoordinator {
         cyclingWatchOriginBinding: CyclingWatchOriginBinding? = nil,
         watchControl: (any AssistantWatchControlSending)? = nil,
         moveSensors: MoveSessionSensors? = nil,
+        healthObservers: AssistantHealthObservers? = nil,
         contactsSync: AssistantContactsSync = AssistantContactsSync(),
         ownerDataPairing: @escaping @Sendable () throws -> RealtimeDevicePairing? = { try PairedRealtimeRequestBodyProvider().pairing() },
+        wakeModelPairingStore: (any RealtimeDevicePairingStoring)? = nil,
         localWakeCapture: (start: @Sendable () throws -> Void, stop: @Sendable () throws -> Void) =
             ({ try AudioManager.shared.startLocalRecording() }, { try AudioManager.shared.stopLocalRecording() }),
         realtimeEventCapacity: Int = AssistantRealtimeEventIngress.maximumQueuedEvents,
@@ -1065,7 +1075,11 @@ actor AssistantSessionCoordinator {
             return (CentralOwnerDataIdentity.pairing(pairing), pairing.deviceID)
         }
     ) {
+        let healthStore = HKHealthStore()
+        self.healthStore = healthStore
+        self.healthObservers = healthObservers ?? AssistantHealthObservers(store: healthStore)
         self.contactsSync = contactsSync; self.ownerDataPairing = ownerDataPairing; self.localWakeCapture = localWakeCapture
+        self.wakeModelPairingStore = wakeModelPairingStore
         self.callDialTimeout = callDialTimeout
         self.ringback = ringback
         self.artc = artc
@@ -2187,6 +2201,23 @@ actor AssistantSessionCoordinator {
     }
 
     // MARK: Local wake
+    func applyWakeModel(_ state: AssistantModelSettingsWire.State, binding: CentralTransportBinding) {
+        guard centralConsumer.binding == binding else { return }
+        do {
+            if let store = wakeModelPairingStore {
+                guard let owner = terminalState.ownerIdentity, RealtimePairingSessionIdentity.shared.matches(owner) else {
+                    throw CentralTextError.contextChanged()
+                }
+                try store.saveClientWakeSnapshot(state, deviceID: binding.deviceID, ownerIdentity: owner)
+            }
+        }
+        catch {
+            wakeListening.controller.selectModel(nil); wakePhase = .unavailable
+            wakeFailure = Self.errorCode(error); publishSnapshot(); return
+        }
+        let role = state.client_models?.roles.first { $0.role == "client.apple.wakeword" }
+        wakeListening.controller.selectModel(role?.enabled == true ? role?.model_id : nil)
+    }
 
     func setWakeEnabled(_ enabled: Bool) async throws {
         wakeWanted = enabled
@@ -2204,6 +2235,10 @@ actor AssistantSessionCoordinator {
             return
         }
         do {
+            if let store = wakeModelPairingStore {
+                let cached = try store.loadClientWakeSnapshot()
+                wakeListening.controller.selectModel(cached?.enabled == true ? cached?.modelID : nil)
+            }
             _ = try await mediaPermissions.authorize(source: .microphone, userInitiated: true)
             guard wakeWanted else { return }
             if mediaUnknown.contains(.microphone) {
@@ -3049,24 +3084,29 @@ actor AssistantSessionCoordinator {
     /// Apply local workout state before any transport await. Start/end messages stay ordered
     /// independently, so an end during connection startup stops sensors immediately.
     func handleCyclingMetric(_ next: WatchCyclingMetricEnvelope) async {
-        do { try restoreMoveCheckpoint() } catch { reportMoveFailure(error); await moveSensors?.stop(); return }
+        let identity: String?
+        do {
+            identity = try careIdentity()?.identity
+            try restoreMoveCheckpoint(identity: identity)
+        } catch { reportMoveFailure(error); await moveSensors?.stop(); return }
         if next.workoutState == .failed {
             reportMoveFailure(CentralTextError.unavailable)
             return
         }
-        do { try applyMoveEvents { $0.watchMetric(next, at: Date()) } }
+        do { try applyMoveEvents(identity: identity) { $0.watchMetric(next, at: Date()) } }
         catch {
             reportMoveFailure(error)
-            await updateMoveSensors()
+            await updateMoveSensors(identity: identity)
             if next.workoutState == .started, moveSession.watchWorkoutID != next.workoutID {
                 Task { await self.stopWatchRide(workoutID: next.workoutID) }
             }
             return
         }
         let needsWatchStop = next.workoutState == .started && moveSession.watchWorkoutID != next.workoutID
-        await updateMoveSensors()
+        await updateMoveSensors(identity: identity)
         if needsWatchStop { Task { await self.stopWatchRide(workoutID: next.workoutID) } }
-        publishMoveStates()
+        if moveEventQueue.isEmpty { publishSnapshot() }
+        else { publishMoveStates() }
     }
 
     private func watchRideMetrics() -> WatchYimiRideMetrics? {
@@ -3090,10 +3130,13 @@ actor AssistantSessionCoordinator {
     private var moveSession = MoveSession()
     private var moveSessionOwner: String?
     private var moveCheckpointLoaded = false
+    private var moveCheckpointTask: Task<Void, Never>?
 
-    private func restoreMoveCheckpoint() throws {
-        let identity = try careIdentity()?.identity
-        guard !moveCheckpointLoaded || moveSessionOwner != identity else { return }
+    @discardableResult
+    private func restoreMoveCheckpoint(identity: String? = nil) throws -> Bool {
+        let identity = try identity ?? careIdentity()?.identity
+        guard !moveCheckpointLoaded || moveSessionOwner != identity else { return false }
+        moveCheckpointTask?.cancel(); moveCheckpointTask = nil
         moveCheckpointLoaded = false
         moveSessionOwner = nil
         moveSession = MoveSession()
@@ -3106,22 +3149,43 @@ actor AssistantSessionCoordinator {
         moveSession = restored
         moveSessionOwner = identity
         moveCheckpointLoaded = true
+        return true
     }
-    private func saveMoveCheckpoint() throws {
-        guard let identity = try careIdentity()?.identity, identity == moveSessionOwner else { return }
+    private func saveMoveCheckpoint(identity: String? = nil) throws {
+        guard let identity = try identity ?? careIdentity()?.identity, identity == moveSessionOwner, moveCheckpointTask == nil else { return }
+        // This actor owns both periodic and lifecycle writes. No detached stale payload can overwrite an end.
+        moveCheckpointTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            await self?.flushMoveCheckpoint(identity: identity)
+        }
+    }
+    private func flushMoveCheckpoint(identity: String) {
+        guard !Task.isCancelled else { return }
+        moveCheckpointTask = nil
+        do {
+            guard try careIdentity()?.identity == identity, identity == moveSessionOwner else { return }
+            try persistMoveCheckpoint(identity: identity)
+        } catch { reportMoveFailure(error) }
+    }
+    private func persistMoveCheckpoint(identity: String) throws {
         let pending = moveEventQueue.filter { $0.identity == identity }
         if pending.isEmpty { try localDatabase?.saveMoveCheckpoint(data: moveSession.checkpoint(), identity: identity) }
         else { try localDatabase?.preserveMoveEvents(pending, checkpoint: moveSession.checkpoint()) }
     }
-    func handleCyclingWorkoutSnapshot(_ snapshot: WatchCyclingWorkoutSnapshot, identity: String) async {
+    func handleCyclingWorkoutSnapshot(_ snapshot: WatchCyclingWorkoutSnapshot, identity: String) async -> Bool {
         do {
             guard try careIdentity()?.identity == identity else { throw CentralTextError.contextChanged() }
-            try restoreMoveCheckpoint()
-            try applyMoveEvents { $0.reconcileWatchWorkout(snapshot, at: Date()) }
-            try saveMoveCheckpoint()
-            await updateMoveSensors()
-            publishMoveStates()
-        } catch { reportMoveFailure(error); await moveSensors?.stop() }
+            try restoreMoveCheckpoint(identity: identity)
+            guard snapshot.metric.sequence > moveSession.lastWatchSnapshotSequence else {
+                return moveSession.isActive && moveSession.watchWorkoutID == snapshot.metric.workoutID
+            }
+            try applyMoveEvents(identity: identity) { $0.reconcileWatchWorkout(snapshot, at: Date()) }
+            await updateMoveSensors(identity: identity)
+            if moveEventQueue.isEmpty { publishSnapshot() }
+            else { publishMoveStates() }
+            return snapshot.metric.workoutState == .ended
+                || (moveSession.isActive && moveSession.watchWorkoutID == snapshot.metric.workoutID)
+        } catch { reportMoveFailure(error); await moveSensors?.stop(); return false }
     }
 
     func watchBecameUnreachable() { moveSession.loseWatch() }
@@ -3182,13 +3246,13 @@ actor AssistantSessionCoordinator {
         publishMoveStates()
         return true
     }
-    private func updateMoveSensors() async {
+    private func updateMoveSensors(identity: String? = nil) async {
         if !moveSession.isActive {
+            do { try saveMoveCheckpoint(identity: identity) } catch { reportMoveFailure(error) }
             await moveSensors?.stop()
-            do { try saveMoveCheckpoint() } catch { reportMoveFailure(error) }
             return
         }
-        do { try saveMoveCheckpoint() } catch { reportMoveFailure(error); return }
+        do { try saveMoveCheckpoint(identity: identity) } catch { reportMoveFailure(error); return }
         await moveSensors?.start(ride: moveSession.ride != nil) { [weak self] event in await self?.handleMoveSensor(event) }
     }
     func handleMoveSensor(_ event: MoveSensorEvent) async {
@@ -3211,25 +3275,27 @@ actor AssistantSessionCoordinator {
         await updateMoveSensors()
         publishMoveStates()
     }
-    private func applyMoveEvents(_ mutate: (inout MoveSession) -> [MoveEvent]) throws {
+    private func applyMoveEvents(identity: String? = nil, _ mutate: (inout MoveSession) -> [MoveEvent]) throws {
         var next = moveSession
         let events = mutate(&next)
-        try commitMoveEvents(events, next: next)
+        try commitMoveEvents(events, next: next, identity: identity)
     }
-    private func commitMoveEvents(_ events: [MoveEvent], next: MoveSession) throws {
-        let identity = try careIdentity()?.identity
+    private func commitMoveEvents(_ events: [MoveEvent], next: MoveSession, identity: String? = nil) throws {
+        let identity = try identity ?? careIdentity()?.identity
         guard identity == moveSessionOwner else { throw CentralTextError.contextChanged() }
         let records = try events.map { try MoveLifecycleRecord(event: $0, identity: identity, sourceSession: centralConsumer.binding?.sessionID) }
         let terminalSlots = (next.ride == nil ? 0 : 1) + (next.navigation == nil ? 0 : 1)
         guard moveEventQueue.count + records.count + terminalSlots <= 256 else { throw CentralTextError.unavailable }
         moveSession = next
+        guard !records.isEmpty else { return }
         moveEventQueue += records
+        moveCheckpointTask?.cancel(); moveCheckpointTask = nil
         do { try localDatabase?.preserveMoveEvents(moveEventQueue, checkpoint: next.checkpoint()) }
         catch { scheduleMoveRetry(); throw error }
     }
     private func publishMoveStates() {
         publishSnapshot()
-        guard !moveEventDrainActive else { return }
+        guard !moveEventDrainActive, moveEventRetry == nil else { return }
         moveEventDrainActive = true
         Task {
             defer {
@@ -3237,7 +3303,7 @@ actor AssistantSessionCoordinator {
                 scheduleMoveRetry()
             }
             do {
-                try restoreMoveCheckpoint()
+                if try restoreMoveCheckpoint() { await updateMoveSensors() }
                 let identity = try careIdentity()?.identity
                 if let identity, let localDatabase {
                     let restored = try localDatabase.pendingMoveEvents(identity: identity)
@@ -3248,7 +3314,6 @@ actor AssistantSessionCoordinator {
                 let pending = moveEventQueue.filter { $0.identity == identity }
                 guard !pending.isEmpty else { return }
                 try localDatabase?.preserveMoveEvents(pending, checkpoint: moveSession.checkpoint())
-                await updateMoveSensors()
                 if !isActiveState { try await ensureActive(AssistantStartIntent(userInitiated: true)) }
                 for record in pending {
                     guard try careIdentity()?.identity == record.identity else { throw CentralTextError.contextChanged() }

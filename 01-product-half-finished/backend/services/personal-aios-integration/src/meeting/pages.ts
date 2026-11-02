@@ -3,7 +3,7 @@ import type {StoragePort} from '../storage.ts';
 import type {PresentationResult} from '../../../../../../capability/contracts/presentation.ts';
 import {validatePresentationOutline} from '../presentation-validate.ts';
 import type {MeetingWorkspace,SnapshotRecord,PageRecord} from './ports.ts';
-import {publishMeeting} from './plan.ts';
+import {publishMeeting,meetingRows} from './plan.ts';
 
 /** A separate document-tree record avoids claiming that a referenced cover was on the shared screen. */
 export async function meetingPages(storage:StoragePort,workspace:MeetingWorkspace,record:SnapshotRecord,result:PresentationResult){
@@ -26,8 +26,7 @@ export function explicitPageNumber(text:string):number|undefined|null {
 }
 export async function explicitMeetingPage(storage:StoragePort,workspace:MeetingWorkspace,snapshotRef:string,number:number){
   const candidates:PageRecord[]=[];
-  for(const key of await storage.list('meeting-pages')){
-    const row=JSON.parse(Buffer.from(await storage.read('meeting-pages',key)).toString()) as PageRecord;
+  for(const row of (await meetingRows<PageRecord>(storage,'meeting-pages',workspace.scope_session_id)).values()){
     if(row.principal_id===workspace.principal_id&&row.scope_session_id===workspace.scope_session_id&&row.snapshot_ref===snapshotRef&&row.page.slide_number===number)candidates.push(row);
   }
   return candidates.length===1?candidates[0]:undefined;

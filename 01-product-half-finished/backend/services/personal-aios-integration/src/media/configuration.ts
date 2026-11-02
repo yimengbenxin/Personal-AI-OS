@@ -4,7 +4,7 @@ import type {StreamBudget} from '../stream-archive.ts';
 import type {AlignConfig} from './align.ts';
 import type {ProcessingConfig} from './processing.ts';
 import {parseLocalSpeechConfig, type LocalSpeechConfig} from '../voiceprint/engine.ts';
-import {WindowsVisionWorker, type WindowsVisionConfig} from './windows-vision-worker.ts';
+import {validateWindowsVisionBudget, type WindowsVisionBudget} from './windows-vision-worker.ts';
 
 export interface EvidenceFile {path: string; sha256: string}
 export interface MediaReplayConfiguration {
@@ -16,7 +16,7 @@ export interface MediaReplayConfiguration {
     max_window_ms: number;
     /** The one local audio authority: the in-process sherpa-onnx speech engine (VAD, ASR, speaker embeddings, KWS). */
     audio?: {provider: 'local_sherpa'; config: LocalSpeechConfig};
-    windows_vision?: {config: WindowsVisionConfig; verified_record?: EvidenceFile};
+    windows_vision?: {config: WindowsVisionBudget; verified_record?: EvidenceFile};
 }
 type ObjectRecord = Record<string, unknown>;
 function object(value: unknown, allowed: string[], required = allowed): ObjectRecord {
@@ -75,10 +75,9 @@ export function parseMediaReplayConfiguration(value: unknown, sourceOwned = fals
     }
     if (config.windows_vision !== undefined) {
         const vision = object(config.windows_vision, ['config', 'verified_record'], ['config']);
-        const remote = object(vision.config, ['base_url', 'model', 'timeout_ms', 'max_frames', 'max_input_bytes', 'max_tokens']);
-        // The existing external converter validates its HTTPS endpoint and budgets without IO.
-        const worker = new WindowsVisionWorker(remote as unknown as WindowsVisionConfig);
-        parsed.windows_vision = {config: {...worker.config},
+        const remote = object(vision.config, ['timeout_ms', 'max_frames', 'max_input_bytes', 'max_tokens']);
+        validateWindowsVisionBudget(remote as unknown as WindowsVisionBudget);
+        parsed.windows_vision = {config: remote as unknown as WindowsVisionBudget,
             ...(vision.verified_record === undefined ? {} : {verified_record: evidenceFile(vision.verified_record)})};
     }
     check(parsed.audio !== undefined || parsed.windows_vision !== undefined, 'MEDIA_CONFIG_NO_PROVIDERS');

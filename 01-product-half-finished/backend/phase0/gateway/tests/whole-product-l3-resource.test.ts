@@ -121,6 +121,5 @@ test('default Hermes handoff does not allocate L3 and retired legacy handoff rej
   const hermes = await createRayneoPersistentProductionHandoff({executionOwner: 'hermes_text', product_resources: resources.config,
     central: {} as CentralTextResources, inputReadiness: {owner: 'controlled', isReady: () => true}}, ports);
   await assert.rejects(createRayneoPersistentProductionHandoff({executionOwner:'legacy'} as never, ports),/PUBLIC_EXECUTION_OWNER_INVALID/);
-  await hermes.launcherInput.owner.close();
   await (pool as {end(): Promise<void>}).end(); assert.equal(ends, 1);
 });

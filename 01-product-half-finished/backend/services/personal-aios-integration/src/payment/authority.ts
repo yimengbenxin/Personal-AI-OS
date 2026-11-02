@@ -264,7 +264,7 @@ export class PaymentAuthority {
       const previous=this.replay(key,c);if(previous)return previous;
       const intent=this.store.getIntent(c.intent_id)!;check(intent.state!=='closed','PAYMENT_INTENT_CLOSED',409);check(intent.expires_at_ms>this.now(),'PAYMENT_INTENT_EXPIRED',410);
       check(!this.store.payments(i.intent_id).some(p=>!TERMINAL_STATES.includes(p.state)),'PAYMENT_CHECKPOINT_ACTIVE',409);
-      check(this.store.principalPayments(intent.principal_id).filter(p=>!TERMINAL_STATES.includes(p.state)).length<PAYMENT_LIVE_LIMIT,'PAYMENT_CHECKPOINT_ACTIVE',409);
+      check(this.store.activePaymentCount(intent.principal_id)<PAYMENT_LIVE_LIMIT,'PAYMENT_CHECKPOINT_ACTIVE',409);
       check(!this.store.payments(i.intent_id).some(p=>p.state==='paid')&&this.store.payments(i.intent_id).length<1+this.config.max_recards_per_intent,'PAYMENT_INTENT_CLOSED',409);
       let p=this.createPayment(c,intent);if(!override)p=this.scheduleAuto(p,this.leaseNow(i.initiating.device_id,i.principal_id),devices,this.enrolled(owner,intent.initiating.device_type));
       this.enqueue(p,'card_opened');if(p.state==='auto_pending')this.enqueue(p,'auto_pending');
@@ -529,7 +529,7 @@ export class PaymentAuthority {
     if(await this.ownerOverrideActive())return;
     const key=`${u.device_id}:${u.start_ms}`;for(const [k,until] of this.utterances)if(until<this.now())this.utterances.delete(k);
     if(this.utterances.has(key))return;this.utterances.set(key,this.now()+3000);
-    const p=this.store.principalPayments(principal).find(p=>p.state==='awaiting_owner'&&p.expires_at_ms>this.now());
+    const p=this.store.latestAwaitingPayment(principal,this.now());
     if(!p){this.store.tx(()=>this.audit(principal,'voice_ignored',{device_id:u.device_id,reason:'NO_PENDING_PAYMENT'}));return;}
     const source=this.sources.get(JSON.stringify([principal,u.device_id])),leased=source?await this.leases.valid(source):false;
     const captured=source?await this.leases.valid(source,Date.parse(u.captured_at)):false;
@@ -634,11 +634,10 @@ export class PaymentAuthority {
       keys:{device:!!devKey,user:!!userKey,...(devKey?{registered_at:new Date(devKey.created_at_ms).toISOString()}:{})},missing});
   }
   private async snapshots(s:RegisteredDevice,ownerEvidence=true,session_id?:string):Promise<PaymentProjection[]>{
-    await this.active(s);const all=this.store.principalPayments(s.principal_id),active=all.filter(p=>!TERMINAL_STATES.includes(p.state));
+    await this.active(s);const active=this.store.activePayments(s.principal_id,PAYMENT_LIVE_LIMIT+1);
     if(s.device_type==='phone'&&hasTerminalCapability(s,'owner_unlock')){
       check(active.length<=PAYMENT_LIVE_LIMIT,'PAYMENT_CHECKPOINT_ACTIVE',409);
-      const cards=all.filter(p=>!TERMINAL_STATES.includes(p.state)||p.finished_at_ms!==null&&p.finished_at_ms>=this.now()-this.config.cards.recent_s*1000)
-        .sort((a,b)=>Number(TERMINAL_STATES.includes(a.state))-Number(TERMINAL_STATES.includes(b.state))).slice(0,PAYMENT_LIVE_LIMIT);
+      const cards=[...active,...this.store.recentPayments(s.principal_id,this.now()-this.config.cards.recent_s*1000,PAYMENT_LIVE_LIMIT-active.length)];
       const projected=await Promise.all(cards.map(async p=>cardProjection(this.store,p,this.now(),await this.methods(p,ownerEvidence),this.used(s.principal_id))));
       const approvals=await this.leases.approvals(s);
       return [{operation:'payment_cards',complete:true,cards:projected},
@@ -698,7 +697,7 @@ export class PaymentAuthority {
   private async windows(principal:string):Promise<void>{
     for(const [key,close] of this.payWindows)if(key.startsWith(principal+'\n')){close();this.payWindows.delete(key);}
     if(!this.ports?.openPayWindow||await this.ownerOverrideActive())return;
-    const p=this.store.principalPayments(principal).find(p=>p.state==='awaiting_owner'&&p.expires_at_ms>this.now());if(!p||!this.store.policy(principal).voice_enabled)return;
+    const p=this.store.latestAwaitingPayment(principal,this.now());if(!p||!this.store.policy(principal).voice_enabled)return;
     const devices=await this.ports.devices(principal);if(!this.lockFacts(principal,devices).locks_ok)return;
     for(const device of devices){if(device.principal_id!==principal)continue;const s=this.sources.get(JSON.stringify([principal,device.device_id]));if(!s||!['phone','glasses'].includes(s.device_type)||!await this.leases.valid(s))continue;
       if(this.mustPayment(p.payment_id).state!=='awaiting_owner')return;

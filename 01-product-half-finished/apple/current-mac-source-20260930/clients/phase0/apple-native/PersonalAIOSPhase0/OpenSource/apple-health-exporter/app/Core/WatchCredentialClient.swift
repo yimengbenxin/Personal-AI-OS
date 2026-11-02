@@ -28,7 +28,7 @@ enum WatchCredentialWire {
         let reasons: Set<String> = ["invalid_request", "credential_missing", "credential_invalid", "credential_expired",
             "credential_revoked", "watch_unregistered", "watch_scope_denied", "pair_version_conflict", "request_conflict", "service_unavailable"]
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(body.keys) == ["status", "reason"], body["status"] as? String == "failed",
+              body["status"] as? String == "failed",
               let reason = body["reason"] as? String, reasons.contains(reason) else { throw WatchCredentialError.invalidResponse }
         return .rejected(reason)
     }
@@ -40,20 +40,18 @@ enum WatchCredentialWire {
         if status == "failed" {
             throw try failure(data)
         }
-        let base: Set<String> = ["status", "watch_device_id", "installation_id", "pair_version"]
         guard let watchID = body["watch_device_id"] as? String, watchID == binding.watch.deviceId,
               let pairVersion = body["pair_version"] as? String, pairVersion == binding.pairVersion,
               body["installation_id"] as? String == binding.installationId else { throw WatchCredentialError.invalidResponse }
         if action == .revoke {
-            guard status == "revoked", Set(body.keys) == base else { throw WatchCredentialError.invalidResponse }
+            guard status == "revoked" else { throw WatchCredentialError.invalidResponse }
             return nil
         }
-        guard status == "credential", Set(body.keys) == base.union(["token", "expires_at"]),
+        guard status == "credential",
               let token = body["token"] as? String, !token.isEmpty,
               let expires = body["expires_at"] as? String,
               let expiry = RealtimeControlValidation.parseTimestamp(expires),
-              let bindingExpiry = RealtimeControlValidation.parseTimestamp(binding.expiresAt),
-              expiry > now, expiry <= min(bindingExpiry, now.addingTimeInterval(7 * 24 * 3600)) else {
+              expiry > now, expiry <= now.addingTimeInterval(7 * 24 * 3600) else {
             throw WatchCredentialError.invalidResponse
         }
         let credential = WatchCredential(version: 1, kind: "watch_credential", token: token, expires_at: expires, server: server,

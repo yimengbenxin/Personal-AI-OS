@@ -214,14 +214,17 @@ final class AuditStore {
         var directories: [URL] = []
         let pending = "json_extract(record,'$.undo.movement') IS NOT NULL OR json_extract(record,'$.undo.replacement') IS NOT NULL OR json_extract(record,'$.undo.creation') IS NOT NULL"
         let prunable = "NOT (\(pending)) AND id NOT IN (SELECT json_extract(record,'$.undoOf') FROM audit WHERE (\(pending)) AND json_extract(record,'$.undoOf') IS NOT NULL)"
-        try execute("BEGIN IMMEDIATE")
-        do {
+        try transaction {
             for var value in try query("SELECT record FROM audit WHERE at < ? AND \(prunable)", [String(max(auditCutoff, undoCutoff))]) {
                 if let path = value.undo?.backupPath {
                     let undoRoot = directory.appendingPathComponent("undo").standardizedFileURL
                     let expected = undoRoot.appendingPathComponent(value.id).standardizedFileURL
                     if expected.deletingLastPathComponent().path == undoRoot.path,
                        URL(fileURLWithPath: path).standardizedFileURL.deletingLastPathComponent().path == expected.path {
+                        // Keep the durable reference until deletion succeeds. A rolled-back
+                        // transaction can retry a directory already removed before a crash.
+                        do { try FileManager.default.removeItem(at: expected) }
+                        catch CocoaError.fileNoSuchFile { /* Already removed by an earlier attempt. */ }
                         directories.append(expected)
                     }
                 }
@@ -231,10 +234,6 @@ final class AuditStore {
                 }
             }
             try execute("DELETE FROM audit WHERE at < ? AND \(prunable)", [String(auditCutoff)])
-            try execute("COMMIT")
-        } catch {
-            try execute("ROLLBACK")
-            throw error
         }
         return directories
     }

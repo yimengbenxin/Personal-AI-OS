@@ -16,13 +16,6 @@ import {
   type OpaqueGovernanceValue,
   type OpaqueOwnerValue,
 } from '../../../services/realtime-core/src/types.ts';
-import type {
-  RayneoDemoCurrentBindingInput as T02RayneoDemoCurrentBindingInput,
-  RayneoDemoOwnerProjection as T02RayneoDemoOwnerProjection,
-  RayneoDemoOwnerStableProjection as T02RayneoDemoOwnerStableProjection,
-  RayneoDemoOwnerIdentityPort as T02RayneoDemoOwnerIdentityPort,
-  RayneoDemoLeasePolicyForOwner as T02RayneoDemoLeasePolicyForOwner,
-} from '../../../services/platform-data/src/rayneo-demo-current-binding-postgres.ts';
 import type { LeasePolicyDecision, LeasePolicyPort } from '../../../services/realtime-core/src/ports.ts';
 import type { Phase0EligibleSession } from './phase0-demo-session-controller.ts';
 import { Phase0SharedSessionOwner } from './phase0-shared-session-owner.ts';
@@ -42,13 +35,46 @@ const OWNER_GOVERNANCE_KEYS = Object.freeze([
 
 type PlainRecord = Record<string, unknown>;
 
-/** The exact T02 request shape, re-exported for Gateway callers. */
-export type RayneoDemoCurrentBindingInput = T02RayneoDemoCurrentBindingInput;
-/** The exact owner projection accepted by T02's current-binding provider. */
-export type RayneoDemoOwnerStableProjection = T02RayneoDemoOwnerStableProjection;
-export type RayneoDemoOwnerProjection = T02RayneoDemoOwnerProjection;
-export type RayneoDemoOwnerIdentityPort = T02RayneoDemoOwnerIdentityPort;
-export type RayneoDemoLeasePolicyForOwner = T02RayneoDemoLeasePolicyForOwner;
+export interface RayneoDemoCurrentBindingInput {
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly clientInstanceId: string;
+  readonly observedAt: string;
+}
+
+export interface RayneoDemoOwnerStableProjection {
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly clientInstanceId: string;
+  readonly userId: string;
+  readonly purpose: string;
+  readonly governance: OpaqueGovernanceValue;
+  readonly requestedCapabilities: readonly string[];
+  readonly eligibilityObservedAt: string;
+  readonly sessionExpiresAt: string;
+  readonly cleanupDeadlineAt: string;
+  readonly leaseExpiresAt: string;
+  readonly connectionId: string;
+  readonly ownerConnectionEpoch: string;
+  readonly activeDeviceLeaseVersion: string;
+  readonly providerAlias: string;
+  readonly livekitSessionAlias: string;
+  readonly livekitRoomAlias: string;
+  readonly livekitParticipantAlias: string;
+}
+
+export interface RayneoDemoOwnerProjection {
+  readonly stable: RayneoDemoOwnerStableProjection;
+  readonly resolution: Readonly<{ observedAt: string }>;
+}
+
+export interface RayneoDemoOwnerIdentityPort {
+  resolve(input: RayneoDemoCurrentBindingInput): Promise<RayneoDemoOwnerProjection | undefined>;
+}
+
+export type RayneoDemoLeasePolicyForOwner = (
+  ownerProjection: RayneoDemoOwnerProjection,
+) => LeasePolicyPort;
 
 export interface RayneoLocalOwnerPolicy {
   readonly schema: typeof POLICY_SCHEMA;

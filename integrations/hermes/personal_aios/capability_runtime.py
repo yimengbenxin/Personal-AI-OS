@@ -43,9 +43,15 @@ def prepare(body):
     return {'args': args}
 
 
+def finalize(body):
+    _, name, definition, _, version = package_tool(body['tool_name'])
+    if version != body.get('package_digest'):
+        raise ValueError('CAPABILITY_FROZEN_VERSION_CHANGED')
+    module = importlib.import_module(definition['args'][2])
+    return module.finalize_call(name, body['args'], body['preparation']['resource'], body['result'])
+
+
 def execute(body):
-    from gateway.run_scope import runtime_scope
-    from gateway.session_context import bind_api_run_conversation, reset_api_run_conversation
     from tools.registry import registry
     cap, name, _, transport, version = package_tool(body['tool_name'])
     if version != body.get('package_digest'):
@@ -55,14 +61,9 @@ def execute(body):
     # Native messaging aliases keep the process' live reaction adapters.
     if version is None and cap['runtime']['server'] == 'messaging':
         transport = name
-    policy = bind_api_run_conversation(context['run_id'], context['session_id'])
-    try:
-        with runtime_scope('owner', ()):
-            return registry.dispatch(transport, body['args'], task_id=body['task_id'],
-                                     session_id=context['session_id'], tool_call_id=context['tool_call_id'],
-                                     api_request_id='')
-    finally:
-        reset_api_run_conversation(policy)
+    return registry.dispatch(transport, body['args'], task_id=body['task_id'],
+                             session_id=context['session_id'], tool_call_id=context['tool_call_id'],
+                             api_request_id='')
 
 
 def release_gate(body):
@@ -95,6 +96,8 @@ def operation(name, body):
         return prepare(body)
     if name == 'execute':
         return execute(body)
+    if name == 'finalize':
+        return finalize(body)
     if name == 'release-gate':
         return release_gate(body)
     if name == 'registration-check':

@@ -2,6 +2,7 @@ import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
 import {lstatSync,readFileSync} from 'node:fs';
 import type {DatabaseSync} from 'node:sqlite';
 import {check} from './contracts.ts';
+import {inTransaction} from './owner-db.ts';
 
 export interface SealedModelKey {ref:string;version:number;nonce:string;tag:string;ciphertext:string;last4:string;updated_at:string}
 export function loadModelMasterKey(path:string):Buffer {
@@ -21,10 +22,22 @@ export class ModelVault {
     db.exec(`PRAGMA secure_delete=ON;CREATE TABLE IF NOT EXISTS model_credentials(
       ref TEXT PRIMARY KEY,version INTEGER NOT NULL,nonce TEXT NOT NULL,tag TEXT NOT NULL,ciphertext TEXT NOT NULL,
       last4 TEXT NOT NULL,updated_at TEXT NOT NULL,test_status TEXT NOT NULL DEFAULT 'untested') STRICT;`);
+    // Seed once before any expired draft can be deleted. Allocation history has no ciphertext or snapshot.
+    if(!db.prepare("SELECT 1 FROM meta WHERE key='credential_versions_initialized'").get())inTransaction(db,()=>{
+      db.exec(`CREATE TABLE model_credential_versions(ref TEXT PRIMARY KEY,version INTEGER NOT NULL) STRICT;
+        INSERT INTO model_credential_versions SELECT ref,version FROM model_credentials;
+        INSERT INTO model_credential_versions SELECT j.key,MAX(j.value) FROM model_drafts d,json_each(d.body,'$.versions') j
+          WHERE j.value>0 GROUP BY j.key ON CONFLICT(ref) DO UPDATE SET version=MAX(version,excluded.version);
+        INSERT INTO model_credential_versions SELECT j.key,MAX(j.value) FROM model_revisions r,json_each(r.body,'$.versions') j
+          WHERE j.value>0 GROUP BY j.key ON CONFLICT(ref) DO UPDATE SET version=MAX(version,excluded.version);
+        INSERT INTO meta VALUES('credential_versions_initialized','1');`);
+    });
   }
   version(ref:string):number|undefined {return (this.db.prepare('SELECT version FROM model_credentials WHERE ref=?').get(ref) as {version:number}|undefined)?.version;}
-  seal(ref:string,key:string,version=(this.version(ref)??0)+1):SealedModelKey {
+  seal(ref:string,key:string):SealedModelKey {
     check(typeof key==='string'&&key.trim()===key&&key.length>=8&&key.length<=8192&&!/[\r\n\0]/u.test(key),'MODEL_SETTINGS_KEY_INVALID');
+    const {version}=this.db.prepare(`INSERT INTO model_credential_versions VALUES(?,1)
+      ON CONFLICT(ref) DO UPDATE SET version=version+1 RETURNING version`).get(ref) as {version:number};
     const nonce=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.master,nonce);
     cipher.setAAD(Buffer.from(`${this.environment}\n${ref}\n${version}`));
     const ciphertext=Buffer.concat([cipher.update(key,'utf8'),cipher.final()]);

@@ -16,18 +16,18 @@ import {EVENT_SCHEMA,sha256,principalAttribution} from '../src/contracts.ts';
 async function fixture(t:test.TestContext,requestApproval=true){
   const root=await mkdtemp(join(tmpdir(),'desktop-run-scope-')),storage=new PosixStorage(root);
   const accepted=Promise.withResolvers<Record<string,unknown>>(),answered=Promise.withResolvers<void>();
-  const question='Synthetic first trash consent',answers:{request_id:string;choice:string}[]=[],notices:string[]=[];
-  let session='',grants:string[]=[],approval:NativeApproval|undefined={request_id:'consent',question,expires_at_ms:Date.now()+60000};
+  const question='请确认：execute_code may change files',answers:{request_id:string;choice:string}[]=[],notices:string[]=[];
+  let session='',approval:NativeApproval|undefined={request_id:'consent',question,expires_at_ms:Date.now()+60000};
   if(!requestApproval)approval=undefined;
   let status=requestApproval?'waiting_for_approval':'running',output:string|undefined;
   const current=()=>({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'run',
-    session_id:session,conversation_session_id:session,status,granted_toolsets:grants,...(approval?{approval}:{}),...(output?{output}:{})});
+    session_id:session,conversation_session_id:session,status,...(approval?{approval}:{}),...(output?{output}:{})});
   const native=new HermesClient('http://127.0.0.1:1','synthetic-internal-test-key-only',10000,1048576,undefined,async(input,init)=>{
     const url=new URL(String(input));
     if(/^\/v1\/runs\/[^/]+\/events$/u.test(url.pathname))return new Response('',{headers:{'content-type':'text/event-stream'}});
     if(url.pathname.startsWith('/api/sessions'))return Response.json({data:[]});
     if(url.pathname==='/v1/runs'){
-      const body=JSON.parse(String(init!.body));session=body.session_id;grants=body.grant_toolsets??[];
+      const body=JSON.parse(String(init!.body));session=body.session_id;
       accepted.resolve(body);return Response.json(current(),{status:202});
     }
     if(url.pathname.endsWith('/approval')){
@@ -88,7 +88,9 @@ test('an explicit conversation still publishes approval and waits for the owner 
   let rows=await f.runtime.voiceConfirmations(f.phone);
   while(!rows.length){assert.ok(Date.now()<deadline,'conversation approval did not publish');
     await new Promise(resolve=>setTimeout(resolve,10));rows=await f.runtime.voiceConfirmations(f.phone);}
-  assert.equal(rows[0]!.kind,'native_approval');assert.deepEqual(f.answers,[]);
+  assert.equal(rows[0]!.kind,'native_approval');
+  assert.equal(rows[0]!.text,'这项操作需要你的确认。中文操作说明暂不可用，请先向依米核实具体操作，再选择同意或拒绝。');
+  assert.deepEqual(f.answers,[]);
   await f.runtime.confirmVoice(f.phone,{confirmation_id:rows[0]!.confirmation_id,choice:'approve'});
   assert.deepEqual(f.answers,[{request_id:'consent',choice:'once',confirmation:{confirmation_id:rows[0]!.confirmation_id,
     confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'}}}]);
@@ -101,10 +103,12 @@ for(const explicit of [false,true])test(`I17 REVIEW: ${explicit?'explicit reques
     representation:'uploaded_original',payload:Buffer.from('Synthetic observed text')},f.phone,'scope-session',explicit);
   const body=await f.accepted;
   assert.equal(principalAttribution(result.processed_event),explicit?'explicit_text':null);
-  assert.deepEqual(body.grant_toolsets,explicit?['desktop','terminal','file']:['desktop']);
   const deadline=Date.now()+2000;
   while(!f.admission.find('run','scope-session')){assert.ok(Date.now()<deadline);await new Promise(resolve=>setTimeout(resolve,5));}
+  const binding=await f.admission.getNativeBinding('owner','scope-session',result.processed_event.processed_event_id);
+  assert.deepEqual(binding?.grant_toolsets,explicit?['desktop','terminal','file']:['desktop']);
   assert.equal((await f.runtime.scheduleContext({run_id:'run',session_id:'scope-session',tool_call_id:'authority'})).allow_owner_mutation,explicit);
   assert.equal(Object.hasOwn(body,'memory_write'),false);
-  assert.deepEqual((await f.native.status('run',{conversation_session_id:'scope-session'})).granted_toolsets,body.grant_toolsets);
+  assert.equal((await f.native.status('run',{conversation_session_id:binding!.requested_session_id})).session_id,binding!.requested_session_id);
+  assert.equal(Object.hasOwn(body,'grant_toolsets'),false);
 });

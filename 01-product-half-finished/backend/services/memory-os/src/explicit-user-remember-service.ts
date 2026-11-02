@@ -365,11 +365,6 @@ function normalizePersistenceResult(
 export function createProductionExplicitUserRememberService(
   options: ProductionExplicitUserRememberServiceOptions,
 ): ExplicitUserRememberService {
-  if (!isPlainRecord(options) || typeof options.persistence !== "object" ||
-      options.persistence === null || typeof options.persistence.remember !== "function" ||
-      (options.now !== undefined && typeof options.now !== "function")) {
-    fail("EXPLICIT_REMEMBER_CONFIGURATION_INVALID");
-  }
   const persistence = options.persistence;
   const now = options.now ?? defaultSystemTime;
   const issuer = createProductionMemoryCanonicalIssuer();

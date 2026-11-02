@@ -349,6 +349,9 @@ enum BackendDataState: String, Codable, Equatable, Sendable {
     case current
     case stale
     case empty
+    case unknown
+
+    init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown }
 }
 
 struct BackendDataDomainStatus: Codable, Equatable, Sendable {

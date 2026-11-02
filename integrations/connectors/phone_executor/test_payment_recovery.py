@@ -12,8 +12,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch as patch_settings
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 ROOT = Path(__file__).resolve().parents[3]
 STAGING = ROOT / 'integrations/hermes/personal_aios/staging'
 INT = ROOT / '01-product-half-finished/backend/services/personal-aios-integration'
@@ -48,7 +51,7 @@ const storage=new PosixStorage(f.directory+'/runtime'),skill=readFileSync('SKILL
 let serial=0,nativeInstructions='';const done=new Set<string>(),owners=new Set<string>();
 const native:any={create:async(body:any)=>{nativeInstructions=body.instructions;const id='run-'+(++serial);if(JSON.parse(body.input).origin==='explicit_user_prompt')owners.add(id);return {run_id:id,session_id:'native-'+serial,conversation_session_id:'session',status:'running'};},
  status:async(run_id:string)=>({run_id,session_id:'native-'+run_id.slice(4),conversation_session_id:'session',status:done.has(run_id)||!owners.has(run_id)?'completed':'running',...(done.has(run_id)||!owners.has(run_id)?{output:'收到'}:{})}),cancel:async()=>{throw Error('unused');}};
-const admission=new RunAdmission(storage,native,{max_pending_events:10,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:10000,policy_version:'recovery-fixture'});
+const admission=new RunAdmission(storage,native,{max_pending_events:10,max_pending_bytes:8388608,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:10000,policy_version:'recovery-fixture'});
 const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,10000),admission,native,output:new OutputAuthority(storage),skill,max_read_bytes:10000,payment:authority,
  devices:[{principal_id:'owner',device_id:'phone',device_type:'phone',channel:'fixture',consent_ref:'consent',route_version:'route',output_modes:['text'],token_sha256:sha256('fixture-token')}]});
 const source=await runtime.authenticate('fixture-token');
@@ -237,6 +240,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
     async def test_reconcile_unresolved_stops_without_new_intent(self):
         await self.chain(reconcile='unknown')
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class ServerContinuation(unittest.IsolatedAsyncioTestCase):
     async def test_real_dispatch_preserves_page_and_bound_observation(self):
         import contextlib

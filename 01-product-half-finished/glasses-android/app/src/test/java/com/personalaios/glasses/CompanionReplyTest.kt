@@ -1,19 +1,27 @@
 package com.personalaios.glasses
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
 import android.widget.FrameLayout
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [32], application = Application::class, manifest = Config.NONE, qualifiers = "xhdpi")
@@ -37,8 +45,8 @@ class CompanionReplyTest {
         .put("lines", JSONArray().put(notice().getString("text"))).put("priority", "normal").put("lifetime_ms", 120000)
         .put("delivery", JSONObject().put("processed_event_id", "processed").put("output_id", "output:one").put("reply_id", "reply")
             .put("target_device_id", "glasses").put("route_version", "route").put("reply_epoch", 1).put("seq", 1).put("final", true))
-    private fun ready(voice: Boolean = true) {
-        inbox.accept(notice(), 1000, companionMode = true); inbox.accept(header(voice), 1000); inbox.accept(card(), 1000)
+    private fun ready(voice: Boolean = true, now: Long = 1000) {
+        inbox.accept(notice(), now, companionMode = true); inbox.accept(header(voice), now); inbox.accept(card(), now)
     }
     @Test fun noticeOnlyRequestsExistingResultRecoveryAndNeverAcknowledgesText() {
         inbox.accept(notice(), 1000, companionMode = true)
@@ -79,6 +87,62 @@ class CompanionReplyTest {
         inbox.accept(notice(), 1000); inbox.accept(header(false), 1000); inbox.accept(card(), 1000)
         assertNull(inbox.companionReply.snapshot(1000));assertFalse(inbox.snapshot(1000).single().companion)
         assertEquals(1, visibleHud(HudState(paired = true, cards = inbox.snapshot(1000)), 1000).cards.size)
+    }
+    private suspend fun withHistoryService(test: suspend (CompanionService) -> Unit) {
+        val service = Robolectric.buildService(CompanionService::class.java).get()
+        val scope: CoroutineScope = ReflectionHelpers.getField(service, "scope")
+        val history = service.getSharedPreferences("server-history", Context.MODE_PRIVATE)
+        try {
+            check(history.edit().putString("epoch", "a".repeat(32)).commit())
+            ReflectionHelpers.setField(service, "inbox", inbox)
+            CompanionService.state.value = HudState(paired = true, ambient = true,
+                capture = CaptureState(worn = true, privatePaused = false))
+            ready(false, monotonicMillis())
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "snapshot")
+            assertEquals(notice().getString("text"), CompanionService.state.value.companionReply!!.text)
+            assertEquals(notice().getString("text"), companionReplyLine(CompanionService.state.value.copy(
+                paymentLock = GlassesLockState()), HudScreen.Idle, monotonicMillis())!!.text)
+            test(service)
+        } finally {
+            scope.cancel(); CompanionService.state.value = HudState()
+            history.edit().clear().commit()
+        }
+    }
+    private suspend fun CompanionService.receiveReady(epoch: String?) = suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+        val packet = JSONObject().put("schema_version", "paios.central.text-envelope.v1")
+            .put("session_id", "session").put("operation", "ready").apply { epoch?.let { put("history_epoch", it) } }
+        val method = CompanionService::class.java.getDeclaredMethod("receive", JSONObject::class.java, Continuation::class.java)
+        method.isAccessible = true
+        method.invoke(this, formalPacket(packet.toString().toByteArray(), "session"), continuation)
+    }
+    @Test fun changedHistoryEpochErasesPublishedSubtitleBeforeItsOriginalDeadline() = runBlocking {
+        withHistoryService { service ->
+            val previous = CompanionService.state.value.companionReply!!
+            service.receiveReady("b".repeat(32))
+            val now = monotonicMillis()
+            assertTrue("The old subtitle is still within its original lifetime", now < previous.expiresAt)
+            assertNull(inbox.companionReply.snapshot(now))
+            assertTrue(inbox.snapshot(now).isEmpty())
+            assertEquals("b".repeat(32), service.getSharedPreferences("server-history", Context.MODE_PRIVATE).getString("epoch", null))
+            // Reconnecting may mask the subtitle. Unlocking must not reveal the deleted text.
+            val unlocked = CompanionService.state.value.copy(paymentLock = GlassesLockState())
+            assertNull("Changed history must not re-display the old subtitle", companionReplyLine(unlocked, HudScreen.Idle, now))
+            assertNull(CompanionService.state.value.companionReply)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "snapshot")
+            assertNull(CompanionService.state.value.companionReply)
+        }
+    }
+    @Test fun unchangedOrAbsentHistoryEpochPreservesTheCurrentSubtitle() = runBlocking {
+        withHistoryService { service ->
+            val previous = CompanionService.state.value.companionReply!!
+            for (epoch in listOf("a".repeat(32), null)) {
+                service.receiveReady(epoch)
+                ReflectionHelpers.callInstanceMethod<Unit>(service, "snapshot")
+                assertEquals(previous.text, CompanionService.state.value.companionReply!!.text)
+                assertEquals(previous.expiresAt, CompanionService.state.value.companionReply!!.expiresAt)
+                assertFalse(inbox.snapshot().isEmpty())
+            }
+        }
     }
     @Test fun approvedTransparentBandFitsBothEyesAndSendsAckOnlyForUnclippedText() {
         ready(); val line = inbox.companionReply.snapshot(1000)!!; val context = RuntimeEnvironment.getApplication()

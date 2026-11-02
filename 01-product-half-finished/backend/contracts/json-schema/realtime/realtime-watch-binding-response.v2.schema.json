@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-ai-os.local/contracts/realtime/realtime-watch-binding-response.v2.schema.json",
+  "type": "object",
+  "required": [
+    "operation",
+    "binding"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "operation": {
+      "const": "watch_binding"
+    },
+    "binding": {
+      "type": "object",
+      "required": [
+        "bindingId",
+        "canonicalPayloadSha256",
+        "idempotencyKey",
+        "iphone",
+        "issuedAt",
+        "kind",
+        "objectVersion",
+        "requestFingerprintSha256",
+        "requestId",
+        "watch",
+        "pairVersion",
+        "installationId",
+        "userId",
+        "principalRef",
+        "status"
+      ],
+      "properties": {
+        "bindingId": {},
+        "canonicalPayloadSha256": {},
+        "idempotencyKey": {},
+        "iphone": {
+          "type": "object",
+          "required": [
+            "deviceId",
+            "clientInstanceId"
+          ],
+          "properties": {
+            "deviceId": {
+              "type": "string"
+            },
+            "clientInstanceId": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "issuedAt": {},
+        "kind": {
+          "const": "t02.apple.watch-binding.v2"
+        },
+        "objectVersion": {},
+        "requestFingerprintSha256": {},
+        "requestId": {},
+        "watch": {
+          "type": "object",
+          "required": [
+            "deviceId",
+            "clientInstanceId"
+          ],
+          "properties": {
+            "deviceId": {
+              "type": "string"
+            },
+            "clientInstanceId": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "pairVersion": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,37}$"
+        },
+        "installationId": {},
+        "userId": {},
+        "principalRef": {},
+        "status": {
+          "enum": [
+            "active",
+            "revoked"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

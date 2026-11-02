@@ -1,4 +1,6 @@
 """The release entry point with real Git, real files and a fake Docker/Compose boundary; no daemon or host writes."""
+import argparse
+from datetime import timedelta
 import fcntl
 from contextlib import contextmanager, nullcontext
 import json
@@ -17,7 +19,10 @@ sys.path.insert(0, str(ROOT / 'deploy/cloud'))
 import release
 import release_build
 import release_checks
+import release_migrations
+import release_model_settings
 import release_source
+import watchdog_platform
 from watchdog_platform import point
 
 IMAGE = {role: 'sha256:' + c * 64 for role, c in zip(('gateway', 'hermes', 'front', 'workshop', 'watchdog'), 'abcde')}
@@ -25,11 +30,13 @@ IMAGE = {role: 'sha256:' + c * 64 for role, c in zip(('gateway', 'hermes', 'fron
 
 @pytest.fixture
 def prune_stack(tmp_path, monkeypatch):
-    host = release.Host({'root': str(tmp_path), 'stage': 'production', 'native_root': str(tmp_path / 'native')})
+    systemd, settings = tmp_path / 'etc/systemd/system', tmp_path / 'etc/paios'
+    host = release.Host({'root': str(tmp_path), 'stage': 'production', 'native_root': str(tmp_path / 'native'),
+                         'reference_roots': [str(systemd), str(settings)]})
     host.state = tmp_path / 'state'
     host.state.mkdir()
     native = Path(host.config['native_root'])
-    rows, removed = {}, []
+    rows, removed, containers = {}, [], []
     for index, name in enumerate(('current', 'previous', 'seed', 'unused'), 1):
         path = host.releases / name
         (path / '.release').mkdir(parents=True)
@@ -43,12 +50,16 @@ def prune_stack(tmp_path, monkeypatch):
     for name in ('current', 'previous'):
         point(host.root, name, rows[name][0])
     def docker(command, **options):
-        if command == ['docker', 'ps', '-q']:
-            return SimpleNamespace(stdout='')
+        if command in (['docker', 'ps', '-aq'], ['docker', 'ps', '-q']):
+            return SimpleNamespace(stdout=''.join(c['Id'] + '\n' for c in containers
+                                                  if command[-1] == '-aq' or c['State']['Running']))
+        if command[:2] == ['docker', 'inspect']:
+            return SimpleNamespace(stdout=json.dumps([c for c in containers if c['Id'] in command[2:]]))
         assert command[:3] == ['docker', 'image', 'rm']
         removed.append(command[-1])
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(release.subprocess, 'run', docker)
+    host.fixture = SimpleNamespace(containers=containers, systemd=systemd, settings=settings)
     return host, native, rows, removed
 
 
@@ -91,6 +102,63 @@ def test_prune_plans_from_the_pointer_observed_after_acquiring_the_release_lock(
     assert {Path(row['release']).name for row in result['remove']} == {'current', 'unused'}
     assert rows['seed'][0].is_dir() and (native / 'seed').is_dir()
     assert set(removed) == ({rows[name][1] for name in ('current', 'unused')} if execute else set())
+
+
+def front_container(name, build, running, image='sha256:' + 'f' * 64):
+    """The production front inspection shape: TLS dir, roaming guard, attestation secret, front.conf."""
+    return {'Id': name + '-id', 'Name': '/' + name, 'Image': image, 'State': {'Running': running},
+            'Mounts': [{'Type': 'bind', 'Source': '/srv/paios/tls', 'Destination': '/etc/paios-tls'},
+                       {'Type': 'bind', 'Source': str(build / 'paios_roaming_guard.js'),
+                        'Destination': '/etc/paios-roaming/paios_roaming_guard.js'},
+                       {'Type': 'bind', 'Source': '/srv/paios/production-secrets-x/nginx-attestation.conf',
+                        'Destination': '/run/secrets/nginx-attestation.conf'},
+                       {'Type': 'bind', 'Source': str(build / 'front.conf'), 'Destination': '/etc/nginx/conf.d/default.conf'},
+                       {'Type': 'volume', 'Source': '/var/lib/docker/volumes/x/_data', 'Destination': '/data'}]}
+
+
+@pytest.mark.parametrize('running', [True, False])
+def test_prune_keeps_and_reports_a_release_mounted_by_any_container(prune_stack, capsys, running):
+    """A front created from an old release (running, or stopped and restartable) pins that release's .build."""
+    host, native, rows, removed = prune_stack
+    build = rows['unused'][0] / 'deploy/cloud/.build'
+    host.fixture.containers.append(front_container('paios-front-1', build, running))
+    release.cmd_prune(host, SimpleNamespace(execute=True))
+    result = json.loads(capsys.readouterr().out)
+    pinned = str(rows['unused'][0].resolve())
+    assert rows['unused'][0].is_dir() and pinned in result['keep']
+    assert result['kept'][pinned] == ['mount:paios-front-1:/etc/nginx/conf.d/default.conf',
+                                      'mount:paios-front-1:/etc/paios-roaming/paios_roaming_guard.js']
+    assert rows['unused'][1] not in removed, 'a kept release keeps its images'
+    assert {Path(row['release']).name for row in result['remove']} == {'seed'}
+
+
+def test_prune_keeps_releases_named_by_loaded_systemd_files_and_settings_but_not_backups(prune_stack, capsys):
+    host, native, rows, removed = prune_stack
+    seed, unused = (str(rows[name][0]) for name in ('seed', 'unused'))
+    dropin = host.fixture.systemd / 'paios-staging-snapshot.service.d'
+    dropin.mkdir(parents=True)
+    (dropin / 'candidate.conf').write_text(f'[Service]\nWorkingDirectory={unused}\nExecStart=\n'
+                                           f'ExecStart=/usr/bin/python3 {unused}/deploy/cloud/staging_snapshot.py capture\n')
+    (dropin / 'candidate.conf.pre-n10-20261021').write_text(f'WorkingDirectory={seed}\n')
+    (host.fixture.systemd / 'paios-other.service.bak').write_text(f'ExecStart={seed}/x\n')
+    (host.fixture.systemd / 'paios-prefix.service').write_text(f'ExecStart={unused}x/run {unused}.old\n')
+    host.fixture.settings.mkdir(parents=True)
+    (host.fixture.settings / 'staging-snapshot-production.json').write_text(json.dumps({'compose': seed + '/deploy/cloud/compose.yaml'}))
+    (host.fixture.settings / 'staging-snapshot-production.json.pre-n2').write_text(json.dumps({'compose': unused}))
+    release.cmd_prune(host, SimpleNamespace(execute=True))
+    result = json.loads(capsys.readouterr().out)
+    assert result['kept'][str(rows['unused'][0].resolve())] == [f'file:{dropin}/candidate.conf:2', f'file:{dropin}/candidate.conf:4']
+    assert result['kept'][str(rows['seed'][0].resolve())] == [
+        f"file:{host.fixture.settings / 'staging-snapshot-production.json'}:1"]
+    assert {p.name for p in host.releases.iterdir()} == {'current', 'previous', 'seed', 'unused'}
+    assert result['remove'] == [] and removed == []
+    # Repointed at the pointer, the units no longer pin anything: prune converges to current + previous.
+    (dropin / 'candidate.conf').write_text('[Service]\nWorkingDirectory=/srv/paios/current\n')
+    (host.fixture.settings / 'staging-snapshot-production.json').write_text(json.dumps({'compose': str(host.root / 'current')}))
+    release.cmd_prune(host, SimpleNamespace(execute=True))
+    result = json.loads(capsys.readouterr().out)
+    assert {p.name for p in host.releases.iterdir()} == {'current', 'previous'}
+    assert result['kept'] == {str(rows['current'][0].resolve()): ['current'], str(rows['previous'][0].resolve()): ['previous']}
 
 
 def test_drill_build_uses_a_local_from_tag_bound_to_the_pinned_gateway(tmp_path):
@@ -162,6 +230,7 @@ def test_guarded_joins_its_shell_and_signal_resistant_child_on_cancellation(tmp_
     script.write_text("trap '' INT TERM\n" + shlex.quote(sys.executable) + ' -c ' + shlex.quote(child) + ' &\nwait\n')
     popen = subprocess.Popen
     processes = []
+    measured_paths = []
     def start(*args, **kwargs):
         process = popen(*args, **kwargs)
         wait = process.wait
@@ -170,6 +239,7 @@ def test_guarded_joins_its_shell_and_signal_resistant_child_on_cancellation(tmp_
         processes.append(process)
         return process
     def disk_usage(_path):
+        measured_paths.append(_path)
         if child_pid.exists():
             if boundary == 'monitor':
                 raise OSError('MONITOR_FAILED')
@@ -186,6 +256,7 @@ def test_guarded_joins_its_shell_and_signal_resistant_child_on_cancellation(tmp_
         pid = int(child_pid.read_text())
         state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True).stdout.strip()
         assert not state or state.startswith('Z'), 'the owned descendant must not remain running'
+        assert set(map(Path, measured_paths)) == {tmp_path}, 'guard the output filesystem, including a mounted drive'
     finally:
         # Exact fixture PIDs only, including cleanup when the pre-fix implementation leaks its child.
         for pid in ([int(child_pid.read_text())] if child_pid.exists() else []) + [p.pid for p in processes if p.poll() is None]:
@@ -524,7 +595,7 @@ class Stack:
         monkeypatch.setattr(release, 'start', start)
         monkeypatch.setattr(release, 'stop_writers', lambda host, run: self.events.append('stop'))
         monkeypatch.setattr(release, 'render', lambda host, rel: None)
-        monkeypatch.setattr(release, 'front', lambda host, rel, sha: {'changed': False})
+        monkeypatch.setattr(release, 'front', lambda host, rel, sha, attempt: {'changed': False})
         monkeypatch.setattr(release, 'watchdog_record', lambda host, lock, mode, *a: self.events.append(mode) or mode)
         monkeypatch.setattr(release_checks, 'drain', lambda run, suffix='': {'passed': True})
         monkeypatch.setattr(release_checks, 'postcheck', lambda *a, **k: {'passed': True})
@@ -551,6 +622,190 @@ def test_switch_prepares_rollback_before_any_change_and_arms_after_postcheck(tmp
     assert events == ['switch_started', 'switch_passed']
 
 
+def test_model_settings_preflight_failure_leaves_release_services_and_pointers_untouched(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    monkeypatch.setattr(release, 'front', lambda *args: stack.events.append('front') or {'changed': False})
+    flip = stack.host.flip
+    monkeypatch.setattr(stack.host, 'flip', lambda *args, **kwargs: stack.events.append('flip') or flip(*args, **kwargs))
+    def reject(*args):
+        stack.events.append('capture')
+        raise RuntimeError('MODEL_SETTINGS_PREFLIGHT_FAILED')
+    monkeypatch.setattr(release_model_settings, 'prepare', reject)
+    with open(tmp_path / 'lock', 'a') as lock, pytest.raises(RuntimeError, match='MODEL_SETTINGS_PREFLIGHT_FAILED'):
+        release.switch(stack.host, stack.root / 'releases/cand', lock)
+    assert stack.events == ['capture']
+    assert stack.pointers() == ('old', None) and stack.started == []
+
+
+def test_model_settings_apply_is_after_writer_stop_and_before_release_pointer_flip(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    flip = stack.host.flip
+    monkeypatch.setattr(stack.host, 'flip', lambda *args, **kwargs: stack.events.append('flip') or flip(*args, **kwargs))
+    monkeypatch.setattr(release, 'front', lambda *args: stack.events.append('front') or {'changed': False})
+    def prepare(*args):
+        stack.events.append('capture')
+        def apply():
+            stack.events.append('apply')
+        apply.verify_before_stop = lambda: stack.events.append('verify-before-stop')
+        return apply
+    monkeypatch.setattr(release_model_settings, 'prepare', prepare)
+    with open(tmp_path / 'lock', 'a') as lock:
+        receipt = release.switch(stack.host, stack.root / 'releases/cand', lock)
+    assert stack.pointers() == ('cand', 'old') and receipt['watchdog'] == 'armed'
+    assert stack.events.index('capture') < stack.events.index('front') < stack.events.index('prepare')
+    assert stack.events.index('exec') < stack.events.index('verify-before-stop') < stack.events.index('stop')
+    assert stack.events.index('prepare') < stack.events.index('stop') < stack.events.index('apply')
+    assert stack.events.index('apply') < stack.events.index('flip') < stack.events.index('arm')
+
+
+def test_readopted_differences_reach_the_owner_in_words_that_do_not_promise_a_restore(tmp_path, monkeypatch):
+    """N16-DELTA-D-RR12-P2-04 probe M2: the choices a re-upgrade replaced are told to the owner, not only filed in the receipt."""
+    stack = Stack(tmp_path, monkeypatch)
+    stack.host.config.update(owner={'principal_id': 'owner', 'device_id': 'phone'})
+    differences = [
+        {'role': 'owner/call.qwen', 'change': 'replaced', 'saved': {'parameters': {'voice': 'Cherry'}},
+         'running': {'parameters': {'voice': 'longanlingxin'}}},
+        {'role': 'executor/executor.thorough', 'change': 'invalidated', 'reason': 'route_changed_in_n15', 'parameters': ['extra_body']},
+        {'role': 'executor/executor.thorough', 'change': 'approval_not_applied', 'approval': 'RQ-143',
+         'source': 'owner/auxiliary.vision', 'paths': ['approval.provider.base_url']}]
+
+    def prepare(host, current, candidate, receipt):
+        def apply():
+            receipt['model_settings_migration'] = {'applied': True, 'differences': differences}
+        apply.verify_before_stop = lambda: None
+        return apply
+    monkeypatch.setattr(release_model_settings, 'prepare', prepare)
+    with open(tmp_path / 'lock', 'a') as lock:
+        release.switch(stack.host, stack.root / 'releases/cand', lock)
+    notice = json.loads(next((stack.host.state / 'notices').glob('model-settings-migration-differences-*.json')).read_text())
+    assert notice['system_event']['differences'] == differences
+    assert all(word in notice['text'] for word in ('owner/call.qwen', 'Cherry', 'longanlingxin', 'extra_body', 'RQ-143'))
+    assert '没有恢复保存的值' in notice['text']
+
+
+def test_rollback_notice_does_not_promise_that_a_re_upgrade_restores_the_saved_settings(tmp_path, monkeypatch):
+    text = release_model_settings.owner_text(THOROUGH_DIFFERENCE)
+    assert '重新升级后恢复保存的设置' not in text and '以回退版本实际使用的值为准' in text
+
+
+def test_quarantined_history_is_reported_to_the_owner_and_does_not_block_the_switch(tmp_path, monkeypatch):
+    """model-safety R2 item 2: history fails the contract, the switch proceeds, the owner gets the safe diff."""
+    stack = Stack(tmp_path, monkeypatch)
+    stack.host.config.update(owner={'principal_id': 'owner', 'device_id': 'phone'})
+    objects = [{'kind': 'revision', 'object_id': '2', 'revision': 2, 'code': 'MODEL_SETTINGS_EXTRA_BODY_INVALID',
+                'paths': '["/roles/0/parameters/extra_body"]'}]
+
+    def prepare(host, current, candidate, receipt):
+        def apply():
+            receipt['model_settings_migration'] = {'applied': True, 'integrity': objects}
+        apply.verify_before_stop = lambda: None
+        return apply
+    monkeypatch.setattr(release_model_settings, 'prepare', prepare)
+    with open(tmp_path / 'lock', 'a') as lock:
+        receipt = release.switch(stack.host, stack.root / 'releases/cand', lock)
+    assert stack.pointers() == ('cand', 'old') and receipt['model_settings_migration']['integrity'] == objects
+    notice = json.loads(next((stack.host.state / 'notices').glob('model-settings-quarantine-*.json')).read_text())
+    assert notice['system_event']['objects'] == objects and 'MODEL_SETTINGS_EXTRA_BODY_INVALID' in notice['text']
+
+
+def test_model_settings_rechecks_running_source_after_dump_and_before_stopping_writers(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    consumer_config = tmp_path / 'running-consumer-config.json'
+    consumer_config.write_text('{"model":"captured"}')
+    flip = stack.host.flip
+    monkeypatch.setattr(stack.host, 'flip', lambda *args, **kwargs: stack.events.append('flip') or flip(*args, **kwargs))
+    monkeypatch.setattr(release, 'front', lambda *args: stack.events.append('front') or {'changed': False})
+
+    def prepare(*args):
+        stack.events.append('capture')
+        captured = consumer_config.read_bytes()
+
+        def apply():
+            stack.events.append('apply')
+
+        def verify_before_stop():
+            stack.events.append('verify-before-stop')
+            if consumer_config.read_bytes() != captured:
+                raise RuntimeError('MODEL_SETTINGS_RUNNING_SOURCE_CHANGED')
+
+        apply.verify_before_stop = verify_before_stop
+        return apply
+
+    monkeypatch.setattr(release_model_settings, 'prepare', prepare)
+
+    def runner(host, rel):
+        def run(args, **options):
+            if args[0] == 'exec' and 'pg_dump' in args:
+                stack.events.append('pg_dump')
+                consumer_config.write_text('{"model":"changed-during-dump"}')
+            else:
+                stack.events.append(args[0])
+            return SimpleNamespace(stdout='')
+        return run
+
+    monkeypatch.setattr(release.Host, 'runner', runner)
+    with open(tmp_path / 'lock', 'a') as lock, pytest.raises(RuntimeError, match='MODEL_SETTINGS_RUNNING_SOURCE_CHANGED'):
+        release.switch(stack.host, stack.root / 'releases/cand', lock)
+    assert stack.events == ['capture', 'front', 'prepare', 'pg_dump', 'verify-before-stop']
+    assert stack.pointers() == ('old', None) and stack.started == []
+
+
+def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds_candidate_commit(tmp_path):
+    current, candidate = tmp_path / 'old', tmp_path / 'candidate'
+    source = candidate / 'deploy/cloud'
+    state = candidate / '.release'
+    source.mkdir(parents=True)
+    state.mkdir()
+    for name in ('model-settings-migrate.ts', 'model-settings-observe.ts', 'model-settings-observe.py'):
+        (source / name).write_text('fixture source')
+    # A stale self-declared installed-client file is never an input (N16-DELTA-D-RR3-P0-01/P1-02).
+    (state / 'model-settings-installed.json').write_text('{"roles": [{"model_id": "never-installed-fixture"}]}')
+    secret_path = '/keys/fixture-secret-path-do-not-leak'
+    gateway = {'schema': 'paios.running-model-settings.v1', 'snapshot': {'roles': []},
+               'config': {'voice_frontend': {'key_file': secret_path}}}
+    phone = {'phone': {'source_file': '/etc/paios/mobilerun.yaml', 'profiles': {
+        'manager': {'model': 'captured-route-value-do-not-leak', 'key_file': secret_path}}}}
+    gateway_reads = hermes_reads = 0
+    preflight_inputs = []
+
+    def old_run(args, **options):
+        nonlocal gateway_reads, hermes_reads
+        if 'gateway' in args:
+            gateway_reads += 1
+            return SimpleNamespace(stdout=json.dumps(gateway))
+        if 'hermes' in args:
+            hermes_reads += 1
+            observed = json.loads(json.dumps(phone))
+            if hermes_reads == 2:
+                observed['phone']['profiles']['manager']['model'] = 'changed-route-value-do-not-leak'
+            return SimpleNamespace(stdout=json.dumps(observed))
+        raise AssertionError(args)
+
+    def candidate_run(args, **options):
+        assert args[args.index('--source-commit') + 1] == 'c' * 40
+        preflight_inputs.append(options['input'])
+        return SimpleNamespace(stdout='{"applied":false}')
+
+    mount = {'type': 'bind', 'source': str(tmp_path / 'secrets'), 'target': '/keys'}
+    host = SimpleNamespace(suffix='', runner=lambda release: old_run if release == current else candidate_run,
+                           commit=lambda release: 'c' * 40,
+                           definition=lambda release: {'services': {'gateway': {'volumes': [mount]},
+                                                                  'hermes': {'volumes': [mount]}}})
+    receipt = {}
+    action = release_model_settings.prepare(host, current, candidate, receipt)
+    assert callable(action) and len(preflight_inputs) == 1
+    assert 'installed' not in json.loads(preflight_inputs[0])
+    record = json.loads(release_model_settings.consumers_record(candidate).read_text())
+    assert record['previous_release'] == str(current) and record['phone'] == phone['phone']
+    with pytest.raises(RuntimeError) as changed:
+        action.verify_before_stop()
+    assert str(changed.value) == 'MODEL_SETTINGS_RUNNING_SOURCE_CHANGED: ["/phone/profiles/manager/model"]'
+    assert gateway_reads == hermes_reads == 2 and len(preflight_inputs) == 1
+    assert secret_path not in str(changed.value)
+    assert 'captured-route-value-do-not-leak' not in str(changed.value)
+    assert 'changed-route-value-do-not-leak' not in str(changed.value)
+
+
 def test_failed_gate_rolls_back_immediately_to_the_previous_release(tmp_path, monkeypatch):
     stack = Stack(tmp_path, monkeypatch, fail_start=True)
     with open(tmp_path / 'lock', 'a') as lock, pytest.raises(RuntimeError, match='CORE_POSTCHECK_FAILED'):
@@ -559,6 +814,81 @@ def test_failed_gate_rolls_back_immediately_to_the_previous_release(tmp_path, mo
     assert 'arm' not in stack.events
     receipt = json.loads(next((stack.root / 'releases/cand/.release').glob('switch-*.json')).read_text())
     assert receipt['immediate_rollback']['to'].endswith('/old')
+
+
+def owner_hold_file(tmp_path, **changes):
+    value = {'schema': release.OWNER_HOLD_SCHEMA, 'commit': 'c' * 40, 'owner_words': 'synthetic authorization: keep the candidate active for diagnosis',
+             'authorized_at': release.now().isoformat(), **changes}
+    path = tmp_path / 'owner-hold.json'
+    path.write_text(json.dumps(value, ensure_ascii=False))
+    return path
+
+
+def test_owner_hold_keeps_a_failed_candidate_current_without_watchdog_or_rollback(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch, fail_start=True)
+    with open(tmp_path / 'lock', 'a') as lock, pytest.raises(RuntimeError, match='CORE_POSTCHECK_FAILED'):
+        release.switch(stack.host, stack.root / 'releases/cand', lock, owner_authorization=owner_hold_file(tmp_path))
+    assert stack.pointers() == ('cand', 'old') and stack.started == ['cand']
+    assert 'prepare' not in stack.events and 'arm' not in stack.events
+    receipt = json.loads(next((stack.root / 'releases/cand/.release').glob('switch-*.json')).read_text())
+    assert receipt['immediate_rollback'] == {'skipped': 'OWNER_NO_AUTO_ROLLBACK'}
+    assert receipt['watchdog'] == 'disabled_by_owner_hold' and receipt['owner_no_auto_rollback']['commit'] == 'c' * 40
+    assert 'synthetic authorization' not in json.dumps(receipt, ensure_ascii=False)  # only the authorization digest is kept
+    events = [json.loads(line)['event'] for line in (stack.host.state / 'events.jsonl').read_text().splitlines()]
+    assert events == ['switch_started', 'switch_failed', 'switch_kept']
+    assert stack.host.latest()['event'] == 'switch_kept'
+
+
+def test_owner_hold_on_a_healthy_switch_never_arms_the_watchdog(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    with open(tmp_path / 'lock', 'a') as lock:
+        receipt = release.switch(stack.host, stack.root / 'releases/cand', lock, owner_authorization=owner_hold_file(tmp_path))
+    assert stack.pointers() == ('cand', 'old') and receipt['watchdog'] == 'disabled_by_owner_hold'
+    assert 'prepare' not in stack.events and 'arm' not in stack.events
+
+
+@pytest.mark.parametrize('change, code', [
+    ({'commit': 'd' * 40}, 'OWNER_HOLD_COMMIT_MISMATCH'),
+    ({'authorized_at': '2026-10-01T00:00:00+08:00'}, 'OWNER_HOLD_AUTHORIZATION_STALE'),
+    ({'authorized_at': 'future'}, 'OWNER_HOLD_AUTHORIZATION_STALE'),
+    ({'authorized_at': '2026-10-28T04:20:00'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
+    ({'owner_words': '  '}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
+    ({'scope': 'everything'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
+    ({'schema': 'paios.owner-override.v1'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
+])
+def test_owner_hold_authorization_is_refused_before_any_change(tmp_path, monkeypatch, change, code):
+    if change.get('authorized_at') == 'future':
+        change = {'authorized_at': (release.now() + timedelta(hours=2)).isoformat()}
+    stack = Stack(tmp_path, monkeypatch)
+    with open(tmp_path / 'lock', 'a') as lock, pytest.raises(ValueError, match=code):
+        release.switch(stack.host, stack.root / 'releases/cand', lock, owner_authorization=owner_hold_file(tmp_path, **change))
+    assert stack.events == [] and stack.pointers() == ('old', None)
+    assert not (stack.host.state / 'events.jsonl').exists()
+
+
+@pytest.mark.parametrize('flags', [{'no_auto_rollback': True, 'owner_authorization': None},
+                                   {'no_auto_rollback': False, 'owner_authorization': '/tmp/owner-hold.json'}])
+def test_owner_hold_needs_the_explicit_flag_and_the_owner_file_together(flags):
+    args = argparse.Namespace(release='cand', accepted=None, front_sha=None, copy_secrets=False, **flags)
+    with pytest.raises(ValueError, match='OWNER_HOLD_REQUIRES_NO_AUTO_ROLLBACK_AND_OWNER_AUTHORIZATION'):
+        release.cmd_switch(None, args)
+
+
+def test_gai_hui_qu_still_undoes_a_switch_the_owner_kept(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch, fail_start=True)
+    with open(tmp_path / 'lock', 'a') as lock, pytest.raises(RuntimeError):
+        release.switch(stack.host, stack.root / 'releases/cand', lock, owner_authorization=owner_hold_file(tmp_path))
+    spool = tmp_path / 'spool'
+    for name in ('rollback', 'status'):
+        (spool / name).mkdir(parents=True)
+    stack.host.config.update(spool=str(spool), owner={'principal_id': 'owner', 'device_id': 'phone'})
+    release_build.write(stack.root / 'releases/old/.release/source.json', {'commit': 'b' * 40})
+    monkeypatch.setattr(release, 'idle', lambda host: True)
+    monkeypatch.setattr(release, 'start', lambda host, rel, run, receipt: stack.started.append(rel.name))
+    (spool / 'rollback/aaaaaaaaaaaa.json').write_text('{"reason": "改回去"}')
+    assert release.rollback_requests(stack.host) == 'done'
+    assert stack.pointers() == ('old', 'cand') and stack.started == ['cand', 'old']
+    assert json.loads((spool / 'status/rollback-aaaaaaaaaaaa.json').read_text())['state'] == 'done'
 
 
 def test_candidate_drift_refuses_before_any_service_or_pointer_changes(tmp_path, monkeypatch):
@@ -575,6 +905,122 @@ def test_manual_rollback_swaps_back_and_forth(tmp_path, monkeypatch):
     assert stack.pointers() == ('cand', 'old')
     release.rollback(stack.host, 'drill')
     assert stack.pointers() == ('old', 'cand') and stack.started == ['cand', 'old']
+
+
+def test_manual_rollback_checks_n15_reader_before_stop_and_pointer_swap(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    point(stack.root, 'current', stack.root / 'releases/cand')
+    point(stack.root, 'previous', stack.root / 'releases/old')
+    events = []
+    monkeypatch.setattr(release_model_settings, 'check_rollback', lambda *args: events.append('reader-check'))
+    monkeypatch.setattr(release, 'stop_writers', lambda *args: events.append('stop'))
+    move = release.move_pair
+    monkeypatch.setattr(release, 'move_pair', lambda *args, **kwargs: events.append('flip') or move(*args, **kwargs))
+    monkeypatch.setattr(release, 'start', lambda *args: events.append('start'))
+    release.rollback(stack.host, 'manual')
+    assert stack.pointers() == ('old', 'cand')
+    assert events.index('reader-check') < events.index('stop') < events.index('flip') < events.index('start')
+
+
+THOROUGH_DIFFERENCE = [{'role': 'executor/executor.thorough', 'consumer': 'phone executor (N15 image Mobilerun YAML)',
+                        'saved': {'base_url': 'https://saved-provider.invalid/v1', 'model_id': 'glm-5.3-flash'},
+                        'effective': {'base_url': 'https://api.siliconflow.cn/v1', 'model_id': 'zai-org/GLM-5.3-Flash'}}]
+
+
+def model_difference_stack(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    point(stack.root, 'current', stack.root / 'releases/cand')
+    point(stack.root, 'previous', stack.root / 'releases/old')
+    stack.host.config.update(owner={'principal_id': 'owner', 'device_id': 'phone'})
+
+    def check(host, source, target, receipt):
+        receipt['model_settings_rollback'] = {'differences': THOROUGH_DIFFERENCE}
+        return THOROUGH_DIFFERENCE
+    monkeypatch.setattr(release_model_settings, 'check_rollback', check)
+    return stack
+
+
+def test_manual_rollback_shows_model_differences_and_needs_the_owner_ok_first(tmp_path, monkeypatch):
+    """N16-DELTA-D-RR3-P0-02: a non-emergency manual rollback stops before any change until the owner approves."""
+    stack = model_difference_stack(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match='MODEL_SETTINGS_ROLLBACK_OWNER_OK_REQUIRED') as refused:
+        release.rollback(stack.host, 'manual')
+    assert 'executor/executor.thorough' in str(refused.value) and 'zai-org/GLM-5.3-Flash' in str(refused.value)
+    assert stack.pointers() == ('cand', 'old') and stack.events == [] and stack.started == []
+    digest = release_model_settings.differences_digest(THOROUGH_DIFFERENCE)
+    receipt = release.rollback(stack.host, 'manual', model_differences_ok=digest)
+    assert stack.pointers() == ('old', 'cand') and receipt['model_settings_rollback']['differences'] == THOROUGH_DIFFERENCE
+    notice = json.loads((stack.host.state / 'notices' / 'rollback-model-differences-cand.json').read_text())
+    assert 'executor/executor.thorough' in notice['text'] and notice['system_event']['differences'] == THOROUGH_DIFFERENCE
+
+
+@pytest.mark.parametrize('reason', ['manual_emergency', 'release-id-immediate', 'owner_request'])
+def test_availability_rollbacks_are_never_blocked_by_model_differences(tmp_path, monkeypatch, reason):
+    stack = model_difference_stack(tmp_path, monkeypatch)
+    receipt = release.rollback(stack.host, reason)
+    assert stack.pointers() == ('old', 'cand') and stack.started == ['old']
+    assert receipt['model_settings_rollback']['differences'] == THOROUGH_DIFFERENCE
+    assert (stack.host.state / 'notices' / 'rollback-model-differences-cand.json').is_file()
+
+
+def test_rollback_check_feeds_the_recorded_target_consumers_to_the_verifier(tmp_path):
+    source, target = tmp_path / 'n16', tmp_path / 'n15'
+    (source / 'deploy/cloud').mkdir(parents=True)
+    (source / 'deploy/cloud/model-settings-migrate.ts').write_text('fixture')
+    (source / '.release').mkdir()
+    consumers = {'phone': {'profiles': {'thorough': {'model': 'zai-org/GLM-5.3-Flash'}}}, 'config': {'tts': {'voice': 'longanlingxin'}}}
+    calls = []
+
+    def run(args, **options):
+        calls.append((args, options['input']))
+        return SimpleNamespace(stdout=json.dumps({'reader_projection_version': 1, 'differences': THOROUGH_DIFFERENCE if options['input'] else []}))
+    host = SimpleNamespace(suffix='', runner=lambda release: run)
+    release_model_settings.consumers_record(source).write_text(json.dumps({'previous_release': str(tmp_path / 'other'), **consumers}))
+    assert release_model_settings.check_rollback(host, source, target, {}) == []
+    assert '--consumers-stdin' not in calls[-1][0] and calls[-1][1] == ''
+    release_model_settings.consumers_record(source).write_text(json.dumps({'previous_release': str(target), **consumers}))
+    receipt = {}
+    assert release_model_settings.check_rollback(host, source, target, receipt) == THOROUGH_DIFFERENCE
+    assert '--consumers-stdin' in calls[-1][0] and json.loads(calls[-1][1]) == consumers
+    assert receipt['model_settings_rollback']['differences'] == THOROUGH_DIFFERENCE
+
+
+def test_watchdog_rollback_checks_n15_reader_before_stop_and_pointer_swap(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    candidate, previous = stack.root / 'releases/cand', stack.root / 'releases/old'
+    point(stack.root, 'current', candidate)
+    point(stack.root, 'previous', previous)
+    record = {'schema': 2, 'release_id': 'watchdogfixture', 'root': str(stack.root),
+              'candidate_release': str(candidate), 'previous_release': str(previous), 'project': 'paios',
+              'profile': 'production', 'services': [{'service': 'gateway', 'variable': 'PAIOS_GATEWAY_IMAGE',
+                'candidate': IMAGE['gateway'], 'previous': IMAGE['gateway']}],
+              'previous_compose': str(previous / '.release/watchdog-watchdogfixture.compose.json'),
+              'previous_compose_sha256': 'a' * 64}
+    watchdog_root = tmp_path / 'watchdog'
+    watchdog_root.mkdir()
+    watchdog_platform.atomic_json(watchdog_root / 'release.json', record)
+    events = []
+    monkeypatch.setattr(release_migrations, 'projection', lambda path: {'enabled': True})
+    monkeypatch.setattr(release_model_settings, 'check_rollback', lambda *args: events.append('reader-check'))
+    monkeypatch.setattr(release.release_compose, 'stop_writers', lambda *args, **kwargs: events.append('stop'))
+    monkeypatch.setattr(release_migrations, 'project_rollback', lambda *args: events.append('project'))
+    monkeypatch.setattr(watchdog_platform, 'restore_front', lambda *args: events.append('front'))
+    move = watchdog_platform.move_pair
+    monkeypatch.setattr(watchdog_platform, 'move_pair', lambda *args, **kwargs: events.append('flip') or move(*args, **kwargs))
+    monkeypatch.setattr(watchdog_platform, 'retire_newer_transport', lambda *args: events.append('retire'))
+    class ExecBoundary(Exception):
+        pass
+    def execvpe(*args):
+        events.append('start')
+        raise ExecBoundary
+    monkeypatch.setattr(watchdog_platform.os, 'execvpe', execvpe)
+    platform = watchdog_platform.Platform(watchdog_root)
+    with open(tmp_path / 'watchdog.lock', 'a') as lock, pytest.raises(ExecBoundary):
+        platform.lock = lock
+        platform.rollback(record)
+    assert stack.pointers() == ('old', 'cand')
+    assert events.index('reader-check') < events.index('stop') < events.index('project')
+    assert events.index('project') < events.index('front') < events.index('flip') < events.index('start')
 
 
 def test_operators_get_busy_while_the_release_lock_is_held_and_the_agent_queues(tmp_path):
@@ -741,12 +1187,11 @@ if '--keep' in args:
 
 
 @pytest.mark.parametrize('collision,current_inventory', [(True, False), (False, False), (True, True)])
-def test_snapshot_skill_authority_gate_runs_before_staging_volume_changes(tmp_path, monkeypatch, collision, current_inventory):
+def test_snapshot_preserves_same_name_local_skill_before_staging_volume_changes(tmp_path, monkeypatch, collision, current_inventory):
     from contextlib import nullcontext
     from datetime import datetime, timezone
     import staging_snapshot_restore as restore
     import staging_snapshot_data as snapshot_data
-    from tools.skill_product import check_local_collisions
     integration = ROOT / 'integrations/hermes/personal_aios'
     snapshot_home = tmp_path / 'production-snapshot'
     skill = snapshot_home / 'skills/errands' / ('cloud-phone' if collision else 'learned-method') / 'SKILL.md'
@@ -795,15 +1240,11 @@ def test_snapshot_skill_authority_gate_runs_before_staging_volume_changes(tmp_pa
     envelope = tmp_path / 'snapshot-20261020T031800Z.age'
     envelope.touch()
     settings = {'evidence': str(tmp_path / 'evidence'), 'scratch': str(tmp_path), 'identity_file': 'fixture'}
-    rejected = collision and not current_inventory
-    with pytest.raises(ValueError if rejected else RuntimeError,
-                       match='SKILL_AUTHORITY_COLLISION.*cloud-phone' if rejected else 'volume_boundary'):
+    saved = skill.read_bytes()
+    with pytest.raises(RuntimeError, match='volume_boundary'):
         restore.restore(settings, envelope, True, inventory=inventory_file)
-    assert gates == ([] if rejected else ['passed'])
-    assert skill.exists()  # Both the snapshot copy and the proposed learning are preserved.
-    if collision:
-        with pytest.raises(ValueError, match='reconcile local skills with product authority'):
-            check_local_collisions(snapshot_home / 'skills', [integration / 'errands', integration / 'shared-skills'])
+    assert gates == []  # Namespaced image skills need no local-name collision gate.
+    assert skill.read_bytes() == saved
 
 
 def test_suite_models_use_the_compose_declared_source_and_runtime_target(tmp_path, monkeypatch):
@@ -838,3 +1279,191 @@ def test_switch_and_manual_rollback_keep_configured_workshop_client(tmp_path, mo
     overlay = (ROOT / 'deploy/cloud/compose.workshop-client.yaml').read_text()
     assert 'PAIOS_BUILDER_URL:' in overlay and '/run/secrets/workshop-builder.key:ro' in overlay
     assert '/run/secrets/workshop-builder.crt:ro' in overlay
+
+
+@pytest.mark.parametrize('location', ['temporary', 'containerd', 'buildkit'])
+@pytest.mark.parametrize('phase', ['before', 'during'])
+@pytest.mark.parametrize('guard_bytes,available', [(4_000_000_000, 1_000_000_000), (12_000_000_000, 6_000_000_000)])
+def test_build_stops_on_another_write_filesystem(tmp_path, monkeypatch, location, phase, guard_bytes, available):
+    release_dir = tmp_path / 'release'
+    cloud, state = release_dir / 'deploy/cloud', release_dir / '.release'
+    cloud.mkdir(parents=True)
+    state.mkdir()
+    roots = {name: tmp_path / name for name in ('temporary', 'containerd', 'buildkit')}
+    for path in roots.values():
+        path.mkdir()
+    marker = release_dir / 'started'
+    script = cloud / 'build.sh'
+    script.write_text('#!/bin/sh\ntouch ../../started\nsleep 1\nprintf "{}" >../../.release/image-build.json\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(release_source, 'verify', lambda *args: {'commit': 'a' * 40})
+    monkeypatch.setattr(release_build, 'image_id', lambda tag: 'sha256:' + 'b' * 64)
+    # The Docker/BuildKit discovery boundary supplies actual paths; the monitor owns device accounting.
+    monkeypatch.setattr(release_build, 'build_write_paths',
+                        lambda *args: list(roots.values()), raising=False)
+    monkeypatch.setattr(release_build, 'ensure_builder', lambda builder, **kwargs: None, raising=False)
+    original_stat = os.stat
+    def stat_path(path, *args, **kwargs):
+        value = original_stat(path, *args, **kwargs)
+        if Path(path) in roots.values():
+            fields = list(value)
+            fields[2] = 100 + list(roots.values()).index(Path(path))
+            return os.stat_result(fields)
+        return value
+    monkeypatch.setattr(os, 'stat', stat_path)
+    def usage(path):
+        crossed = phase == 'before' or marker.exists()
+        free = available if Path(path) == roots[location] and crossed else 20_000_000_000
+        return SimpleNamespace(free=free)
+    monkeypatch.setattr(release_build.shutil, 'disk_usage', usage)
+    config = {'repo': str(tmp_path), 'build_public_env': {}, 'native_root': str(tmp_path / 'native'),
+              'disk_guard_bytes': guard_bytes}
+    with pytest.raises(RuntimeError, match='^DISK_GUARD$'):
+        release_build.build(config, release_dir)
+    assert marker.exists() == (phase == 'during'), 'a low filesystem must refuse launch or stop the owned process'
+    assert not (state / 'build.json').exists(), 'a disk cancellation must never publish build success'
+
+
+def test_guard_deduplicates_devices_without_lowering_the_release_floor(tmp_path, monkeypatch):
+    alias = tmp_path / 'alias'
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    observations = []
+    def usage(path):
+        observations.append(path)
+        return SimpleNamespace(free=98)
+    monkeypatch.setattr(release_build.shutil, 'disk_usage', usage)
+    with pytest.raises(RuntimeError, match='^DISK_GUARD$'):
+        release_build.guarded(['false'], tmp_path, os.environ.copy(), tmp_path / 'build.log', 99,
+                              write_paths=[(alias, 4), (alias / 'future', 80)])
+    assert observations == [tmp_path], 'one device, one observation, with the original higher floor'
+
+
+@pytest.mark.parametrize('guard_bytes,available', [(12_000_000_000, 50_000_000_000), (120_000_000_000, 110_000_000_000)])
+def test_build_keeps_the_h_floor_and_any_higher_caller_floor(tmp_path, monkeypatch, guard_bytes, available):
+    h = tmp_path / 'h'
+    h.mkdir()
+    original_stat = os.stat
+    def stat_path(path, *args, **kwargs):
+        value = original_stat(path, *args, **kwargs)
+        if Path(path) == h:
+            fields = list(value)
+            fields[2] = 100
+            return os.stat_result(fields)
+        return value
+    monkeypatch.setattr(os, 'stat', stat_path)
+    monkeypatch.setattr(release_build.shutil, 'disk_usage',
+                        lambda path: SimpleNamespace(free=available if Path(path) == h else 200_000_000_000))
+    monkeypatch.setattr(release_build, 'build_write_paths', lambda *args: [])
+    monkeypatch.setattr(release_build, 'ensure_builder', lambda *args, **kwargs: pytest.fail('must refuse before creating the builder'))
+    with pytest.raises(RuntimeError, match='^DISK_GUARD$'):
+        release_build.guard_build(['false'], tmp_path, os.environ.copy(), tmp_path / 'build.log', guard_bytes,
+                                  write_paths=[(h, 60 * 1024**3 + 35_000_000_000)])
+
+
+@pytest.mark.parametrize('running', [True, False])
+@pytest.mark.parametrize('different_engine', [False, True])
+def test_build_storage_discovery_uses_daemon_config_and_selected_builder_mounts(tmp_path, monkeypatch, running, different_engine):
+    import build_images
+    temp, docker, native, client, cache = [tmp_path / name for name in ('temp', 'docker', 'native', 'client', 'cache')]
+    for path in (temp, docker, native, client, cache):
+        path.mkdir()
+    outputs = {name: str(tmp_path / name) for name in
+               ('BUILDX_CPU_PROFILE', 'BUILDX_MEM_PROFILE', 'PAIOS_BUILD_RECEIPT')}
+    if running:
+        outputs['BUILDX_CONFIG'] = str(tmp_path / 'buildx')
+    env = {**os.environ, **outputs, 'TMPDIR': str(temp), 'DOCKER_CONFIG': str(client), 'PAIOS_HERMES_NATIVE_ROOT': str(native)}
+    execute, read_bytes = subprocess.run, Path.read_bytes
+    def read(path):
+        if str(path) == '/proc/123/cmdline':
+            return b'/usr/bin/containerd\0--root\0/custom/data\0--state\0/custom/state\0--address\0/custom/containerd.sock\0--config\0/custom/config.toml\0'
+        return read_bytes(path)
+    monkeypatch.setattr(Path, 'read_bytes', read)
+    def boundary(command, **kwargs):
+        assert kwargs['env'] == env and kwargs['cwd'] == tmp_path
+        if command[0] == sys.executable:
+            return execute(command, **kwargs)
+        if command == ['docker', 'info', '--format', '{{json .}}']:
+            value = {'ID': 'selected-engine', 'DockerRootDir': str(docker), 'Containerd': {'Address': '/custom/containerd.sock'}}
+        elif command == ['docker', '--host', 'unix:///custom/docker.sock', 'info', '--format', '{{.ID}}']:
+            return SimpleNamespace(stdout=('different-engine' if different_engine else 'selected-engine') + '\n')
+        elif command == ['pgrep', '-x', 'containerd']:
+            return SimpleNamespace(stdout='123\n')
+        elif command[0] == '/usr/bin/containerd':
+            assert command == ['/usr/bin/containerd', '--root', '/custom/data', '--state', '/custom/state', '--address', '/custom/containerd.sock', '--config', '/custom/config.toml', 'config', 'dump']
+            return SimpleNamespace(stdout='root="/config/data"\nstate="/config/state"\n[grpc]\naddress="/config/containerd.sock"\n')
+        elif command[:3] == ['docker', 'buildx', 'ls']:
+            value = {'Name': 'selected', 'Driver': 'docker-container', 'Nodes': [{'Name': 'selected0', 'Endpoint': 'unix:///custom/docker.sock'}]}
+        elif command[:3] == ['docker', 'container', 'ls']:
+            assert not different_engine, 'reject an unbound Engine before looking up its storage'
+            return SimpleNamespace(stdout='container-id\n' if running else '')
+        elif command[:3] == ['docker', 'container', 'inspect']:
+            value = [{'Mounts': [{'Source': str(cache), 'RW': True}, {'Source': '/read-only-input', 'RW': False}]}]
+        elif command[:3] == ['docker', 'volume', 'ls']:
+            return SimpleNamespace(stdout='state-volume\n')
+        elif command[:3] == ['docker', 'volume', 'inspect']:
+            value = [{'Mountpoint': str(cache), 'Options': {'type': 'none', 'o': 'bind', 'device': '/custom/bind-cache'}}]
+        else:
+            raise AssertionError(command)
+        return SimpleNamespace(stdout=json.dumps(value))
+    monkeypatch.setattr(subprocess, 'run', boundary)
+    if different_engine:
+        with pytest.raises(ValueError, match='^BUILD_BUILDER_ENGINE_MISMATCH$'):
+            release_build.build_write_paths('selected', env, tmp_path)
+        return
+    paths = set(release_build.build_write_paths('selected', env, tmp_path))
+    assert paths == {temp, docker, native, client, cache, Path('/custom/data'), Path('/custom/state'),
+                          tmp_path / '.build', Path(outputs.get('BUILDX_CONFIG', str(client / 'buildx'))),
+                          *map(Path, outputs.values()),
+                          *([] if running else [Path('/custom/bind-cache')])}
+
+
+@pytest.mark.parametrize('made_by', ['current', 'previous'])
+def test_prune_removes_the_owner_declined_keep_snapshot_once_its_release_is_superseded(prune_stack, capsys, made_by):
+    """RR13-P2-04: the keep snapshot (keys, some cleared history) lives while the release that made it is current;
+    the next release's prune, the existing current+previous retention, removes it."""
+    host, native, rows, removed = prune_stack
+    host.config['data_reset'] = {'id': 'RQ-102-N15'}
+    snapshot = host.lock_path().parent / 'data-reset/keep-snapshot-RQ-102-N15'
+    snapshot.mkdir(parents=True, mode=0o700)
+    (snapshot / 'keep-snapshot.json').write_text(json.dumps({'release': str(rows[made_by][0].resolve())}))
+    release.cmd_prune(host, SimpleNamespace(execute=True))
+    result = json.loads(capsys.readouterr().out)
+    assert result['keep_snapshot_remove'] == (str(snapshot) if made_by == 'previous' else None)
+    assert snapshot.exists() == (made_by == 'current')
+
+
+def retire(execute, **changes):
+    return SimpleNamespace(execute=execute, retire_previous=True, release=['previous'], **changes)
+
+
+def test_prune_retires_the_previous_release_only_and_drops_its_pointer(prune_stack, capsys):
+    """N16-RQ: previous-release retirement uses the same
+    retention code. Only the named previous release and the images nothing else uses go; previous points nowhere."""
+    host, native, rows, removed = prune_stack
+    shared = rows['current'][1]
+    (rows['previous'][0] / '.release/build.json').write_text(json.dumps({'images': {
+        'hermes': {'id': rows['previous'][1]}, 'gateway': {'id': shared}, 'front': {'id': 'sha256:' + 'f' * 64}}}))
+    host.fixture.containers.append({'Id': 'front', 'Name': '/paios-front-1', 'Image': 'sha256:' + 'f' * 64,
+                                    'State': {'Running': True}, 'Mounts': []})
+    release.cmd_prune(host, retire(False))
+    plan = json.loads(capsys.readouterr().out)
+    assert [Path(row['release']).name for row in plan['remove']] == ['previous'] and (host.root / 'previous').is_symlink()
+    assert plan['remove'][0]['images'] == [rows['previous'][1]] and removed == []
+    release.cmd_prune(host, retire(True))
+    result = json.loads(capsys.readouterr().out)
+    assert result['retire_previous'] == str(rows['previous'][0].resolve())
+    assert not (host.root / 'previous').exists() and (host.root / 'current').resolve() == rows['current'][0].resolve()
+    assert {p.name for p in host.releases.iterdir()} == {'current', 'seed', 'unused'}  # only the named release
+    assert removed == [rows['previous'][1]]  # not current's image, not the running front's image
+    assert {p.name for p in native.iterdir()} == {'current', 'seed', 'unused'}
+    with pytest.raises(ValueError, match='^RELEASE_PREVIOUS_REQUIRED$'):  # nothing left to retire
+        release.cmd_prune(host, retire(True))
+
+
+def test_prune_never_retires_a_previous_release_an_armed_watchdog_would_roll_back_to(prune_stack, capsys):
+    host, native, rows, removed = prune_stack
+    contract = host.lock_path().parent / 'release.json'
+    contract.write_text(json.dumps({'previous_release': str(rows['previous'][0].resolve())}))
+    with pytest.raises(ValueError, match='^RELEASE_WATCHDOG_ARMED_ON_PREVIOUS$'):
+        release.cmd_prune(host, retire(True))
+    assert (host.root / 'previous').is_symlink() and rows['previous'][0].is_dir() and removed == []

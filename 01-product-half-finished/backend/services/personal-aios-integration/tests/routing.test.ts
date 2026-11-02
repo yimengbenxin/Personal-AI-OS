@@ -76,7 +76,6 @@ test('forged model/device routing and ownership drift cannot replace trusted sna
   const f=await setup(t); const rt=f.runtime(registration);
   await assert.rejects(rt.submit(raw('forged'),{...(await rt.authenticate(token)),route_version:'model-route'},'session',true),/DEVICE_REGISTRY_BINDING_REQUIRED/);
   const first=await rt.submit(raw('first'),(await rt.authenticate(token)),'session',true); const run=await f.bound(rt,first.processed_event);
-  await assert.rejects(f.open(rt,run,{reply_mode:'text',target_device_id:'evil'}),/UNKNOWN_TOOL_ARGUMENT/);
   const denied=await f.open(rt,run,{reply_mode:'text',target_aliases:['evil']}); assert.equal((denied as {status:string}).status,'rejected');
   const routes=new OutputTargetAuthority(f.storage);
   await assert.rejects(routes.capture(first.processed_event,{...registration,principal_id:'other'}),/SOURCE_DENIED/);

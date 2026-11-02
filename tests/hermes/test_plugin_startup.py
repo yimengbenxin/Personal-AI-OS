@@ -10,6 +10,7 @@ def production_startup(source):
     from contextlib import contextmanager
     import importlib
     import socket
+    from io import BytesIO
     from tempfile import TemporaryDirectory
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -40,7 +41,14 @@ def production_startup(source):
         from tools.registry import registry
         from tools.send_message_tool import send_message_tool
 
-        with patch.object(socket.socket, 'connect', side_effect=AssertionError('Startup must stay offline')) as connect:
+        schemas = json.loads(Path(os.environ['PAIOS_STARTUP_SCHEMA_FIXTURE']).read_text())
+        def contracts(request, **kwargs):
+            assert request.full_url == 'http://127.0.0.1:9/internal/hermes/tool-contracts'
+            assert request.data is None
+            return BytesIO(json.dumps(schemas).encode())
+
+        with patch('urllib.request.urlopen', contracts), \
+                patch.object(socket.socket, 'connect', side_effect=AssertionError('Startup must stay offline')) as connect:
             provider = load_memory_provider('personal_aios')
             assert isinstance(provider, MemoryProvider)
             assert provider.name == 'personal_aios' and provider.owner_mac_enabled and provider.is_available()
@@ -52,8 +60,9 @@ def production_startup(source):
             print('PLATFORM', Platform('personal_aios'), flush=True)
 
             manager = get_plugin_manager()
-            tools = {'paios_background_status', 'computer_use', 'cronjob_manage',
-                     'paios_watch_check', 'send_message', 'paios_effect_check', 'skills_hub'}
+            tools = {'read_file', 'search_files', 'paios_background_status', 'computer_use', 'cronjob_manage',
+                     'paios_watch_check', 'send_message', 'paios_effect_check', 'skills_hub',
+                     'kanban_create', 'paios_schedule', 'skill_manage'} | {schema['name'] for schema in schemas}
             assert manager._plugin_tool_names == tools, manager._plugin_tool_names
             for name in tools:
                 entry = registry.get_entry(name, scope=manager.scope_key)
@@ -61,12 +70,13 @@ def production_startup(source):
                 if name == 'send_message':
                     assert entry.handler is send_message_tool
                 else:
-                    assert entry.handler.__module__.startswith(namespace), name
+                    handler = entry.handler.func if name in {'read_file', 'search_files'} else entry.handler
+                    assert handler.__module__.startswith(namespace), name
             hooks = {key: [callback.__name__ for callback in callbacks]
                      for key, callbacks in manager._hooks.items() if callbacks}
-            assert hooks == {'pre_tool_call': ['bind_self', 'bind']}, hooks
+            assert hooks == {'pre_tool_call': ['bind_self', 'bind'], 'post_tool_call': ['record_read']}, hooks
             middleware = {key: len(callbacks) for key, callbacks in manager._middleware.items() if callbacks}
-            assert middleware == {'tool_dispatch': 2}, middleware
+            assert middleware == {'tool_execution': 2}, middleware
             assert manager._plugin_platform_names == {'personal_aios'}
             assert platform_registry.get('personal_aios').adapter_factory.__module__ == namespace + '.cron'
             handlers = manager._platform_handler_factories
@@ -93,10 +103,16 @@ def production_startup(source):
                               'platform': 'personal_aios', 'cua_transport': 'constructed', 'network_calls': 0}))
 
 
-def test_production_loader_completes_all_registrations(tmp_path):
+from test_provider_context import schemas
+
+
+def test_production_loader_completes_all_registrations(tmp_path, schemas):
     from plugins import memory
     source = Path(__file__).parents[2] / 'integrations/hermes/personal_aios'
     env = {**os.environ, 'PYTHONPATH': str(Path(memory.__file__).parents[2]), 'PYTHONDONTWRITEBYTECODE': '1'}
+    fixture = tmp_path / 'tool-contracts.json'
+    fixture.write_text(json.dumps(schemas))
+    env['PAIOS_STARTUP_SCHEMA_FIXTURE'] = str(fixture)
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(source)],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
     print(result.stdout, end='')

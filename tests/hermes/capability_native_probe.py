@@ -36,11 +36,9 @@ def main(request):
     completed = threading.Event()
     manager._hooks.setdefault("subagent_stop", []).append(lambda **fields: completed.set())
     from gateway.session_context import set_session_vars, clear_session_vars, bind_api_run_conversation, reset_api_run_conversation
-    from gateway.run_scope import restrict_agent
     tokens = set_session_vars(platform="api_server", session_id=request["session"], session_key=request["run"])
     policy = bind_api_run_conversation(request["run"], request["session"])
     parent = brain(config, tools=["delegation", "mcp-mijia"], session=request["session"], max_tokens=None)
-    restrict_agent(parent, "owner")
     try:
         result = parent.run_conversation(request["input"], system_message=
             "这是隔离测试。用 delegate_task 委派一个子代理发现米家设备，只读取空调状态并报告数值。"

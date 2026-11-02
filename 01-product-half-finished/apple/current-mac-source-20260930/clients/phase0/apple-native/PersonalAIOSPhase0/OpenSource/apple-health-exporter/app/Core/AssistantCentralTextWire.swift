@@ -2,6 +2,7 @@ import Foundation
 import VoiceWake
 import CoreFoundation
 import CryptoKit
+import os
 
 struct CentralTransportBinding: Equatable, Sendable {
     let sessionID: String
@@ -186,7 +187,7 @@ struct CentralTextPacket: Equatable, Sendable {
 private final class CentralWireBundle: NSObject {}
 
 enum AssistantCentralTextWire {
-    static let contractSHA256 = "9dc8b39792e2fc11371df23b2aaf9be7c3d0bb38315023045bc33e4826c605c0"
+    static let contractSHA256 = "58f09f1173ed6931018331c209d7083665f4ae581bee456851e7c30f46502681"
     // Default JSONSerialization creates immutable containers and leaves.
     // This private value never escapes the schema owner and has no mutation API.
     private struct ImmutableContract: @unchecked Sendable {
@@ -233,40 +234,43 @@ enum AssistantCentralTextWire {
     static var outputTopic: String { contract?["output_topic"] as? String ?? "" }
     static var schema: String { contract?["schema"] as? String ?? "" }
     // Canonical validation checks primitive types and closed shapes. Native Codable also checks the MEM DTO.
-    private static func valid(_ value: Any, _ definition: [String: Any], source: ImmutableContract? = contract) -> Bool {
+    private static func valid(_ value: Any, _ definition: [String: Any], source: ImmutableContract? = contract, open: Bool = false, displayEnums: Bool = false, relaxedFields: Set<String> = []) -> Bool {
         if definition.isEmpty { return true }
         if let reference = definition["$ref"] as? String {
             guard reference.hasPrefix("#/$defs/"), let definitions = source?["$defs"] as? [String: [String: Any]],
                   let target = definitions[String(reference.dropFirst(8))] else { return false }
-            return valid(value, target, source: source)
+            return valid(value, target, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields)
         }
-        if let excluded = definition["not"] as? [String: Any], valid(value, excluded, source: source) { return false }
-        if let parts = definition["allOf"] as? [[String: Any]], !parts.allSatisfy({ valid(value, $0, source: source) }) { return false }
-        if let parts = definition["anyOf"] as? [[String: Any]], !parts.contains(where: { valid(value, $0, source: source) }) { return false }
-        if let parts = definition["oneOf"] as? [[String: Any]], parts.filter({ valid(value, $0, source: source) }).count != 1 { return false }
+        if let excluded = definition["not"] as? [String: Any], valid(value, excluded, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) { return false }
+        if let parts = definition["allOf"] as? [[String: Any]], !parts.allSatisfy({ valid(value, $0, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) }) { return false }
+        if let parts = definition["anyOf"] as? [[String: Any]], !parts.contains(where: { valid(value, $0, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) }) { return false }
+        if let parts = definition["oneOf"] as? [[String: Any]], parts.filter({ valid(value, $0, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) }).count != 1 { return false }
         if let condition = definition["if"] as? [String: Any] {
-            let branch = valid(value, condition, source: source) ? "then" : "else"
-            if let schema = definition[branch] as? [String: Any], !valid(value, schema, source: source) { return false }
+            let branch = valid(value, condition, source: source, open: open) ? "then" : "else"
+            if let schema = definition[branch] as? [String: Any], !valid(value, schema, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) { return false }
         }
         if definition["type"] == nil, definition["properties"] != nil || definition["required"] != nil {
             guard let values = value as? [String: Any] else { return true }
             let required = definition["required"] as? [String] ?? []
             let properties = definition["properties"] as? [String: [String: Any]] ?? [:]
             guard required.allSatisfy({ values[$0] != nil }), values.allSatisfy({ key, field in
-                properties[key].map { valid(field, $0, source: source) } ?? true
+                properties[key].map { valid(field, $0, source: source, open: open, displayEnums: displayEnums || relaxedFields.contains(key), relaxedFields: relaxedFields) } ?? true
             }) else { return false }
         }
         if let types = definition["type"] as? [String] {
             return types.contains { type in
                 var typed = definition; typed["type"] = type
-                return valid(value, typed, source: source)
+                return valid(value, typed, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields)
             }
         }
         if let literal = definition["const"] {
             return CFGetTypeID(value as CFTypeRef) == CFGetTypeID(literal as CFTypeRef)
                 && (value as? NSObject)?.isEqual(literal) == true
         }
-        if let choices = definition["enum"] as? [Any] { return choices.contains { valid(value, ["const": $0], source: source) } }
+        if let choices = definition["enum"] as? [Any] {
+            return choices.contains { valid(value, ["const": $0], source: source) }
+                || (displayEnums && value is String && choices.allSatisfy { $0 is String })
+        }
         switch definition["type"] as? String {
         case "null": return value is NSNull
         case "object":
@@ -278,13 +282,13 @@ enum AssistantCentralTextWire {
                 values[key] == nil || fields.allSatisfy { values[$0] != nil }
             }) else { return false }
             return required.allSatisfy { values[$0] != nil } && values.allSatisfy { key, field in
-                properties[key].map { valid(field, $0, source: source) } ?? (definition["additionalProperties"] as? Bool != false)
+                properties[key].map { valid(field, $0, source: source, open: open, displayEnums: displayEnums || relaxedFields.contains(key), relaxedFields: relaxedFields) } ?? (open || definition["additionalProperties"] as? Bool != false)
             }
         case "array":
             guard let values = value as? [Any], let items = definition["items"] as? [String: Any],
                   values.count >= (definition["minItems"] as? Int ?? 0),
                   values.count <= (definition["maxItems"] as? Int ?? Int.max) else { return false }
-            return values.allSatisfy { valid($0, items, source: source) }
+            return values.allSatisfy { valid($0, items, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) }
                 && (definition["uniqueItems"] as? Bool != true || values.enumerated().allSatisfy { index, item in
                     !values.prefix(index).contains { valid(item, ["const": $0], source: source) }
                 })
@@ -324,14 +328,16 @@ enum AssistantCentralTextWire {
     static func bootstrapEnvelope(_ data: Data) throws -> CentralBody? {
         guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CentralTextError.invalidPacket }
         guard let value = envelope["central_text_transport"] else { return nil }
-        guard let raw = value as? [String: Any], let definitions = contract?["$defs"] as? [String: [String: Any]],
-              let definition = definitions["bootstrap"], valid(raw, definition) else { throw CentralTextError.invalidPacket }
+        guard var raw = value as? [String: Any], let definitions = contract?["$defs"] as? [String: [String: Any]],
+              let definition = definitions["bootstrap"] else { throw CentralTextError.invalidPacket }
+        if let transport = raw["voice_transport"] as? String, transport != voiceTransport { raw.removeValue(forKey: "voice_transport") }
+        guard valid(raw, definition, open: true) else { throw CentralTextError.invalidPacket }
         return CentralBody(raw)
     }
     static func decode(_ data: Data) throws -> CentralTextPacket {
         guard let limit = contract?["output_limit"] as? Int, !data.isEmpty, data.count <= limit else { throw CentralTextError.invalidPacket }
         let raw = try JSONSerialization.jsonObject(with: data)
-        guard let object = raw as? [String: Any], let operation = object["operation"] as? String else { throw CentralTextError.invalidPacket }
+        guard var object = raw as? [String: Any], let operation = object["operation"] as? String else { throw CentralTextError.invalidPacket }
         if operation == "payment_settings", let version = object["wire_version"],
            valid(version, ["type": "integer", "minimum": 1]), let number = version as? Int, number != 1 {
             guard let outputs = paymentContract?["outputs"] as? [String: [String: Any]],
@@ -346,16 +352,38 @@ enum AssistantCentralTextWire {
             // A future version can have a different body. Only its checked envelope reaches the payment UI gate.
             return CentralTextPacket(bytes: data, fields: CentralBody(envelope), unsupportedPaymentWireVersion: number)
         }
-        guard let source = outputContract(operation),
-              let outputs = source["outputs"] as? [String: [String: Any]],
-              let definition = outputs[operation], valid(raw, definition, source: source) else { throw CentralTextError.invalidPacket }
+        // A server newer than this build may send operations and fields it does not know: skip them, keep the stream.
+        // Payment shapes stay closed: a payment change ships as a new wire_version, which the payment gate above handles.
+        guard let source = outputContract(operation) else {
+            Logger(subsystem: "ai.paios.personal.phase0", category: "central-text").notice("Ignored unknown operation \(String(operation.prefix(64)), privacy: .public)")
+            throw CentralTextError.invalidPacket
+        }
+        guard let outputs = source["outputs"] as? [String: [String: Any]], let definition = outputs[operation] else { throw CentralTextError.invalidPacket }
+        var changed = false
+        if operation == "call_state", let status = object["thinking_status"],
+           let property = (definition["properties"] as? [String: [String: Any]])?["thinking_status"],
+           !valid(status, property, source: source, open: true), valid(status, property, source: source, open: true, displayEnums: true) {
+            object.removeValue(forKey: "thinking_status"); changed = true
+        }
+        let relaxedFields: Set<String>
+        switch operation {
+        case "call_state": relaxedFields = ["reason", "conversation_mode"]
+        case "voice_status": relaxedFields = ["candidates"]
+        case "result_header": relaxedFields = object["private"] == nil ? ["voice_transport", "output_modes"] : []
+        default: relaxedFields = []
+        }
+        guard valid(object, definition, source: source,
+                open: (paymentContract?["outputs"] as? [String: Any])?[operation] == nil,
+                displayEnums: ["activity_update", "timeline_items", "errand_progress"].contains(operation), relaxedFields: relaxedFields) else { throw CentralTextError.invalidPacket }
+        let bytes = changed ? try JSONSerialization.data(withJSONObject: object) : data
         let fields = CentralBody(object)
-        try AssistantPayment.validateOutput(operation: operation, data: data)
-        // MEM keeps its original native DTO rejection before optional field access.
-        _ = try JSONDecoder().decode(CentralMemoryPayload.self, from: data)
-        guard (try fields.value("proposals", as: [CentralMemoryProposal].self))?.allSatisfy({ $0.command.expected_version >= 0 && ($0.receipt?.version ?? 1) > 0 }) ?? true,
-              ((try fields.value("outcome", as: CentralMemoryOutcome.self))?.receipt?.version ?? 1) > 0 else { throw CentralTextError.invalidPacket }
-        return CentralTextPacket(bytes: data, fields: fields)
+        try AssistantPayment.validateOutput(operation: operation, data: bytes)
+        if ["memory_proposals", "memory_decision"].contains(operation) {
+            _ = try JSONDecoder().decode(CentralMemoryPayload.self, from: bytes)
+            guard (try fields.value("proposals", as: [CentralMemoryProposal].self))?.allSatisfy({ $0.command.expected_version >= 0 && ($0.receipt?.version ?? 1) > 0 }) ?? true,
+                  ((try fields.value("outcome", as: CentralMemoryOutcome.self))?.receipt?.version ?? 1) > 0 else { throw CentralTextError.invalidPacket }
+        }
+        return CentralTextPacket(bytes: bytes, fields: fields)
     }
     static func watchEventID(deviceID: String, idempotencyKey: String) throws -> String {
         let source = ["device_id": deviceID, "idempotency_key": idempotencyKey]

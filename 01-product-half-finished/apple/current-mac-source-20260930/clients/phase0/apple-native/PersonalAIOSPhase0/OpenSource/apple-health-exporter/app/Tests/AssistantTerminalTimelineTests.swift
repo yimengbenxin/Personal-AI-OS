@@ -592,8 +592,8 @@ final class AssistantTerminalTimelineTests: XCTestCase {
         let bytes = try JSONSerialization.data(withJSONObject: payload)
         XCTAssertNoThrow(try RealtimeTerminalEnrollment.decode(bytes, origin: origin, deviceClass: .mac))
         XCTAssertThrowsError(try RealtimeTerminalEnrollment.decode(bytes, origin: origin))
-        payload["extra"] = "bad"
-        XCTAssertThrowsError(try RealtimeTerminalEnrollment.decode(JSONSerialization.data(withJSONObject: payload), origin: origin, deviceClass: .mac))
+        payload["extra"] = "from a newer server"
+        XCTAssertNoThrow(try RealtimeTerminalEnrollment.decode(JSONSerialization.data(withJSONObject: payload), origin: origin, deviceClass: .mac))
         payload.removeValue(forKey: "extra"); payload["origin"] = origin + "/"
         XCTAssertThrowsError(try RealtimeTerminalEnrollment.decode(JSONSerialization.data(withJSONObject: payload), origin: origin, deviceClass: .mac))
         payload["origin"] = origin; payload["expires_at"] = "2000-01-01T00:00:00.000Z"
@@ -619,7 +619,23 @@ final class AssistantTerminalTimelineTests: XCTestCase {
         var restored = CentralTerminalState(); try restored.restore(state.encodedCache())
         XCTAssertEqual(restored.timeline.chatItems.first?.attachments, [chip])
         incoming["attachments"] = [["name": "发票.pdf", "kind": "pdf", "size": 1024, "path": "/private/invoice.pdf"]]
-        XCTAssertThrowsError(try items([incoming]), "Timeline chips carry the published metadata only")
+        var skipped = CentralTerminalState()
+        _ = try skipped.accept(items([incoming]))
+        XCTAssertEqual(skipped.timeline.chatItems.first?.attachments, [chip], "Timeline chips carry the published metadata only")
+    }
+
+    func testFutureTimelineRowsDoNotBlockKnownRowsOrCorruptTheCursor() throws {
+        var unknown = item(1); unknown["kind"] = "future_kind"; unknown["extra"] = true
+        var unknownRole = item(2); unknownRole["via"] = "call"
+        unknownRole["call"] = ["id": "call-1", "turn": 0, "role": "future_role"]
+        var known = item(3, "still visible"); known["attachments"] = [["name": "file", "kind": "future_kind", "size": 1]]
+        var state = CentralTerminalState(); state.bindOwner("owner"); _ = try state.sync()
+        _ = try state.accept(items([unknown, unknownRole, known], request: state.requestID))
+        XCTAssertEqual(state.timeline.chatItems.map(\.text), ["still visible"])
+        XCTAssertEqual(state.lastSeq, 3); XCTAssertNil(state.requestID)
+        var restored = CentralTerminalState(); try restored.restore(state.encodedCache())
+        XCTAssertEqual(restored.timeline.chatItems.map(\.text), ["still visible"])
+        XCTAssertEqual(restored.lastSeq, 3)
     }
 
     func testOlderPagesInsertBySequenceAndDeduplicateLocalOwnerID() throws {

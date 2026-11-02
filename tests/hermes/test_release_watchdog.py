@@ -1,4 +1,5 @@
 """Release decisions with a fake Docker boundary and clock; no daemon or host writes."""
+import base64
 import copy
 import contextlib
 import io
@@ -188,6 +189,7 @@ class ComposeSwitch(unittest.TestCase):
             os.symlink("releases/prev", root / "previous")
             release = {**record(), "root": str(root), "candidate_release": str(root / "releases/cand"),
                        "previous_release": str(root / "releases/prev")}
+            (root / 'release.json').write_text(json.dumps(release))
             platform = Platform(root)
             with (root / "release.lock").open("a") as lock, patch.object(watchdog_platform, "engine") as engine, \
                     patch("os.execvpe") as execute:
@@ -200,8 +202,9 @@ class ComposeSwitch(unittest.TestCase):
             (state / "front-before.conf").unlink()
             mounts = [{"Destination": "/etc/nginx/conf.d/default.conf", "Source": str(root / "front.conf")},
                       {"Destination": "/etc/paios-roaming/paios_roaming_guard.js", "Source": str(root / "front.js")}]
+            # An old changed receipt lacks mount/attempt bindings and cannot authorize replaying a detached backup.
             with patch.object(watchdog_platform, "engine", return_value={"Mounts": mounts}), \
-                    patch("os.execvpe") as execute, self.assertRaises(FileNotFoundError):
+                    patch("os.execvpe") as execute, self.assertRaisesRegex(ValueError, "FRONT_RECOVERY_RECORD_REQUIRED"):
                 platform.rollback(release)
             execute.assert_not_called()
 
@@ -218,17 +221,22 @@ class ComposeSwitch(unittest.TestCase):
             config.write_text("candidate front")
             guard.write_text("candidate guard")
             state = candidate / ".release"
-            (state / "front-before.conf").write_text("previous front")
-            (state / "front-before.js").write_text("previous guard")
-            (state / "front.json").write_text(json.dumps({"changed": True, "container": "front-instance"}))
             release = {**record(), "root": str(root), "candidate_release": str(candidate), "previous_release": str(previous)}
+            (root / 'release.json').write_text(json.dumps(release))
             mounts = [{"Destination": "/etc/nginx/conf.d/default.conf", "Source": str(config)},
                       {"Destination": "/etc/paios-roaming/paios_roaming_guard.js", "Source": str(guard)}]
+            (state / "front.json").write_text(json.dumps({
+                "schema": watchdog_platform.FRONT_SCHEMA, "attempt": release["release_id"],
+                "candidate_release": str(candidate.resolve()), "changed": True, "container": "front-instance",
+                "mount_sources": {mount["Destination"]: str(Path(mount["Source"]).resolve()) for mount in mounts},
+                "sha256": "c" * 64, "reviewed_sha256": "c" * 64, "state": "committed",
+                "preimage": {key: base64.b64encode(data).decode("ascii") for key, data in
+                             zip(watchdog_platform.FRONT_MOUNTS, (b"previous front", b"previous guard"))}}))
             commands = []
             def docker(path, payload=None):
                 commands.append((path, payload))
                 if path == "/containers/front-instance/json":
-                    return {"Mounts": mounts}
+                    return {"Id": "front-instance", "Mounts": mounts}
                 self.assertEqual(config.read_text(), "previous front")
                 self.assertEqual(guard.read_text(), "previous guard")
                 if path == "/containers/front-instance/exec":
@@ -362,6 +370,7 @@ class ComposeSwitch(unittest.TestCase):
                        "previous_compose": str(root / "releases/prev/.release/watchdog-drill-1.compose.json")}
             names = ("gateway", "hermes", "workshop", "workshop-link")
             release["services"] = [{**release["services"][0], "service": name} for name in names]
+            (root / 'release.json').write_text(json.dumps(release))
             platform = Platform(root)
             go_environment = {"GOMEMLIMIT": "4MiB", "GOGC": "10", "GOMAXPROCS": "1", "COMPOSE_PARALLEL_LIMIT": "1"}
             with (root / "release.lock").open("a") as lock, patch("os.execvpe") as execute, \
@@ -384,3 +393,35 @@ class ComposeSwitch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WatchdogModelDifferenceNotice(unittest.TestCase):
+    def test_automatic_rollback_notice_lists_model_differences(self):
+        """N16-DELTA-D-RR3-P0-02: the watchdog never waits for an OK; it tells the owner what changed."""
+        differences = [{"role": "executor/executor.thorough", "consumer": "phone executor (N15 image Mobilerun YAML)",
+                        "saved": {"model_id": "glm-5.3-flash"}, "effective": {"model_id": "zai-org/GLM-5.3-Flash"}}]
+        with tempfile.TemporaryDirectory() as temporary:
+            candidate = Path(temporary) / "cand"
+            (candidate / ".release").mkdir(parents=True)
+            (candidate / ".release/watchdog-memory-projection.json").write_text(
+                json.dumps({"model_settings_rollback": {"differences": differences}}))
+            release = {**record(), "candidate_release": str(candidate)}
+            platform = Platform(Path(temporary))
+            sent = []
+
+            class Response(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            def open_request(request, timeout):
+                body = json.loads(request.data)
+                sent.append(body)
+                return Response(json.dumps({"status": "delivered", "system_event_id": body["id"]}).encode())
+            platform.http = MagicMock(open=open_request)
+            original = Path.read_text
+            with patch.object(Path, "read_text", autospec=True, side_effect=lambda path, *a, **k:
+                              "synthetic-service-token" if str(path) == "/run/secrets/hermes-internal.key" else original(path, *a, **k)):
+                platform.notify(release, {"attempted_at": 0, "reason": "unhealthy"})
+        self.assertIn("executor/executor.thorough", sent[0]["text"])
+        self.assertIn("zai-org/GLM-5.3-Flash", sent[0]["text"])
+        self.assertEqual(sent[0]["system_event"]["model_differences"], differences)

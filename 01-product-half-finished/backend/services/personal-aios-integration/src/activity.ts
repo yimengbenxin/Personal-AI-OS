@@ -135,6 +135,15 @@ export class ActivityProjection {
     this.complete(this.items.get(this.itemId('subagent',id))!,'unknown',new Date(atMs).toISOString(),'ended');
     this.changed(new Date(this.now()).toISOString(),true);
   }
+  /** The run is over and no native record says how these children did: they ended with it, outcome unknown. */
+  endRunningChildren(atMs=this.now()):void {
+    const running=[...this.items.values()].filter(item=>item.kind==='subagent'&&item.state==='running');
+    if(!running.length)return;
+    for(const item of running)this.complete(item,'unknown',new Date(atMs).toISOString(),'ended');
+    this.changed(new Date(this.now()).toISOString(),true);
+  }
+  /** A reloaded card regains its ledger view without settling: reload time is not when any item ended. */
+  restoreReceipts(records:ReceiptRecord[]):void {this.receiptRecords=records;}
   receipts(records:ReceiptRecord[]):void {
     if(!records.length)return;
     this.receiptRecords=records;
@@ -197,5 +206,6 @@ export class ActivityProjection {
   snapshot():ActivitySaved|undefined {return this.card?{packet:{operation:'activity_update',session_id:this.session,processed_event_id:this.processed,card:structuredClone(this.card)},
     items:structuredClone([...this.items.values()]),...(this.final?{final:this.final}:{}),...(this.finalAt!==undefined?{final_at_ms:this.finalAt}:{})}:undefined;}
   private flush():void {clearTimeout(this.timer);this.timer=undefined;this.lastSent=this.now();this.publish(this.snapshot()!.packet);}
-  close():void {if(this.timer)this.flush();}
+  flushPending():void {if(this.timer)this.flush();}
+  close():void {this.flushPending();}
 }

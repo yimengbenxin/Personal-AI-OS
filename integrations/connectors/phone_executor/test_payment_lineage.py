@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch as patch_settings
 from unittest.mock import AsyncMock, patch
 import payment_lineage
 import server
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 
 FIXTURE = json.loads('{"job_id":"job-0123456789ab","task":"从当前页面继续：只读核对订单","success":true,"answer":"【付款核对】未付款","finished_at":"2026-10-16T06:00:00Z","app":"千问","payment_reconciliation":{"of_job":"job-a1b2c3d4e5f6","intent_id":"pi-6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","state":"unpaid"}}')
 SCOPE = {"principal_id": "owner", "app": "千问"}
@@ -23,6 +25,8 @@ def seed(folder, binding=None, scope=None):
     Path(folder, record['job_id'] + '.delivered.json').write_text(json.dumps(record))
     return payment_lineage.unresolved(folder, **scope)
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class Lineage(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -21,7 +21,7 @@ import {DashScopeTts} from '../src/tts.ts';
 import {fakeQwenConfiguration,fakeTtsConfiguration} from './speech-fixture.ts';
 
 const root=new URL('../../../../../',import.meta.url).pathname;
-test('PC1 full chain: actual package/loopback → frozen confirmation → exact relay fake → ledger/page card → next-run evidence',async t=>{
+test('Full chain: actual package/loopback → frozen confirmation → exact relay fake → ledger/page card → next-run evidence',async t=>{
   const f=await meetingFixture(t);const invoke=f.ports.invoke;
   f.ports.invoke=async(binding,action,args,signal)=>{validatePresentationInput(action,args,binding,f.now());
     return presentationResult(action,args,JSON.parse(JSON.stringify(await invoke(binding,action,args,signal))));};

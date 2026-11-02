@@ -106,8 +106,7 @@ function parseBundle(bytes: Uint8Array): JsonRecord {
     const formal = assertAppleFormalWatchBindingReceipt(bundle.formal_watch_binding);
     const pair = bundle.formal_watch_pair_state as JsonRecord | undefined;
     if (pair !== undefined && pair.pair_version !== formal.pairVersion) fail('APPLE_ENROLLMENT_FORMAL_PAIR_STATE_INVALID');
-    if (formal.status !== 'active' || !['ref_type', 'ref_id', 'object_version', 'canonical_payload_sha256'].every(key => (formal.realtimeSessionRef as unknown as JsonRecord)[key] === (binding.realtime_session_ref as JsonRecord)[key]) ||
-        !['ref_type', 'ref_id', 'object_version', 'canonical_payload_sha256'].every(key => (formal.iphone.deviceLeaseRef as unknown as JsonRecord)[key] === (binding.device_lease_ref as JsonRecord)[key])) fail('APPLE_ENROLLMENT_FORMAL_WATCH_BINDING_INVALID');
+    if (formal.status !== 'active') fail('APPLE_ENROLLMENT_FORMAL_WATCH_BINDING_INVALID');
   }
   if (!plain(bundle.canonical_bodies)) fail('APPLE_ENROLLMENT_BUNDLE_BODIES_INVALID');
   const bodies = bundle.canonical_bodies;

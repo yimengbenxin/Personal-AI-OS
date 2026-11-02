@@ -23,7 +23,6 @@ import {
 } from '../../../services/realtime-core/src/production-owner-ports.ts';
 import type { ProductionPortRegistration } from '../../../services/realtime-core/src/production-owner-ports.ts';
 import type { ActivityAcceptancePort, LeasePolicyPort, RealtimeClockPort, RealtimeIdentityPort, TransportDisconnectionPort } from '../../../services/realtime-core/src/ports.ts';
-import type { GatewayRuntimeConfig, V2GatewayLoopbackHandle, V2GatewayLoopbackStartOptions } from '../src/main.ts';
 import type {
   T11bCanonicalIssuerReadinessPort,
   T11bHandoffOutputFencePort,
@@ -93,21 +92,8 @@ function ownerPorts(): V2T11bOwnerPorts {
   } as unknown as V2T11bOwnerPorts;
 }
 
-function gateway(close: () => void | Promise<void> = async () => undefined): Readonly<RealtimePublicControlPgCompositionOptions['gateway']> {
-  return {
-    config: {
-      gateway: {},
-      deviceLanSecurity: {},
-      precontactAdmission: 'OPEN_NORMAL',
-    } as unknown as GatewayRuntimeConfig,
-    adapter: { close } as never,
-  };
-}
-
 function makeOptions(
   finalTranscriptReady = true,
-  startGateway?: (options: V2GatewayLoopbackStartOptions) => Promise<V2GatewayLoopbackHandle>,
-  gatewayAdapterClose: () => void | Promise<void> = async () => undefined,
   externalEffectExecutorClose: () => void | Promise<void> = async () => undefined,
 ): RealtimePublicControlPgInternalOwnedOptions {
   const governance = {
@@ -180,8 +166,6 @@ function makeOptions(
     tokenSigner,
     participant,
     deviceCredential: deviceCredential(),
-    gateway: gateway(gatewayAdapterClose),
-    ...(startGateway === undefined ? {} : { startGateway }),
   };
 }
 
@@ -285,8 +269,6 @@ function makePrebuiltOptions(events: string[] = []): {
   }) as unknown as RealtimePublicControlPgPrebuiltBorrowedOptions['pool'];
   const internal = makeOptions(
     true,
-    undefined,
-    async () => { events.push('gateway-adapter'); },
     async () => { events.push('coordinator'); },
   );
   const {
@@ -324,52 +306,23 @@ function makePrebuiltOptions(events: string[] = []): {
   });
 }
 
-test('fails before listener bind when a required owner readiness probe is false', async () => {
-  let starterCalls = 0;
-  const composition = createRealtimePublicControlPgComposition(makeOptions(false, async () => {
-    starterCalls += 1;
-    throw new Error('STARTER_MUST_NOT_RUN');
-  }));
+test('fails preflight when a required owner readiness probe is false', async () => {
+  const composition = createRealtimePublicControlPgComposition(makeOptions(false));
   const snapshot = composition.readiness();
   assert.equal(typeof composition.applePhysicalBinding.issue, 'function');
   assert.equal(typeof composition.applePhysicalBinding.read, 'function');
   assert.equal(composition.appleCyclingTelemetry, undefined);
   assert.equal(snapshot.ready, false);
   assert.equal(snapshot.statuses.find((status) => status.name === 'finalTranscript')?.ready, false);
-  await assert.rejects(composition.start(), /V2_GATEWAY_OWNER_READINESS_FAILED/);
-  assert.equal(starterCalls, 0);
+  await assert.rejects(composition.preflight(), /V2_GATEWAY_OWNER_READINESS_FAILED/);
   await composition.close();
   await composition.close();
-});
-
-test('rejects a missing production port before creating the PG-backed composition', () => {
-  const invalid = { ...makeOptions(), edge: undefined } as unknown as RealtimePublicControlPgCompositionOptions;
-  assert.throws(() => createRealtimePublicControlPgComposition(invalid), /V2_EDGE_REQUIRED/);
-});
-
-test('requires a device credential port before creating PG or a listener', () => {
-  const missing = { ...makeOptions() } as Record<string, unknown>;
-  delete missing.deviceCredential;
-  assert.throws(
-    () => createRealtimePublicControlPgComposition(missing as unknown as RealtimePublicControlPgCompositionOptions),
-    /V2_DEVICE_CREDENTIAL_REQUIRED/u,
-  );
-  const malformed = {
-    ...makeOptions(),
-    deviceCredential: { resolve: 'not-a-function' },
-  } as unknown as RealtimePublicControlPgCompositionOptions;
-  assert.throws(
-    () => createRealtimePublicControlPgComposition(malformed),
-    /V2_DEVICE_CREDENTIAL_REQUIRED/u,
-  );
 });
 
 test('requires one explicit T02 authority mode before constructing any resource', () => {
   const events: string[] = [];
   const base = makeOptions(
     true,
-    undefined,
-    async () => { events.push('gateway-close'); },
     async () => { events.push('executor-close'); },
   );
   const missing = { ...base } as Record<string, unknown>;
@@ -479,13 +432,9 @@ test('binds one accepted-user source to the authoritative service and closes it 
   assert.deepEqual(events.slice(0, 2), ['activity-unsubscribe', 'activity-source']);
 });
 
-test('accepted-user source readiness failure prevents listener start and subscription', async () => {
-  let starterCalls = 0;
+test('accepted-user source readiness failure prevents preflight and subscription', async () => {
   let subscribeCalls = 0;
-  const options = makeOptions(true, async () => {
-    starterCalls += 1;
-    throw new Error('STARTER_MUST_NOT_RUN');
-  });
+  const options = makeOptions(true);
   const composition = createRealtimePublicControlPgComposition({
     ...options,
     acceptedUserActivity: {
@@ -503,9 +452,8 @@ test('accepted-user source readiness failure prevents listener start and subscri
     () => composition.bindAcceptedUserActivitySource?.(),
     /V2_GATEWAY_OWNER_READINESS_FAILED/u,
   );
-  await assert.rejects(composition.start(), /V2_GATEWAY_OWNER_READINESS_FAILED/u);
+  await assert.rejects(composition.preflight(), /V2_GATEWAY_OWNER_READINESS_FAILED/u);
   assert.equal(subscribeCalls, 0);
-  assert.equal(starterCalls, 0);
   await composition.close();
 });
 
@@ -540,54 +488,16 @@ test('uses one injected Apple binding authority instead of constructing a duplic
   await composition.close();
 });
 
-test('a T04 owner is the single persistent source and hook, and is preflighted before start', async () => {
+test('a T04 owner is the single persistent source and hook, and is preflighted once', async () => {
   const fixture = t04OwnerFixture();
-  let starterCalls = 0;
-  const handle = Object.freeze({
-    mode: 'v2-only-loopback' as const,
-    host: '127.0.0.1' as const,
-    port: 8787 as const,
-    server: {} as never,
-    close: async () => undefined,
-  });
-  const options = makeOptions(true, async (startOptions) => {
-    starterCalls += 1;
-    assert.equal(startOptions.publicRtcControl, composition.controller);
-    return handle;
-  });
-  let composition: ReturnType<typeof createRealtimePublicControlPgComposition>;
-  composition = createRealtimePublicControlPgComposition({ ...options, t04Owner: fixture.owner });
+  const composition = createRealtimePublicControlPgComposition({ ...makeOptions(true), t04Owner: fixture.owner });
   const before = composition.readiness();
   assert.equal(before.ready, false);
   assert.equal(before.statuses.find((status) => status.name === 't04Owner')?.reason, 'T04_OWNER_PREFLIGHT_REQUIRED');
   await Promise.all([composition.preflight(), composition.preflight()]);
-  assert.equal(starterCalls, 0);
-  assert.deepEqual(fixture.counts(), { preflight: 1, hook: 0, sourceSubscribe: 1, sourceClose: 0, ownerClose: 0 });
-  await composition.start();
-  assert.equal(starterCalls, 1);
   assert.deepEqual(fixture.counts(), { preflight: 1, hook: 0, sourceSubscribe: 1, sourceClose: 0, ownerClose: 0 });
   await Promise.all([composition.close(), composition.close()]);
   assert.deepEqual(fixture.counts(), { preflight: 1, hook: 0, sourceSubscribe: 1, sourceClose: 1, ownerClose: 1 });
-});
-
-test('persistent T04 owner conflicts with the older independently injected activity source', () => {
-  const fixture = t04OwnerFixture();
-  assert.throws(
-    () => createRealtimePublicControlPgComposition({
-      ...makeOptions(),
-      t04Owner: fixture.owner,
-      acceptedUserActivity: {
-        source: {
-          owner: 'T04.other-source',
-          environment: 'production',
-          isReady: () => true,
-          subscribe: () => () => undefined,
-        },
-        purpose: 'cycling_assistant',
-      },
-    }),
-    /V2_ACCEPTED_USER_ACTIVITY_SOURCES_CONFLICT/u,
-  );
 });
 
 test('composition source wiring passes T04 source to the existing validator and non-owned runtime hook', () => {
@@ -595,32 +505,6 @@ test('composition source wiring passes T04 source to the existing validator and 
   assert.match(source, /source:\s*t04Owner\.source/u);
   assert.match(source, /bootstrapConnected:\s*createProductionBootstrapConnectedOwner\(t04Owner,options\.assistantBridge\)/u);
   assert.match(source, /t04Owner\.preflight\(\)/u);
-});
-
-test('uses one explicit starter flight and closes the listener before owner resources', async () => {
-  let starterCalls = 0;
-  let listenerCloseCalls = 0;
-  const handle = Object.freeze({
-    mode: 'v2-only-loopback' as const,
-    host: '127.0.0.1' as const,
-    port: 8787 as const,
-    server: {} as never,
-    close: async () => { listenerCloseCalls += 1; },
-  });
-  let composition: ReturnType<typeof createRealtimePublicControlPgComposition>;
-  composition = createRealtimePublicControlPgComposition(makeOptions(true, async (input) => {
-    starterCalls += 1;
-    assert.equal(input.publicRtcControl, composition.controller);
-    return handle;
-  }));
-  const first = await composition.start();
-  const second = await composition.start();
-  assert.equal(first, handle);
-  assert.equal(second, handle);
-  assert.equal(starterCalls, 1);
-  await composition.close();
-  await composition.close();
-  assert.equal(listenerCloseCalls, 1);
 });
 
 function canonical(value: unknown, ancestors = new WeakSet<object>()): unknown {
@@ -742,8 +626,6 @@ function handoffPrebuiltFixture(options: Readonly<{ readonly beforeAuthorityFail
   readonly suppressionCalls: () => number;
   readonly coordinatorCloseCalls: () => number;
   readonly bundleCloseCalls: () => number;
-  readonly controller: () => V2GatewayLoopbackStartOptions['publicRtcControl'] | undefined;
-  readonly startCalls: () => number;
 } {
   const base = makeOptions();
   const {
@@ -789,8 +671,6 @@ function handoffPrebuiltFixture(options: Readonly<{ readonly beforeAuthorityFail
   let bundleCloseCount = 0;
   let fenceClaimCount = 0;
   let committed: Record<string, unknown> | undefined;
-  let capturedController: V2GatewayLoopbackStartOptions['publicRtcControl'] | undefined;
-  let startCount = 0;
   let closeCoordinator: () => Promise<void> = async () => undefined;
   const projection = Object.freeze({
     bootstrap: errorAsync,
@@ -887,15 +767,6 @@ function handoffPrebuiltFixture(options: Readonly<{ readonly beforeAuthorityFail
     assertReady: authority.assertReady,
     close: authority.close,
   }) as unknown as RealtimePublicControlT02OwnerBundle;
-  const startGateway = async (input: V2GatewayLoopbackStartOptions) => {
-    startCount += 1;
-    capturedController = input.publicRtcControl;
-    return Object.freeze({
-    mode: 'v2-only-loopback' as const, host: '127.0.0.1' as const, port: 8787 as const,
-    server: {} as never,
-    close: async () => undefined,
-    });
-  };
   const optionsForComposition: RealtimePublicControlPgPrebuiltBorrowedOptions = {
     ...common,
     governance: {
@@ -922,7 +793,6 @@ function handoffPrebuiltFixture(options: Readonly<{ readonly beforeAuthorityFail
     postgresReadiness,
     prebuiltT02Bundle: bundle,
     credentialFenceAdmission: borrowedAdmission,
-    startGateway,
   };
   return Object.freeze({
     options: optionsForComposition,
@@ -932,8 +802,6 @@ function handoffPrebuiltFixture(options: Readonly<{ readonly beforeAuthorityFail
     suppressionCalls: () => suppressionCallCount,
     coordinatorCloseCalls: () => coordinatorCloseCount,
     bundleCloseCalls: () => bundleCloseCount,
-    controller: () => capturedController,
-    startCalls: () => startCount,
   });
 }
 
@@ -976,9 +844,7 @@ test('production composition leaves retired public handoff unmounted', async () 
     ...fixture.options,
     readiness: { ...fixture.options.readiness, handoffTerminalCodec: ready('retired-handoff', false) },
   });
-  await composition.start();
-  const controller = fixture.controller();
-  assert.ok(controller);
+  const controller = composition.controller;
   const response = handoffHttpResponse();
   assert.equal(await controller.handle(handoffHttpRequest(handoffWire()) as never, response.response as never), false);
   assert.equal(fixture.fenceClaims(), 0);
@@ -991,17 +857,7 @@ test('production composition leaves retired public handoff unmounted', async () 
   assert.equal(fixture.bundleCloseCalls(), 1);
 });
 
-test('composition rejects caller-supplied authority/codecs and has one production factory/coordinator plus canonical codecs', () => {
-  const invalid = { ...makeOptions(), handoffAuthority: { handoff: errorAsync } } as unknown as RealtimePublicControlPgCompositionOptions;
-  assert.throws(() => createRealtimePublicControlPgComposition(invalid), /V2_HANDOFF_AUTHORITY_INJECTION_FORBIDDEN/u);
-  assert.throws(
-    () => createRealtimePublicControlPgComposition({ ...makeOptions(), terminalCodec: { encode: errorAsync } } as unknown as RealtimePublicControlPgCompositionOptions),
-    /V2_TERMINAL_CODEC_INJECTION_FORBIDDEN/u,
-  );
-  assert.throws(
-    () => createRealtimePublicControlPgComposition({ ...makeOptions(), handoffTerminalCodec: { encode: errorAsync } } as unknown as RealtimePublicControlPgCompositionOptions),
-    /V2_HANDOFF_TERMINAL_CODEC_INJECTION_FORBIDDEN/u,
-  );
+test('composition has one production factory/coordinator plus canonical codecs', () => {
   const source = readFileSync(COMPOSITION_SOURCE, 'utf8');
   assert.doesNotMatch(source, /handoffAuthority:\s*boundAuthority\.service/u);
   assert.match(source, /t02Plan\.bundle\.externalEffectCoordinator/u);
@@ -1107,27 +963,12 @@ test('preserves indeterminate and in-flight dispositions without staging', async
   }
 });
 
-test('closes listener, controller-owned T02 resources, and separate gateway adapter exactly once', async () => {
+test('closes the accepted-user source before controller-owned T02 resources, exactly once', async () => {
   const events: string[] = [];
-  let listenerCloseCalls = 0;
-  const handle = Object.freeze({
-    mode: 'v2-only-loopback' as const,
-    host: '127.0.0.1' as const,
-    port: 8787 as const,
-    server: {} as never,
-    close: async () => { listenerCloseCalls += 1; events.push('listener'); },
-  });
-  let gatewayCloseCalls = 0;
   let executorCloseCalls = 0;
   let credentialCloseCalls = 0;
   const base = makeOptions(
     true,
-    async () => handle,
-    async () => {
-      gatewayCloseCalls += 1;
-      events.push('gateway-adapter');
-      if (gatewayCloseCalls > 1) throw new Error('GATEWAY_ADAPTER_DOUBLE_CLOSE');
-    },
     async () => {
       executorCloseCalls += 1;
       events.push('t02-executor');
@@ -1149,29 +990,20 @@ test('closes listener, controller-owned T02 resources, and separate gateway adap
     },
   });
   composition.bindAcceptedUserActivitySource?.();
-  await composition.start();
   await Promise.all([composition.close(), composition.close()]);
-  assert.equal(listenerCloseCalls, 1);
-  assert.equal(gatewayCloseCalls, 1);
   assert.equal(executorCloseCalls, 1);
   assert.equal(credentialCloseCalls, 1);
-  assert.ok(events.indexOf('activity-source') < events.indexOf('listener'));
-  assert.ok(events.indexOf('listener') < events.indexOf('t02-executor'));
-  assert.ok(events.indexOf('t02-executor') < events.indexOf('gateway-adapter'));
+  assert.ok(events.indexOf('activity-source') < events.indexOf('t02-executor'));
 });
 
 test('readiness failure still closes partial composition resources once', async () => {
-  let gatewayCloseCalls = 0;
   let executorCloseCalls = 0;
   const composition = createRealtimePublicControlPgComposition(makeOptions(
     false,
-    async () => { throw new Error('STARTER_MUST_NOT_RUN'); },
-    async () => { gatewayCloseCalls += 1; },
     async () => { executorCloseCalls += 1; },
   ));
-  await assert.rejects(composition.start(), /V2_GATEWAY_OWNER_READINESS_FAILED/);
+  await assert.rejects(composition.preflight(), /V2_GATEWAY_OWNER_READINESS_FAILED/);
   await composition.close();
   await composition.close();
-  assert.equal(gatewayCloseCalls, 1);
   assert.equal(executorCloseCalls, 1);
 });

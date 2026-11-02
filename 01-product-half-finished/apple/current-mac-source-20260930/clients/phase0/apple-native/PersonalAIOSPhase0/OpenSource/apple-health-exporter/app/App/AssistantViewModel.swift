@@ -1312,6 +1312,10 @@ final class AssistantViewModel: ObservableObject {
             return try await self.payment.signModelSettings(bytes, deviceID: deviceID)
         }
         modelSettings.connect(coordinator)
+        modelSettings.clientModelsObserver = { [weak self] snapshot, binding in
+            guard let self else { return }
+            Task { await self.coordinator.applyWakeModel(snapshot, binding: binding) }
+        }
         ownerOverride.connect(coordinator)
         await coordinator.setCentralTextObserver { [weak self] consumer in
             Task { @MainActor in self?.consumeCentralState(consumer) }

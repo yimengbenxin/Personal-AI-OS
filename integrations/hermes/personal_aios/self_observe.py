@@ -49,7 +49,7 @@ def resources(root=Path('/sys/fs/cgroup')):
     return {'source': 'own container cgroup v2', 'values': result}
 
 
-def observe(args, principal=None):
+def observe(args, principal=None, publish=None):
     from hermes_constants import get_hermes_home
     source, limit = args.get('source', 'metrics'), args.get('limit', 50)
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -83,7 +83,7 @@ def observe(args, principal=None):
                 'metadata_unknown': unknown, 'truncated': truncated or len(records) > limit, 'scope': 'Filtered retained tail; missing metadata is unknown'}
     if source == 'errands':
         spool = os.environ.get('PAIOS_ERRAND_SPOOL', '/var/lib/paios/state/errands')
-        records, scanned, truncated = [], 0, False
+        records, publications, scanned, truncated = [], [], 0, False
         try:
             entries = os.scandir(spool)
         except FileNotFoundError:
@@ -97,9 +97,7 @@ def observe(args, principal=None):
                 match = re.fullmatch(r'job-[0-9a-f]{12}\.(running|request|done|notified|delivered|delivery-failed|invalid|parked)\.json', entry.name)
                 if not match:
                     continue
-                text, cut = tail(entry.path)
-                if cut:
-                    raise ValueError('SELF_ERRAND_RECORD_TOO_LARGE')
+                text, _ = tail(entry.path)
                 try:
                     value = json.loads(text)
                 except json.JSONDecodeError:
@@ -118,6 +116,20 @@ def observe(args, principal=None):
                 records.append(record)
                 if len(json.dumps(records).encode()) > 65536:
                     records.pop(); truncated = True; break
+                if publish is not None:
+                    from hashlib import sha256
+                    from capability.sdk.python.yimi_receipt import receipt, unknown_fact
+                    if 'capability_receipt' in value:
+                        body = value['capability_receipt']
+                        identity = body['job'] if isinstance(body, dict) and 'job' in body else {'record': entry.name}
+                    else:
+                        identity = {'legacy_record': entry.name}
+                        body = receipt('unknown', unknowns=[unknown_fact('historical_receipt',
+                            'Retained legacy record has no authoritative capability receipt.')])
+                    source_id = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+                    publications.append(('phone-observation:' + source_id, body))
+        for source_id, body in publications:
+            publish(source_id, body)
         return {'source': 'executor retained spool', 'records': records, 'truncated': truncated,
                 'scope': 'Retained owner records; trace is producer-supplied, absent for legacy jobs'}
     if source == 'resources':
@@ -169,6 +181,21 @@ def observe(args, principal=None):
                  'rollback_blocking_reason': rollback_receipt.get('reason', 'unknown'),
                  'pending_rollback_requests_scope': 'request_files_only',
                  'pending_queue_clear_required': False}
+        if publish is not None:
+            from capability.sdk.python.yimi_receipt import receipt, unknown_fact
+            content = [{'key': 'pending_rollback_requests_scope', 'text': 'request_files_only', 'provenance': 'observed'}]
+            unknowns = []
+            for pointer in ('current', 'previous'):
+                value = runtime.get(pointer) if runtime is not None else None
+                if value is None:
+                    unknowns.append(unknown_fact(pointer + '_version', 'No published version observation.'))
+                else:
+                    content.append({'key': pointer + '_version', 'text': json.dumps(value, sort_keys=True), 'provenance': 'observed'})
+            if facts['rollback_effect'] == 'unknown':
+                unknowns.append(unknown_fact('rollback_effect', 'Pending request files do not acknowledge a rollback.'))
+            else:
+                content.append({'key': 'rollback_effect', 'text': 'Production source recorded rollback done.', 'provenance': 'observed'})
+            publish('release:observation', receipt('succeeded', content=content, unknowns=unknowns))
         return {'source': 'production release spool/status', 'records': rows, 'truncated': len(pending) > limit,
                 'runtime': runtime, 'runtime_status': 'published' if runtime is not None else 'not_published',
                 'pending_rollback_requests': pending[:limit], 'observation_facts': facts,

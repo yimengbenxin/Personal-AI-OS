@@ -103,7 +103,7 @@ skills_hub.do_search=lambda query,console:console.print('Fixture discovery: no r
 import tools.terminal_tool as terminal
 from tools.registry import registry
 def execute(args,**kwargs):
- tool=home/'workshop/skills/workshop/fixture-tool'
+ tool=home/'skills/workshop/fixture-tool'
  result=subprocess.run([sys.executable,'scripts/test.py'],cwd=tool,capture_output=True,text=True,timeout=10)
  return json.dumps({'exit_code':result.returncode,'output':result.stdout+result.stderr})
 registry.register(name='terminal',toolset='terminal',schema=terminal.TERMINAL_SCHEMA,handler=execute,override=True)
@@ -134,7 +134,7 @@ try:
  state.update(phase=0,value='repaired',tools=[])
  # A fresh builder recovers reusable source from the production skill, without owner context.
  import shutil
- shutil.rmtree(home/'workshop/skills/workshop/fixture-tool')
+ shutil.rmtree(home/'skills/workshop/fixture-tool')
  repaired=builder.build_tool({'name':'fixture-tool','input':'Repair the fixture converter with synthetic data.','files':candidate['files']})
  assert len(set(state['headers']))==2
  token=set_hermes_home_override(home/'production')
@@ -149,11 +149,11 @@ try:
  sys.path.insert(0,str(root/'integrations/hermes'))
  from personal_aios import workshop
  config['personal_aios']={'builder_url':'https://fixture.invalid','builder_token_file':'unused'}
- (home/'workshop/config.yaml').write_text(yaml.safe_dump(config))
+ (home/'config.yaml').write_text(yaml.safe_dump(config))
  def remote(path,body,config=None):
   assert config['builder_url']=='https://fixture.invalid'
   if path=='/build':
-   assert set(body)=={'input','name','files'} and body['files']=={}
+   assert body=={'input':'Build a fixture converter.','name':'fixture-tool','files':candidate['files']}
    return candidate
   import tempfile
   with tempfile.TemporaryDirectory() as directory:
@@ -163,15 +163,21 @@ try:
    return verify(folder)
  workshop.builder_request=remote
  handlers={}
- workshop.register(SimpleNamespace(register_tool=lambda name,toolset,schema,fn:handlers.update({name:fn})))
- from gateway.run_scope import runtime_scope
- with runtime_scope('build'):
-  hub=handlers['skills_hub']
-  pending=json.loads(hub({'action':'build','name':'fixture-tool','value':'Build a fixture converter.'}))['pending_id']
-  assert json.loads(hub({'action':'test','value':pending}))['success']
-  assert json.loads(hub({'action':'promote','value':pending}))['success']
-  assert json.loads(hub({'action':'monitor','value':'fixture-tool'}))['verification']['success']
-  assert json.loads(hub({'action':'revert','value':''}))['success']
+ from integrations.hermes import yimi_call_context as yimi_gateway
+ ids={'session_id':'build-session','task_id':'build-task','turn_id':'build-turn',
+      'tool_call_id':'build-call','api_request_id':'build-request'}
+ yimi_gateway.current_call=lambda fields=None:dict(ids)
+ def bound_context(action,body):
+  assert action=='tool-context' and body==ids
+  return {'workshop':{'build_home':str(home),'publication_home':str(home/'production')}}
+ workshop.register(SimpleNamespace(register_tool=lambda name,toolset,schema,fn:handlers.update({name:fn})),
+                   SimpleNamespace(_gateway_request=bound_context))
+ hub=handlers['skills_hub']
+ pending=json.loads(hub({'action':'build','name':'fixture-tool','value':'Build a fixture converter.'}))['pending_id']
+ assert json.loads(hub({'action':'test','value':pending}))['success']
+ assert json.loads(hub({'action':'promote','value':pending}))['success']
+ assert json.loads(hub({'action':'monitor','value':'fixture-tool'}))['verification']['success']
+ assert json.loads(hub({'action':'revert','value':''}))['success']
  # Execute the actual sandbox-verifier command at a local SSH seam, including failure propagation.
  def sandbox(command,stdin_data,**kwargs):
   assert len(command)<4096
@@ -186,7 +192,7 @@ try:
 finally:server.shutdown();server.server_close()
 '''
     result = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT), str(tmp_path / 'home'), str(fixture_bytes)],
-        cwd=native, env={**os.environ, 'PYTHONPATH': str(native), 'PYTHONDONTWRITEBYTECODE': '1',
+        cwd=native, env={**os.environ, 'PYTHONPATH': os.pathsep.join((str(native), str(ROOT))), 'PYTHONDONTWRITEBYTECODE': '1',
                          'HERMES_HOME': str(tmp_path / 'home'), 'HERMES_DISABLE_LAZY_INSTALLS': '1'},
         capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -202,9 +208,6 @@ def test_product_repair_queues_the_committed_patch_on_the_accepted_base(tmp_path
     import run_agent
     import hermes_cli.config as hermes_config
     import tools.terminal_tool as terminal
-    import gateway.run_scope as run_scope
-    from contextlib import nullcontext
-    monkeypatch.setattr(run_scope, 'runtime_scope', lambda scope: nullcontext())
     spool = tmp_path / 'requests'
     spool.mkdir()
     source, fixture = tmp_path / 'source.git', tmp_path / 'fixture'

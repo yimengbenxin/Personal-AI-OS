@@ -46,6 +46,14 @@ stage_authority = stage_origin.netloc
 deny_hosts = list(dict.fromkeys(deny_hosts + [stage_host]))
 # Optional external avatar must be absent, not an empty URL.
 production = json.loads((cloud / 'cloud.json').read_text())
+# N16 has no accepted candidate-bound, production-scale eight-hour PASS yet.
+# Rendering must keep folding off, including retained templates or ambient flags.
+# A later activation must consume the formal soak authority, not a deployer boolean.
+production['session_folding'] = False
+# The release owner persists records only after the first healthy reader-first boot.
+production['storage_layout'] = os.environ.get('PAIOS_STORAGE_LAYOUT', 'files')
+if production['storage_layout'] not in ('files', 'records'):
+    raise ValueError('INVALID_STORAGE_LAYOUT')
 # Freeze the deployer's IANA zone before configuration enters a UTC container.
 zone = os.environ.get('PAIOS_TIME_ZONE') or production.get('time_zone')
 if not zone:
@@ -67,9 +75,6 @@ if not os.environ.get('PAIOS_AVATAR_URL'):
 if os.environ.get('PAIOS_DEPLOYMENT') == 'single-host':
     from single_host_models import configured_roles, snapshot
     roles = configured_roles()
-    (build / 'model-settings-import.json').write_text(json.dumps(snapshot(roles), indent=2) + '\n')
-    (build / 'executor-models.json').write_text(json.dumps({name: role for name, role in roles.items()
-                                                        if name.startswith('executor_')}, indent=2) + '\n')
     for key in ('voiceprint', 'visual'):
         production.pop(key, None)
     if 'realtime' not in roles:
@@ -90,6 +95,7 @@ if os.environ.get('PAIOS_DEPLOYMENT') == 'single-host':
             voice=os.environ['PAIOS_TTS_VOICE'], endpoint=roles['tts']['base_url'], sample_rate=22050,
             key_file=roles['tts']['key_file'])
         production['formal_voice'] = {'transport': 'wav_byte_stream_v1'}
+    (build / 'model-settings-import.json').write_text(json.dumps(snapshot(roles, production), indent=2) + '\n')
     if os.environ.get('PAIOS_ENABLE_AMAP', '0') != '1':
         production['product_resources'].pop('amap_key_file', None)
     if os.environ.get('PAIOS_ENABLE_COLD_STORAGE', '0') != '1':

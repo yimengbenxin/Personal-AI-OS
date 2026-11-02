@@ -1,0 +1,11 @@
+{
+  "schema": "paios.release-contract.v1",
+  "forward_only": true,
+  "coordinated_apps": {"contract_version": 5, "clients": ["iphone", "mac", "watch"]},
+  "store_backup": {
+    "relative_path": "central-storage/timeline/timeline.sqlite",
+    "schema": "paios.timeline-store.v3",
+    "target_schema": "paios.timeline-store.v3",
+    "migration_schemas": ["paios.timeline-store.v1", "paios.timeline-store.v2"]
+  }
+}

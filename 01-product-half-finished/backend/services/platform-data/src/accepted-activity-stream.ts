@@ -65,7 +65,6 @@ const REF_KEYS = Object.freeze([
 type PlainRecord = Record<string, unknown>;
 
 export type AcceptedActivityStreamErrorCode =
-  | "ACCEPTED_ACTIVITY_STREAM_POOL_REQUIRED"
   | "ACCEPTED_ACTIVITY_STREAM_OPTIONS_INVALID"
   | "ACCEPTED_ACTIVITY_STREAM_CURSOR_INVALID"
   | "ACCEPTED_ACTIVITY_STREAM_LIMIT_INVALID"
@@ -716,12 +715,6 @@ function acceptedRecord(row: QueryResultRow): AcceptedActivityRecord {
   }
 }
 
-function assertPool(pool: AcceptedActivityStreamPool): void {
-  if (pool === null || typeof pool !== "object" || typeof pool.connect !== "function") {
-    fail("ACCEPTED_ACTIVITY_STREAM_POOL_REQUIRED");
-  }
-}
-
 function delayValue(value: unknown, fallback: number, code: AcceptedActivityStreamErrorCode): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 60_000) fail(code);
@@ -885,7 +878,6 @@ function createStream(
   pool: AcceptedActivityStreamPool,
   options: FactoryOptions,
 ): AcceptedActivityStream {
-  assertPool(pool);
   if (options === null || typeof options !== "object") fail("ACCEPTED_ACTIVITY_STREAM_OPTIONS_INVALID");
   const source = options.source ?? "legacy";
   if (source !== "legacy" && source !== "t04" && source !== "all") {
@@ -904,7 +896,7 @@ function createStream(
     1_000,
     "ACCEPTED_ACTIVITY_STREAM_OPTIONS_INVALID",
   );
-  if (maxDelay < initialDelay || (options.onError !== undefined && typeof options.onError !== "function")) {
+  if (maxDelay < initialDelay) {
     fail("ACCEPTED_ACTIVITY_STREAM_OPTIONS_INVALID");
   }
   const report = (error: unknown): void => {
@@ -936,8 +928,7 @@ function createStream(
   let generation = 0;
 
   const release = async (client: AcceptedActivityStreamClient, error?: unknown): Promise<void> => {
-    if (typeof client.release !== "function") return;
-    await client.release(error);
+    await client.release?.(error);
   };
 
   const detach = (entry: typeof listener): void => {
@@ -1136,7 +1127,6 @@ function createStream(
 
   const subscribeWakeups = async (handler: AcceptedActivityWakeupHandler): Promise<() => Promise<void>> => {
     if (closed) fail("ACCEPTED_ACTIVITY_STREAM_CLOSED");
-    if (typeof handler !== "function") fail("ACCEPTED_ACTIVITY_STREAM_OPTIONS_INVALID");
     if (handlerInvocationDepth > 0) fail("ACCEPTED_ACTIVITY_STREAM_REENTRANT_SUBSCRIBE_FORBIDDEN");
     if (subscriptionActive || unsubscribeFlight !== undefined) fail("ACCEPTED_ACTIVITY_STREAM_ALREADY_SUBSCRIBED");
     const currentSubscriptionToken = ++subscriptionToken;

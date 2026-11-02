@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch OpenAI relay certificate renewal
+
+[Path]
+Unit=paios-openai-connect-certificates.service
+
+[Install]
+WantedBy=multi-user.target

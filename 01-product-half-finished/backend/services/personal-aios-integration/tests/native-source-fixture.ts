@@ -1,7 +1,8 @@
 // Test seam only. Existing fake native business state supplies raw source responses.
-import {HermesClient,NATIVE_RUN_SHAPE_SHA256,type NativeRun,type Reminder} from '../src/hermes-client.ts';
+import {HermesClient,deriveNativeProfileKey,NATIVE_RUN_SHAPE_SHA256,type NativeRun,type Reminder} from '../src/hermes-client.ts';
 import {RunAdmission as SourceAdmission,type AdmissionPolicy} from '../src/admission.ts';
 import {PersonalAIOSRuntime as SourceRuntime} from '../src/runtime.ts';
+import type {NativeProfile} from '../src/owner-authority.ts';
 import type {StoragePort} from '../src/storage.ts';
 export * from '../src/hermes-client.ts';
 export * from '../src/admission.ts';
@@ -10,24 +11,41 @@ export interface NativeClient {
   create(body:Parameters<HermesClient['create']>[0],key:string,signal?:AbortSignal):Promise<NativeRun>;
   status(runId:string):Promise<NativeRun>;
   cancel(runId:string):Promise<NativeRun>;
+  steer?:HermesClient['steer'];
   reminders?(principal:string,signal?:AbortSignal):Promise<Reminder[]>;
-  routeSelfcheckResult?:HermesClient['routeSelfcheckResult'];
   sessions?:HermesClient['sessions'];
   messages?:HermesClient['messages'];
 }
-const clients=new WeakMap<object,HermesClient>();
+const clients=new WeakMap<object,{client:HermesClient;profile_home:string}>();
 const submissions=new WeakMap<HermesClient,Map<string,{input:string;session_id:string}>>();
 export function nativeSubmission(native:NativeClient|HermesClient,run:string){
   return submissions.get(sourceClient(native))!.get(run)!;
 }
-export function sourceClient(native:NativeClient | HermesClient):HermesClient {
-  if(native instanceof HermesClient)return native;
-  const found=clients.get(native);if(found)return found;
-  const submitted=new Map<string,{input:string;session_id:string}>();
+export function sourceClient(native:NativeClient | HermesClient,profile_home?:string):HermesClient {
+  if(native instanceof HermesClient){
+    if(profile_home!==undefined&&native.routeTarget().profile_home!==profile_home)throw new Error('FIXTURE_NATIVE_PROFILE_HOME_MISMATCH');
+    return native;
+  }
+  const configuredHome=profile_home??'/fixture',found=clients.get(native);
+  if(found){if(profile_home!==undefined&&found.profile_home!==profile_home)throw new Error('FIXTURE_NATIVE_PROFILE_HOME_MISMATCH');return found.client;}
+  const submitted=new Map<string,{input:string;session_id:string}>(),profiles=new Map<string,NativeProfile>();
+  const token=['fixture','token','abcdefghijklmnop'].join('-');
   const fetcher:typeof fetch=async(input,init)=>{
-    const url=new URL(String(input)),path=url.pathname,body=path==='/v1/runs'?JSON.parse(String(init?.body)):undefined;
+    const url=new URL(String(input)),prefix=url.pathname.match(/^\/p\/([^/]+)/u);
+    const profile=(prefix?.[1]??'default') as NativeProfile,path=prefix?url.pathname.slice(prefix[0].length):url.pathname;
+    const profileHome=profile==='default'?configuredHome:`${configuredHome.replace(/\/$/u,'')}/profiles/${profile}`;
+    if((init?.headers as Record<string,string>).Authorization!==`Bearer ${deriveNativeProfileKey(token,profile)}`)return Response.json({}, {status:401});
+    const body=path==='/v1/runs'?JSON.parse(String(init?.body)):undefined;
+    const knownRun=path.startsWith('/v1/runs/')?decodeURIComponent(path.split('/')[3]!):undefined;
+    if(knownRun&&(profiles.get(knownRun)??'default')!==profile)return Response.json({}, {status:404});
+    if(knownRun&&path.endsWith('/steer')){
+      if(!native.steer||!submitted.has(knownRun))return Response.json({}, {status:404});
+      const amendment=JSON.parse(String(init?.body));
+      const delivered=await native.steer(knownRun,amendment.text,amendment.amendment_id,
+        {profile,conversation_session_id:submitted.get(knownRun)!.session_id,profile_home:profileHome});
+      return Response.json({object:'hermes.run.steer',run_id:knownRun,amendment_id:amendment.amendment_id,accepted:true,...delivered});
+    }
     if(path==='/health/detailed')return Response.json({platform:'hermes-agent',readiness:{checks:{session_store:{status:'ok'},model:{status:'ok'}}}});
-    if(path==='/v1/paios/selfcheck-result')return Response.json({absorbed:native.routeSelfcheckResult?await native.routeSelfcheckResult(JSON.parse(String(init?.body)).result):false});
     if(path==='/personal-aios/reminders')return Response.json({reminders:native.reminders?await native.reminders(url.searchParams.get('principal_id')!,init?.signal??undefined):[]});
     if(path==='/api/sessions')return Response.json({data:native.sessions?await native.sessions(Number(url.searchParams.get('limit')),init?.signal??undefined):[]});
     if(path.startsWith('/api/sessions/')&&path.endsWith('/messages'))return Response.json({data:native.messages?
@@ -46,7 +64,7 @@ export function sourceClient(native:NativeClient | HermesClient):HermesClient {
             const current=JSON.stringify(run);
             if(current!==previous){
               const event={event:previous?'run.updated':'run.snapshot',run_id:runId,timestamp:Date.now()/1000,seq:++seq,
-                run:{schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',...run},activity_events:[]};
+                run:{schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profileHome,...run},activity_events:[]};
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));previous=current;
             }
             if(['completed','failed','cancelled','canceled','interrupted','expired'].includes(run.status)){close();return;}
@@ -58,16 +76,14 @@ export function sourceClient(native:NativeClient | HermesClient):HermesClient {
     }
     const run=path==='/v1/runs' ? await native.create(body,String((init?.headers as Record<string,string>)['Idempotency-Key']),init?.signal ?? undefined) :
       path.endsWith('/stop') ? await native.cancel(decodeURIComponent(path.split('/').at(-2)!)) : await native.status(decodeURIComponent(path.split('/').at(-1)!));
-    if(body)submitted.set(run.run_id,{input:body.input,session_id:body.session_id});
-    // The patched producer acknowledges a restricted run scope on acceptance (memory writes off).
-    const scope=body?.run_scope?{run_scope:body.run_scope}:{};
+    if(body){submitted.set(run.run_id,{input:body.input,session_id:body.session_id});profiles.set(run.run_id,profile);}
     // Published source fields are explicit fixtures, not receipts fabricated from model prose.
-    return new Response(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',...run,...scope,...(body?{granted_toolsets:body.grant_toolsets??[]}: {})}),
+    return new Response(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profileHome,...run}),
       {status:path==='/v1/runs'?202:200,headers:{'content-type':'application/json'}});
   };
-  const client=new HermesClient('http://127.0.0.1:1','fixture-token-abcdefghijklmnop',1000000,1048576,undefined,fetcher);
+  const client=new HermesClient('http://127.0.0.1:1',token,1000000,1048576,configuredHome,fetcher);
   submissions.set(client,submitted);
-  clients.set(native,client);return client;
+  clients.set(native,{client,profile_home:configuredHome});return client;
 }
 // Constructor seams preserve the original owners, state, delays and fake business counters.
 export class RunAdmission extends SourceAdmission {

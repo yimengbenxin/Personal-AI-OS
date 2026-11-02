@@ -21,7 +21,7 @@ const REF_KEYS = ["canonical_payload_sha256", "object_version", "ref_id", "ref_t
 const MAX_TTL_SECONDS = 86_400;
 const OBJECT_VERSION = "1";
 const RECEIPT_KIND = "t02.apple.physical-canary-binding.v1";
-const FORMAL_KIND = "t02.apple.watch-binding.v1";
+const FORMAL_KIND = "t02.apple.watch-binding.v2";
 const FORMAL_SCOPE = "apple.watch.binding.mutate";
 const REFRESH_SCOPE = "apple_physical_canary_binding.refresh";
 const REFRESH_EVENT_TYPE = "apple.physical.canary.binding.refreshed";
@@ -60,13 +60,7 @@ export interface ApplePhysicalCanaryBindingReceipt {
   readonly idempotencyKey: string;
   readonly iphone: ApplePhysicalCanaryEndpointIdentity;
   readonly issuedAt: string;
-  readonly kind: typeof RECEIPT_KIND | typeof FORMAL_KIND;
-  /** Present exclusively for the formal discriminator. Never inferred for legacy rows. */
-  readonly pairVersion?: string;
-  readonly installationId?: string;
-  readonly userId?: string;
-  readonly principalRef?: unknown;
-  readonly status?: "active" | "revoked";
+  readonly kind: typeof RECEIPT_KIND;
   readonly objectVersion: string;
   readonly realtimeSessionRef: OpaqueCanonicalRef;
   readonly requestFingerprintSha256: string;
@@ -74,8 +68,11 @@ export interface ApplePhysicalCanaryBindingReceipt {
   readonly watch: ApplePhysicalCanaryEndpointIdentity;
 }
 
-export interface AppleFormalWatchBindingReceipt extends ApplePhysicalCanaryBindingReceipt {
+export interface AppleFormalWatchBindingReceipt extends Omit<ApplePhysicalCanaryBindingReceipt,
+  "kind" | "expiresAt" | "realtimeSessionRef" | "iphone" | "watch"> {
   readonly kind: typeof FORMAL_KIND;
+  readonly iphone: Omit<ApplePhysicalCanaryEndpointIdentity, "deviceLeaseRef">;
+  readonly watch: Omit<ApplePhysicalCanaryEndpointIdentity, "deviceLeaseRef">;
   readonly pairVersion: string;
   readonly installationId: string;
   readonly userId: string;
@@ -104,11 +101,13 @@ export interface AppleFormalWatchMutationInput {
   readonly action: "register" | "replace" | "revoke";
   readonly requestId: string;
   readonly idempotencyKey: string;
-  readonly realtimeSessionRef: OpaqueCanonicalRef;
-  readonly iphoneDeviceLeaseRef: OpaqueCanonicalRef;
   readonly expectedPairVersion: string;
   readonly installationId?: string;
-  readonly ttlSeconds?: number;
+}
+
+export interface AppleFormalWatchPrimaryReadInput {
+  readonly userId: string;
+  readonly deviceId: string;
 }
 
 export interface ApplePhysicalCanaryBindingRevokeInput {
@@ -143,7 +142,7 @@ export interface ApplePhysicalCanaryBindingRefreshResult {
 
 export interface ApplePhysicalCanaryBindingPostgresPort {
   issue(input: ApplePhysicalCanaryBindingIssueInput): Promise<ApplePhysicalCanaryBindingReceipt>;
-  read(bindingId: string): Promise<ApplePhysicalCanaryBindingReceipt | undefined>;
+  read(bindingId: string): Promise<ApplePhysicalCanaryBindingReceipt | AppleFormalWatchBindingReceipt | undefined>;
   readActiveByPrimary(input: ApplePhysicalCanaryBindingActiveReadInput): Promise<ApplePhysicalCanaryBindingReceipt | undefined>;
   refreshActiveByPrimary(input: ApplePhysicalCanaryBindingRefreshInput): Promise<ApplePhysicalCanaryBindingRefreshResult | undefined>;
   revoke(input: ApplePhysicalCanaryBindingRevokeInput): Promise<void>;
@@ -161,6 +160,8 @@ export interface AppleWatchCredentialResolution {
   readonly governance: Record<string, unknown>;
   readonly expiresAt: string;
   readonly continuityId: string;
+  readonly realtimeSessionRef: OpaqueCanonicalRef;
+  readonly iphoneDeviceLeaseRef: OpaqueCanonicalRef;
 }
 export class AppleWatchCredentialError extends Error {
   readonly reason: string;
@@ -174,9 +175,9 @@ export interface AppleCompanionBindingPostgresPort extends ApplePhysicalCanaryBi
   resolveCredential(token: string, client?: PoolClient): Promise<AppleWatchCredentialResolution>;
   withCredentialAdmission<T>(token: string, consume: (resolved: AppleWatchCredentialResolution, client: PoolClient) => Promise<T>): Promise<T>;
   mutateFormal(input: AppleFormalWatchMutationInput, authenticatedBearer: unknown): Promise<AppleFormalWatchBindingReceipt>;
-  readFormal(input: ApplePhysicalCanaryBindingActiveReadInput, authenticatedBearer: unknown): Promise<{ pairState: AppleFormalWatchPairState; binding: AppleFormalWatchBindingReceipt | undefined }>;
-  readFormalPairStateInTransaction(client: PoolClient, input: ApplePhysicalCanaryBindingActiveReadInput, expectedPrincipalRef?: unknown): Promise<AppleFormalWatchPairState>;
-  readFormalByPrimaryInTransaction(client: PoolClient, input: ApplePhysicalCanaryBindingActiveReadInput): Promise<AppleFormalWatchBindingReceipt | undefined>;
+  readFormal(input: Readonly<Record<string, never>>, authenticatedBearer: unknown): Promise<{ pairState: AppleFormalWatchPairState; binding: AppleFormalWatchBindingReceipt | undefined }>;
+  readFormalPairStateInTransaction(client: PoolClient, input: AppleFormalWatchPrimaryReadInput, expectedPrincipalRef?: unknown): Promise<AppleFormalWatchPairState>;
+  readFormalByPrimaryInTransaction(client: PoolClient, input: AppleFormalWatchPrimaryReadInput): Promise<AppleFormalWatchBindingReceipt | undefined>;
 }
 
 export interface ApplePhysicalCanaryBindingPostgresOptions {
@@ -408,10 +409,6 @@ function receiptBody(receipt: Omit<ApplePhysicalCanaryBindingReceipt, "canonical
     requestFingerprintSha256: receipt.requestFingerprintSha256,
     requestId: receipt.requestId,
     watch: receipt.watch,
-    ...(receipt.kind === FORMAL_KIND ? {
-      pairVersion: receipt.pairVersion, installationId: receipt.installationId,
-      userId: receipt.userId, principalRef: receipt.principalRef, status: receipt.status,
-    } : {}),
   };
 }
 
@@ -503,9 +500,7 @@ function endpoint(value: unknown, expectedLeaseType: "DeviceLease"): ApplePhysic
 }
 
 function validateReceipt(value: unknown): ApplePhysicalCanaryBindingReceipt {
-  const formal = isPlainRecord(value) && value.kind === FORMAL_KIND;
   const record = exactRecord(value, [
-    ...(formal ? ["pairVersion", "installationId", "userId", "principalRef", "status"] : []),
     "bindingId", "canonicalPayloadSha256", "expiresAt", "idempotencyKey", "iphone", "issuedAt", "kind",
     "objectVersion", "realtimeSessionRef", "requestFingerprintSha256", "requestId", "watch",
   ], "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID");
@@ -519,7 +514,7 @@ function validateReceipt(value: unknown): ApplePhysicalCanaryBindingReceipt {
   const watch = endpoint(record.watch, "DeviceLease");
   const issuedAt = timestamp(record.issuedAt, "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID");
   const expiresAt = timestamp(record.expiresAt, "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID");
-  if ((record.kind !== RECEIPT_KIND && record.kind !== FORMAL_KIND) || typeof record.objectVersion !== "string" ||
+  if (record.kind !== RECEIPT_KIND || typeof record.objectVersion !== "string" ||
       !POSITIVE_DECIMAL.test(record.objectVersion)) fail("APPLE_PHYSICAL_CANARY_RECEIPT_INVALID");
   const receipt: ApplePhysicalCanaryBindingReceipt = deepFreeze({
     bindingId: uuidV7(record.bindingId, "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID"),
@@ -528,22 +523,13 @@ function validateReceipt(value: unknown): ApplePhysicalCanaryBindingReceipt {
     idempotencyKey: boundedText(record.idempotencyKey, "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID"),
     iphone,
     issuedAt,
-    kind: record.kind as typeof RECEIPT_KIND | typeof FORMAL_KIND,
+    kind: RECEIPT_KIND,
     objectVersion: record.objectVersion,
     realtimeSessionRef: deepFreeze({ ...sessionRef }) as unknown as OpaqueCanonicalRef,
-    ...(formal ? {
-      pairVersion: boundedText(record.pairVersion, "APPLE_FORMAL_WATCH_RECEIPT_INVALID"),
-      installationId: rawUuid(record.installationId, "APPLE_FORMAL_WATCH_RECEIPT_INVALID"),
-      principalRef: cloneJson(record.principalRef),
-      userId: uuidV7(record.userId, "APPLE_FORMAL_WATCH_RECEIPT_INVALID"),
-      status: record.status as "active" | "revoked",
-    } : {}),
     requestFingerprintSha256: hash(record.requestFingerprintSha256, "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID"),
     requestId: boundedText(record.requestId, "APPLE_PHYSICAL_CANARY_RECEIPT_INVALID"),
     watch,
   });
-  if (formal && (receipt.principalRef === null || receipt.principalRef === undefined || !POSITIVE_DECIMAL.test(receipt.pairVersion!) ||
-      (receipt.status !== "active" && receipt.status !== "revoked"))) fail("APPLE_FORMAL_WATCH_RECEIPT_INVALID");
   if (Date.parse(receipt.expiresAt) <= Date.parse(receipt.issuedAt) ||
       new Set([
         receipt.iphone.deviceId, receipt.iphone.clientInstanceId,
@@ -552,7 +538,7 @@ function validateReceipt(value: unknown): ApplePhysicalCanaryBindingReceipt {
     fail("APPLE_PHYSICAL_CANARY_RECEIPT_INVALID");
   }
   const expectedHash = sha256Domain(
-    receipt.kind === FORMAL_KIND ? "paios.t02.apple-watch-binding.receipt.v1" : "paios.t02.apple-physical-canary-binding.receipt.v1",
+    "paios.t02.apple-physical-canary-binding.receipt.v1",
     canonicalJson(receiptBody(receipt)),
   );
   if (receipt.canonicalPayloadSha256 !== expectedHash) fail("APPLE_PHYSICAL_CANARY_RECEIPT_HASH_DRIFT");
@@ -560,9 +546,32 @@ function validateReceipt(value: unknown): ApplePhysicalCanaryBindingReceipt {
 }
 
 export function assertAppleFormalWatchBindingReceipt(value: unknown): AppleFormalWatchBindingReceipt {
-  const receipt = validateReceipt(value);
-  if (receipt.kind !== FORMAL_KIND) fail("APPLE_FORMAL_WATCH_SOURCE_INVALID");
-  return receipt as AppleFormalWatchBindingReceipt;
+  if (!isPlainRecord(value) || value.kind !== FORMAL_KIND) fail("APPLE_FORMAL_WATCH_SOURCE_INVALID");
+  const record = exactRecord(value, ["bindingId", "canonicalPayloadSha256", "idempotencyKey", "iphone", "issuedAt", "kind",
+    "objectVersion", "requestFingerprintSha256", "requestId", "watch", "pairVersion", "installationId", "userId", "principalRef", "status"],
+  "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  for (const key of ["bindingId", "userId"]) uuidV7(record[key], "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  for (const key of ["requestId", "idempotencyKey"]) boundedText(record[key], "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  for (const key of ["objectVersion", "pairVersion"]) {
+    if (typeof record[key] !== "string" || !POSITIVE_DECIMAL.test(record[key])) fail("APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  }
+  for (const key of ["iphone", "watch"]) {
+    const endpoint = exactRecord(record[key], ["deviceId", "clientInstanceId"], "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+    uuidV7(endpoint.deviceId, "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+    uuidV7(endpoint.clientInstanceId, "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  }
+  const receipt = record as unknown as AppleFormalWatchBindingReceipt;
+  if (new Set([receipt.iphone.deviceId, receipt.iphone.clientInstanceId, receipt.watch.deviceId, receipt.watch.clientInstanceId]).size !== 4 ||
+      (receipt.status !== "active" && receipt.status !== "revoked") || receipt.principalRef === null || receipt.principalRef === undefined) {
+    fail("APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  }
+  rawUuid(receipt.installationId, "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  timestamp(receipt.issuedAt, "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  hash(receipt.requestFingerprintSha256, "APPLE_FORMAL_WATCH_RECEIPT_INVALID");
+  const { canonicalPayloadSha256, ...body } = receipt;
+  if (hash(canonicalPayloadSha256, "APPLE_FORMAL_WATCH_RECEIPT_INVALID") !==
+      sha256Domain("paios.t02.apple-watch-binding.receipt.v2", canonicalJson(body))) fail("APPLE_PHYSICAL_CANARY_RECEIPT_HASH_DRIFT");
+  return deepFreeze(cloneJson(receipt) as AppleFormalWatchBindingReceipt);
 }
 
 function rowTimestamp(row: QueryResultRow, key: string): string {
@@ -600,11 +609,7 @@ function rowReceipt(row: QueryResultRow): ApplePhysicalCanaryBindingReceipt {
       String(row.watch_lease_payload_sha256).trim() !== watchLease.canonical_payload_sha256 ||
       String(row.watch_device_id) !== receipt.watch.deviceId ||
       String(row.watch_client_instance_id) !== receipt.watch.clientInstanceId ||
-      row.companion_role !== "watch" || row.companion_source !==
-        (receipt.kind === FORMAL_KIND ? "apple_watch_binding_v1" : "apple_physical_canary_binding_v1") ||
-      (receipt.kind === FORMAL_KIND && (String(row.pair_version) !== receipt.pairVersion ||
-        !sameJson(row.principal_ref, receipt.principalRef) || String(row.user_id) !== receipt.userId || String(row.watch_installation_id) !== receipt.installationId ||
-        row.state !== receipt.status))) {
+      row.companion_role !== "watch" || row.companion_source !== "apple_physical_canary_binding_v1") {
     fail("APPLE_PHYSICAL_CANARY_STORED_BINDING_DRIFT");
   }
   const state = String(row.state);
@@ -1070,9 +1075,7 @@ async function insertReceipt(client: PoolClient, receipt: ApplePhysicalCanaryBin
     "$1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19,$20,",
     "$21::timestamptz,$22::timestamptz,$23,$24,$25,'active',$26,$27,$28,$29,$30::jsonb) RETURNING *",
    ].join(" "), [...insertValues(receipt),
-    receipt.kind === FORMAL_KIND ? "apple_watch_binding_v1" : "apple_physical_canary_binding_v1",
-    receipt.userId ?? null, receipt.installationId ?? null, receipt.pairVersion ?? null,
-    receipt.principalRef === undefined ? null : JSON.stringify(receipt.principalRef)]);
+    "apple_physical_canary_binding_v1", null, null, null, null]);
   if (result.rows.length !== 1 || result.rowCount !== 1) fail("APPLE_PHYSICAL_CANARY_INSERT_INVALID");
   return result.rows[0]!;
 }
@@ -1217,56 +1220,37 @@ function refreshRequestFingerprint(input: NormalizedRefreshInput): string {
   }));
 }
 
-function normalizeFormalInput(value: AppleFormalWatchMutationInput, identity: RealtimeIdentityPort) {
+function normalizeFormalInput(value: AppleFormalWatchMutationInput) {
   const action = value.action;
   if (action !== "register" && action !== "replace" && action !== "revoke") fail("APPLE_FORMAL_WATCH_ACTION_INVALID");
-  const record = exactRecord(value, ["action", "requestId", "idempotencyKey", "realtimeSessionRef", "iphoneDeviceLeaseRef", "expectedPairVersion",
-    ...(action === "revoke" ? [] : ["installationId", "ttlSeconds"])], "APPLE_FORMAL_WATCH_INPUT_INVALID");
+  const record = exactRecord(value, ["action", "requestId", "idempotencyKey", "expectedPairVersion",
+    ...(action === "revoke" ? [] : ["installationId"])], "APPLE_FORMAL_WATCH_INPUT_INVALID");
   const version = boundedText(record.expectedPairVersion, "APPLE_FORMAL_WATCH_PAIR_VERSION_INVALID");
   if (version !== "0" && !POSITIVE_DECIMAL.test(version)) fail("APPLE_FORMAL_WATCH_PAIR_VERSION_INVALID");
   return deepFreeze({ action, requestId: boundedText(record.requestId, "APPLE_FORMAL_WATCH_INPUT_INVALID"),
     idempotencyKey: boundedText(record.idempotencyKey, "APPLE_FORMAL_WATCH_INPUT_INVALID"), expectedPairVersion: version,
-    realtimeSessionRef: canonicalRef(record.realtimeSessionRef, "RealtimeSession", identity, "APPLE_FORMAL_WATCH_SESSION_INVALID"),
-    iphoneDeviceLeaseRef: canonicalRef(record.iphoneDeviceLeaseRef, "DeviceLease", identity, "APPLE_FORMAL_WATCH_LEASE_INVALID"),
-    ...(action === "revoke" ? {} : { installationId: rawUuid(record.installationId, "APPLE_FORMAL_WATCH_INSTALLATION_INVALID"), ttlSeconds: ttlSeconds(record.ttlSeconds) }),
+    ...(action === "revoke" ? {} : { installationId: rawUuid(record.installationId, "APPLE_FORMAL_WATCH_INSTALLATION_INVALID") }),
   });
 }
 
 function makeFormalReceipt(body: Omit<AppleFormalWatchBindingReceipt, "canonicalPayloadSha256">): AppleFormalWatchBindingReceipt {
   const { canonicalPayloadSha256: _previous, ...clean } = body as AppleFormalWatchBindingReceipt;
-  const canonicalPayloadSha256 = sha256Domain("paios.t02.apple-watch-binding.receipt.v1", canonicalJson(clean));
-  return validateReceipt({ ...clean, canonicalPayloadSha256 }) as AppleFormalWatchBindingReceipt;
+  const canonicalPayloadSha256 = sha256Domain("paios.t02.apple-watch-binding.receipt.v2", canonicalJson(clean));
+  return assertAppleFormalWatchBindingReceipt({ ...clean, canonicalPayloadSha256 });
 }
 
-function validateFactoryOptions(value: ApplePhysicalCanaryBindingPostgresOptions): ApplePhysicalCanaryBindingPostgresOptions {
-  const record = exactRecord(value, ["pool", "identity", "canonicalDeviceIssuer", ...(Object.hasOwn(value, "formalPrimaryAuthority") ? ["formalPrimaryAuthority"] : [])],
-    "APPLE_PHYSICAL_CANARY_OPTIONS_INVALID");
-  if (typeof record.pool !== "object" || record.pool === null ||
-      typeof (record.pool as { readonly connect?: unknown }).connect !== "function" ||
-      typeof record.identity !== "object" || record.identity === null ||
-      typeof record.canonicalDeviceIssuer !== "object" || record.canonicalDeviceIssuer === null ||
-      typeof (record.canonicalDeviceIssuer as { readonly issue?: unknown }).issue !== "function") {
-    fail("APPLE_PHYSICAL_CANARY_OPTIONS_INVALID");
-  }
-  const identity = record.identity as Partial<RealtimeIdentityPort>;
-  if (typeof identity.assertRepositoryIssuedRef !== "function" || typeof identity.createConnectionId !== "function" ||
-      typeof identity.createDeviceLeaseRef !== "function") {
-    fail("APPLE_PHYSICAL_CANARY_OPTIONS_INVALID");
-  }
-  if (record.formalPrimaryAuthority !== undefined && (!isPlainRecord(record.formalPrimaryAuthority) ||
-      typeof record.formalPrimaryAuthority.resolve !== "function")) fail("APPLE_FORMAL_WATCH_AUTHORITY_PORT_INVALID");
-  return {
-    ...(record.formalPrimaryAuthority === undefined ? {} : { formalPrimaryAuthority: record.formalPrimaryAuthority as NonNullable<ApplePhysicalCanaryBindingPostgresOptions["formalPrimaryAuthority"]> }),
-    pool: record.pool as Pool,
-    identity: record.identity as RealtimeIdentityPort,
-    canonicalDeviceIssuer: record.canonicalDeviceIssuer as RealtimeCanonicalDeviceIdentityIssuerPort,
-  };
+function formalRowReceipt(row: QueryResultRow): AppleFormalWatchBindingReceipt | undefined {
+  if (row.watch_binding === null) return undefined;
+  const receipt = makeFormalReceipt(row.watch_binding);
+  if (receipt.userId !== String(row.user_id) || receipt.iphone.deviceId !== String(row.device_id) ||
+      !sameJson(receipt.principalRef, String(row.user_id))) fail("APPLE_FORMAL_WATCH_STORED_BINDING_DRIFT");
+  return receipt;
 }
 
 export function createApplePhysicalCanaryBindingPostgres(
   rawOptions: ApplePhysicalCanaryBindingPostgresOptions,
 ): AppleCompanionBindingPostgresPort {
-  const { pool, identity, canonicalDeviceIssuer, formalPrimaryAuthority } = validateFactoryOptions(rawOptions);
+  const { pool, identity, canonicalDeviceIssuer, formalPrimaryAuthority } = rawOptions;
 
   async function formalAuthority(authenticatedBearer: unknown, client?: PoolClient) {
     if (formalPrimaryAuthority === undefined) fail("APPLE_FORMAL_WATCH_AUTHORITY_PORT_REQUIRED");
@@ -1280,18 +1264,20 @@ export function createApplePhysicalCanaryBindingPostgres(
     return { auth, userId, deviceId, authExpiresAt, principalRef };
   }
 
-  async function assertFormalOwner(client: PoolClient, input: NormalizedActiveReadInput, authority: Awaited<ReturnType<typeof formalAuthority>>, lock: boolean) {
-    const { userId, deviceId, authExpiresAt } = authority;
-    const ownerRows = (await client.query("SELECT s.user_id, il.device_id, il.realtime_session_ref, il.device_lease_ref, transaction_timestamp() AS observed_at FROM realtime_sessions s JOIN device_leases il ON il.lease_ref_id = $2 WHERE s.session_ref_id = $1 AND il.session_ref_id = s.session_ref_id" + (lock ? " FOR UPDATE OF s, il" : ""),
-      [input.realtimeSessionRef.ref_id, input.iphoneDeviceLeaseRef.ref_id])).rows;
-    if (ownerRows.length !== 1 || String(ownerRows[0]!.user_id) !== userId || String(ownerRows[0]!.device_id) !== deviceId ||
-        !sameJson(ownerRows[0]!.realtime_session_ref, input.realtimeSessionRef) || !sameJson(ownerRows[0]!.device_lease_ref, input.iphoneDeviceLeaseRef) ||
-        Date.parse(authExpiresAt) <= Date.parse(rowTimestamp(ownerRows[0]!, "observed_at"))) fail("APPLE_FORMAL_WATCH_AUTHORITY_MISMATCH");
+  async function pairingRow(client: PoolClient, input: AppleFormalWatchPrimaryReadInput, lock: "" | "UPDATE" | "SHARE" = "") {
+    const rows = (await client.query("SELECT *, transaction_timestamp() AS observed_at FROM paired_devices WHERE user_id=$1 AND device_id=$2" +
+      (lock ? ` FOR ${lock}` : ""), [input.userId, input.deviceId])).rows;
+    return rows[0];
   }
 
-  function assertFormalPolicy(authority: AuthoritySnapshot, auth: JsonRecord) {
-    if (authority.purpose !== auth.purpose || !sameJson(authority.policyDecisionRef, auth.policyDecisionRef) ||
-        !sameJson(authority.capabilities, auth.capabilities)) fail("APPLE_FORMAL_WATCH_AUTHORITY_POLICY_MISMATCH");
+  function assertFormalOwner(row: QueryResultRow | undefined, authority: Awaited<ReturnType<typeof formalAuthority>>) {
+    if (!row || row.status !== "active" || row.device_class !== "iphone" || String(row.user_id) !== authority.userId ||
+        String(row.device_id) !== authority.deviceId || !sameJson(authority.principalRef, String(row.user_id)) ||
+        Date.parse(authority.authExpiresAt) <= Date.parse(rowTimestamp(row, "observed_at"))) fail("APPLE_FORMAL_WATCH_AUTHORITY_MISMATCH");
+    if (!sameJson(row.governance.policy_decision_refs?.[0], authority.auth.policyDecisionRef) ||
+        !sameJson(row.media, authority.auth.capabilities) || !row.governance.purpose_scopes?.includes(authority.auth.purpose)) {
+      fail("APPLE_FORMAL_WATCH_AUTHORITY_POLICY_MISMATCH");
+    }
   }
 
   function assertRefreshResultBinding(
@@ -1316,224 +1302,171 @@ export function createApplePhysicalCanaryBindingPostgres(
     }, { isolation: "SERIALIZABLE" });
   }
 
-  const credentialFail = (reason: string, status: number): never => { throw new AppleWatchCredentialError(reason, status); };
-  async function credentialParent(client: PoolClient, binding: AppleFormalWatchBindingReceipt) {
-    const parent = (await client.query("SELECT governance, media FROM paired_devices WHERE device_id=$1 AND user_id=$2 AND device_class='iphone' AND status='active' FOR SHARE", [binding.iphone.deviceId, binding.userId])).rows[0];
-    if (!parent || !parent.media.includes('audio') || !parent.media.includes('data')) credentialFail('watch_scope_denied',403);
-    try {
-      const primary=await primaryAuthoritySnapshot(client,binding.realtimeSessionRef as SnakeRef,binding.iphone.deviceLeaseRef as SnakeRef,false);
-      if(!sameJson(parent.governance.policy_decision_refs?.[0],primary.policyDecisionRef))credentialFail('watch_scope_denied',403);
-      return {...parent,continuityId:primary.continuityId};
-    } catch(error){if(error instanceof ApplePhysicalCanaryBindingPostgresError)credentialFail('watch_unregistered',403);throw error;}
+  function credentialFail(reason: string, status: number): never { throw new AppleWatchCredentialError(reason, status); }
+  function credentialParent(row: QueryResultRow, binding: AppleFormalWatchBindingReceipt) {
+    if (row.status !== "active" || row.device_class !== "iphone" || binding.status !== "active") credentialFail("watch_unregistered", 403);
+    if (!row.media.includes("audio") || !row.media.includes("data")) credentialFail("watch_scope_denied", 403);
   }
   async function resolveCredential(token: string, client: PoolClient): Promise<AppleWatchCredentialResolution> {
-    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) credentialFail('credential_invalid',401);
-    const rows=(await client.query("SELECT * FROM apple_physical_canary_bindings WHERE watch_token_sha256=$1 AND companion_source='apple_watch_binding_v1' FOR SHARE",[createHash('sha256').update(token).digest('hex')])).rows;
-    const row=rows[0];
-    if (!row) credentialFail('credential_invalid',401);
-    if (row.state!=='active'||row.watch_token_revoked) credentialFail('credential_revoked',403);
-    if (Date.parse(rowTimestamp(row,'watch_token_expires_at'))<=Date.now()) credentialFail('credential_expired',401);
-    const binding=rowReceipt(row) as AppleFormalWatchBindingReceipt;
-    const parent=await credentialParent(client,binding);
-    try { await verifyActiveStoredRow(client,row); }
-    catch(error) { if(error instanceof ApplePhysicalCanaryBindingPostgresError) credentialFail('watch_unregistered',403);throw error; }
-    return {binding,governance:cloneJson(parent.governance) as Record<string,unknown>,expiresAt:rowTimestamp(row,'watch_token_expires_at'),continuityId:parent.continuityId};
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) credentialFail("credential_invalid", 401);
+    // The pairing row is the binding and credential lock. Admission takes it before session locks.
+    const row = (await client.query("SELECT * FROM paired_devices WHERE watch_token_sha256=$1 FOR SHARE",
+      [createHash("sha256").update(token).digest("hex")])).rows[0];
+    if (!row) credentialFail("credential_invalid", 401);
+    if (row.watch_token_revoked) credentialFail("credential_revoked", 403);
+    if (Date.parse(rowTimestamp(row, "watch_token_expires_at")) <= Date.now()) credentialFail("credential_expired", 401);
+    const binding = formalRowReceipt(row);
+    if (!binding) credentialFail("watch_unregistered", 403);
+    credentialParent(row, binding);
+    const sessions = (await client.query("SELECT realtime_session_ref, active_device_lease_ref FROM realtime_sessions " +
+      "WHERE user_id=$1 AND active_device_id=$2 AND state='active' AND continuity_state='active' AND continuity_expires_at>transaction_timestamp()",
+    [binding.userId, binding.iphone.deviceId])).rows;
+    if (sessions.length !== 1 || sessions[0].active_device_lease_ref === null) credentialFail("service_unavailable", 503);
+    const realtimeSessionRef = sessions[0].realtime_session_ref as SnakeRef;
+    const iphoneDeviceLeaseRef = sessions[0].active_device_lease_ref as SnakeRef;
+    let primary: AuthoritySnapshot;
+    try {
+      primary = await primaryAuthoritySnapshot(client, realtimeSessionRef, iphoneDeviceLeaseRef, false);
+      assertPrimaryUsable(primary);
+    } catch (error) {
+      if (error instanceof ApplePhysicalCanaryBindingPostgresError) credentialFail("service_unavailable", 503);
+      throw error;
+    }
+    if (!sameJson(row.governance.policy_decision_refs?.[0], primary.policyDecisionRef)) credentialFail("watch_scope_denied", 403);
+    return { binding, governance: cloneJson(row.governance) as JsonRecord, expiresAt: rowTimestamp(row, "watch_token_expires_at"),
+      continuityId: primary.continuityId, realtimeSessionRef: realtimeSessionRef as unknown as OpaqueCanonicalRef,
+      iphoneDeviceLeaseRef: iphoneDeviceLeaseRef as unknown as OpaqueCanonicalRef };
   }
 
   return Object.freeze({
-    async readWatchInAdmission(client:PoolClient,userId:string,parentDeviceId:string,watchDeviceId:string){
-      if(!isManagedTransactionClient(client))credentialFail('service_unavailable',503);
-      const rows=(await client.query("SELECT * FROM apple_physical_canary_bindings WHERE user_id=$1 AND iphone_device_id=$2 AND watch_device_id=$3 AND companion_source='apple_watch_binding_v1' AND state='active' FOR SHARE",[userId,parentDeviceId,watchDeviceId])).rows;
-      if(rows.length!==1)credentialFail('watch_unregistered',403);
-      const binding=await verifyActiveStoredRow(client,rows[0]) as AppleFormalWatchBindingReceipt;
-      await credentialParent(client,binding);return binding;
+    async readWatchInAdmission(client: PoolClient, userId: string, deviceId: string, watchDeviceId: string) {
+      if (!isManagedTransactionClient(client)) credentialFail("service_unavailable", 503);
+      const row = await pairingRow(client, { userId, deviceId }, "SHARE");
+      const binding = row && formalRowReceipt(row);
+      if (!binding || binding.watch.deviceId !== watchDeviceId) credentialFail("watch_unregistered", 403);
+      credentialParent(row!, binding);
+      return binding;
     },
-    withWatchAdmission<T>(userId:string,parentDeviceId:string,watchDeviceId:string,consume:(binding:AppleFormalWatchBindingReceipt)=>Promise<T>){
-      return withTransaction(pool,async client=>consume(await this.readWatchInAdmission(client,userId,parentDeviceId,watchDeviceId)));
+    withWatchAdmission<T>(userId: string, parentDeviceId: string, watchDeviceId: string, consume: (binding: AppleFormalWatchBindingReceipt) => Promise<T>) {
+      return withTransaction(pool, async client => consume(await this.readWatchInAdmission(client, userId, parentDeviceId, watchDeviceId)));
     },
-    resolveCredential: (token: string, client?: PoolClient) => client ? resolveCredential(token,client) : withTransaction(pool,c=>resolveCredential(token,c)),
-    withCredentialAdmission: <T>(token:string,consume:(resolved:AppleWatchCredentialResolution,client:PoolClient)=>Promise<T>) =>
-      withTransaction(pool,async client=>consume(await resolveCredential(token,client),client)),
+    resolveCredential: (token: string, client?: PoolClient) => client ? resolveCredential(token, client) : withTransaction(pool, c => resolveCredential(token, c)),
+    withCredentialAdmission: <T>(token: string, consume: (resolved: AppleWatchCredentialResolution, client: PoolClient) => Promise<T>) =>
+      withTransaction(pool, async client => consume(await resolveCredential(token, client), client)),
     async credential(input: AppleWatchCredentialInput, bearer: unknown) {
-      if (!input || Object.keys(input).sort().join(',')!=='action,expectedPairVersion,installationId,requestId,watchDeviceId' ||
-          !['issue','refresh','revoke'].includes(input.action) || !UUID.test(input.requestId) || !UUID.test(input.watchDeviceId) ||
-          !UUID.test(input.installationId) || typeof input.expectedPairVersion!=='string' || !POSITIVE_DECIMAL.test(input.expectedPairVersion)) credentialFail('invalid_request',400);
-      const authenticated=await formalAuthority(bearer);
-      const hash=sha256Canonical({...input,userId:authenticated.userId,deviceId:authenticated.deviceId,principalRef:authenticated.principalRef});
-      return withTransaction(pool,async client=>{
-        const current=await formalAuthority(bearer,client);
-        const authorityFacts=(value:typeof current)=>[value.userId,value.deviceId,value.principalRef,value.auth.purpose,value.auth.policyDecisionRef,value.auth.capabilities];
-        if(!sameJson(authorityFacts(current),authorityFacts(authenticated)))credentialFail('watch_scope_denied',403);
-        const rows=(await client.query("SELECT * FROM apple_physical_canary_bindings WHERE user_id=$1 AND iphone_device_id=$2 AND companion_source='apple_watch_binding_v1' ORDER BY pair_version::numeric DESC FOR UPDATE",[authenticated.userId,authenticated.deviceId])).rows;
-        if (!rows[0]) credentialFail('watch_unregistered',403);
-        const binding=rowReceipt(rows[0]) as AppleFormalWatchBindingReceipt;
-        await credentialParent(client,binding);
-        const key={scope:'apple.watch.credential',idempotencyKey:authenticated.userId+':'+input.requestId,requestHash:hash};
-        let claim;
-        try {claim=await claimIdempotency(client,key);} catch(error){if(error instanceof IdempotencyConflictError)credentialFail('request_conflict',409);throw error;}
-        const replay=claim.kind==='replay'||claim.kind==='terminal'?claim.record.response as Record<string,unknown>:undefined;
-        if(replay&&(input.action==='revoke'||replay.status!=='credential'))return replay;
-        if(!replay&&claim.kind!=='new')credentialFail('request_conflict',409);
-        let failure=binding.pairVersion!==input.expectedPairVersion?'pair_version_conflict':binding.status!=='active'?'watch_unregistered':
-          !sameJson(binding.principalRef,authenticated.principalRef)||binding.watch.deviceId!==input.watchDeviceId||binding.installationId!==input.installationId?'watch_scope_denied':undefined;
-        if(!failure){try {await verifyActiveStoredRow(client,rows[0]);} catch(error){if(error instanceof ApplePhysicalCanaryBindingPostgresError)failure='watch_unregistered';else throw error;}}
-        if(failure){
-          const response={status:'failed',reason:failure};
-          if(!replay)await completeIdempotency(client,key,response,sha256Canonical(response));return response;
+      if (!input || Object.keys(input).sort().join(",") !== "action,expectedPairVersion,installationId,requestId,watchDeviceId" ||
+          !["issue", "refresh", "revoke"].includes(input.action) || !UUID.test(input.requestId) || !UUID.test(input.watchDeviceId) ||
+          !UUID.test(input.installationId) || typeof input.expectedPairVersion !== "string" || !POSITIVE_DECIMAL.test(input.expectedPairVersion)) credentialFail("invalid_request", 400);
+      const authenticated = await formalAuthority(bearer);
+      const requestHash = sha256Canonical({ ...input, userId: authenticated.userId, deviceId: authenticated.deviceId, principalRef: authenticated.principalRef });
+      return withTransaction(pool, async client => {
+        const row = await pairingRow(client, authenticated, "UPDATE");
+        const current = await formalAuthority(bearer, client);
+        const authorityFacts = (value: typeof current) => [value.userId, value.deviceId, value.principalRef, value.auth.purpose, value.auth.policyDecisionRef, value.auth.capabilities];
+        if (!sameJson(authorityFacts(current), authorityFacts(authenticated))) credentialFail("watch_scope_denied", 403);
+        try { assertFormalOwner(row, current); }
+        catch (error) {
+          if (error instanceof ApplePhysicalCanaryBindingPostgresError && /AUTHORITY_(?:MISMATCH|POLICY_MISMATCH)$/.test(error.code)) credentialFail("watch_scope_denied", 403);
+          throw error;
         }
-        const base={watch_device_id:binding.watch.deviceId,installation_id:binding.installationId,pair_version:binding.pairVersion};
-        const token=input.action==='revoke'?null:randomBytes(32).toString('base64url');
-        const expiresAt=replay?String(replay.expires_at):new Date(Math.min(Date.now()+7*86400000,Date.parse(binding.expiresAt))).toISOString();
-        const outcome=token ? {status:'credential',...base,expires_at:expiresAt} : {status:'revoked',...base};
-        await client.query("UPDATE apple_physical_canary_bindings SET watch_token_sha256=CASE WHEN $4 THEN watch_token_sha256 ELSE $2 END,watch_token_expires_at=CASE WHEN $4 THEN watch_token_expires_at ELSE $3 END,watch_token_revoked=$4 WHERE binding_id=$1",[binding.bindingId,token?createHash('sha256').update(token).digest('hex'):null,token?expiresAt:null,input.action==='revoke']);
-        if(!replay)await completeIdempotency(client,key,outcome,sha256Canonical(outcome));
-        return token?{...outcome,token}:outcome;
+        if (!row?.watch_binding) credentialFail("watch_unregistered", 403);
+        const binding = formalRowReceipt(row)!;
+        if (!row.media.includes("audio") || !row.media.includes("data")) credentialFail("watch_scope_denied", 403);
+        const key = { scope: "apple.watch.credential", idempotencyKey: authenticated.userId + ":" + input.requestId, requestHash };
+        let claim;
+        try { claim = await claimIdempotency(client, key); }
+        catch (error) { if (error instanceof IdempotencyConflictError) credentialFail("request_conflict", 409); throw error; }
+        const replay = claim.kind === "replay" || claim.kind === "terminal" ? claim.record.response as JsonRecord : undefined;
+        if (replay && (input.action === "revoke" || replay.status !== "credential")) return replay;
+        if (!replay && claim.kind !== "new") credentialFail("request_conflict", 409);
+        const failure = binding.pairVersion !== input.expectedPairVersion ? "pair_version_conflict" : binding.status !== "active" ? "watch_unregistered" :
+          binding.watch.deviceId !== input.watchDeviceId || binding.installationId !== input.installationId ? "watch_scope_denied" : undefined;
+        if (failure) {
+          const response = { status: "failed", reason: failure };
+          if (!replay) await completeIdempotency(client, key, response, sha256Canonical(response));
+          return response;
+        }
+        const base = { watch_device_id: binding.watch.deviceId, installation_id: binding.installationId, pair_version: binding.pairVersion };
+        const token = input.action === "revoke" ? null : randomBytes(32).toString("base64url");
+        const expiresAt = replay ? String(replay.expires_at) : new Date(Date.now() + 7 * 86_400_000).toISOString();
+        const outcome = token ? { status: "credential", ...base, expires_at: expiresAt } : { status: "revoked", ...base };
+        await client.query("UPDATE paired_devices SET watch_token_sha256=CASE WHEN $4 THEN watch_token_sha256 ELSE $2 END, " +
+          "watch_token_expires_at=CASE WHEN $4 THEN watch_token_expires_at ELSE $3 END, watch_token_revoked=$4 WHERE device_id=$1",
+        [authenticated.deviceId, token ? createHash("sha256").update(token).digest("hex") : null, token ? expiresAt : null, input.action === "revoke"]);
+        if (!replay) await completeIdempotency(client, key, outcome, sha256Canonical(outcome));
+        return token ? { ...outcome, token } : outcome;
       });
     },
-    async readFormalPairStateInTransaction(client: PoolClient, rawInput: ApplePhysicalCanaryBindingActiveReadInput, expectedPrincipalRef?: unknown): Promise<AppleFormalWatchPairState> {
+    async readFormalPairStateInTransaction(client: PoolClient, input: AppleFormalWatchPrimaryReadInput, expectedPrincipalRef?: unknown): Promise<AppleFormalWatchPairState> {
       if (!isManagedTransactionClient(client)) fail("APPLE_FORMAL_WATCH_TRANSACTION_REQUIRED");
-      const input = normalizeActiveReadInput(rawInput, identity);
-      const authority = await primaryAuthoritySnapshot(client, input.realtimeSessionRef, input.iphoneDeviceLeaseRef, false);
-      assertPrimaryUsable(authority);
-      const rows = (await client.query("SELECT * FROM apple_physical_canary_bindings WHERE user_id=$1 AND iphone_device_id=$2 AND companion_source='apple_watch_binding_v1' ORDER BY pair_version::numeric DESC LIMIT 1", [authority.userId, authority.iphoneDeviceId])).rows;
-      if (rows.length === 0) return Object.freeze({ pairVersion: "0", status: "absent", requiresRebind: false });
-      const receipt = rowReceipt(rows[0]!) as AppleFormalWatchBindingReceipt;
-      let requiresRebind = receipt.status !== "active" || !sameJson(receipt.realtimeSessionRef, input.realtimeSessionRef) ||
-        !sameJson(receipt.iphone.deviceLeaseRef, input.iphoneDeviceLeaseRef) || Date.parse(receipt.expiresAt) <= Date.parse(authority.observedAt) ||
-        (expectedPrincipalRef !== undefined && !sameJson(receipt.principalRef, expectedPrincipalRef));
-      if (!requiresRebind) {
-        try { await readWatchLease(client, receipt, authority, false); }
-        catch (error) {
-          if (!(error instanceof ApplePhysicalCanaryBindingPostgresError) ||
-              !["APPLE_PHYSICAL_CANARY_WATCH_LEASE_DRIFT", "APPLE_PHYSICAL_CANARY_WATCH_LEASE_MISSING"].includes(error.code)) throw error;
-          requiresRebind = true;
-        }
-      }
-      return Object.freeze({ pairVersion: receipt.pairVersion, status: receipt.status, requiresRebind });
+      const row = await pairingRow(client, input);
+      const receipt = row && formalRowReceipt(row);
+      if (!receipt) return Object.freeze({ pairVersion: "0", status: "absent", requiresRebind: false });
+      return Object.freeze({ pairVersion: receipt.pairVersion, status: receipt.status, requiresRebind: receipt.status !== "active" ||
+        row!.status !== "active" || row!.device_class !== "iphone" || (expectedPrincipalRef !== undefined && !sameJson(receipt.principalRef, expectedPrincipalRef)) });
     },
-
-    async readFormalByPrimaryInTransaction(client: PoolClient, rawInput: ApplePhysicalCanaryBindingActiveReadInput) {
+    async readFormalByPrimaryInTransaction(client: PoolClient, input: AppleFormalWatchPrimaryReadInput) {
       if (!isManagedTransactionClient(client)) fail("APPLE_FORMAL_WATCH_TRANSACTION_REQUIRED");
-      const input = normalizeActiveReadInput(rawInput, identity);
-      const rows = (await client.query(
-        "SELECT * FROM apple_physical_canary_bindings WHERE session_ref_id = $1 AND iphone_lease_ref_id = $2 AND companion_source = 'apple_watch_binding_v1' AND state = 'active' AND expires_at > transaction_timestamp()",
-        [input.realtimeSessionRef.ref_id, input.iphoneDeviceLeaseRef.ref_id],
-      )).rows;
-      if (rows.length === 0) return undefined;
-      if (rows.length !== 1) fail("APPLE_FORMAL_WATCH_ACTIVE_CONFLICT");
-      return await verifyActiveStoredRow(client, rows[0]!, undefined, input.now) as AppleFormalWatchBindingReceipt;
+      const row = await pairingRow(client, input);
+      const receipt = row && formalRowReceipt(row);
+      return row?.status === "active" && row.device_class === "iphone" && receipt?.status === "active" ? receipt : undefined;
     },
-
-    async readFormal(rawInput: ApplePhysicalCanaryBindingActiveReadInput, authenticatedBearer: unknown) {
-      const input = normalizeActiveReadInput(rawInput, identity);
+    async readFormal(rawInput: Readonly<Record<string, never>>, authenticatedBearer: unknown) {
+      exactRecord(rawInput, [], "APPLE_FORMAL_WATCH_INPUT_INVALID");
       return withTransaction(pool, async client => {
         const authenticated = await formalAuthority(authenticatedBearer, client);
-        // Match mutation/admission lock order: the binding precedes its parent session.
-        const rows = (await client.query("SELECT * FROM apple_physical_canary_bindings WHERE user_id=$1 AND iphone_device_id=$2 AND companion_source='apple_watch_binding_v1' ORDER BY pair_version::numeric DESC FOR UPDATE",
-          [authenticated.userId, authenticated.deviceId])).rows;
-        await assertFormalOwner(client, input, authenticated, true);
-        const authority = await primaryAuthoritySnapshot(client, input.realtimeSessionRef, input.iphoneDeviceLeaseRef, true);
-        assertPrimaryUsable(authority);
-        assertFormalPolicy(authority, authenticated.auth);
-        const current = rows[0] === undefined ? undefined : rowReceipt(rows[0]) as AppleFormalWatchBindingReceipt;
-        // The authenticated phone may renew the same pairing, including after a background gap.
-        // An expired receipt by itself grants no authority and cannot select a new parent or identity.
-        if (current?.status === "active" && sameJson(current.principalRef, authenticated.principalRef) &&
-            sameJson(current.realtimeSessionRef, input.realtimeSessionRef) &&
-            sameJson(current.iphone.deviceLeaseRef, input.iphoneDeviceLeaseRef) &&
-            Date.parse(current.expiresAt) - Date.parse(authority.observedAt) <= 120_000) {
-          const expiresAt = new Date(Math.min(Date.parse(refreshExpiresAt(authority, 600)),
-            Date.parse(authenticated.authExpiresAt))).toISOString();
-          if (Date.parse(expiresAt) > Date.parse(current.expiresAt)) {
-            let watchLease: QueryResultRow | undefined;
-            try { watchLease = await readWatchLease(client, current, authority, true); }
-            catch (error) {
-              if (!(error instanceof ApplePhysicalCanaryBindingPostgresError) ||
-                  !["APPLE_PHYSICAL_CANARY_WATCH_LEASE_DRIFT", "APPLE_PHYSICAL_CANARY_WATCH_LEASE_MISSING"].includes(error.code)) throw error;
-            }
-            if (watchLease !== undefined) {
-              const renewed = makeFormalReceipt({ ...current, expiresAt });
-              await updateRefreshedWatchLease(client, watchLease, renewed, authority, expiresAt);
-              await updateRefreshedBinding(client, rows[0]!, renewed);
-            }
-          }
-        }
-        const pairState = await this.readFormalPairStateInTransaction(client, input, authenticated.principalRef);
-        const binding = pairState.requiresRebind ? undefined : await this.readFormalByPrimaryInTransaction(client, input);
-        return { pairState, binding };
+        const row = await pairingRow(client, authenticated, "SHARE");
+        assertFormalOwner(row, authenticated);
+        const pairState = await this.readFormalPairStateInTransaction(client, authenticated, authenticated.principalRef);
+        return { pairState, binding: pairState.requiresRebind ? undefined : await this.readFormalByPrimaryInTransaction(client, authenticated) };
       });
     },
-
     async mutateFormal(rawInput: AppleFormalWatchMutationInput, authenticatedBearer: unknown) {
-      const input = normalizeFormalInput(rawInput, identity);
+      const input = normalizeFormalInput(rawInput);
       const authenticated = await formalAuthority(authenticatedBearer);
-      const { auth, userId, deviceId, authExpiresAt, principalRef } = authenticated;
+      const { userId, deviceId, principalRef } = authenticated;
       const requestHash = sha256Canonical({ operation: "watch_binding", ...input, userId, deviceId, principalRef });
-      return withTransaction(pool, async (client) => {
-        // Binding first: HTTPS admission holds this row while its existing admission owner may lock the session.
-        // Revoke/replace must not hold that session while waiting for an admitted Watch request.
-        await client.query("SELECT binding_id FROM apple_physical_canary_bindings WHERE user_id=$1 AND iphone_device_id=$2 AND companion_source='apple_watch_binding_v1' FOR UPDATE",[userId,deviceId]);
-        // Historical receipt reads retain original ownership even after the primary lease rotates.
-        await assertFormalOwner(client, input, authenticated, true);
-        const claimed = await claimIdempotency(client, { scope: FORMAL_SCOPE, idempotencyKey: input.idempotencyKey, requestHash });
+      return withTransaction(pool, async client => {
+        // Pairing first: the same row fences HTTPS admission, replacement, unpair and re-pair.
+        const row = await pairingRow(client, authenticated, "UPDATE");
+        assertFormalOwner(row, await formalAuthority(authenticatedBearer, client));
+        const key = { scope: FORMAL_SCOPE, idempotencyKey: input.idempotencyKey, requestHash };
+        const claimed = await claimIdempotency(client, key);
         if (claimed.kind === "replay" || claimed.kind === "terminal") {
-          const result = validateReceipt(claimed.record.response);
-          if (result.kind !== FORMAL_KIND || claimed.record.responseHash !== sha256Canonical(result)) {
-            fail("APPLE_FORMAL_WATCH_REPLAY_DRIFT");
-          }
-          return result as AppleFormalWatchBindingReceipt;
+          const result = assertAppleFormalWatchBindingReceipt(claimed.record.response);
+          if (claimed.record.responseHash !== sha256Canonical(result)) fail("APPLE_FORMAL_WATCH_REPLAY_DRIFT");
+          return result;
         }
         if (claimed.kind !== "new") fail("APPLE_FORMAL_WATCH_IN_FLIGHT");
-        const authority = await primaryAuthoritySnapshot(client, input.realtimeSessionRef, input.iphoneDeviceLeaseRef, true);
-        assertPrimaryUsable(authority);
-        assertFormalPolicy(authority, auth);
-        const rows = (await client.query(
-          "SELECT * FROM apple_physical_canary_bindings WHERE user_id = $1 AND iphone_device_id = $2 AND companion_source = 'apple_watch_binding_v1' ORDER BY pair_version::numeric DESC FOR UPDATE",
-          [userId, deviceId],
-        )).rows;
-        const latest = rows[0];
-        const current = latest === undefined ? undefined : rowReceipt(latest) as AppleFormalWatchBindingReceipt;
-        if (current !== undefined && !sameJson(current.principalRef, principalRef)) fail("APPLE_FORMAL_WATCH_AUTHORITY_MISMATCH");
+        const current = formalRowReceipt(row!);
         if ((current?.pairVersion ?? "0") !== input.expectedPairVersion) fail("APPLE_FORMAL_WATCH_PAIR_VERSION_CONFLICT");
-        if (input.action === "register" ? current?.status === "active" : current?.status !== "active") {
-          fail("APPLE_FORMAL_WATCH_STATE_CONFLICT");
-        }
+        if (input.action === "register" ? current?.status === "active" : current?.status !== "active") fail("APPLE_FORMAL_WATCH_STATE_CONFLICT");
         const nextVersion = current === undefined ? "1" : incrementDecimal(current.pairVersion, "APPLE_FORMAL_WATCH_PAIR_VERSION_INVALID");
-        if (current !== undefined && current.status === "active") {
-          await releaseWatchCompanionLease(client, current, "active");
-          const retired = makeFormalReceipt({ ...current, status: "revoked" });
-          await client.query("UPDATE apple_physical_canary_bindings SET state = 'revoked', revoked_at = transaction_timestamp(), receipt_jcs = $2, canonical_payload_sha256 = $3, updated_at = transaction_timestamp() WHERE binding_id = $1", [current.bindingId, canonicalJson(retired), retired.canonicalPayloadSha256]);
-        }
         let result: AppleFormalWatchBindingReceipt;
         if (input.action === "revoke") {
-          result = makeFormalReceipt({ ...current!, pairVersion: nextVersion, status: "revoked", requestId: input.requestId, idempotencyKey: input.idempotencyKey, requestFingerprintSha256: requestHash });
-          await client.query("UPDATE apple_physical_canary_bindings SET pair_version = $2, receipt_jcs = $3, canonical_payload_sha256 = $4, request_id = $5, idempotency_key = $6, request_fingerprint_sha256 = $7 WHERE binding_id = $1",
-            [result.bindingId, nextVersion, canonicalJson(result), result.canonicalPayloadSha256, result.requestId, result.idempotencyKey, requestHash]);
+          result = makeFormalReceipt({ ...current!, pairVersion: nextVersion, status: "revoked", requestId: input.requestId,
+            idempotencyKey: input.idempotencyKey, requestFingerprintSha256: requestHash });
         } else {
-          const expiresAt = refreshExpiresAt(authority, input.ttlSeconds!);
-          if (Date.parse(expiresAt) > Date.parse(authExpiresAt)) fail("APPLE_FORMAL_WATCH_TTL_EXCEEDS_AUTHORITY");
+          const observedAt = rowTimestamp(row!, "observed_at");
           const watchClientInstanceId = identityValue(identity, deviceId, `apple-watch-client:${requestHash}`);
-          const deviceInput = { rawDeviceId: input.installationId!, sessionId: input.realtimeSessionRef.ref_id,
-            clientInstanceId: watchClientInstanceId, eligibilityObservedAt: authority.observedAt, requestId: `apple-watch-device:${requestHash}` };
+          const deviceInput = { rawDeviceId: input.installationId!, sessionId: deviceId, clientInstanceId: watchClientInstanceId,
+            eligibilityObservedAt: observedAt, requestId: `apple-watch-device:${requestHash}` };
           const issuedDevice = assertRealtimeCanonicalDeviceIdentityReceipt(canonicalDeviceIssuer.issue(deviceInput), deviceInput);
-          const watchDeviceId = issuedDevice.canonicalDeviceId;
-          const bindingId = identityValue(identity, deviceId, `apple-watch-binding:${requestHash}`);
-          const iphoneClientInstanceId = identityValue(identity, deviceId, `apple-watch-primary-client:${requestHash}`);
-          const watchLease = watchLeaseRefValue(identity, input.realtimeSessionRef, watchDeviceId, `apple-watch-lease:${requestHash}`);
-          result = makeFormalReceipt({ bindingId, expiresAt, idempotencyKey: input.idempotencyKey,
-            iphone: { deviceId, clientInstanceId: iphoneClientInstanceId, deviceLeaseRef: input.iphoneDeviceLeaseRef },
-            watch: { deviceId: watchDeviceId, clientInstanceId: watchClientInstanceId, deviceLeaseRef: watchLease },
-            issuedAt: authority.observedAt, kind: FORMAL_KIND, objectVersion: "1", realtimeSessionRef: input.realtimeSessionRef,
-            requestFingerprintSha256: requestHash, requestId: input.requestId, pairVersion: nextVersion,
-            userId, principalRef, installationId: input.installationId!, status: "active" } as Omit<AppleFormalWatchBindingReceipt, "canonicalPayloadSha256">);
-          await insertWatchLease(client, result, authority);
-          await insertReceipt(client, result);
+          result = makeFormalReceipt({ bindingId: identityValue(identity, deviceId, `apple-watch-binding:${requestHash}`),
+            idempotencyKey: input.idempotencyKey, iphone: { deviceId, clientInstanceId: identityValue(identity, deviceId, `apple-watch-primary-client:${requestHash}`) },
+            watch: { deviceId: issuedDevice.canonicalDeviceId, clientInstanceId: watchClientInstanceId }, issuedAt: observedAt, kind: FORMAL_KIND,
+            objectVersion: "1", requestFingerprintSha256: requestHash, requestId: input.requestId, pairVersion: nextVersion,
+            userId, principalRef, installationId: input.installationId!, status: "active" });
         }
+        const { canonicalPayloadSha256: _hash, ...body } = result;
+        await client.query("UPDATE paired_devices SET watch_binding=$2::jsonb, watch_token_sha256=CASE WHEN $3 THEN watch_token_sha256 ELSE NULL END, " +
+          "watch_token_expires_at=CASE WHEN $3 THEN watch_token_expires_at ELSE NULL END, watch_token_revoked=$3 WHERE device_id=$1",
+        [deviceId, canonicalJson(body), input.action === "revoke"]);
+        const payload = { operation: "watch_binding", action: input.action, binding: result };
         await enqueueOutboxEvent(client, { eventId: randomUUID(), aggregateType: "AppleWatchBinding", aggregateId: result.bindingId,
           eventType: `apple.watch.binding.${input.action}`, eventVersion: 1, idempotencyScope: FORMAL_SCOPE,
-          idempotencyKey: input.idempotencyKey, payload: { operation: "watch_binding", action: input.action, binding: result },
-          payloadHash: sha256Canonical({ operation: "watch_binding", action: input.action, binding: result }) });
-        await completeIdempotency(client, { scope: FORMAL_SCOPE, idempotencyKey: input.idempotencyKey, requestHash }, result, sha256Canonical(result));
+          idempotencyKey: input.idempotencyKey, payload, payloadHash: sha256Canonical(payload) });
+        await completeIdempotency(client, key, result, sha256Canonical(result));
         return result;
       }, { isolation: "READ COMMITTED" });
     },
@@ -1593,14 +1526,20 @@ export function createApplePhysicalCanaryBindingPostgres(
       }
     },
 
-    async read(rawBindingId: string): Promise<ApplePhysicalCanaryBindingReceipt | undefined> {
+    async read(rawBindingId: string): Promise<ApplePhysicalCanaryBindingReceipt | AppleFormalWatchBindingReceipt | undefined> {
       const bindingId = uuidV7(rawBindingId, "APPLE_PHYSICAL_CANARY_BINDING_ID_INVALID");
       return withTransaction(pool, async (client) => {
         const rows = (await client.query(
           "SELECT * FROM apple_physical_canary_bindings WHERE binding_id = $1",
           [bindingId],
         )).rows;
-        if (rows.length === 0) return undefined;
+        if (rows.length === 0) {
+          const row = (await client.query("SELECT * FROM paired_devices WHERE watch_binding->>'bindingId'=$1", [bindingId])).rows[0];
+          if (!row) return undefined;
+          const receipt = formalRowReceipt(row)!;
+          if (row.status !== "active" || receipt.status !== "active") fail("APPLE_PHYSICAL_CANARY_BINDING_REVOKED");
+          return receipt;
+        }
         if (rows.length !== 1) fail("APPLE_PHYSICAL_CANARY_DUPLICATE_BINDING");
         return verifyActiveStoredRow(client, rows[0]!);
       }, { isolation: "REPEATABLE READ", readOnly: true });

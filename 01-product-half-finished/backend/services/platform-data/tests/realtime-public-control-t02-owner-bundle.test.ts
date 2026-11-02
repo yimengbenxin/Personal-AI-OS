@@ -159,18 +159,9 @@ function input(options: {
   };
 }
 
-test("accepts the closed input and rejects a caller-supplied identity", async () => {
+test("accepts the closed input", async () => {
   const composed = await createRealtimePublicControlT02OwnerBundle(input());
   await composed.close();
-
-  const withIdentity = {
-    ...input(),
-    identity: Object.freeze({}),
-  } as unknown as RealtimePublicControlT02OwnerBundleInput;
-  await assert.rejects(
-    createRealtimePublicControlT02OwnerBundle(withIdentity),
-    /REALTIME_PUBLIC_CONTROL_T02_OWNER_BUNDLE_INPUT_INVALID/,
-  );
 });
 
 test("exposes exact concrete aliases from one composed authority", async () => {

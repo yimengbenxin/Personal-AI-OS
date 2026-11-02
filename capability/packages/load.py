@@ -52,7 +52,7 @@ def bind_runtime(definition, binding, secret_names=(), environ=None):
 def load_packages(root, product, home, *, staging=False, single_host=False, environ=None, runtime_bindings=None):
     from tools.mcp_tool_schema import mcp_prefixed_tool_name
     environ = dict(environ or {})
-    servers, skills, tools, shared = {}, [], [], []
+    servers, skills, tools, shared, shared_env = {}, [], [], [], {}
     selection = product.get('capability_packages', {})
     for name in selection.get('enabled', []):
         if name == 'yimi':
@@ -79,6 +79,7 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
                           **extension['staging']['fake'], 'type': 'stdio'}
             if Path(definition['command']).name.startswith('python'):
                 definition['command'] = '/opt/hermes/.venv/bin/python'
+        declared = set(definition.get('env', {}))
         definition = transport(directory, definition, home, environ)
         if not staging:
             definition = bind_runtime(definition, (runtime_bindings or {}).get(server, {}),
@@ -88,6 +89,11 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
             definition['env']['PAIOS_FAKE_' + server.upper() + '_LOG'] = str(home / ('fake-' + server + '.jsonl'))
         if definition.get('args', [])[:2] == ['-m', 'capability.hosts.python']:
             shared.extend(server + '=' + module for module in definition['args'][2:])
+            # Hermes starts stdio servers with only their configured env: the one shared process carries every
+            # member's declared, already-bound runtime values (never its per-package PLUGIN_* paths).
+            for key in declared:
+                if shared_env.setdefault(key, definition['env'][key]) != definition['env'][key]:
+                    raise ValueError('capability_server_conflict')
         elif server in servers:
             if servers[server] != definition:
                 raise ValueError('capability_server_conflict')
@@ -106,6 +112,6 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
     if shared:
         servers['yimi_shared'] = {'command': '/opt/hermes/.venv/bin/python',
             'args': ['-m', 'capability.hosts.python', *shared], 'cwd': str(root),
-            'env': {'HERMES_HOME': str(home), 'PYTHONPATH': str(root) + ':/opt/hermes'},
+            'env': {**shared_env, 'HERMES_HOME': str(home), 'PYTHONPATH': str(root) + ':/opt/hermes'},
             'lazy': True, 'idle_timeout_seconds': 900}
     return servers, skills, tools

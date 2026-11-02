@@ -16,8 +16,14 @@ struct CentralActivityProgress: Codable, Equatable, Sendable {
 }
 
 struct CentralActivityCard: Codable, Equatable, Sendable, Identifiable {
-    enum State: String, Codable, Sendable { case running, succeeded, failed, partial, cancelled, unknown, waiting }
-    enum Source: String, Codable, Sendable { case agent_intent, subagent_goal, tool_status, generic }
+    enum State: String, Codable, Sendable {
+        case running, succeeded, failed, partial, cancelled, unknown, waiting
+        init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown }
+    }
+    enum Source: String, Codable, Sendable {
+        case agent_intent, subagent_goal, tool_status, generic
+        init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .generic }
+    }
     struct Counts: Codable, Equatable, Sendable {
         let total: Int
         let running: Int
@@ -29,8 +35,11 @@ struct CentralActivityCard: Codable, Equatable, Sendable, Identifiable {
         var waiting: Int? = nil
     }
     struct Item: Codable, Equatable, Sendable, Identifiable {
-        enum Kind: String, Codable, Sendable { case subagent, errand, task }
-        enum State: String, Codable, Sendable { case running, succeeded, failed, partial, cancelled, unknown, waiting }
+        enum Kind: String, Codable, Sendable {
+            case subagent, errand, task, unknown
+            init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown }
+        }
+        typealias State = CentralActivityCard.State
         let id: String
         let kind: Kind
         let state: State

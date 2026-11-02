@@ -3,13 +3,14 @@ import {check} from '../../../services/personal-aios-integration/src/contracts.t
 import type {RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import type {QwenTtsSocket} from '../../../services/personal-aios-integration/src/voice/qwen-resources.mjs';
 
-export interface VideoCallConfiguration {provider:'vidu_component';api_key_file:string;base_url:string;avatar_id:string;component_model:string;action_library_id:string}
+export interface VideoCallAssets {avatar_id:string;action_library_id:string}
+export interface VideoCallConfiguration extends VideoCallAssets {provider:'vidu_component';api_key_file?:string;base_url:string;component_model:string}
 /** The same startup contract is enforced by resource loading and direct execution composition. */
 export function assertVideoCallConfiguration(video:VideoCallConfiguration) {
   check(video&&typeof video==='object','PRODUCT_VIDEO_CALL_INVALID');
   check(video.provider==='vidu_component','PRODUCT_VIDEO_PROVIDER_UNSUPPORTED');
   check(Object.keys(video).every(key=>['provider','api_key_file','base_url','avatar_id','component_model','action_library_id'].includes(key))&&
-    typeof video.api_key_file==='string'&&isAbsolute(video.api_key_file)&&video.api_key_file===resolve(video.api_key_file)&&
+    (video.api_key_file===undefined||typeof video.api_key_file==='string'&&isAbsolute(video.api_key_file)&&video.api_key_file===resolve(video.api_key_file))&&
     [video.avatar_id,video.component_model,video.action_library_id].every(value=>typeof value==='string'&&value.trim().length>0),'PRODUCT_VIDEO_CALL_INVALID');
   check(typeof video.base_url==='string'&&URL.canParse(video.base_url)&&new URL(video.base_url).protocol==='https:'&&
     new URL(video.base_url).origin===video.base_url,'PRODUCT_VIDEO_BASE_URL_INVALID');

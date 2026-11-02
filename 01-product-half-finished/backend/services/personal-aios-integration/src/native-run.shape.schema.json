@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://personal-aios.invalid/hermes/native-run/shape.v1",
-  "title": "Source NativeRun primitive shapes. Eligibility, permission and coverage are native business facts.",
+  "title": "Source NativeRun primitive shapes.",
   "$defs": {
     "run": {
       "type": "object",
@@ -29,21 +29,6 @@
         },
         "conversation_session_id": {
           "type": "string"
-        },
-        "granted_toolsets": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
-            "type": "string"
-          }
-        },
-        "run_scope": {
-          "enum": [
-            "owner",
-            "owner_uncertain",
-            "guest",
-            "build"
-          ]
         },
         "turn_exit_reason": {
           "type": "string"
@@ -291,38 +276,5 @@
       ]
     }
   },
-  "$ref": "#/$defs/run",
-  "x-paios-run-scope-tools": {
-    "care": [
-      "paios_open_reply",
-      "paios_health_query",
-      "paios_terminal_question",
-      "paios_call_offer"
-    ],
-    "guest": [
-      "web_search",
-      "web_extract",
-      "paios_open_reply"
-    ],
-    "owner_uncertain": [
-      "web_search",
-      "web_extract",
-      "paios_open_reply"
-    ],
-    "build": [
-      "paios_open_reply",
-      "terminal",
-      "process_manage",
-      "execute_code",
-      "read_file",
-      "write_file",
-      "patch",
-      "search_files",
-      "skills_list",
-      "skill_view",
-      "skill_manage",
-      "skills_hub",
-      "todo_list"
-    ]
-  }
+  "$ref": "#/$defs/run"
 }

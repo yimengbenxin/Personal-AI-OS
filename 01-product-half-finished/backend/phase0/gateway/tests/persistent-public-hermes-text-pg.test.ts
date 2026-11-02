@@ -1,11 +1,11 @@
 import {sourceClient} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
-import test from 'node:test';
+import test,{after} from 'node:test';
 import { canonical } from '../../../services/personal-aios-integration/src/contracts.ts';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFile, readdir, mkdtemp, rm, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DataPacketKind, RoomEvent } from '@livekit/rtc-node';
+import { DataPacketKind, RoomEvent, dispose } from '@livekit/rtc-node';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { L3Service } from '../../../services/personal-aios-integration/src/memory/l3.ts';
 import type { NativeClient, NativeRun } from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
@@ -23,6 +23,7 @@ import { T03_APPLE_CYCLING_AUTHORITY_RECORD_PATH, T03_APPLE_CYCLING_AUTHORITY_SC
 import { FormalSourceAuthority, createAppleCyclingTypedSourceResolver } from '../src/personal-aios-formal-source.ts';
 import type { RealtimeBootstrapConnectedInput } from '../src/realtime-public-control-runtime.ts';
 const databaseUrl = process.env.PAIOS_FORMAL_SOURCE_TEST_DATABASE_URL;
+after(()=>dispose());
 const connect = (url:string) => {const value=new URL(url);return createPostgresPool({host:value.hostname,port:Number(value.port),database:value.pathname.slice(1),user:value.username,password:value.password,max:2});};
 test('production execution assembly: PG/T03 same central HTTP/runtime directed OUT/ACK and no legacy', {skip:databaseUrl===undefined}, async()=>{
   const parsed=new URL(databaseUrl!);assert.equal(parsed.hostname,'127.0.0.1');assert.equal(parsed.port,'55439');
@@ -119,7 +120,7 @@ test('production execution assembly: PG/T03 same central HTTP/runtime directed O
   } finally {await t03.close();await pool.end();await admin.query('DROP DATABASE '+name+' WITH (FORCE)');await admin.end();}
 });
 
-test('paired public gateway bootstraps phone and glasses into one Hermes owner with directed replies and single outreach', {skip:databaseUrl===undefined}, async()=>{
+test('paired public gateway bootstraps phone and glasses into one Hermes owner with directed replies and idempotent outreach', {skip:databaseUrl===undefined}, async()=>{
   const {Room}=await import('@livekit/rtc-node');
   const {createServer,request}=await import('node:http');
   const {generateKeyPairSync}=await import('node:crypto');
@@ -151,14 +152,15 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
     const migrations=new URL('../../../migrations/',import.meta.url);
     for(const file of (await readdir(migrations)).filter(file=>file.endsWith('.up.sql')).sort())await pool.query(await readFile(new URL(file,migrations),'utf8'));
     const at=assertCanonicalTimestamp(new Date().toISOString()),identity=createProductionRealtimeIdentityPort({clock:{now:()=>at}});
-    const register=async(device_type:'phone'|'glasses',ownerUserId?:string)=>{
+    const resources=createConfiguredProductResources({...resourceFixture.config,livekit_api_url:'http://127.0.0.1:7880',postgres:{...resourceFixture.config.postgres,database:name}});
+    const register=async(device_type:'phone'|'glasses',ownerUserId=resources.policy.userId)=>{
       const raw=generateKeyPairSync('x25519').publicKey.export({format:'der',type:'spki'}).subarray(-32);
       return pairDevice({pool,identity,registration:Buffer.from(JSON.stringify({device_type,capabilities:['display','speaker','chat_ui'],
         public_raw32_base64url:raw.toString('base64url'),public_sha256:createHash('sha256').update(raw).digest('hex')})),
-        ...(ownerUserId?{ownerUserId}:{}),origin:'https://ai.example.invalid'});
+        ownerUserId,origin:'https://ai.example.invalid'});
     };
     const phone=await register('phone');
-    const resources=createConfiguredProductResources({...resourceFixture.config,livekit_api_url:'http://127.0.0.1:7880',postgres:{...resourceFixture.config.postgres,database:name}});
+    assert.equal(phone.user_id,resources.policy.userId);
     const native=sourceClient({create:async body=>{nativeInputs.push(JSON.parse(body.input));const run={run_id:`paired-run-${runs.size+1}`,session_id:body.session_id,
       conversation_session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return {...run};},
       status:async(id:string)=>({...runs.get(id)!}),cancel:async(id:string)=>({...runs.get(id)!,status:'cancelled'})});
@@ -196,7 +198,8 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
     const raw=generateKeyPairSync('x25519').publicKey.export({format:'der',type:'spki'}).subarray(-32);
     const registration={device_type:'glasses',capabilities:['display','speaker','chat_ui'],public_raw32_base64url:raw.toString('base64url'),public_sha256:createHash('sha256').update(raw).digest('hex')};
     const glasses=await enrollment.exchange(qr.token,registration);
-    await assert.rejects(enrollment.exchange(qr.token,registration),/GLASSES_ENROLLMENT_EXPIRED_OR_USED/);
+    assert.deepEqual(await enrollment.exchange(qr.token,registration),glasses,'a lost response replays the committed pairing');
+    await assert.rejects(enrollment.exchange(qr.token,{...registration,label:'changed'}),/GLASSES_ENROLLMENT_EXPIRED_OR_USED/);
     assert.deepEqual(await enrollment.exchange((await enrollment.issue(phone.token)).token,registration),glasses,'recovered output reuses the running terminal');
     const phoneBoot=await bootstrap(phone),glassBoot=await bootstrap(glasses);
     assert.equal(rooms.length,2);assert.deepEqual(rooms.map(room=>room.url),['ws://127.0.0.1:7880','ws://127.0.0.1:7880']);
@@ -214,9 +217,10 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
     await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'paired-run-1',session_id:glassBoot.continuity_id,tool_call_id:'reply'},args:{reply_mode:'text'}}) as {status:string}).status==='opened');
     send(0,phoneBoot,'手机输入');await eventually(()=>runs.size===2);
     assert.deepEqual(nativeInputs.map(input=>[input.principal_id,input.device_id,input.device_type]),[[phone.user_id,glasses.device_id,'glasses'],[phone.user_id,phone.device_id,'phone']]);
-    await runtime.scheduledDelivery({captured_at:new Date().toISOString(),principal_id:phone.user_id,device_id:glasses.device_id,id:'paired-care',text:'当前手机提醒'});
+    const care={captured_at:new Date().toISOString(),principal_id:phone.user_id,device_id:glasses.device_id,id:'paired-care',text:'当前手机提醒'};
+    await runtime.scheduledDelivery(care);await runtime.scheduledDelivery(care);
     assert.equal(rooms[0]!.publications.filter(packet=>packet.body.operation==='ambient_reply'&&packet.body.text==='当前手机提醒').length,1);
-    assert.equal(rooms[1]!.publications.filter(packet=>packet.body.operation==='ambient_reply').length,0);
+    assert.equal(rooms[1]!.publications.filter(packet=>packet.body.operation==='ambient_reply'&&packet.body.text==='当前手机提醒').length,1,'unacknowledged display delivery stays pending on both terminals without duplicate publication');
     Object.assign(runs.get('paired-run-1')!,{status:'completed',output:'只回答眼镜'});
     await eventually(()=>rooms[1]!.publications.some(packet=>packet.body.operation==='text_chunk'&&packet.body.chunk.final));
     const reply=rooms[1]!.publications.find(packet=>packet.body.operation==='text_chunk')!;
@@ -244,7 +248,7 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
     assert.equal(rooms[1]!.publications.length,beforeRevoked);
     assert.equal(rooms[0]!.publications.filter(packet=>packet.body.operation==='ambient_reply'&&packet.body.text==='撤销眼镜后的手机提醒').length,1);
     await assert.rejects(owner.persistentPublicPorts!.bearer.authorize({token:glasses.token,operation:'bootstrap',request:{device_id:glasses.device_id}}),/CONTROL_CAPABILITY_INVALID/);
-    await assert.rejects(owner.composition.e2eeCiphertext.resolve({request:JSON.parse(JSON.stringify(e2eeRequest)),bearer:glassBearer,governance:glasses.governance}),/PAIRED_DEVICE_REVOKED/);
+    await assert.rejects(owner.composition.e2eeCiphertext.resolve({request:JSON.parse(JSON.stringify(e2eeRequest)),bearer:glassBearer,governance:glasses.governance}),{code:'PAIRED_DEVICE_REQUIRED',status:403});
     assert.deepEqual(errors,[]);await control.close();control=undefined;
     assert.equal(owner.participantForDevice!(phone.device_id)!.snapshot().connected,false);
     assert.equal(owner.participantForDevice!(glasses.device_id)!.snapshot().connected,false);

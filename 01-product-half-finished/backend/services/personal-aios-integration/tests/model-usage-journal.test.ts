@@ -37,7 +37,7 @@ test('offline usage POST survives native SQLite reopen and Integration restart; 
     const path=new URL(String(input)).pathname;
     if(path.startsWith('/api/sessions'))return Response.json({data:[]});
     if(path==='/v1/runs'){creates++;const body=JSON.parse(String(init?.body));
-      return Response.json({...proof.run,status:'running',activity_events:[],granted_toolsets:body.grant_toolsets??[]},{status:202});}
+      return Response.json({...proof.run,status:'running',activity_events:[]},{status:202});}
     if(path.endsWith('/events')){
       streamOpened.resolve();
       if(!online)return new Response(new ReadableStream({start(controller){init?.signal?.addEventListener('abort',()=>controller.close(),{once:true});}}),

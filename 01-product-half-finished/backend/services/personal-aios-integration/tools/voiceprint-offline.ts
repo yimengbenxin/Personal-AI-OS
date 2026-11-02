@@ -16,19 +16,21 @@ function markdown(result:Awaited<ReturnType<typeof evaluateAdaptiveRegistry>>|Aw
       '| 通道 | 确认样本 | 当前/投影线 | 固定 0.65 拒绝 | 新规则拒绝 | 新增拒绝 |',
       '|---|---:|---:|---:|---:|---:|',...Object.entries(r.channels).map(([c,s])=>
         `| ${c} | ${s!.confirmed_samples} | ${s!.current_threshold} / ${s!.final_threshold} | ${s!.baseline_rejected} | ${s!.candidate_rejected} | ${s!.added_false_rejects} |`),
-      '\n仅回放保留的确认样本；缺少轮换、替换及历史水位记录，不构成独立真人召回证据。匿名簇不是已标注冒认者。',''].join('\n');
+      `\n模型：${JSON.stringify(r.speaker_model)}。只回放该模型各代保留样本；水位跨代保留。`,
+      '\n仅回放保留的确认样本；缺少轮换、替换及完整历史水位记录，不构成独立真人召回证据。匿名簇不是已标注冒认者。',''].join('\n');
   }
   const r=result as Awaited<ReturnType<typeof compareSpeakerModels>>;
   return ['# 同数据声纹模型对比\n',`证据：${r.evidence}；测试窗 ${r.sample_counts.windows}。当前生产模型未改。\n`,
     ...r.models.map(m=>`${m.id}: ${m.status}${Object.keys(m.errors).length?' ('+Object.keys(m.errors).join(', ')+')':''}。`),'',
     '| 模型 | 通道 | 通道线 | 召回 / 误接 | 0.65 召回 / 误接 | 每窗 mean / p95 ms |','|---|---|---:|---|---|---|',
     ...r.models.flatMap(m=>Object.entries(m.channels).map(([c,s])=>`| ${m.id} | ${c} | ${s.verified_line} | ${s.at_channel_line.recall} / ${s.at_channel_line.false_accept_rate} | ${s.at_065.recall} / ${s.at_065.false_accept_rate} | ${s.per_window_ms.mean} / ${s.per_window_ms.p95} |`)),
+    `\n通道线所属模型：${JSON.stringify(r.threshold_model)}。`,
     '\n同一数值运行点只供测量，候选模型尚未校准；耗时为单线程、batch=1 的 embedding 与余弦计算，不含读盘、模型加载或参考构建。合成证据不能说明真人准确率。',''].join('\n');
 }
 export async function main(argv:string[]):Promise<void> {
   try{
     const args=new Map<string,string>();check(argv.length%2===0,'EVALUATION_ARGUMENTS_INVALID');
-    for(let i=0;i<argv.length;i+=2){check(['--mode','--registry-store','--registry-file','--config','--key-file','--models-dir','--windows','--impostors','--output-prefix'].includes(argv[i]!)&&
+    for(let i=0;i<argv.length;i+=2){check(['--mode','--registry-store','--registry-file','--config','--key-file','--models-dir','--windows','--impostors','--speaker-model','--output-prefix'].includes(argv[i]!)&&
       !args.has(argv[i]!)&&argv[i+1]!==undefined,'EVALUATION_ARGUMENTS_INVALID');args.set(argv[i]!,argv[i+1]!);}
     const mode=args.get('--mode')??'adaptive';
     check(['adaptive','compare'].includes(mode)&&args.has('--registry-store')!==args.has('--registry-file')&&args.has('--output-prefix')&&
@@ -51,15 +53,17 @@ export async function main(argv:string[]):Promise<void> {
     const registry=migrateRegistry(JSON.parse(Buffer.from(bytes).toString('utf8'))) as RegistryDoc;
     const impostors=args.has('--impostors')?JSON.parse(await readFile(args.get('--impostors')!,'utf8')):undefined;
     check(impostors===undefined||impostors?.schema==='voiceprint-labelled-impostors/v1'&&Array.isArray(impostors.samples),'OFFLINE_IMPOSTOR_LABEL_INVALID');
-    const replay=await evaluateAdaptiveRegistry(registry,{policy,impostors:impostors?.samples});
-    const result=mode==='adaptive'?replay:await compareSpeakerModels(JSON.parse(await readFile(args.get('--windows')!,'utf8')),
-      {base:dirname(resolve(args.get('--windows')!)),directory:args.get('--models-dir')!,models:await pinnedModels(args.get('--models-dir')!),registry,policy:voiceprintPolicy(policy)});
+    // Mixed registries require an exported {id, sha256, dim}; no active identity is inferred from recency.
+    const selection=args.has('--speaker-model')?{model:JSON.parse(await readFile(args.get('--speaker-model')!,'utf8'))}:{};
+    const result=mode==='adaptive'?await evaluateAdaptiveRegistry(registry,{policy,impostors:impostors?.samples,...selection}):
+      await compareSpeakerModels(JSON.parse(await readFile(args.get('--windows')!,'utf8')),
+        {base:dirname(resolve(args.get('--windows')!)),directory:args.get('--models-dir')!,models:await pinnedModels(args.get('--models-dir')!),registry,policy:voiceprintPolicy(policy),...selection});
     // Output is one aggregate pair outside the input store. No recording, embedding, transcript or window id is emitted.
     await writeFile(prefix+'.json',JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
     await writeFile(prefix+'.md',markdown(result),{flag:'wx',mode:0o600});
-    if(mode==='adaptive'&&replay.gate!=='pass')process.exitCode=1;
+    if('gate' in result&&result.gate!=='pass')process.exitCode=1;
     if('complete' in result&&!result.complete)process.exitCode=1;
-    process.stdout.write(JSON.stringify({mode,...(mode==='adaptive'?{gate:replay.gate,added_false_rejects:replay.added_false_rejects}:{}),written:2})+'\n');
+    process.stdout.write(JSON.stringify({mode,...('gate' in result?{gate:result.gate,added_false_rejects:result.added_false_rejects}:{}),written:2})+'\n');
   }catch(error){throw error instanceof ContractError?error:new ContractError('OFFLINE_EVALUATION_FAILED',422);}
 }
 if(import.meta.main)await main(process.argv.slice(2)).catch(e=>{console.error(e.message);process.exitCode=2;});

@@ -658,10 +658,7 @@ function normalizeCurrent(result: AppleCurrentBindingSnapshotResult | readonly A
   }
   const formalWatchBinding = envelope?.formalWatchBinding === undefined ? undefined : assertAppleFormalWatchBindingReceipt(envelope.formalWatchBinding);
   if (formalWatchBinding !== undefined && (formalWatchBinding.status !== 'active' ||
-      !same(formalWatchBinding.realtimeSessionRef, session.realtimeSessionRef) ||
-      !same(formalWatchBinding.iphone.deviceLeaseRef, lease.deviceLeaseRef) ||
-      formalWatchBinding.userId !== session.userId || formalWatchBinding.iphone.deviceId !== lease.deviceId ||
-      Date.parse(formalWatchBinding.expiresAt) <= nowMs)) fail('APPLE_ENROLLMENT_FORMAL_WATCH_BINDING_INVALID');
+      formalWatchBinding.userId !== session.userId || formalWatchBinding.iphone.deviceId !== lease.deviceId)) fail('APPLE_ENROLLMENT_FORMAL_WATCH_BINDING_INVALID');
   const fingerprint = sha256(canonicalJson({
     realtime_session_ref: session.realtimeSessionRef,
     device_lease_ref: lease.deviceLeaseRef,
@@ -1940,7 +1937,7 @@ export function createRuntimeCurrentBindingProvider(
         if (result.rows.length !== 1) cliFail('APPLE_ENROLLMENT_CURRENT_BINDING_CONFLICT');
         const row = result.rows[0]!;
         const binding = runtimeCurrentProjection(row);
-        const refs = { realtimeSessionRef: binding.session.realtimeSessionRef!, iphoneDeviceLeaseRef: binding.lease.deviceLeaseRef! };
+        const refs = { userId: selector.userId, deviceId: selector.deviceId };
         const formalWatchPairState = await companion.readFormalPairStateInTransaction(client, refs, selector.readPrincipalRef?.() ?? selector.principalRef);
         const formalWatchBinding = formalWatchPairState.requiresRebind ? undefined : await companion.readFormalByPrimaryInTransaction(client, refs);
         return Object.freeze({ binding, formalWatchPairState,

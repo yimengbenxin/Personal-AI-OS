@@ -354,18 +354,9 @@ function makeCommand(
   return Object.freeze({ command, fingerprint, idempotencyKey: command.idempotencyKey });
 }
 
-function validatePort(options: FinalTranscriptExplicitRememberAdapterOptions): void {
-  if (!isPlainRecord(options) || !isPlainRecord(options.evidenceReader) ||
-      typeof options.evidenceReader.read !== "function" || !isPlainRecord(options.remember) ||
-      typeof options.remember.rememberExplicit !== "function") {
-    fail("FINAL_TRANSCRIPT_EXPLICIT_REMEMBER_CONFIGURATION_INVALID");
-  }
-}
-
 export function createFinalTranscriptExplicitRememberAdapter(
   options: FinalTranscriptExplicitRememberAdapterOptions,
 ): FinalTranscriptExplicitRememberAdapter {
-  validatePort(options);
   const replay = new Map<string, ReplayEntry>();
   return Object.freeze({
     async remember(rawInput: FinalTranscriptExplicitRememberInput) {

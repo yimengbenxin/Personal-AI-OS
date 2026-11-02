@@ -19,6 +19,7 @@ export class ModelSettingsControl {
   constructor(options:ControlOptions) {this.options=options;}
   async dispatch(source:RegisteredDevice,body:Record<string,unknown>):Promise<unknown> {
     source=await this.options.revalidate(source);
+    if(source.device_type==='glasses'&&body.operation==='model_settings_watch')return modelSettingsState(this.options.authority,source);
     check(source.device_type==='phone'||source.device_type==='mac','MODEL_SETTINGS_TERMINAL_NOT_ALLOWED',403);
     const {authority,keys}=this.options,operation=String(body.operation);
     if(operation==='model_settings_read')return modelSettingsPage(authority,source,body.request as ModelSettingsPageRequest|undefined,this.options.usage?.(source)??null);

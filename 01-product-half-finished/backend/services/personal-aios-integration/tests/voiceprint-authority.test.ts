@@ -1,5 +1,5 @@
 // Voiceprint authority end to end through the actual Processor, archive, Runtime and Admission: who may write memory, what
-// run scope Hermes is asked to enforce, which D fields can carry identity, and the "确认是我" re-admission.
+// frozen native profile binding, which D fields can carry identity, and the "确认是我" re-admission.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, rm, mkdir, writeFile, realpath, rename } from 'node:fs/promises';
@@ -67,7 +67,7 @@ async function approvalFixture(t:test.TestContext,timeout=8,scheduled=false,cont
   const approvalClock=join(directory,'approval-clock');
   if(controlledClock)await writeFile(approvalClock,String(Date.now()));
   await writeFile(settings,JSON.stringify({key,port,...(controlledClock?{approval_clock:approvalClock}:{})}));
-  await writeFile(join(home,'config.yaml'),`approvals:\n  timeout: ${timeout}\n  mode: manual\npersonal_aios:\n  grantable_toolsets: [desktop, terminal, file]\n`);
+  await writeFile(join(home,'config.yaml'),`approvals:\n  timeout: ${timeout}\n  mode: manual\nplatform_toolsets:\n  api_server: [desktop, terminal, file]\n`);
   const child=spawn(python,[fileURLToPath(new URL('./native-run-fixture.py',import.meta.url)),home,'--approval-http',settings],{
     cwd:source,env:{...process.env,PYTHONPATH:source,PAIOS_NATIVE_CONTRACT_SOURCE_ROOT:source,HERMES_HOME:home,
       HERMES_EXEC_ASK:'1',PYTHONDONTWRITEBYTECODE:'1',TMPDIR:directory,API_SERVER_HOST:'127.0.0.1',API_SERVER_PORT:String(port)},
@@ -111,7 +111,7 @@ async function approvalFixture(t:test.TestContext,timeout=8,scheduled=false,cont
     await writeFile(approvalClock+'.next',String(Date.now()+elapsed));await rename(approvalClock+'.next',approvalClock);
     t.mock.timers.tick(elapsed);
   };
-  return {runtime,native,admission,storage,phone,foreign,notices,submit,pending,wait,run,expireApproval,log:()=>log};
+  return {runtime,native,admission,storage,phone,foreign,notices,submit,pending,wait,run,expireApproval,endpoint:`http://127.0.0.1:${port}`,key,log:()=>log};
 }
 
 test('I18 REVIEW: owner-created scheduled runtime denies the real native approval waiter without a phone card',{timeout:30000},async t=>{
@@ -130,7 +130,7 @@ test('I18 REVIEW: owner-created scheduled runtime denies the real native approva
   const {principal_id,session_id,processed_event_id}=task.admission;
   const done=await f.wait(()=>f.run(session_id),run=>run.status==='completed');
   assert.ok(Date.now()-started<20000,'scheduled approval must finish before its 60-second timeout');
-  assert.deepEqual(done.granted_toolsets?.slice().sort(),['desktop','file','terminal']);
+  assert.deepEqual((await f.admission.getNativeBinding(principal_id,session_id,processed_event_id))!.grant_toolsets.slice().sort(),['desktop','file','terminal']);
   assert.deepEqual(done.approval_results?.map(row=>[row.choice,row.reason]),[['deny','resolved']]);
   assert.deepEqual(JSON.parse(done.output!),{approved:false,simulated_effect:false});
   await f.wait(()=>f.admission.readOnly(principal_id,session_id,processed_event_id),record=>record?.state==='completed');
@@ -142,18 +142,23 @@ test('I18 REVIEW: owner-created scheduled runtime denies the real native approva
 test('real native approval reaches owner phone and background notice; approve resumes the same run and the next action asks again', {timeout:60000},async t=>{
   const f=await approvalFixture(t),views:unknown[][]=[];
   const stop=await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error)));t.after(stop);
-  const question='要把这条消息发给妈妈吗？',session=await f.submit(question);
+  const question='execute_code script execution. The script can spawn subprocesses or mutate files without passing through terminal command approval; approval is one-shot for this run.';
+  const chinese='执行代码可能启动进程或修改文件，且不会逐条经过终端命令审批。本次同意只对这次执行有效。',session=await f.submit(question);
   const [pending]=await f.pending();
-  assert.equal(pending!.text,question);assert.equal(pending!.kind,'native_approval');
+  assert.equal(pending!.text,chinese);assert.equal(pending!.kind,'native_approval');
   const contexts=await Promise.all((['owner','guest','owner_uncertain','pending',undefined] as const).map(scope=>
     f.runtime.callContext(f.phone,session,undefined,undefined,undefined,scope)));
-  assert.deepEqual(contexts.map(context=>context.includes(pending!.text!)),[true,false,false,false,false]);
-  await f.wait(async()=>f.notices,rows=>rows.some(text=>text.includes(question)));
+  assert.deepEqual(contexts.map(context=>context.includes(question)),[true,false,false,false,false]);
+  await f.wait(async()=>f.notices,rows=>rows.some(text=>text.includes(chinese)));
   t.after(await f.runtime.watchCare(f.phone,async()=>true));
-  await f.wait(async()=>views,rows=>rows.some(row=>row.some(item=>(item as {text?:string}).text?.includes(question))));
+  await f.wait(async()=>views,rows=>rows.some(row=>row.some(item=>(item as {text?:string}).text?.includes(chinese))));
   assert.deepEqual(await f.runtime.voiceConfirmations(f.foreign),[]);
   await assert.rejects(f.runtime.confirmVoice(f.foreign,{confirmation_id:pending!.confirmation_id,choice:'approve'}),/SCOPE_DENIED/);
   const before=await f.run(session);assert.equal(before.status,'waiting_for_approval');
+  const old=await fetch(`${f.endpoint}/v1/runs/${before.run_id}/approval`,{method:'POST',headers:{Authorization:`Bearer ${f.key}`,'Content-Type':'application/json'},
+    body:JSON.stringify({request_id:before.approval!.request_id,choice:'once',confirmation:{confirmation_id:pending!.confirmation_id,
+      confirmed_by:'owner',surface:{device_id:'owner-phone',device_type:'phone'}}})});
+  assert.equal(old.status,409);assert.equal((await old.json() as {error:{code:string}}).error.code,'not_found');
   const confirmed=await f.runtime.confirmVoice(f.phone,{confirmation_id:pending!.confirmation_id,choice:'approve'});
   assert.ok('approval' in confirmed && 'confirmed_at' in confirmed.approval && typeof confirmed.approval.confirmed_at==='string');
   assert.deepEqual(confirmed,{approval:{confirmation_id:pending!.confirmation_id,choice:'approve',
@@ -161,7 +166,7 @@ test('real native approval reaches owner phone and background notice; approve re
   assert.ok(Number.isFinite(Date.parse(confirmed.approval.confirmed_at)));
   const done=await f.wait(()=>f.run(session),run=>run.status==='completed');assert.equal(done.run_id,before.run_id);
   assert.deepEqual(JSON.parse(done.output!),{approved:true,simulated_effect:true});
-  assert.deepEqual(done.approval_results?.map(row=>[row.question,row.choice,row.reason]),[[pending!.text,'once','resolved']]);
+  assert.deepEqual(done.approval_results?.map(row=>[row.question,row.choice,row.reason]),[[question,'once','resolved']]);
   await f.wait(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
   assert.equal((await f.storage.list('voice-confirmations')).length,1);
   assert.equal((await f.storage.list('voice-confirmation-decisions')).length,1);
@@ -169,13 +174,29 @@ test('real native approval reaches owner phone and background notice; approve re
   assert.notEqual(renew!.confirmation_id,pending!.confirmation_id);
   await f.runtime.confirmVoice(f.phone,{confirmation_id:renew!.confirmation_id,choice:'deny'});
   assert.equal((await f.wait(()=>f.run(second),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'deny');
-  for(const restricted of [{run_scope:'guest' as const,guest_key:'speaker:3:fixture'},{care_decision:true as const}]){
-    const session=`restricted-${'run_scope' in restricted?'guest':'care'}`;
-    const accepted=await f.native.create({input:JSON.stringify({question:'不能向客人索取主人授权'}),
-      instructions:'controlled turn',session_id:session,...restricted},session);
-    const result=await f.wait(()=>f.native.status(accepted.run_id,{conversation_session_id:session}),run=>run.status==='completed');
-    assert.equal(result.output,'scope denied');assert.equal(result.approval,undefined);
-    assert.equal(result.approval_results?.length??0,0);
+  for(const scope of ['guest','care'] as const){
+    const restricted=await fixture(t,whole('speaker:3'));
+    const app=scope==='guest'?{kind:'voice_turn',speaker:'speaker:3',user:'不能向客人索取主人授权'}:
+      {kind:'proactive_care',care_id:'restricted-care',signal:{type:'sound',summary:'Synthetic care observation'},recent:[]};
+    const admitted=await restricted.runtime.submit({schema_version:EVENT_SCHEMA,event_id:`restricted-${scope}`,
+      device_id:restricted.phone.device_id,device_type:'phone',captured_at:new Date().toISOString(),source:{channel:'fixture'},
+      media_type:'app_event',mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify(app))},
+      restricted.phone,'session',false);
+    const accepted=await f.wait(()=>restricted.admission.getAsync('owner','session',admitted.processed_event.processed_event_id),row=>!!row?.run_id);
+    const entry=restricted.admission.find(accepted!.run_id!)!,binding=entry.native_binding;
+    assert.equal(binding.scope,scope);assert.equal(binding.profile,scope==='guest'?'yimi-guest':'yimi-care');
+    assert.notEqual(binding.requested_session_id,'session');assert.deepEqual(binding.grant_toolsets,[]);
+    const root={session_id:binding.requested_session_id,turn_id:'restricted-root',task_id:'root'};
+    await restricted.admission.observeHook({hook:'pre_llm_call',payload:{...root,user_message:restricted.bodies[0]!.input}},binding.profile);
+    const child={session_id:'restricted-child-session',turn_id:'restricted-child-turn',task_id:'restricted-child'};
+    await restricted.admission.observeHook({hook:'subagent_start',payload:{parent_session_id:root.session_id,
+      parent_turn_id:root.turn_id,parent_subagent_id:root.task_id,child_session_id:child.session_id,child_subagent_id:child.task_id}},binding.profile);
+    await restricted.admission.observeHook({hook:'pre_llm_call',payload:{...child,user_message:'Synthetic execution task'}},binding.profile);
+    const decision=await restricted.runtime.capabilityCall('decide',{...child,tool_call_id:'request-approval',api_request_id:'attempt',
+      tool_name:'terminal',args:{command:'Synthetic approval request'},middleware_trace:[]},binding.profile);
+    assert.ok(decision&&'action' in decision);assert.equal(decision.action,'block');
+    assert.ok('message' in decision&&typeof decision.message==='string');assert.match(decision.message,/当前运行范围/u);
+    assert.deepEqual(await restricted.runtime.voiceConfirmations(restricted.phone),[]);
   }
 });
 
@@ -219,11 +240,11 @@ async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerP
   const service = new MediaService({storage, archive, streamArchive, processor, capabilities: async () => [capability],
     vad: {candidates: async () => [{start_ms: 0, end_ms: 1200, semantic_status: 'open', basis: 'controlled'}]},
     align: {max_chunks: 20, max_visual_refs: 10, max_frame_gap_ms: 100, max_uncertainty_ms: 2}, max_segments: 4, max_window_ms: 5000, fixtureOnly: true});
-  const bodies: {input: string; session_id: string;  run_scope?: string; guest_key?: string}[] = [];
-  const native: NativeClient = {create: async (body, key) => {bodies.push(structuredClone(body)); return {run_id: `run-${sha256(key).slice(0, 12)}`,
+  const bodies: {input: string; session_id: string; run_id:string}[] = [];
+  const native: NativeClient = {create: async (body, key) => {const run_id=`run-${sha256(key).slice(0, 12)}`;bodies.push({...structuredClone(body),run_id}); return {run_id,
     session_id: body.session_id, conversation_session_id: body.session_id, status: 'running'};},
-    status: async id => ({run_id: id, session_id: 'session', conversation_session_id: 'session', status: options.finish ? 'completed' : 'running'}),
-    cancel: async id => ({run_id: id, session_id: 'session', conversation_session_id: 'session', status: 'cancelled'})};
+    status: async id => ({run_id: id, session_id: bodies.find(body=>body.run_id===id)!.session_id, conversation_session_id: bodies.find(body=>body.run_id===id)!.session_id, status: options.finish ? 'completed' : 'running'}),
+    cancel: async id => ({run_id: id, session_id: bodies.find(body=>body.run_id===id)!.session_id, conversation_session_id: bodies.find(body=>body.run_id===id)!.session_id, status: 'cancelled'})};
   const admission = new RunAdmission(storage, native, {max_pending_events: 8, max_pending_bytes: 1000000, max_event_age_ms: 100000,
     poll_interval_ms: 5, native_idempotency_retention_ms: 86400000, policy_version: 'controlled'});
   const device = (principal_id: string, device_id: string, device_type: 'glasses' | 'phone', token: string) =>
@@ -267,7 +288,10 @@ async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerP
   };
   const until = async (count: number) => {for (let i = 0; i < 400 && bodies.length < count; i++) await new Promise(r => setTimeout(r, 5));
     assert.equal(bodies.length, count);};
-  return {directory, storage, archive, runtime, processor, admission, glasses, phone, stranger, bodies, heard, until, notices};
+  const binding=async(index:number)=>{const d=JSON.parse(bodies[index]!.input) as ProcessedEvent;
+    const value=await admission.getNativeBinding(d.principal_id,'session',d.processed_event_id);assert.ok(value);
+    assert.equal(value.requested_session_id,bodies[index]!.session_id);return value;};
+  return {directory, storage, archive, runtime, processor, admission, binding, glasses, phone, stranger, bodies, heard, until, notices};
 }
 
 test('owner-verified speech is the principal\'s own request: attributable, owner scope, memory writes allowed', async t => {
@@ -278,7 +302,7 @@ test('owner-verified speech is the principal\'s own request: attributable, owner
   assert.equal(await f.archive.validateEvidence(d!), true);
   assert.equal(event!.voice_confirmation, undefined);
   await f.until(1);
-  assert.equal(Object.hasOwn(f.bodies[0]!,'memory_write'),false); assert.equal(f.bodies[0]!.run_scope, undefined);
+  assert.equal(Object.hasOwn(f.bodies[0]!,'memory_write'),false); assert.equal((await f.binding(0)).scope, 'owner');
   assert.deepEqual(JSON.parse(f.bodies[0]!.input).source.location, location);
 });
 
@@ -291,7 +315,7 @@ test('uncertain owner: chat-only owner_uncertain scope without location, a pendi
   assert.equal(f.runtime.activeTerminal(f.phone),true,'uncertain glasses speech cannot move owner outreach');
   assert.equal(f.runtime.activeTerminal(f.glasses),false);
   await f.until(1);
-  assert.deepEqual([Object.hasOwn(f.bodies[0]!,'memory_write'), f.bodies[0]!.run_scope, f.bodies[0]!.guest_key], [false, 'owner_uncertain', undefined]);
+  assert.deepEqual([Object.hasOwn(f.bodies[0]!,'memory_write'), (await f.binding(0)).scope, (await f.binding(0)).grant_toolsets], [false, 'owner_uncertain', []]);
   assert.equal(JSON.parse(f.bodies[0]!.input).source.location, undefined);
   assert.ok(event!.voice_confirmation);
   assert.deepEqual(JSON.parse(f.bodies[0]!.input).voice_confirmation,event!.voice_confirmation);
@@ -330,7 +354,7 @@ test('confirmation guidance carries no card when publication fails or the card e
       });
     }
     await f.heard();await f.until(1);
-    assert.equal(f.bodies[0]!.run_scope,'owner_uncertain');
+    assert.equal((await f.binding(0)).scope,'owner_uncertain');
     assert.equal(JSON.parse(f.bodies[0]!.input).voice_confirmation,null,mode);
     assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
   }
@@ -344,13 +368,14 @@ test('another voice, unattributed speech and model-local labels are guests in an
     await f.until(1);
     if (label === null) {
       // Owner speech mixed with another voice: who asked is not certain, so sensitive tools wait for the phone.
-      assert.equal(runScope(d!), 'owner_uncertain'); assert.equal(f.bodies[0]!.run_scope, 'owner_uncertain'); continue;
+      assert.equal(runScope(d!), 'owner_uncertain'); assert.equal((await f.binding(0)).scope, 'owner_uncertain'); continue;
     }
     assert.deepEqual([d!.user_identity, principalAttribution(d!), runScope(d!)], ['unknown', null, 'guest']);
-    assert.deepEqual([Object.hasOwn(f.bodies[0]!,'memory_write'), f.bodies[0]!.run_scope], [false, 'guest']);
+    assert.deepEqual([Object.hasOwn(f.bodies[0]!,'memory_write'), (await f.binding(0)).scope], [false, 'guest']);
+    assert.equal((await f.binding(0)).profile,'yimi-guest');assert.notEqual(f.bodies[0]!.session_id,'session');
     assert.equal(JSON.parse(f.bodies[0]!.input).voice_confirmation,null);
     assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
-    assert.equal(f.bodies[0]!.guest_key, guestKey(d!)); assert.match(f.bodies[0]!.guest_key!, new RegExp(`^${label}:\\d{4}-\\d{2}-\\d{2}$`, 'u'));
+    assert.equal(guestKey(JSON.parse(f.bodies[0]!.input) as ProcessedEvent), guestKey(d!)); assert.match(guestKey(JSON.parse(f.bodies[0]!.input) as ProcessedEvent)!, new RegExp(`^${label}:\\d{4}-\\d{2}-\\d{2}$`, 'u'));
   }
   // The pre-voiceprint path (no speaker_identity capability) keeps model-local labels: 'owner' there names nobody.
   const {speaker_identity: _flag, ...unflagged} = voiceprint;
@@ -592,7 +617,7 @@ test('"确认是我": paired phone re-admits the uncertain request once as an ow
   await f.until(2);
   await new Promise(r => setTimeout(r, 50));
   assert.equal(f.bodies.length, 2);
-  assert.deepEqual([Object.hasOwn(f.bodies[1]!,'memory_write'), f.bodies[1]!.run_scope, f.bodies[1]!.session_id], [false, undefined, 'session']);
+  assert.deepEqual([Object.hasOwn(f.bodies[1]!,'memory_write'), (await f.binding(1)).scope, f.bodies[1]!.session_id], [false, 'owner', 'session']);
   const input = JSON.parse(f.bodies[1]!.input) as ProcessedEvent;
   assert.deepEqual(input.content.app_event, {...c.content.app_event as object, confirmed_request: d});
   assert.equal(await f.archive.validateEvidence((input.content.app_event as {confirmed_request: ProcessedEvent}).confirmed_request), true);

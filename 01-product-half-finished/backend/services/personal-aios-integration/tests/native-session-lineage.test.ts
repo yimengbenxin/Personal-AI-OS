@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {decodeNativeRun,nativeConversationSession,type NativeRun} from './native-source-fixture.ts';
+import {decodeNativeRun,nativeConversationSession,sourceClient,type NativeRun} from './native-source-fixture.ts';
 import {RunAdmission,type AdmissionEntry} from './native-source-fixture.ts';
 import {PersonalAIOSRuntime} from './native-source-fixture.ts';
 import {OutputAuthority,type OutputContext} from '../src/output.ts';
@@ -13,6 +13,8 @@ import {EVENT_SCHEMA,sha256} from '../src/contracts.ts';
 import {policy} from './sealed-replay-check.ts';
 
 const nativeProof=decodeNativeRun(JSON.parse(await readFile(new URL('./fixtures/native-final-response/native-session-lineage-versioned.json',import.meta.url),'utf8')));
+const nativeProfileHome=nativeProof.profile_home;
+assert.ok(nativeProfileHome,'captured native proof includes its source profile home');
 const scope=nativeConversationSession(nativeProof);
 const device={principal_id:'owner',device_id:'mac',device_type:'mac' as const,channel:'text',consent_ref:'fixture',
   route_version:'fixture',output_modes:['text'],token_sha256:sha256('fixture-token')};
@@ -24,15 +26,18 @@ async function setup(t:test.TestContext,initial:NativeRun,automatic=false) {
   const native={create:async(body:{session_id:string})=>{assert.equal(body.session_id,scope);creates++;return structuredClone(initial);},
     status:async()=>{await statusRelease.promise;return structuredClone(nativeProof);},
     cancel:async()=>({...structuredClone(nativeProof),status:'cancelled'})};
-  const admission=new RunAdmission(storage,native,policy);let owner:((entry:AdmissionEntry,native:NativeRun|undefined)=>Promise<void>)|undefined;
+  const nativeHermes=sourceClient(native,nativeProfileHome);
+  assert.equal(nativeHermes.routeTarget().profile_home,nativeProfileHome);
+  const admission=new RunAdmission(storage,nativeHermes,policy);let owner:((entry:AdmissionEntry,native:NativeRun|undefined,undelivered:boolean)=>Promise<void>)|undefined;
   const original=admission.setTerminalOwner.bind(admission);
   admission.setTerminalOwner=callback=>{owner=callback;original(callback);};
   let runtime:PersonalAIOSRuntime;const errors:unknown[]=[];
   const out=new OutputAuthority(storage,{listRunReceipts:context=>runtime.runReceipts(context),
     resolveReceipt:(ref,context)=>runtime.resolveReceipt(ref,context)});
-  runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,output:out,
+  runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native:nativeHermes,output:out,
     devices:[device],skill:'source fixture',max_read_bytes:8192,
-    core_profile:{enabled:true,profile_home:nativeProof.profile_home!},
+    // The captured native profile is evidence, not a writable platform test directory.
+    core_profile:{enabled:true,profile_home:join(path,'profile')},
     ...(automatic?{automatic_output:{onError:(error:unknown)=>errors.push(error)}}:{})});
   t.after(async()=>{statusRelease.resolve();await runtime.close();await rm(path,{recursive:true,force:true});});
   const trusted=await runtime.authenticate('fixture-token');
@@ -50,8 +55,16 @@ async function eventually(predicate:()=>boolean) {
 }
 function damaged(fields:Record<string,unknown>):NativeRun {
   const value={...structuredClone(nativeProof),...fields};
+  // JSON native responses omit undefined fields; model the missing-field case as absent on the wire.
+  for(const [key,field] of Object.entries(fields))if(field===undefined)Reflect.deleteProperty(value,key);
   if(!Object.keys(fields).length)delete value.conversation_session_id;
   return value as NativeRun;
+}
+function assertIdentityError(error:unknown,invalidPrimitive:boolean) {
+  const message=error instanceof Error?error.message:String(error);
+  if(invalidPrimitive)assert.equal(message,'HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID');
+  else assert.match(message,/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
+  return true;
 }
 
 test('real native GET proof reaches existing Admission and OUT with one unchanged D/run',{timeout:10000},async t=>{
@@ -79,8 +92,8 @@ test('missing conversation or transcript identity rejects explicit new contract 
   for(const fields of invalidFields){const bad=damaged(fields);
     assert.throws(()=>nativeConversationSession(bad),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
     // Raw wire type errors fail at the original decoder; absent/empty identities keep the native availability error.
-    const expected=typeof bad.conversation_session_id==='number' || typeof bad.session_id==='number' ?
-      /^HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID$/ : /NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/;
+    if(typeof bad.conversation_session_id==='number'||typeof bad.session_id==='number')
+      assert.throws(()=>decodeNativeRun(bad,nativeProfileHome,nativeProof.run_id),error=>assertIdentityError(error,true));
     await assert.rejects(f.out.seal(f.ctx,bad),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
   }
 });
@@ -95,13 +108,14 @@ test('legacy or malformed create stays in existing reconciliation owner without 
 test('terminal owner notifies and removes existing subscribers when native identity parsing fails',async t=>{
   for(const fields of invalidFields){const f=await setup(t,nativeProof,true);
     await eventually(()=>!!f.admission.find(nativeProof.run_id,scope));
+    const malformed=damaged(fields),invalidPrimitive=typeof malformed.conversation_session_id==='number'||typeof malformed.session_id==='number';
     let notifications=0;const notified=Promise.withResolvers<void>();
     await f.runtime.subscribeResult(f.trusted,scope,f.submitted.processed_event.processed_event_id,
       async()=>assert.fail('invalid native identity cannot deliver a result'),error=>{
-        assert.match(String(error),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
+        assertIdentityError(error,invalidPrimitive);
         notifications++;notified.resolve();});
     const entry=f.admission.find(nativeProof.run_id,scope)!;
-    await assert.rejects(f.owner()(entry,damaged(fields)),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);await notified.promise;
-    await assert.rejects(f.owner()(entry,damaged(fields)),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);assert.equal(notifications,1);assert.equal(f.errors.length,2);
+    await assert.rejects(f.owner()(entry,malformed,false),error=>assertIdentityError(error,invalidPrimitive));await notified.promise;
+    await assert.rejects(f.owner()(entry,damaged(fields),false),error=>assertIdentityError(error,invalidPrimitive));assert.equal(notifications,1);assert.equal(f.errors.length,2);
   }
 });

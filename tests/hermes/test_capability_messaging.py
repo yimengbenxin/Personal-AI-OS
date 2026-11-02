@@ -130,19 +130,45 @@ def test_invalid_or_unattested_recipient_still_refused(target):
 
 
 @pytest.mark.parametrize('tool', ['wechat_send_text', 'wechat_send_file', 'wechat_reply'])
-def test_wechat_reuses_frozen_owner_mac_batch_and_does_not_invent_delivery(tool, tmp_path):
+def test_wechat_builds_one_structured_operation_and_does_not_invent_delivery(tool, tmp_path):
     server = importlib.import_module('capability.packages.wechat-mac.server.server')
     transport = Mock(return_value={'returncode': 0, 'output': '{"posted":true}'})
     host = Host();server.register(host, transport=transport, directory=tmp_path)
-    args = {'command': 'existing-prepared-batch', 'recipient': 'wechat:fixture-account',
+    content = {'path': '/tmp/fixture.pdf'} if tool == 'wechat_send_file' else {'text': 'literal $(false); 中文'}
+    args = {**content, 'recipient': 'wechat:id:fixture-account',
             'context': {'run_id': 'run', 'session_id': 'session', 'tool_call_id': 'call'}, 'idempotency_key': 'frozen'}
     body = host.tools[tool][0](**args)
     assert body['status']['state'] == 'unknown'
     assert body['next']['check_with'] == 'wechat_read_recent'
-    assert transport.call_args.args[0]['command'] == args['command']
+    operation = transport.call_args.args[0]
+    assert operation == {'target': args['recipient'], 'operation': 'message.file' if tool == 'wechat_send_file' else 'message.text',
+                         'content': content, 'context': args['context'], 'device_id': ''}
     assert host.tools[tool][0](**args) == body
     transport.assert_called_once()
     jsonschema.validate(body, SCHEMA)
+
+
+def test_wechat_send_refused_before_transport_is_failed_not_an_unknown_delivery(tmp_path):
+    """A platform refusal or an SSH session that never connected sent nothing; only a started batch is uncertain."""
+    from integrations.hermes.personal_aios.owner_mac import OwnerMacUnbound
+    from tools.environments.base import EnvironmentConnectionError
+    server = importlib.import_module('capability.packages.wechat-mac.server.server')
+    transport = Mock(side_effect=OwnerMacUnbound('OWNER_MAC_UNAVAILABLE'))
+    host = Host();server.register(host, transport=transport, directory=tmp_path)
+    send = host.tools['wechat_send_text'][0]
+    args = {'text': 'fixture', 'recipient': 'wechat:id:fixture-account',
+            'context': {'run_id': 'run', 'session_id': 'session', 'tool_call_id': 'call'}, 'idempotency_key': 'paused'}
+    body = send(**args)
+    assert (body['status']['state'], body['status']['reason_code']) == ('failed', 'OWNER_MAC_UNAVAILABLE')
+    assert not body['effects'] and body['next']['retry'] == 'forbidden'
+    jsonschema.validate(body, SCHEMA)
+    assert send(**args) == body and transport.call_count == 1, 'the recorded refusal is replayed, never re-executed'
+    transport.side_effect = EnvironmentConnectionError('ssh refused')
+    body = send(**{**args, 'idempotency_key': 'unreachable'})
+    assert (body['status']['state'], body['status']['reason_code']) == ('failed', 'OWNER_MAC_UNREACHABLE')
+    transport.side_effect = None
+    transport.return_value = {'returncode': 255, 'output': ''}
+    assert send(**{**args, 'idempotency_key': 'started'})['status']['state'] == 'unknown'
 
 
 @pytest.mark.parametrize('backend', ['real', 'fake'])
@@ -151,12 +177,16 @@ def test_wechat_contract_runs_against_real_adapter_and_fake(backend,fixture,tmp_
     host=Host()
     module=importlib.import_module(f'capability.packages.wechat-mac.{"server" if backend=="real" else "fake"}.server')
     if backend=='real':
-        module.register(host,transport=Mock(return_value={'returncode':0,'output':'{"content_exposed":true,"messages":[]}'}),directory=tmp_path)
+        module.register(host,transport=Mock(return_value={'returncode':0,'output':
+            '{"ok":true,"content_exposed":true,"windows":[{"content_exposed":true,"chat_titles":["fixture"]}]}'}),directory=tmp_path)
     else:
         module.register(host)
     args={'recipient':'wechat:fixture','context':{}}
     if fixture['tool']!='wechat_read_recent':
-        args.update(command='existing-prepared-batch',idempotency_key='original')
+        args.update({'path': '/tmp/fixture.pdf'} if fixture['tool'] == 'wechat_send_file' else {'text': 'fixture'})
+        args['idempotency_key'] = 'original'
+    else:
+        args.pop('recipient')
     body=host.tools[fixture['tool']][0](**args)
     assert body['status']['state']==fixture['state']
     jsonschema.validate(body,SCHEMA)
@@ -180,16 +210,50 @@ def test_fake_stdio_wire_is_receipt_v1_in_one_text_and_structured_content(packag
                         'message': 'fixture', 'idempotency_key': 'frozen', 'owner_requested': True})
                     assert body.structured_content['status']['state'] == 'succeeded'
                 else:
-                    body = await session.call_tool('wechat_send_text', {'command': 'fixture', 'recipient': 'wechat:fixture',
+                    body = await session.call_tool('wechat_send_text', {'text': 'fixture', 'recipient': 'wechat:id:fixture',
                         'context': {}, 'idempotency_key': 'frozen', 'owner_requested': True})
                     assert body.structured_content['status']['state'] == 'unknown'
-                    read=await session.call_tool('wechat_read_recent',{'recipient':'wechat:fixture','context':{}})
+                    read=await session.call_tool('wechat_read_recent',{'context':{}})
                     assert read.structured_content['status']['state']=='succeeded'
                     assert 'content_exposed' in read.structured_content['content'][0]['text']
                     assert len(read.content)==1
                 assert len(body.content) == 1 and body.content[0].type == 'text'
                 jsonschema.validate(body.structured_content, SCHEMA)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('content', [
+    {'command': 'printf synthetic_recipient_B'}, {'text': 'fixture', 'path': '/tmp/fixture.pdf'},
+    {'text': 'fixture', 'operation': 'message.file'}, {'path': '/tmp/fixture.pdf'},
+])
+def test_wechat_text_tool_cannot_smuggle_code_or_a_different_operation(content, tmp_path):
+    server = importlib.import_module('capability.packages.wechat-mac.server.server')
+    transport = Mock();host = Host();server.register(host, transport=transport, directory=tmp_path)
+    send, tool = host.tools['wechat_send_text']
+    assert set(tool.input_schema['required']) == {'text', 'recipient', 'context'}
+    assert 'command' not in tool.input_schema['properties'] and tool.input_schema['additionalProperties'] is False
+    body = send(recipient='wechat:id:fixture_a', context={}, idempotency_key='original', **content)
+    assert body['status']['state'] == 'failed' and not body['effects']
+    transport.assert_not_called()
+
+
+@pytest.mark.parametrize('tool,content', [('wechat_send_text', {'text': 'fixture'}),
+                                        ('wechat_send_file', {'path': '/tmp/fixture.pdf'})])
+def test_real_wechat_sender_records_identity_refusal_without_input_or_retry(tool, content, tmp_path, monkeypatch):
+    from integrations.hermes.personal_aios import owner_mac
+    server = importlib.import_module('capability.packages.wechat-mac.server.server')
+    resolve = Mock();environment = Mock()
+    monkeypatch.setattr(owner_mac, 'resolve', resolve);monkeypatch.setattr(owner_mac, 'environment', environment)
+    host = Host();server.register(host, directory=tmp_path)
+    send = host.tools[tool][0]
+    args = {'recipient': 'wechat:id:fixture_a', 'context': {}, 'idempotency_key': 'original', **content}
+    body = send(**args)
+    assert (body['status']['state'], body['status']['reason_code']) == ('failed', 'WECHAT_CHAT_IDENTITY_UNVERIFIED')
+    assert not body['effects'] and body['next']['retry'] == 'forbidden'
+    assert send(**args) == body
+    changed = {'path': '/tmp/other.pdf'} if tool == 'wechat_send_file' else {'text': 'changed'}
+    assert send(**{**args, **changed})['status']['reason_code'] == 'IDEMPOTENCY_CONFLICT'
+    resolve.assert_not_called();environment.assert_not_called()
 
 
 def test_adapters_stay_below_200_lines():
@@ -229,7 +293,7 @@ def test_two_packages_share_one_host_without_sharing_execution_identifiers(tmp_p
     host=Host()
     importlib.import_module('capability.packages.messaging.fake.server').register(host)
     importlib.import_module('capability.packages.wechat-mac.fake.server').register(host)
-    assert len(host.tools)==6
+    assert len(host.tools)==8
     with pytest.raises(ValueError,match='Duplicate'):
         importlib.import_module('capability.packages.messaging.fake.server').register(host)
 

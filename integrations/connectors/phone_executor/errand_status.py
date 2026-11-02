@@ -41,6 +41,13 @@ def _terminal_record(folder: Path, job_id: str, now: float, *, recent_only: bool
                 continue
             except (OSError, ValueError):
                 return finished, record if isinstance(record, dict) else None, False
+    try:
+        with (folder / f"{job_id}.running.json").open() as stream:
+            running = json.load(stream)
+        if isinstance(running, dict):
+            return now, {**running, "_orphan_running": True}, False
+    except (OSError, ValueError):
+        pass
     return finished, None, False
 
 def terminal_records(folder: Path, now: float, *, job_id: str | None = None) -> list:
@@ -48,7 +55,7 @@ def terminal_records(folder: Path, now: float, *, job_id: str | None = None) -> 
     # Keep the existing dedup reader's union across the gateway's finite rename family.
     for _ in TERMINAL_STATES:
         identities.update(path.name.rsplit(".", 2)[0] for path in folder.iterdir()
-                          if path.name.startswith("job-") and any(path.name.endswith(f".{state}.json") for state in TERMINAL_STATES.values()))
+                          if path.name.startswith("job-") and any(path.name.endswith(f".{state}.json") for state in (*TERMINAL_STATES.values(), "running")))
     if job_id is not None:
         identities.intersection_update({job_id})
     return [(jid, _terminal_record(folder, jid, now, recent_only=job_id is None)) for jid in identities]
@@ -62,13 +69,17 @@ def job_status(spool: str | None, running: dict, principal_id: str, *, job_id: s
     now = time.time()
     jobs = {jid: {"job_id": jid, "app": job["app"], "task": job["goal"][:120], "state": job["state"],
                   "seconds": int(now - job["since"]), **step_trace.snapshot(job),
-                  **{key: job[key] for key in ("capability_receipt", "receipt_revision", "task_type") if key in job},
+                  **{key: job[key] for key in ("capability_receipt", "receipt_revision", "task_type", "storage_error") if key in job},
                   **({"self_check_of": job["self_check_of"]} if "self_check_of" in job else {})}
             for jid, job in running.items() if job["principal_id"] == principal_id and (job_id is None or jid == job_id)}
     if spool and Path(spool).exists():
         for jid, (_, record, verified) in sorted(terminal_records(Path(spool), now, job_id=job_id), key=lambda item: item[1][0], reverse=True):
+            if jid in running and running[jid].get("state") == "finishing":
+                continue
             if not verified:
-                raise ValueError("ERRAND_TERMINAL_UNREADABLE")
+                if jid in running and record and record.get("_orphan_running"):
+                    continue
+                raise ValueError("ERRAND_RUNNING_UNRESOLVED" if record and record.get("_orphan_running") else "ERRAND_TERMINAL_UNREADABLE")
             if record is not None and record["principal_id"] == principal_id:
                 reason = record.get("terminal_reason")  # Legacy records can omit the reason.
                 jobs[jid] = {"job_id": jid, "app": record.get("app"), "task": record["task"][:120],

@@ -18,28 +18,97 @@ spec.loader.exec_module(fake)
 from mijia import create_server
 
 
-def test_wechat_closed_schema_and_bound_read_proof(tmp_path):
+@pytest.mark.parametrize('observation', [
+    {'ok': True, 'content_exposed': True, 'windows': [
+        {'content_exposed': True, 'chat_titles': ['other'], 'recent_visible_messages': ['fixture']}]},
+    {'ok': True, 'content_exposed': True, 'windows': [
+        {'content_exposed': True, 'chat_titles': ['fixture'], 'recent_visible_messages': []}]},
+    {'ok': True, 'content_exposed': True, 'windows': [
+        {'content_exposed': True, 'chat_titles': ['fixture']},
+        {'content_exposed': True, 'chat_titles': ['other']}]},
+    {'ok': True, 'content_exposed': False, 'windows': []},
+    {'ok': True, 'content_exposed': True, 'windows': []},
+    {'ok': False, 'content_exposed': True, 'windows': []},
+    {'content_exposed': True, 'messages': []},
+    [], 'malformed-success',
+], ids=['wrong-chat', 'matching-display-name', 'multiple-chats', 'empty',
+        'inconsistent-exposure', 'primitive-error', 'missing-windows', 'wrong-shape', 'malformed-json'])
+def test_wechat_read_cannot_attest_a_stable_recipient(observation, tmp_path):
     module = importlib.import_module('capability.packages.wechat-mac.server.server')
-    transport = Mock(return_value={'returncode': 0, 'output': '{"content_exposed":true,"messages":[]}'})
+    output = observation if isinstance(observation, str) else json.dumps(observation)
+    transport = Mock(return_value={'returncode': 0, 'output': output})
     host = Host();module.register(host, transport=transport, directory=tmp_path)
     send, _ = host.tools['wechat_send_text']
     read, tool = host.tools['wechat_read_recent']
     assert tool.input_schema['additionalProperties'] is False
     assert 'check_for' in tool.input_schema['properties']
-    args = {'command': 'fixture', 'recipient': 'wechat:fixture', 'context': {}, 'idempotency_key': 'original'}
+    args = {'text': 'fixture', 'recipient': 'wechat:fixture', 'context': {}, 'idempotency_key': 'original'}
     original = send(**args)
     assert original['effects'][0]['ref'] == 'original'
     assert original['effects'][0]['verification'] == 'unknown'
     proof = read(recipient='wechat:fixture', context={}, check_for='original')
     jsonschema.validate(proof, SCHEMA)
-    assert proof['effects'][0]['kind'] == 'observe'
-    assert proof['effects'][0]['target'] == original['effects'][0]['target']
-    assert proof['effects'][0]['ref'] == 'original'
-    assert not read(recipient='wechat:fixture', context={})['effects']
+    assert proof['status']['state'] == 'unknown'
+    assert not proof['effects']
+    assert proof['next']['retry'] == 'after_check'
+    assert proof['unknowns']
+    assert transport.call_args.args[0] == {
+        'read_recent': True, 'target': 'wechat:fixture', 'context': {}, 'device_id': ''}
+    assert send(**args) == original
+    assert transport.call_count == 2, 'same-call replay must not execute another send'
+
+
+def test_wechat_observation_without_reconciliation_and_transport_failures(tmp_path):
+    module = importlib.import_module('capability.packages.wechat-mac.server.server')
+    observed = {'ok': True, 'content_exposed': True, 'windows': [
+        {'content_exposed': True, 'chat_titles': ['fixture'], 'recent_visible_messages': ['visible text']}]}
+    transport = Mock(return_value={'returncode': 0, 'output': json.dumps(observed)})
+    host = Host();module.register(host, transport=transport, directory=tmp_path)
+    read, _ = host.tools['wechat_read_recent']
+    unbound = read(context={})
+    assert unbound['status']['state'] == 'succeeded'
+    assert not unbound['effects']
+    assert json.loads(unbound['content'][0]['text']) == observed
+    bound = read(recipient='wechat:fixture', context={}, check_for='original')
+    assert bound['status']['reason_code'] == 'WECHAT_CHAT_IDENTITY_UNVERIFIED'
+    assert bound['content'] == unbound['content']
+    assert read(recipient='wechat:fixture', context={})['status']['state'] == 'unknown'
     transport.return_value = {'returncode': 1, 'output': ''}
     assert not read(recipient='wechat:fixture', context={}, check_for='original')['effects']
-    transport.side_effect = TimeoutError('fixture')
-    assert not read(recipient='wechat:fixture', context={}, check_for='original')['effects']
+
+
+def test_wechat_read_outcomes_are_typed_where_they_arise_and_defects_are_not_transport_failures(tmp_path):
+    """RQ-142: a missing deployment value, a platform refusal and a primitive failure were all reported as
+    TRANSPORT_DISCONNECTED; only a dropped SSH session may say so."""
+    from integrations.hermes.personal_aios.owner_mac import OwnerMacUnbound
+    from tools.environments.base import EnvironmentConnectionError
+    module = importlib.import_module('capability.packages.wechat-mac.server.server')
+    transport = Mock()
+    host = Host();module.register(host, transport=transport, directory=tmp_path)
+    read, _ = host.tools['wechat_read_recent']
+    def outcome(**result):
+        transport.side_effect, transport.return_value = None, result
+        body = read(recipient='wechat:fixture', context={}, check_for='original')
+        jsonschema.validate(body, SCHEMA)
+        assert not body['effects']
+        return body['status']['state'], body['status']['reason_code']
+    assert outcome(returncode=255, output='') == ('unknown', 'TRANSPORT_DISCONNECTED')
+    assert outcome(returncode=124, output='', hermes_timed_out=True) == ('unknown', 'WECHAT_READ_TIMEOUT')
+    assert outcome(returncode=127, output='') == ('failed', 'WECHAT_PRIMITIVE_MISSING')
+    failure = json.dumps({'ok': False, 'error': 'WeChat is not frontmost; no input posted'})
+    assert outcome(returncode=1, output=failure) == ('failed', 'WECHAT_READ_FAILED')
+    assert read(context={})['content'] == [
+        {'key': 'primitive_error', 'text': 'WeChat is not frontmost; no input posted', 'provenance': 'observed'}]
+    for raised, expected in [(OwnerMacUnbound('OWNER_MAC_UNAVAILABLE'), ('failed', 'OWNER_MAC_UNAVAILABLE')),
+                             (EnvironmentConnectionError('ssh refused'), ('failed', 'OWNER_MAC_UNREACHABLE'))]:
+        transport.side_effect = raised
+        body = read(recipient='wechat:fixture', context={})
+        assert (body['status']['state'], body['status']['reason_code']) == expected
+    # The production failure: the shared host lacked PAIOS_INTEGRATION_PORT and the KeyError read as a disconnect.
+    for defect in (KeyError('PAIOS_INTEGRATION_PORT'), TimeoutError('fixture')):
+        transport.side_effect = defect
+        with pytest.raises(type(defect)):
+            read(recipient='wechat:fixture', context={})
 
 
 @pytest.mark.asyncio

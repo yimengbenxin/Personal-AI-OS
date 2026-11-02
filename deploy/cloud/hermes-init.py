@@ -1,13 +1,17 @@
 """Compose the cloud product with owner transport, runtime state and deployment paths."""
 import copy
+import hashlib
+import hmac
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 import yaml
@@ -15,7 +19,6 @@ from dotenv import dotenv_values, unset_key
 
 SECRETS = Path('/run/secrets')
 ACCESS = Path('/run/workshop-access')
-EXECUTOR_MODELS = Path('/etc/paios/executor-models.json')
 
 
 # Imported homes retain runtime choices. Model transport belongs to the settings authority.
@@ -23,7 +26,20 @@ RUNTIME_KEYS = ('_config_version', 'command_allowlist', 'known_plugin_toolsets',
                 'known_builtin_toolsets', 'tool_gateway_declined_tools', 'timezone')
 
 
-def compose_config(product, existing):
+def owner_defaults(defaults, existing):
+    """Owner values win; product fills only missing native policy settings."""
+    if not isinstance(defaults, dict) or not isinstance(existing, dict):
+        raise ValueError('HERMES_CONFIG_MAPPING_REQUIRED')
+    result = copy.deepcopy(defaults)
+    for key, value in existing.items():
+        result[key] = (owner_defaults(result[key], value)
+            if isinstance(result.get(key), dict) and isinstance(value, dict) else copy.deepcopy(value))
+    return result
+
+
+def compose_config(product, existing, *, preserve_owner=False):
+    if preserve_owner:
+        return owner_defaults(product, existing)
     config = copy.deepcopy(product)
     config.setdefault('memory', {}).update(memory_enabled=False, user_profile_enabled=False)
     for field in RUNTIME_KEYS:
@@ -40,12 +56,226 @@ def compose_config(product, existing):
     return config
 
 
-def transport(config, path):
+def model_transport_policy():
+    root = Path(os.environ.get('PAIOS_APP_ROOT', Path(__file__).parents[2]))
     spec = importlib.util.spec_from_file_location('model_transport',
-        Path(os.environ.get('PAIOS_APP_ROOT', Path(__file__).parents[2])) / 'integrations/hermes/personal_aios/model_transport.py')
+        root / 'integrations/hermes/personal_aios/model_transport.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.projected_config(config, path)
+    return root, module
+
+
+def transport(config, path, *, preserve_owner=False):
+    root, module = model_transport_policy()
+    result = module.projected_config(config, path)
+    if not preserve_owner:
+        return result
+    fields = set(json.loads((root / 'integrations/hermes/personal_aios/model-settings-projection-fields.json').read_text()))
+
+    def route(previous, selected):
+        # Remove every old selector BEFORE combining native policy and authoritative route.
+        policy = {key: value for key, value in previous.items() if key not in fields}
+        combined = owner_defaults(selected, policy)
+        combined.update({key: copy.deepcopy(value) for key, value in selected.items() if key in fields})
+        if not selected and fields.intersection(previous):
+            combined['enabled'] = False
+        return combined
+
+    for section in ('delegation', 'cron'):
+        result[section] = route(config.get(section, {}), result.get(section, {}))
+    previous, selected = config.get('auxiliary', {}), result.get('auxiliary', {})
+    result['auxiliary'] = owner_defaults(selected, previous)
+    for role in previous.keys() | selected.keys():
+        old, new = previous.get(role, {}), selected.get(role, {})
+        if isinstance(old, dict) and isinstance(new, dict):
+            result['auxiliary'][role] = route(old, new)
+    previous, selected = config.get('workshop', {}), result.get('workshop', {})
+    result['workshop'] = owner_defaults(selected, previous)
+    if 'repair' in previous or 'repair' in selected:
+        result['workshop']['repair'] = route(previous.get('repair', {}), selected.get('repair', {}))
+    result['secrets'] = {**copy.deepcopy(config.get('secrets', {})), **result['secrets']}
+    from hermes_cli.runtime_provider import validate_agent_route_contexts
+    validate_agent_route_contexts(result)
+    return result
+
+
+# N15's Mac start exported these key_env names from these owner key files (its only credential owner).
+LEGACY_MAC_KEY_FILES = {'PAIOS_DEEPSEEK_API_KEY': 'deepseek.key', 'PAIOS_SILICONFLOW_API_KEY': 'siliconflow.key'}
+
+
+def legacy_mac_credential_prover(runtime, projection_path):
+    """Prove an existing key_env and the authority's key name hold the same key, in memory only."""
+    import hmac
+    _, module = model_transport_policy()
+    projection = module.read_projection(projection_path)
+    handles = {binding['name']: binding['handle'] for binding in projection['credentials']}
+
+    def prove(existing_name, proposed_name):
+        source = LEGACY_MAC_KEY_FILES.get(existing_name)
+        if source is None or proposed_name not in handles:
+            return False
+        actual = (Path(runtime) / 'secrets' / source).read_text().strip()
+        return hmac.compare_digest(actual.encode(), module.credential(projection, handles[proposed_name]).encode())
+    return prove
+
+
+def resolved_routes(config, tasks=()):
+    """Every route the locked Hermes runs for config, by its own resolvers in a private home; credentials as names."""
+    route_module = Path(__file__).with_name('hermes_routes.py')
+    spec = importlib.util.spec_from_file_location('hermes_routes', route_module)
+    routes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(routes)
+    names = set()
+
+    def collect(value):
+        if isinstance(value, dict):
+            names.update(item for key, item in value.items() if key in {'key_env', 'api_key_env'} and isinstance(item, str))
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+    collect(config)
+    with tempfile.TemporaryDirectory(prefix='paios-routes-') as home:
+        # The secret source is not a route; the private home keeps the owner's own home and keys out of reach.
+        (Path(home) / 'config.yaml').write_text(yaml.safe_dump({key: value for key, value in config.items() if key != 'secrets'}))
+        environment = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': os.environ.get('PYTHONPATH', ''),
+                       'HOME': home, 'HERMES_HOME': home, 'LANG': 'en_US.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1',
+                       **{name: routes.ROUTE_KEY_PREFIX + name for name in names}}
+        result = subprocess.run([sys.executable, str(route_module), *sorted(tasks)], env=environment, capture_output=True, text=True,
+                                timeout=120)
+    if result.returncode:
+        raise ValueError('MODEL_SETTINGS_CONTINUITY_ROUTE_UNRESOLVED: ' + (result.stderr.strip().splitlines() or [''])[-1][:200])
+    return json.loads(result.stdout)
+
+
+def require_mac_model_continuity(existing, selected, prove_credential=None):
+    """A fresh home takes the approved authority values; an owner home must prove routes and credentials equal."""
+    root, module = model_transport_policy()
+    identity = selected['model_settings']
+    managed = existing.get('model_settings')
+    if isinstance(managed, dict) and managed:
+        if any(managed.get(key) != identity[key] for key in ('environment_id', 'profile', 'group')):
+            raise ValueError('MODEL_SETTINGS_CONTINUITY_IDENTITY_MISMATCH')
+        if type(managed.get('revision')) is not int or not 0 <= managed['revision'] <= identity['revision']:
+            raise ValueError('MODEL_SETTINGS_CONTINUITY_STALE_PROJECTION')
+        return
+    if not module.TRANSPORT_FIELDS.intersection(existing):
+        return
+    if not isinstance(existing.get('model'), dict) or not existing['model'].get('default'):
+        raise ValueError('MODEL_SETTINGS_CONTINUITY_ACTUAL_IMPORT_REQUIRED: capture actual model configuration before startup')
+
+    def inline_credentials(value):
+        if isinstance(value, dict):
+            return any(key in {'api_key', 'key_cmd'} or inline_credentials(item) for key, item in value.items())
+        return isinstance(value, list) and any(inline_credentials(item) for item in value)
+
+    def safe_value(value, field):
+        if field not in {'model', 'base_url', 'api_mode'} or not isinstance(value, str):
+            return '<not displayed>' if value is not missing else '<none>'
+        if field == 'base_url':
+            from urllib.parse import urlsplit, urlunsplit
+            url = urlsplit(value)
+            return urlunsplit((url.scheme, url.netloc.rsplit('@', 1)[-1], url.path, '', ''))
+        return value
+
+    # Routes, not formats: both sides go through the locked Hermes's own resolution before they are compared.
+    differences, credentials, missing = [], set(), object()
+    # Auxiliary requests may carry the provider-level body fields named there,
+    # exactly as the provider entry the request goes to declares them. Nothing else is ever accepted.
+    approval = json.loads((root / 'deploy/mac-product/model-settings-mac-approval.json').read_text())['difference']
+
+    def approved(path, actual, proposed):
+        role, _, rest = path.partition('/')
+        field = rest.removeprefix('parameters/')
+        if not (role.startswith(approval['roles'] + '.') and rest == 'parameters/' + field and field in approval['fields']
+                and actual is missing and isinstance(after.get(role), dict)):
+            return False
+        bodies = [entry.get('extra_body') or {} for entry in (selected.get('providers') or {}).values()
+                  if isinstance(entry, dict) and str(entry.get('api', '')).rstrip('/') == after[role].get('base_url')]
+        return len(bodies) == 1 and field in bodies[0] and bodies[0][field] == proposed
+    def compare(actual, proposed, path):
+        if path.endswith('/credential') and isinstance(actual, str) and isinstance(proposed, str):
+            if actual != proposed:
+                credentials.add((path, actual, proposed))
+        elif isinstance(actual, dict) and isinstance(proposed, dict):
+            for key in sorted(actual.keys() | proposed.keys()):
+                compare(actual.get(key, missing), proposed.get(key, missing), path + '/' + key)
+        elif isinstance(actual, list) and isinstance(proposed, list) and len(actual) == len(proposed):
+            for index, (old, new) in enumerate(zip(actual, proposed)):
+                compare(old, new, path + '/' + str(index))
+        elif actual != proposed and not approved(path, actual, proposed):
+            field = path.rsplit('/', 1)[-1]
+            differences.append({'path': path, 'actual': safe_value(actual, field), 'proposed': safe_value(proposed, field)})
+    # Both sides resolve the same auxiliary tasks: one the other side names explicitly runs as "auto" on this side.
+    tasks = {task for config in (existing, selected) for task, value in (config.get('auxiliary') or {}).items()
+             if isinstance(value, dict)}
+    before, after = resolved_routes(existing, tasks), resolved_routes(selected, tasks)
+    for role in sorted(before.keys() | after.keys()):
+        compare(before.get(role, missing), after.get(role, missing), role)
+    if differences:
+        raise ValueError('MODEL_SETTINGS_CONTINUITY_DIFFERENCE: ' + json.dumps(differences, ensure_ascii=False))
+    transport = [{key: config[key] for key in module.TRANSPORT_FIELDS if key in config} for config in (existing, selected)]
+    if any(inline_credentials(value) for value in transport) or credentials and prove_credential is None:
+        raise ValueError('MODEL_SETTINGS_CONTINUITY_CREDENTIAL_PROOF_REQUIRED: controlled actual import must bind credential mappings')
+    unproven = sorted({path for path, actual, proposed in credentials if not prove_credential(actual, proposed)})
+    if unproven:
+        raise ValueError('MODEL_SETTINGS_CONTINUITY_CREDENTIAL_MISMATCH: ' + json.dumps(unproven))
+
+
+def sync_config_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def replace_config_bytes(path, content, *, expected=None, check_current=False):
+    """Strict same-filesystem replacement; caller has stopped configuration writers."""
+    target = path.resolve()
+    fd, temporary = tempfile.mkstemp(prefix='.' + target.name + '.', dir=target.parent)
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        if check_current and (target.read_bytes() if target.exists() else None) != expected:
+            raise ValueError('HERMES_CONFIG_CHANGED')
+        os.replace(temporary, target)
+        sync_config_directory(target.parent)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def persist_mac_config(path, rendered, original):
+    """Save exact protected preimage and CAS postimage before replacing the owner config."""
+    if (path.read_bytes() if path.exists() else None) != original:
+        raise ValueError('HERMES_CONFIG_CHANGED')
+    if original == rendered:
+        return None
+    saved = None
+    if original is not None:
+        backups = path.parent / 'backups/config'
+        backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+        backups.chmod(0o700)
+        saved = Path(tempfile.mkdtemp(prefix='mac-model-settings.', dir=backups))
+        replace_config_bytes(saved / 'before.yaml', original)
+        replace_config_bytes(saved / 'after.yaml', rendered)
+        replace_config_bytes(saved / 'target.json', json.dumps(str(path.resolve())).encode())
+        for directory in (saved, backups, backups.parent, path.parent):
+            sync_config_directory(directory)
+    replace_config_bytes(path, rendered, expected=original, check_current=True)
+    return saved
+
+
+def restore_mac_config(path, saved):
+    """Explicit stopped-writer recovery; a later owner edit or model activation refuses."""
+    if json.loads((saved / 'target.json').read_text()) != str(path.resolve()):
+        raise ValueError('HERMES_CONFIG_RESTORE_TARGET_MISMATCH')
+    before, after = (saved / 'before.yaml').read_bytes(), (saved / 'after.yaml').read_bytes()
+    replace_config_bytes(path, before, expected=after, check_current=True)
 
 
 def seed_config(home, product_config):
@@ -80,8 +310,6 @@ def agentbay_phone(home, integration, provider):
             'PAIOS_PHONE_PROVIDER': provider, 'PAIOS_AGENTBAY_IMAGE': os.environ['PAIOS_AGENTBAY_IMAGE'],
             'PAIOS_AGENTBAY_KEY_FILE': str(SECRETS / 'agentbay.key'),
             'PAIOS_AGENTBAY_ADBKEY': str(SECRETS / 'agentbay.adbkey'),
-            'PAIOS_DEEPSEEK_KEY_FILE': str(SECRETS / 'deepseek.key'),
-            'PAIOS_SILICONFLOW_KEY_FILE': str(SECRETS / 'siliconflow.key'),
             'PAIOS_MOBILERUN_CONFIG': str(executor / 'mobilerun-config.example.yaml'),
             'PAIOS_AGENTBAY_STATE': str(home / 'agentbay-session.json'),
             'PAIOS_AGENTBAY_CONTEXT_PREFIX': os.environ.get('PAIOS_AGENTBAY_CONTEXT_PREFIX', 'paios-app-'),
@@ -94,8 +322,6 @@ def mac_android_phone(home, integration, provider):
         'args': [str(executor / 'server.py')], 'cwd': str(executor), 'env': {
             'PAIOS_PHONE_PROVIDER': provider,
             'PAIOS_INTEGRATION_PORT': os.environ['PAIOS_INTEGRATION_PORT'],
-            'PAIOS_DEEPSEEK_KEY_FILE': str(SECRETS / 'deepseek.key'),
-            'PAIOS_SILICONFLOW_KEY_FILE': str(SECRETS / 'siliconflow.key'),
             'PAIOS_MOBILERUN_CONFIG': str(executor / 'mobilerun-config.example.yaml'),
             'PAIOS_ERRAND_SPOOL': '/var/lib/paios/state/errands'}, 'timeout': 660}
 
@@ -117,27 +343,88 @@ def phone_runtime(home, integration, provider, *, time_zone, packaged=True):
     phone['env'].update(payment_environment(), PAIOS_TIME_ZONE=time_zone)
     if packaged:
         phone['env']['PAIOS_INTEGRATION_PORT'] = os.environ['PAIOS_INTEGRATION_PORT']
-    if os.environ.get('PAIOS_DEPLOYMENT') == 'single-host' and os.environ.get('PAIOS_STAGE') != 'staging':
-        roles = json.loads(EXECUTOR_MODELS.read_text())
-        for role in ('executor_fast', 'executor_thorough'):
-            if role not in roles:
-                raise ValueError('Phone requires ' + ', '.join(f'PAIOS_{role.upper()}_{field}' for field in ('MODEL', 'BASE_URL', 'API_KEY')))
-        phone_config = yaml.safe_load((integration.parents[1] / 'connectors/phone_executor/mobilerun-config.example.yaml').read_text())
-        phone_env = phone['env']
-        for name, profile in phone_config['llm_profiles'].items():
-            role = 'executor_thorough' if name == 'thorough' else 'executor_fast'
-            route = roles[role]
-            variable = f'PAIOS_{role.upper()}_KEY_FILE'
-            profile.update(provider='OpenAILike', model=route['model'], base_url=route['base_url'],
-                kwargs={'is_chat_model': True, 'is_function_calling_model': True, 'api_key_file_env': variable})
-            phone_env[variable] = route['key_file']
-        path = home / 'mobilerun-config.yaml'
-        path.touch(mode=0o600, exist_ok=True)
-        path.write_text(yaml.safe_dump(phone_config, sort_keys=False))
-        path.chmod(0o600)
-        os.chown(path, 10000, 10000)
-        phone_env['PAIOS_MOBILERUN_CONFIG'] = str(path)
+    phone['env'].update(
+        PAIOS_MODEL_SETTINGS_SERVICE_URL=os.environ.get('PAIOS_MODEL_SETTINGS_SERVICE_URL') or
+            f"http://127.0.0.1:{os.environ['PAIOS_INTEGRATION_PORT']}",
+        PAIOS_MODEL_SETTINGS_TOKEN_FILE=os.environ.get('PAIOS_MODEL_SETTINGS_TOKEN_FILE') or
+            str(SECRETS / 'model-settings-service.key'))
     return phone
+
+
+def scope_profiles(home, config, build, integration):
+    """Provision native data/authentication boundaries without cloning the owner's home."""
+    profiles = ('yimi-guest', 'yimi-uncertain', 'yimi-care', 'yimi-build')
+    # Imported persistent paths must not redirect a named profile into owner data.
+    # Check every profile before the first write, including later build destinations.
+    owner = home.stat()
+    directories = {(owner.st_dev, owner.st_ino)}
+    paths = [home / 'profiles']
+    for profile in profiles:
+        target = home / 'profiles' / profile
+        paths.extend((target, target / 'workspace', target / 'plugins'))
+    for path in paths:
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            continue
+        identity = (entry.st_dev, entry.st_ino)
+        if not stat.S_ISDIR(entry.st_mode) or identity in directories:
+            raise ValueError(f'Native profile boundary: directory alias or invalid directory: {path}')
+        directories.add(identity)
+    for profile in profiles:
+        for name in ('config.yaml', '.env', 'gateway-internal.key'):
+            path = home / 'profiles' / profile / name
+            try:
+                entry = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(entry.st_mode):
+                raise ValueError(f'Native profile boundary: invalid file destination: {path}')
+    keys = {name: (SECRETS / file).read_text().strip() for name, file in
+            (('api', 'hermes-api.key'), ('internal', 'hermes-internal.key'))}
+    for profile in profiles:
+        target = home / 'profiles' / profile
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        workspace = target / 'workspace'
+        workspace.mkdir(mode=0o700, exist_ok=True)
+        if profile == 'yimi-build':
+            scoped = copy.deepcopy(build)
+        else:
+            scoped = transport({field: copy.deepcopy(config[field]) for field in
+                ('agent', 'network', 'security', 'approvals', 'timezone', 'compression', 'tools', 'display')
+                if field in config}, os.environ['PAIOS_MODEL_SETTINGS_PROJECTION'])
+            scoped['terminal'] = {'backend': 'local', 'cwd': str(workspace)}
+            scoped['skills'] = {'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True}
+            scoped['platform_toolsets'] = {'api_server': ['memory', 'session_search', 'skills', 'delegation', 'web']}
+        scoped.setdefault('skills', {})['cross_profile_hints'] = False
+        native_tools = scoped.setdefault('platform_toolsets', {}).setdefault('api_server', [])
+        if 'personal_aios' not in native_tools:
+            native_tools.append('personal_aios')
+        scoped.update(memory={'provider': 'personal_aios', 'memory_enabled': False, 'user_profile_enabled': False},
+                      sync={'enabled': False}, platforms={'api_server': {'enabled': True}})
+        scoped.setdefault('auxiliary', {}).setdefault('background_review', {})['enabled'] = False
+        derived = {kind: hmac.new(key.encode(), f'paios.hermes.profile.v1:{profile}'.encode(),
+                                 hashlib.sha256).hexdigest() for kind, key in keys.items()}
+        key_file = target / 'gateway-internal.key'
+        settings = {key: copy.deepcopy(config['personal_aios'][key]) for key in
+                    ('internal_base_url', 'capability_registry')}
+        settings.update(profile=profile, internal_key_file=str(key_file), capability_tools=[])
+        scoped['personal_aios'] = {**scoped.get('personal_aios', {}), **settings}
+        scoped['plugins'] = {'enabled': ['personal_aios', 'yimi-gateway'], 'entries': {
+            'personal_aios': {'allow_tool_override': True}, 'yimi-gateway': {'settings': settings}}}
+        plugins = target / 'plugins'
+        plugins.mkdir(mode=0o700, exist_ok=True)
+        bind_image_path(plugins / 'personal_aios', integration)
+        bind_image_path(plugins / 'yimi_gateway', integration.parent / 'yimi_gateway')
+        for path, text in ((target / 'config.yaml', yaml.safe_dump(scoped, allow_unicode=True, sort_keys=False)),
+                           (target / '.env', 'API_SERVER_KEY=' + derived['api'] + '\n'),
+                           (key_file, derived['internal'] + '\n')):
+            path.touch(mode=0o600, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o600)
+            os.chown(path, 10000, 10000)
+        for path in (home / 'profiles', target, workspace, plugins):
+            os.chown(path, 10000, 10000)
 
 
 def initialize(home, integration, product_config):
@@ -197,10 +484,10 @@ def initialize(home, integration, product_config):
                 unset_key(path, key)
             path.chmod(0o600)
             os.chown(path, 10000, 10000)
-    config.setdefault('personal_aios', {}).update(
+    config.setdefault('gateway', {})['multiplex_profiles'] = True
+    config.setdefault('personal_aios', {}).update(profile='default',
         internal_base_url=f"http://127.0.0.1:{os.environ['PAIOS_INTEGRATION_PORT']}",
         internal_key_file='/run/secrets/hermes-internal.key')
-    shared_skills = str(integration / 'shared-skills')
     product = json.loads(Path(os.environ['PAIOS_PRODUCT_CONFIG']).read_text())
     config['timezone'] = product['time_zone']
     spec = importlib.util.spec_from_file_location('capability_packages', integration.parents[2] / 'capability/packages/load.py')
@@ -214,20 +501,21 @@ def initialize(home, integration, product_config):
         runtime_bindings={'phone': phone} if phone else {})
     config['personal_aios']['capability_tools'] = package_tools
     config['plugins'].setdefault('entries', {}).setdefault('yimi-gateway', {})['settings'] = {
-        key: config['personal_aios'][key] for key in ('internal_base_url', 'internal_key_file', 'capability_tools')}
+        key: config['personal_aios'][key] for key in ('profile', 'internal_base_url', 'internal_key_file', 'capability_tools')}
     selection = product.get('capability_packages', {})
     config['personal_aios']['capability_registry'] = 'yimi' in selection.get('enabled', []) and 'yimi' in selection.get('gateway', [])
-    config['skills']['external_dirs'] = [str(integration / 'errands'), shared_skills, *package_skills]
+    config['personal_aios']['skill_groups'] = ['errands', 'shared-skills']
+    config['skills']['external_dirs'] = package_skills
     if single_host:
         disabled = set(config['skills'].get('disabled', []))
         if os.environ.get('PAIOS_ENABLE_WECHAT', '0') == '1':
-            disabled.discard('wechat')
+            disabled.discard('personal_aios:wechat')
         else:
-            disabled.add('wechat')
+            disabled.add('personal_aios:wechat')
         config['skills']['disabled'] = sorted(disabled)
-    config['terminal'] = {'backend': 'ssh', 'ssh_host': os.environ['PAIOS_WORKSHOP_HOST'],
+    config['terminal'] = {'backend': 'yimi-workshop', 'ssh_host': os.environ['PAIOS_WORKSHOP_HOST'],
         'ssh_user': 'root', 'ssh_port': 2222, 'ssh_key': str(home / 'workshop-ssh/owner_ed25519'),
-        'cwd': '/workshop', 'ssh_isolated': True}
+        'cwd': '/workshop', 'ssh_isolated': True, 'owner_out': True}
     authorized = []
     for name, command in [('id_ed25519', '/usr/local/bin/workshop-scope'),
                           ('owner_ed25519', '/usr/local/bin/workshop-scope --offline')]:
@@ -313,37 +601,31 @@ def initialize(home, integration, product_config):
             unavailable.add('vision')
         for platform, tools in config['platform_toolsets'].items():
             config['platform_toolsets'][platform] = [name for name in tools if name not in unavailable]
-    grantable = ['desktop', 'terminal', 'file']
-    config['personal_aios']['grantable_toolsets'] = grantable
-    for platform, tools in config['platform_toolsets'].items():
-        config['platform_toolsets'][platform] = [name for name in tools if name not in grantable]
-    if 'disabled_toolsets' in config['agent']:
-        config['agent']['disabled_toolsets'] = [name for name in config['agent']['disabled_toolsets'] if name not in grantable]
-    # Tool visibility is not authorization: children inherit the admitted scope and grants.
-    conversation = ['memory', 'session_search', 'skills', 'delegation', 'kanban']
-    execution = set(grantable) | set(config['mcp_servers']) | {'skills_hub', 'code_execution', 'effects'}
+    # Native children inherit the parent's enabled toolsets; the platform owns the conversation wire catalog.
+    execution = set(policy.GROWTH_TOOLSETS) | {'effects', 'paios_schedule', 'kanban', 'personal_aios'} | set(config['mcp_servers'])
     if desktop_enabled:
         execution.add('computer_use')
     for platform in ('api_server', 'api_server_background', 'cron'):
-        execution.update(config['platform_toolsets'].get(platform, []))
-        config['platform_toolsets'][platform] = list(conversation)
-    config['personal_aios']['delegated_toolsets'] = sorted(execution)
+        config['platform_toolsets'][platform] = sorted(set(config['platform_toolsets'].get(platform, [])) | execution)
+    if 'disabled_toolsets' in config['agent']:
+        config['agent']['disabled_toolsets'] = [name for name in config['agent']['disabled_toolsets'] if name not in execution]
     if 'phone' in config['mcp_servers']:
         config['mcp_servers']['phone']['env'].update(payment_environment())
     for server in config['mcp_servers'].values():
         server.setdefault('tools', {}).update(resources=False, prompts=False)
     # A native profile is the data boundary: only model transport and build machinery cross.
-    build_home = home / 'workshop'
-    build_home.mkdir(mode=0o700, exist_ok=True)
+    build_home = home / 'profiles/yimi-build'
+    build_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     build = {field: copy.deepcopy(config[field]) for field in
         ('network', 'terminal', 'security', 'approvals') if field in config}
     build['terminal']['ssh_key'] = str(home / 'workshop-ssh/id_ed25519')
+    build['terminal']['owner_out'] = False
     build['agent'] = {key: native['agent'][key] for key in ('max_tool_calls', 'tool_call_milestone_interval')}
     build = transport(build, os.environ['PAIOS_MODEL_SETTINGS_BUILD_PROJECTION'])
     build['timezone'] = product['time_zone']
     build['plugins'] = {'enabled': ['personal_aios'], 'entries': {'personal_aios': {'allow_tool_override': True}}}
     build['personal_aios'] = {key: config['personal_aios'][key] for key in ('internal_base_url', 'internal_key_file', 'capability_registry')}
-    build['personal_aios']['grantable_toolsets'] = []
+    build['personal_aios']['skill_groups'] = ['shared-skills']
     if os.environ.get('PAIOS_BUILDER_URL'):
         build['personal_aios'].update(builder_url=os.environ['PAIOS_BUILDER_URL'],
             builder_token_file=os.environ.get('PAIOS_BUILDER_TOKEN_FILE', '/run/secrets/workshop-builder.key'),
@@ -353,14 +635,10 @@ def initialize(home, integration, product_config):
         # Remote development leaves this profile as discovery and release control.
         growth = [tool for tool in growth if tool not in {'terminal', 'file', 'code_execution'}]
     build.update(memory={'provider': 'personal_aios', 'memory_enabled': False, 'user_profile_enabled': False},
-        skills={'external_dirs': [shared_skills], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
-        tools={'tool_search': {'enabled': 'off'}}, platform_toolsets={'api_server_build': growth},
+        skills={'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
+        tools={'tool_search': {'enabled': 'off'}}, platform_toolsets={'api_server': growth},
         sync={'enabled': False})
-    (build_home / 'config.yaml').write_text(yaml.safe_dump(build, allow_unicode=True, sort_keys=False))
-    (build_home / 'plugins').mkdir(exist_ok=True)
-    bind_image_path(build_home / 'plugins/personal_aios', integration)
-    for path in (build_home, build_home / 'config.yaml', build_home / 'plugins'):
-        os.chown(path, 10000, 10000)
+    scope_profiles(home, config, build, integration)
     # Always use the persona shipped with the plugin, including imported regular
     # SOUL files. Preserve owner files before rebinding, without overwriting backups.
     (home / 'plugins').mkdir(parents=True, exist_ok=True)
@@ -387,12 +665,24 @@ def initialize(home, integration, product_config):
         os.chown(path, 10000, 10000)
 
 
-if __name__ == '__main__':
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--restore-mac-config':
+        restore_mac_config(Path(sys.argv[2]), Path(sys.argv[3]))
+        sys.exit(0)
     home = Path(os.environ['HERMES_HOME'])
     product_config = Path('/opt/paios/hermes-product-config.yaml')
     if sys.argv[1:] == ['--seed-only']:
         seed_config(home, product_config)
     elif not sys.argv[1:]:
+        ssh_config = Path('/etc/ssh/ssh_config')
+        mac_forwarding = '\nMatch originalhost owner-mac-*\n    SendEnv -*\n'
+        if not ssh_config.read_text().endswith(mac_forwarding):
+            with ssh_config.open('a') as output:
+                output.write(mac_forwarding)
         initialize(home, Path('/opt/paios/integrations/hermes/personal_aios'), product_config)
     else:
-        raise ValueError('Usage: hermes-init.py [--seed-only]')
+        raise ValueError('Usage: hermes-init.py [--seed-only | --restore-mac-config CONFIG SNAPSHOT]')
+
+
+if __name__ == '__main__':
+    main()

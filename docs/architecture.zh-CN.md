@@ -43,7 +43,9 @@ flowchart TD
 | `workshop`、`workshop-link` | 隔离工坊：单独的 Docker 网络、只读根文件系统、内存和进程数上限，只能经 `workshop-link` 访问。 |
 | `owner-mac-relay`、`owner-mac-visitor` | Mac 经 `front` 的 WebSocket 连进来，Hermes 通过这条中继用 SSH 访问已配对的 Mac。 |
 | `cold-webdav` | OpenList WebDAV 冷存储，定义在 `compose.archive.yaml`。 |
-| `release-watchdog` | 发布守护：新版本持续不健康或反复重启时，切回上一个版本。 |
+| `release-watchdog` | 发布守护：兼容版本持续不健康或反复重启时，切回上一个版本；0.1.6 升级例外见下文。 |
+
+0.1.6 升级例外：发布合同声明时间线存储从 v1/v2 到 v3 单向升级，并要求 iPhone、Mac、Watch 客户端协调更新及升级前的时间线备份。旧版不能读取 v3 存储，只回退版本指针不能恢复旧存储；恢复旧版需要升级前备份。`release.py` 会在停止写入后备份升级前的 v1/v2 时间线 SQLite 存储，并阻止已升级到 v3 的存储切回不兼容的旧版。
 
 ## 到哪里读代码
 

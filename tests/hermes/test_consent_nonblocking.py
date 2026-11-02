@@ -10,13 +10,15 @@ from urllib.error import HTTPError
 
 import pytest
 
+from test_provider_context import schemas, native_runtime
+
 
 @pytest.fixture
-def consent(monkeypatch, tmp_path, request):
+def consent(monkeypatch, tmp_path, request, schemas, native_runtime):
     import model_tools
     from gateway import session_context
     from hermes_cli import lifecycle, plugins
-    from agent.tool_executor import _run_agent_tool_execution_middleware, _ConcurrentToolAuthorizationGate
+    from agent.tool_executor import _ConcurrentBatch, _ToolCallRef, _WorkerStartOnce
     from agent.agent_runtime_helpers import invoke_tool
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from tools import approval, approval_context
@@ -25,13 +27,43 @@ def consent(monkeypatch, tmp_path, request):
     memory_first = getattr(request, 'param', 'general-first') == 'memory-first'
     source = Path(__file__).parents[2] / 'integrations/hermes/personal_aios/__init__.py'
     token = set_hermes_home_override(tmp_path)
-    (tmp_path / 'config.yaml').write_text('plugins:\n  allow_deprecated_imports: true\n  entries:\n    personal_aios:\n      allow_tool_override: true\nsecurity:\n  tirith_enabled: false\n')
+    key_file = tmp_path / 'internal.key'
+    key_file.write_text('synthetic-consent-internal-key')
+    (tmp_path / 'config.yaml').write_text(json.dumps({
+        'plugins': {'allow_deprecated_imports': True, 'entries': {
+            'personal_aios': {'allow_tool_override': True}}},
+        'security': {'tirith_enabled': False},
+        'personal_aios': {'internal_base_url': 'http://127.0.0.1:9',
+                          'internal_key_file': str(key_file)}}))
+    def contracts(request, **kwargs):
+        assert request.full_url == 'http://127.0.0.1:9/internal/hermes/tool-contracts'
+        assert request.data is None
+        return BytesIO(json.dumps(schemas).encode())
+    monkeypatch.setattr('urllib.request.urlopen', contracts)
     manager = plugins.PluginManager()
     monkeypatch.setattr(plugins, '_delivery_manager', lambda: manager)
     monkeypatch.setattr(plugins, 'get_plugin_manager', lambda: manager)
-    cards, records, executions, posts, checks = Queue(), {}, [], [], []
+    context = plugins.PluginContext(plugins.PluginManifest(name='call-fixture', source='bundled'), manager)
+    context.register_middleware('tool_request', native_runtime.gateway.request)
+    context.register_middleware('tool_execution', native_runtime.gateway.execution)
+    cards, records, executions, posts, checks, public_calls, observations = Queue(), {}, [], [], [], [], []
+    def gateway_rpc(operation, body=None):
+        if operation == 'catalog':
+            return {'tools': ['terminal']}
+        if operation == 'receipt':
+            return {'model_view': body['result']}
+        assert operation == 'observe'
+        observations.append(body)
+    monkeypatch.setattr(native_runtime.gateway, 'rpc', gateway_rpc)
+    context.register_hook('post_tool_call', native_runtime.gateway.post)
 
-    def request(path, body):
+    def request(path, body=None, **kwargs):
+        if path.endswith('/tool-contracts'):
+            return schemas
+        if path.endswith('/tool-context'):
+            assert all(body.get(key) for key in ('session_id', 'task_id', 'turn_id', 'tool_call_id', 'api_request_id'))
+            return {'context': {'run_id': 'run-' + body['task_id'],
+                'session_id': body['session_id'], 'tool_call_id': body['tool_call_id']}}
         if path.endswith('/effect-consent'):
             checks.append(json.loads(json.dumps(body)))
             if set(body['effect']) - {'kind', 'recipient', 'task_type', 'requested', 'summary'}:
@@ -53,13 +85,13 @@ def consent(monkeypatch, tmp_path, request):
     def load_memory():
         loaded = _load_provider_from_dir(source.parent)
         assert loaded is not None
-        monkeypatch.setattr(type(loaded), '_request', lambda self, path, body: provider._request(path, body))
+        monkeypatch.setattr(type(loaded), '_request', lambda self, path, body=None, **kwargs: provider._request(path, body, **kwargs))
     if memory_first:
         load_memory()
     manager._load_plugin(plugins.PluginManifest(name='personal_aios', key='personal_aios', source='user', path=str(source.parent)))
     assert manager._plugins['personal_aios'].enabled, manager._plugins['personal_aios'].error
     module = manager._plugins['personal_aios'].module
-    monkeypatch.setattr(module.PersonalAIOSProvider, '_request', lambda self, path, body: provider._request(path, body))
+    monkeypatch.setattr(module.PersonalAIOSProvider, '_request', lambda self, path, body=None, **kwargs: provider._request(path, body, **kwargs))
     if not memory_first:
         load_memory()
     manager._hooks.setdefault('post_tool_call', []).append(lambda **event: posts.append(event))
@@ -70,6 +102,8 @@ def consent(monkeypatch, tmp_path, request):
 
     native_dispatch = model_tools.registry.dispatch
     def sink(name, args, **kwargs):
+        from yimi_gateway import current_call
+        public_calls.append((name, current_call()))
         executions.append((name, args))
         if name in {'execute_code', 'terminal'}:
             return native_dispatch(name, args, **kwargs)
@@ -81,17 +115,18 @@ def consent(monkeypatch, tmp_path, request):
         tokens = session_context.set_session_vars(platform='api_server', session_id=session, session_key=session)
         approval_token = approval_context.set_current_session_key(session)
         try:
-            agent = SimpleNamespace(session_id=session, quiet_mode=True, tool_progress_callback=None, tool_start_callback=None,
+            agent = SimpleNamespace(session_id=session, _current_turn_id='turn-' + call_id,
+                _current_api_request_id='request-' + call_id, quiet_mode=True, tool_progress_callback=None, tool_start_callback=None,
                 _checkpoint_mgr=SimpleNamespace(enabled=False), _touch_activity=lambda *a: None,
                 _memory_manager=None, _context_engine_tool_names=set(), valid_tool_names={'execute_code', 'terminal'},
                 _tool_guardrails=SimpleNamespace(before_call=lambda *a: SimpleNamespace(allows_execution=True)))
             agent._invoke_tool = lambda *a, **k: invoke_tool(agent, *a, **k)
-            managed = _run_agent_tool_execution_middleware(agent, function_name=name, function_args=args,
-                effective_task_id=session, tool_call_id=call_id, begin_execution=begin.advance if begin else None,
-                authorization_gate=_ConcurrentToolAuthorizationGate(), execute=lambda final:
-                model_tools.handle_function_call(name, final, session_id=session, tool_call_id=call_id,
-                    skip_pre_tool_call_hook=True, skip_tool_request_middleware=True, skip_tool_execution_middleware=True))
-            return json.loads(managed.result)
+            batch = _ConcurrentBatch(agent, [], session, [], None)
+            outcome = batch._dispatch_worker(0, _ToolCallRef(name, args, session, call_id, []),
+                None, begin or _WorkerStartOnce(batch.gate, 0, name))
+            assert outcome is not None, 'the isolated batch was not abandoned'
+            return json.loads(outcome.result)
+
         finally:
             approval_context.reset_current_session_key(approval_token)
             session_context.clear_session_vars(tokens)
@@ -104,7 +139,8 @@ def consent(monkeypatch, tmp_path, request):
                           'surface': {'device_id': 'fixture-phone', 'device_type': 'phone'}})
     pool = ThreadPoolExecutor(max_workers=3)
     state = SimpleNamespace(call=call, pool=pool, cards=cards, records=records, executions=executions, checks=checks,
-                            manager=manager, approval=approval, provider=provider, confirm=confirm, start_gates=[], posts=posts)
+                            manager=manager, approval=approval, provider=provider, confirm=confirm, start_gates=[],
+                            posts=posts, public_calls=public_calls, observations=observations)
     yield state
     approval.unregister_gateway_notify('owner-session')
     for start in state.start_gates:
@@ -128,7 +164,8 @@ def test_once_approval_dispatches_once_and_remembered_consent_needs_no_card(cons
     assert consent.confirm(card) == 1
     result = future.result(timeout=5)
     assert result.get('status') == ('started' if tool.endswith('phone_task') else 'ok'), result
-    assert len(consent.manager._middleware['tool_dispatch']) == 2
+    assert [callback.__name__ for callback in consent.manager._middleware['tool_execution']] == [
+        'execution', 'execute', 'execute']
     assert result['approval']['choice'] == 'once' and result['approval']['reused'] is False
     assert result['approval']['confirmed_by'] == 'owner'
     assert result['approval']['surface'] == {'device_id': 'fixture-phone', 'device_type': 'phone'}
@@ -161,7 +198,18 @@ def test_execute_code_terminal_returns_through_native_chain(consent, monkeypatch
         assert 'nested-returned' in result['output']
         assert [name for name, _ in consent.executions] == ['execute_code', 'terminal']
         nested = [event for event in consent.posts if event['tool_name'] == 'terminal']
-        assert len(nested) == 1 and nested[0]['tool_call_id'].startswith('nested-')
+        from uuid import UUID
+        parent = next(call for name, call in consent.public_calls if name == 'execute_code')
+        child = next(call for name, call in consent.public_calls if name == 'terminal')
+        assert len(nested) == 1
+        assert UUID(child['tool_call_id']).int != 0
+        assert child['tool_call_id'] != parent['tool_call_id'] == 'code-call'
+        assert {key: child[key] for key in child if key != 'tool_call_id'} == {
+            key: parent[key] for key in parent if key != 'tool_call_id'}
+        assert nested[0]['task_id'] == parent['task_id']
+        observed = [event for event in consent.observations if event['tool_name'] == 'terminal']
+        assert len(observed) == 1
+        assert {key: observed[0][key] for key in child} == child
         assert consent.cards.empty() and consent.checks == []
     finally:
         code_kernel.shutdown_all_kernels()

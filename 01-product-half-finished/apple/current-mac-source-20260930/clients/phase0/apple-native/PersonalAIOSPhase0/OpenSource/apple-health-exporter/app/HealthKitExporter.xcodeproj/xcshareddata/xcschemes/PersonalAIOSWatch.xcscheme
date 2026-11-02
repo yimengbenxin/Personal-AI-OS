@@ -34,6 +34,20 @@
                ReferencedContainer = "container:HealthKitExporter.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "A61000000000000000000010"
+               BuildableName = "PersonalAIOSWatchUITests.xctest"
+               BlueprintName = "PersonalAIOSWatchUITests"
+               ReferencedContainer = "container:HealthKitExporter.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction
@@ -49,6 +63,16 @@
                BlueprintIdentifier = "D50000000000000000000002"
                BuildableName = "PersonalAIOSWatchTests.xctest"
                BlueprintName = "PersonalAIOSWatchTests"
+               ReferencedContainer = "container:HealthKitExporter.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "A61000000000000000000010"
+               BuildableName = "PersonalAIOSWatchUITests.xctest"
+               BlueprintName = "PersonalAIOSWatchUITests"
                ReferencedContainer = "container:HealthKitExporter.xcodeproj">
             </BuildableReference>
          </TestableReference>

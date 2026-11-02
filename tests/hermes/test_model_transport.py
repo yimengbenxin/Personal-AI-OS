@@ -87,6 +87,7 @@ def test_build_scope_never_inherits_owner_credentials(tmp_path, projection):
     (child / 'config.yaml').write_text(yaml.safe_dump(build))
     code = '''
 import os
+from pathlib import Path
 from agent.secret_sources.base import SecretSource,FetchResult
 from agent.secret_sources.registry import register_source
 class Fixture(SecretSource):
@@ -96,9 +97,9 @@ register_source(Fixture())
 from hermes_cli.env_loader import load_hermes_dotenv
 load_hermes_dotenv()
 from agent.secret_scope import get_secret
-from gateway.run_scope import runtime_scope
 assert get_secret('TEST_MODEL_KEY')=='owner-secret'
-with runtime_scope('build'):
+from gateway.run import _profile_runtime_scope
+with _profile_runtime_scope(Path(os.environ['HERMES_HOME']) / 'workshop'):
  assert get_secret('TEST_MODEL_KEY')=='build-secret'
  assert 'TEST_MODEL_KEY' not in os.environ
 assert get_secret('TEST_MODEL_KEY')=='owner-secret'
@@ -172,25 +173,25 @@ def test_native_read_file_uses_terminal_namespace_for_host_secret_path(tmp_path,
     assert 'File not found' in output and 'host-model-secret-sentinel' not in output
 
 
-def test_native_isolated_terminal_never_forwards_credentials(monkeypatch):
+def test_workshop_terminal_never_forwards_credentials(monkeypatch):
     monkeypatch.syspath_prepend(str(NATIVE))
+    monkeypatch.setenv('TEST_MODEL_KEY', 'synthetic-owner-key-must-stay-off-remote')
     from tools.environments import ssh
-    environment = object.__new__(ssh.SSHEnvironment)
-    environment.isolated = True
-    environment._forward_credentials = False
-    environment._remote_home = '/workshop'
-    environment._sync_workshop_skills = True
+    from integrations.hermes.personal_aios import workshop_environment
+
+    environment = object.__new__(workshop_environment.WorkshopEnvironment)
+    environment.owner_out = True
+    environment.home = '/tmp/hermes-workshop-fixture'
+    environment.scope_id = 'fixture'
+    environment.ssh = ['ssh', '-o', 'StrictHostKeyChecking=yes', 'fixture']
     seen = {}
-    def command(extra_args=None, send_env=()):
-        assert not send_env
-        return ['ssh', 'fixture']
-    environment._build_ssh_command = command
-    environment._scope_command = lambda value: value
-    monkeypatch.setattr(ssh, '_popen_bash', lambda argv, stdin, **kwargs: seen.update(argv=argv, **kwargs))
-    monkeypatch.setattr(ssh, 'resolve_passthrough_env', lambda **kwargs: pytest.fail('isolated SSH requested host credentials'))
+    monkeypatch.setattr(workshop_environment.subprocess, 'Popen', lambda argv, **kwargs: seen.update(argv=argv, **kwargs))
+    monkeypatch.setattr(ssh, 'resolve_passthrough_env', lambda **kwargs: pytest.fail('workshop requested host credentials'))
     environment._run_bash('env; python3 -c "import os; print(dict(os.environ))"')
     assert '/usr/bin/env -i' in seen['argv'][-1]
+    assert not any('SendEnv' in part for part in seen['argv'])
     assert 'TEST_MODEL_KEY' not in json.dumps(seen)
+    assert 'synthetic-owner-key-must-stay-off-remote' not in json.dumps(seen)
 
 
 def test_tool_namespace_has_no_authority_or_vault_mounts():
@@ -368,7 +369,12 @@ os.environ['OPENAI_API_KEY'] = 'inherited-provider-key'
 os.environ['PAIOS_MODEL_KEY_OLD'] = 'inherited-authority-key'
 (home / '.env').write_text('PAIOS_MODEL_KEY_FILE_OLD=inherited-file-key\\n')
 transport.credential = lambda *args: (_ for _ in ()).throw(AssertionError('Inert startup fetched a credential'))
+from agent import process_bootstrap
+native_proxy = process_bootstrap._get_proxy_for_base_url
+native_builder = process_bootstrap.build_keepalive_http_client
 transport.initialize_credentials(home)
+assert process_bootstrap._get_proxy_for_base_url is native_proxy, 'Startup replaced native proxy resolution'
+assert process_bootstrap.build_keepalive_http_client is native_builder, 'Startup replaced native HTTP builder'
 assert 'OPENAI_API_KEY' not in os.environ and 'PAIOS_MODEL_KEY_OLD' not in os.environ
 assert 'inherited-file-key' not in (home / '.env').read_text()
 from agent import model_usage
@@ -419,8 +425,8 @@ agent = AIAgent(model=model, **runtime, enabled_toolsets=[], skip_memory=True,
  skip_background_review=True, skip_context_files=True, quiet_mode=True)
 assert agent.model == 'test-model' and agent.max_tokens == 16
 agent.close()
-from gateway.run_scope import runtime_scope
-with runtime_scope('build'):
+from gateway.run import _profile_runtime_scope
+with _profile_runtime_scope(home / 'workshop', hydrate_secrets=False):
  try:
   AIAgent(model='forged', provider='custom', base_url='https://test.invalid/v1', api_key='forged')
   raise AssertionError('Brain activation enabled the build agent')
@@ -432,4 +438,164 @@ print('inert startup -> brain active / build inert: PASS')
         env={**os.environ, 'HERMES_HOME': str(tmp_path), 'PAIOS_MODEL_SETTINGS_PROJECTION': str(inactive),
              'FIXTURE_ACTIVE_PROJECTION': str(projection),
              'PYTHONPATH': os.pathsep.join((str(NATIVE), str(ROOT / 'integrations/hermes/personal_aios')))})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+def test_native_route_validation_leaves_product_workshop_roles_to_projection_owner():
+    from hermes_cli.runtime_provider import validate_agent_route_contexts
+
+    validate_agent_route_contexts({'model': {}, 'workshop': {'repair': {'context_length': 1}}})
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+@pytest.mark.parametrize('context_length', [1, -1, True])
+def test_product_repair_validation_rejects_invalid_generation_before_keys_or_config_change(
+        tmp_path, projection, monkeypatch, fallback, context_length):
+    from hermes_cli.env_loader import install_profile_secret_source_values, get_secret_source_values
+
+    current = tmp_path / 'config.yaml'
+    current.write_text(yaml.safe_dump(transport.projected_config({}, projection)))
+    before = current.read_bytes()
+    install_profile_secret_source_values(tmp_path, {'TEST_MODEL_KEY': 'old-private'})
+    proposed = json.loads(projection.read_text())
+    proposed['revision'] = 8
+    invalid = {'provider': 'fixture', 'context_length': context_length}
+    repair = {'provider': 'fixture', 'context_length': 128000, 'fallback_providers': [invalid]} if fallback else invalid
+    proposed['config']['workshop'] = {'repair': repair}
+    monkeypatch.setattr(transport, 'credential', lambda *args: pytest.fail('Invalid repair generation fetched a key'))
+    with pytest.raises(ValueError, match='context_length'):
+        transport.activate(tmp_path, [proposed])
+    assert current.read_bytes() == before
+    assert get_secret_source_values(tmp_path) == {'TEST_MODEL_KEY': 'old-private'}
+    projection.write_text(json.dumps(proposed))
+    with pytest.raises(ValueError, match='context_length'):
+        transport.projected_config({}, projection)
+
+
+@pytest.mark.parametrize('repair', [
+    {'enabled': False, 'context_length': 1, 'fallback_providers': [{'context_length': 1}]},
+    {'provider': 'lmstudio', 'context_length': 1, 'fallback_providers': [{'provider': 'lmstudio', 'context_length': 1}]},
+    {'context_length': 128000, 'fallback_providers': [{'enabled': False, 'context_length': 1}]},
+])
+def test_product_repair_validation_keeps_native_disabled_and_local_provider_rules(projection, repair):
+    value = json.loads(projection.read_text())
+    value['config']['workshop'] = {'repair': repair}
+    projection.write_text(json.dumps(value))
+    assert transport.projected_config({}, projection)['workshop']['repair'] == repair
+
+
+@pytest.mark.parametrize('profile,group', [('owner', 'brain'), ('workshop', 'build'), ('builder', 'build')])
+@pytest.mark.parametrize('disabled_review', [False, True])
+def test_actual_producer_policy_survives_bootstrap_and_same_revision_native_cache_transition(
+        tmp_path, monkeypatch, profile, group, disabled_review):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    service = ROOT / '01-product-half-finished/backend/services/personal-aios-integration/src'
+    code = """
+import {ModelSettingsAuthority} from PROCESS_AUTHORITY;
+import {writeModelSettingsProjection} from PROCESS_PROJECTION;
+const [directory,profile,group,disabled]=process.argv.slice(1);
+const authority=ModelSettingsAuthority.open(directory+'/db',{environment_id:'test',master_key:Buffer.alloc(32,7)});
+try {
+  const main={id:group==='brain'?'brain':'build.workshop',profile,provider_ref:'fixture',model_id:'fresh-model',
+    parameters:{context_limit:262144,max_output_tokens:16},ordered_fallbacks:[],activation_boundary:group==='brain'?'brain_idle':'build_idle'};
+  authority.bootstrap({providers:[{id:'fixture',display_name:'Fixture',wire_protocol:'chat_completions',
+    base_url:'https://fixture.invalid/v1',credential_ref:null}],roles:[main,
+    {...main,id:'auxiliary.background_review',disabled:disabled==='true'}]});
+  console.log(JSON.stringify(writeModelSettingsProjection(authority,directory+'/projections',profile,1,group,true)));
+} finally {authority.close();}
+""".replace('PROCESS_AUTHORITY', json.dumps((service / 'model-settings.ts').as_uri())).replace(
+        'PROCESS_PROJECTION', json.dumps((service / 'model-settings-projection.ts').as_uri()))
+    result = subprocess.run(['node', '--input-type=module', '-e', code, str(tmp_path), profile, group,
+                             str(disabled_review).lower()], text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    projection = json.loads(result.stdout)
+    pointer = tmp_path / 'projections' / ('current.json' if group == 'brain' else 'build-current.json')
+    stale = {'cron': {'api_key': 'stale-key', 'failure_delivery': {'personal_aios': 'wrong'}},
+             'auxiliary': {'background_review': {'include_delegated': False, 'api_key': 'stale-key'}},
+             'model': {'default': 'stale-model'}, 'terminal': {'backend': 'local'}}
+    initial = transport.projected_config(stale, pointer)
+    assert initial['cron']['failure_delivery'] == {'personal_aios': 'raw_always'}
+    assert initial['auxiliary']['background_review']['include_delegated'] is True
+    assert (initial['auxiliary']['background_review'].get('enabled') is False) == disabled_review
+    assert 'api_key' not in initial['cron'] and 'api_key' not in initial['auxiliary']['background_review']
+    assert initial['terminal'] == {'backend': 'local'}
+    home = tmp_path / 'native'
+    target = home if group == 'brain' else home / 'workshop'
+    target.mkdir(parents=True)
+    (target / 'config.yaml').write_text(yaml.safe_dump(stale))
+    generation = target / 'model-settings/revisions/1'
+    generation.mkdir(parents=True)
+    legacy = generation / (profile + '.json')
+    # N15's real projection had no projection_version and lived in the version-1 directory.
+    old = {key: value for key, value in projection.items() if key not in {'projection_version', 'selection_fields'}}
+    old_bytes = json.dumps({**old, 'config': {**projection['config'], 'cron': {'enabled': False}}})
+    legacy.write_text(old_bytes)
+    legacy.chmod(0o400)
+    assert transport.activate(home, [projection]) == {'status': 'effective', 'revision': 1}
+    current = yaml.safe_load((target / 'config.yaml').read_text())
+    expected = {**initial, 'secrets': {**initial['secrets'], 'personal_aios': {
+        **initial['secrets']['personal_aios'], 'projection': current['secrets']['personal_aios']['projection']}}}
+    assert current == expected
+    assert legacy.read_text() == old_bytes
+    assert projection['projection_version'] == 2
+    derived = [target / 'model-settings/revisions-v2/1' / (profile + '.json')]
+    assert derived[0].is_file() and list(generation.iterdir()) == [legacy]
+    assert json.loads(derived[0].read_text()) == projection
+    assert derived[0].stat().st_mode & 0o777 == 0o400
+    assert current['secrets']['personal_aios']['projection'] == str(derived[0].resolve())
+    assert transport.activate(home, [projection]) == {'status': 'effective', 'revision': 1}
+    assert list(generation.iterdir()) == [legacy] and len(list(derived[0].parent.iterdir())) == 1
+    assert legacy.read_text() == old_bytes
+    config_before_corruption = (target / 'config.yaml').read_bytes()
+    derived[0].chmod(0o600)
+    derived[0].write_text('corrupted derived cache')
+    with pytest.raises(ValueError, match='Model revision is immutable'):
+        transport.activate(home, [projection])
+    assert (target / 'config.yaml').read_bytes() == config_before_corruption
+    assert legacy.read_text() == old_bytes
+
+
+def test_native_transport_keeps_environment_proxy_policy(monkeypatch):
+    """Text routes use native Hermes proxy policy; only Live accepts a settings proxy."""
+    import httpcore
+    import httpx
+    from agent import process_bootstrap
+    for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy',
+                 'NO_PROXY', 'no_proxy'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('HTTPS_PROXY', 'http://127.0.0.1:18793')
+    client = process_bootstrap.build_keepalive_http_client('https://test.invalid/v1')
+    assert client is not None
+    try:
+        pool = client._transport_for_url(httpx.URL('https://test.invalid/v1'))._pool
+        assert isinstance(pool, httpcore.HTTPProxy)
+        assert pool._proxy_url.port == 18793
+    finally:
+        client.close()
+    monkeypatch.setenv('NO_PROXY', 'test.invalid')
+    client = process_bootstrap.build_keepalive_http_client('https://test.invalid/v1')
+    assert client is not None
+    try:
+        assert not isinstance(client._transport_for_url(httpx.URL('https://test.invalid/v1'))._pool,
+                              httpcore.HTTPProxy)
+    finally:
+        client.close()
+
+
+def test_authority_rejects_text_proxy_and_accepts_live_proxy():
+    """The removed proxy wrapper served no route accepted by the model authority."""
+    script = '''
+import assert from 'node:assert/strict';
+import {validateModelSnapshot} from './01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-contract.ts';
+const provider={id:'fixture',display_name:'Fixture',wire_protocol:'chat_completions',
+ base_url:'https://provider.invalid/v1',credential_ref:'fixture-key',egress_proxy:'https://proxy.invalid/'};
+for(const wire_protocol of ['chat_completions','codex_responses','anthropic_messages']){
+ assert.throws(()=>validateModelSnapshot({providers:[{...provider,wire_protocol}],roles:[]}),
+  /MODEL_SETTINGS_EGRESS_PROXY_UNSUPPORTED/);
+}
+validateModelSnapshot({providers:[{...provider,wire_protocol:'openai_live'}],roles:[]});
+'''
+    result = subprocess.run(['node', '--input-type=module', '-e', script], cwd=ROOT,
+                            capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

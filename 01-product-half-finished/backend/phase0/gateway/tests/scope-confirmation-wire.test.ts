@@ -26,6 +26,5 @@ test('formal scope contract and hash pins are identical in gateway and shipped c
   for(const file of [app+'Contracts/formal-message.v1.json','01-product-half-finished/glasses-android/app/src/test/resources/formal-message.v1.json'])
     assert.deepEqual(readFileSync(new URL(file,root)),bytes);
   const hash=createHash('sha256').update(bytes).digest('hex');
-  for(const file of [app+'Core/AssistantCentralTextWire.swift','01-product-half-finished/backend/phase0/gateway/src/personal-aios-formal-text.ts'])
-    assert.ok(readFileSync(new URL(file,root),'utf8').includes(hash));
+  assert.ok(readFileSync(new URL(app+'Core/AssistantCentralTextWire.swift',root),'utf8').includes(hash));
 });

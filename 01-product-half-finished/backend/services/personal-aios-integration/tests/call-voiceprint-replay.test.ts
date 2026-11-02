@@ -131,9 +131,10 @@ test('listing verifies admitted metadata and wall clock without reading audio, t
   const orphan=JSON.parse(Buffer.from(await f.storage.read('stream-revisions',f.selection.revision)).toString());
   orphan.event.event_id='never-committed';orphan.raw_ref=`l5:${digest({principal_id:'owner',event_id:orphan.event.event_id})}`;
   await f.storage.publish('stream-revisions',digest(orphan),Buffer.from(JSON.stringify(orphan)));
+  const reader=new PosixStorage(f.root,{read_only:true});t.after(()=>reader.close());
   const before=await snapshot(f.root),rows:any[]=[];
-  const storage={list:f.storage.list.bind(f.storage),read:async(n:string,k:string)=>{
-    assert.notEqual(n,'objects','listing must not read audio or app-event payloads');assert.notEqual(n,'voiceprints');return f.storage.read(n,k);}};
+  const storage={list:reader.list.bind(reader),read:async(n:string,k:string)=>{
+    assert.notEqual(n,'objects','listing must not read audio or app-event payloads');assert.notEqual(n,'voiceprints');return reader.read(n,k);}};
   const archive=new RawArchive(memoryOverlay(storage),200000,()=>at,budget);
   const since='2026-10-16T23:59:59.000Z',until='2026-10-17T00:00:05.000Z';
   await listCallStreams(since,until,{storage,archive,emit:r=>rows.push(r)});
@@ -147,10 +148,24 @@ test('listing verifies admitted metadata and wall clock without reading audio, t
   // No speaker configuration/key is needed in listing mode; invoke the actual CLI in a separate process.
   // The production container mounts SHM read-only too; a writable SHM permits SQLite to update read marks.
   await fs.chmod(join(f.root,'session-records.sqlite-shm'),0o440);
+  const beforeCli=await snapshot(f.root);
   const {execFile}=await import('node:child_process'),{promisify}=await import('node:util');
   const result=await promisify(execFile)(process.execPath,[fileURLToPath(new URL('../tools/call-voiceprint-replay.ts',import.meta.url)),
     '--list','--config',config,'--since',since,'--until',until]);
   assert.deepEqual(JSON.parse(result.stdout),rows[0]);assert.doesNotMatch(result.stdout,/transcript|speech|payload|embedding/iu);
+  // Darwin can inherit nice20, outside Node's setter range. Already-lower priority must stay untouched.
+  const priorityBoundary = `
+    import os from 'node:os';
+    import {syncBuiltinESMExports} from 'node:module';
+    os.getPriority=()=>20;
+    os.setPriority=()=>{throw new Error('ALREADY_LOW_PRIORITY_MUST_NOT_BE_RESET');};
+    syncBuiltinESMExports();
+    const {main}=await import(${JSON.stringify(new URL('../tools/call-voiceprint-replay.ts',import.meta.url).href)});
+    await main(process.argv.slice(1));`;
+  const preserved=await promisify(execFile)(process.execPath,['--input-type=module','-e',priorityBoundary,'--',
+    '--list','--config',config,'--since',since,'--until',until]);
+  assert.deepEqual(JSON.parse(preserved.stdout),rows[0]);
+  assert.deepEqual(await snapshot(f.root),beforeCli);
   const originalRead=storage.read;storage.read=async(n,k)=>{
     const bytes=await originalRead(n,k);if(n!=='source-clock-bases')return bytes;
     const forged=JSON.parse(Buffer.from(bytes).toString());forged.map.offset_ms+=1000;return Buffer.from(JSON.stringify(forged));};

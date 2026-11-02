@@ -6,10 +6,10 @@ const source={principal_id:'owner',device_id:'mac'} as RegisteredDevice;
 function fixture(count=64){
   const providers=[{id:'api',display_name:'API',wire_protocol:'chat_completions',base_url:'https://example.test',credential_ref:'key'}];
   const roles=Array.from({length:count},(_,i)=>({id:`role-${i}`,profile:'owner',provider_ref:'api',model_id:'model',parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}));
-  const snapshot={providers,roles},versions={key:1};let desired=1;
-  const authority={read:()=>({environment_id:'test',desired,groups:{},...snapshot,credentials:{key:{configured:true,last4:'1234',updated_at:'now',test_status:'passed'}}}),
-    readRevision:(revision:number)=>({revision,snapshot,versions}),getDraft:()=>({draft_id:'frozen',action:'commit',payload:{expected_revision:1,providers,roles,change_summary:'summary'},revision:2,snapshot,versions,sealed_key:{ciphertext:'never-return'}})};
-  return {authority:authority as never,roles,setDesired:(value:number)=>{desired=value;}};
+  const snapshot={providers,roles},versions={key:1};let desired=1,local_models:object[]|undefined;
+  const authority={read:()=>({environment_id:'test',desired,groups:{},...snapshot,...(local_models?{local_models}:{}),credentials:{key:{configured:true,last4:'1234',updated_at:'now',test_status:'passed'}}}),
+    notices:()=>[],readRevision:(revision:number)=>({revision,snapshot,versions}),getDraft:()=>({draft_id:'frozen',action:'commit',payload:{expected_revision:1,providers,roles,change_summary:'summary'},revision:2,snapshot,versions,sealed_key:{ciphertext:'never-return'}})};
+  return {authority:authority as never,roles,setDesired:(value:number)=>{desired=value;},setLocal:(value:object[])=>{local_models=value;}};
 }
 test('64 roles reassemble from bounded pages pinned to one revision despite desired changing',()=>{
   const f=fixture(),items:unknown[]=[];let offset=0;
@@ -39,4 +39,13 @@ test('usage summary participates in the existing UTF-8 page budget',()=>{
   const page=modelSettingsPage(f.authority,source,{},usage);
   assert.deepEqual(page.usage,usage);assert.ok(page.next_offset!==null);
   assert.ok(Buffer.byteLength(JSON.stringify(page))<=8000);
+});
+test('live local settings replace stale read-only mirrors without hiding unregistered capabilities',()=>{
+  const f=fixture(1);
+  f.roles[0]!.id='local.tagging';f.roles[0]!.profile='local';f.roles[0]!.activation_boundary='read_only';
+  assert.equal(modelSettingsPage(f.authority,source).items.filter(row=>row.kind==='role').length,1);
+  const model={kind:'tagging',effective:{generation:3,id:'selected-package',display_name:'Current classifier'}};
+  f.setLocal([model]);const page=modelSettingsPage(f.authority,source);
+  assert.equal(page.items.filter(row=>row.kind==='role').length,0);
+  assert.deepEqual(page.local_models,[model]);
 });

@@ -1,0 +1,31 @@
+{
+  "providers": [
+    {
+      "id": "local-runtime",
+      "display_name": "本地模型资产（只读）",
+      "wire_protocol": "local_onnx",
+      "base_url": "",
+      "credential_ref": null
+    }
+  ],
+  "roles": [
+    {
+      "id": "client.apple.wakeword",
+      "profile": "owner",
+      "provider_ref": "local-runtime",
+      "model_id": "zipformer-epoch12-v1",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "client_restart"
+    },
+    {
+      "id": "client.glasses.wakeword",
+      "profile": "owner",
+      "provider_ref": "local-runtime",
+      "model_id": "zipformer-epoch12-v1",
+      "parameters": {},
+      "ordered_fallbacks": [],
+      "activation_boundary": "client_restart"
+    }
+  ]
+}

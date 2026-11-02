@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch as patch_settings
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
+from model_settings_fixture import no_wire_transports, resolve as resolve_settings
 from payment_capture_fixture import frame
 
 GOAL = "在千问里点一杯香柠养乐多"
@@ -28,6 +30,8 @@ def native(nodes=(), viewport=(1264,2780)):
     return read
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class Errands(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -552,6 +556,8 @@ class Errands(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.get_element_coords(button['index']), (990, 2040))
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class PostRunChecks(unittest.IsolatedAsyncioTestCase):
     """Without ride/pay authority the executor re-reads the screen after the run; unreadable is never "nothing happened"."""
 
@@ -582,32 +588,28 @@ class PostRunChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome['answer'], '停在付款页')
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class ConfiguredTiers(unittest.IsolatedAsyncioTestCase):
-    """Models and endpoints are configuration: the thorough tier runs the config's `thorough` profile for every role,
-    with the key file named by the profile's variable."""
+    """A task's authority snapshot selects every role, including screenshot behavior."""
 
-    async def test_thorough_tier_uses_the_configured_profile_and_key(self):
+    async def test_thorough_tier_uses_authority_profile_and_key(self):
         class Handler:
             def __await__(self):
                 async def done():
                     return SimpleNamespace(success=True, reason="看完了", steps=1)
                 return done().__await__()
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, 'key').write_text('configured-key\n')
-            thorough = SimpleNamespace(model='any-vision-model', kwargs={'is_chat_model': True, 'api_key_file_env': 'PAIOS_TEST_KEY_FILE'})
-            config = SimpleNamespace(device=SimpleNamespace(), agent=SimpleNamespace(fast_agent=SimpleNamespace()),
-                                     llm_profiles={'thorough': thorough, **{role: SimpleNamespace(kwargs={}) for role in server.ROLES}})
-            with mock.patch.dict(os.environ, {'PAIOS_TEST_KEY_FILE': str(Path(tmp, 'key'))}), \
-                 mock.patch.object(server, '_load_model'), \
-                 mock.patch.object(server, 'ConfigLoader', SimpleNamespace(load=lambda _: config), create=True), \
-                 mock.patch.object(server, 'MobileAgent', return_value=SimpleNamespace(run=lambda: Handler()), create=True), \
-                 mock.patch.object(server, '_count_steps', new=mock.AsyncMock()), \
-                 mock.patch.object(server, '_screen_signs', new=mock.AsyncMock(return_value=set())):
-                outcome = await server._agent(GOAL, 10, None, tier='thorough', driver=mock.Mock())
+        config = SimpleNamespace(device=SimpleNamespace(), agent=SimpleNamespace(fast_agent=SimpleNamespace()), llm_profiles={})
+        with mock.patch.object(server, '_load_model'), \
+             mock.patch.object(server, 'ConfigLoader', SimpleNamespace(load=lambda _: config), create=True), \
+             mock.patch.object(server, 'MobileAgent', return_value=SimpleNamespace(run=lambda: Handler()), create=True), \
+             mock.patch.object(server, '_count_steps', new=mock.AsyncMock()), \
+             mock.patch.object(server, '_screen_signs', new=mock.AsyncMock(return_value=set())):
+            outcome = await server._agent(GOAL, 10, None, tier='thorough', driver=mock.Mock())
         self.assertTrue(outcome['success'], outcome)
-        self.assertTrue(all(config.llm_profiles[role] is thorough for role in server.ROLES))
-        self.assertEqual(thorough.kwargs['api_key'], 'configured-key')
-        self.assertNotIn('api_key_file_env', thorough.kwargs)
+        self.assertEqual(set(config.llm_profiles), set(server.ROLES))
+        self.assertTrue(all(profile.model == 'arbitrary-0' and profile.kwargs['api_key'] == 'authority-transport'
+                            for profile in config.llm_profiles.values()))
         self.assertTrue(config.agent.fast_agent.vision)
 
 
@@ -643,6 +645,8 @@ class Lease(unittest.IsolatedAsyncioTestCase):
                 pass
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class DeviceSelection(unittest.IsolatedAsyncioTestCase):
     async def test_errands_use_usb_then_verified_lan_then_connected_network_and_refuse_wrong_phones(self):
         for usb, lan, network, expected, peers in [(True, 'phone', 'phone', 'phone', []), (False, 'phone', 'phone', '10.1.2.3:5555', []),
@@ -672,6 +676,8 @@ class DeviceSelection(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(c == '10.1.2.3:5555' or c in peers for c in connections), 'LAN only: no VPN activation or network connect')
 
 
+@patch_settings("server._resolve_models", new=resolve_settings)
+@patch_settings("server._model_transports", new=no_wire_transports)
 class CloudExecutor(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location('cloud_executor', Path(__file__).with_name('server.py'))
@@ -685,7 +691,9 @@ class CloudExecutor(unittest.IsolatedAsyncioTestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.lock = Path(self.dir.name) / 'agentbay.lock'
-        for p in (mock.patch.dict(sys.modules, {'agentbay_phone': self.provider}), mock.patch.object(self.s, 'SPOOL', None),
+        for p in (mock.patch.object(self.s, '_resolve_models', new=resolve_settings),
+                  mock.patch.object(self.s, '_model_transports', new=no_wire_transports),
+                  mock.patch.dict(sys.modules, {'agentbay_phone': self.provider}), mock.patch.object(self.s, 'SPOOL', None),
                   mock.patch.object(self.s, 'CONFIG', str(Path(self.dir.name) / 'config.yaml')),
                   mock.patch.object(self.s, '_device_lock_path', return_value=self.lock),
                   mock.patch.object(self.s, '_owner_active', side_effect=AssertionError('physical owner guard')),

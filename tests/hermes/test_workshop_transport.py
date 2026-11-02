@@ -1,11 +1,14 @@
 """Pinned TLS and bounded, fail-fast admission at the public builder bridge."""
 import importlib.util
+import http.client
+import json
 from pathlib import Path
 import socket
 import ssl
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 from urllib.error import URLError
 
 import pytest
@@ -28,14 +31,17 @@ def bridge(tmp_path, monkeypatch):
         cert, key = tmp_path / (name + '.crt'), tmp_path / (name + '.key')
         config = tmp_path / (name + '.cnf')
         config.write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\n'
-                          '[dn]\n[ext]\nsubjectAltName=IP:' + ip + '\n')
+                          '[dn]\n[ext]\nbasicConstraints=critical,CA:TRUE\n'
+                          'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n'
+                          'extendedKeyUsage=serverAuth\nsubjectAltName=IP:' + ip + '\n')
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
             '-days', '1', '-subj', '/CN=fixture', '-config', str(config),
             '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
         return cert, key
     cert, key = certificate('builder', '127.0.0.1')
     other, _ = certificate('other', '127.0.0.1')
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    from agent.ssl_verify import _stdlib_ssl_context_class
+    tls = _stdlib_ssl_context_class()(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     builder, client = module('workshop_builder'), module('workshop')
     monkeypatch.setattr(builder, 'build_tool', lambda body: {'built': body})
@@ -63,12 +69,77 @@ def test_pinned_certificate_and_https_required(bridge):
     assert client.builder_request('/capability-build', {'fixture': 1}, config) == {'capability': {'fixture': 1}}
     assert client.builder_request('/hub', {'action': 'search', 'value': 'fixture'}, config) == {
         'hub': {'action': 'search', 'value': 'fixture'}}
-    with pytest.raises(URLError, match='CERTIFICATE_VERIFY_FAILED'):
+    with pytest.raises(URLError) as rejected_ca:
         client.builder_request('/build', {}, {**config, 'builder_ca_file': str(other)})
-    with pytest.raises(URLError, match='CERTIFICATE_VERIFY_FAILED'):
+    assert isinstance(rejected_ca.value.reason, ssl.SSLCertVerificationError)
+    with pytest.raises(URLError) as rejected_hostname:
         client.builder_request('/build', {}, {**config, 'builder_url': config['builder_url'].replace('127.0.0.1', 'localhost')})
+    assert isinstance(rejected_hostname.value.reason, ssl.SSLCertVerificationError)
     with pytest.raises(ValueError, match='pinned HTTPS'):
         client.builder_request('/build', {}, {**config, 'builder_url': 'http://127.0.0.1'})
+
+
+def test_registry_build_carries_admitted_context_through_tls(bridge, monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT.parent))
+    from personal_aios import workshop, model_task_admission, workshop_capability
+    from hermes_cli import config as native_config
+    from integrations.hermes import yimi_call_context as yimi_gateway
+    builder, _, config, _, _ = bridge
+    monkeypatch.setattr(native_config, 'load_config', lambda: {'personal_aios': config})
+    ids = {'session_id': 'session-a', 'task_id': 'task-a', 'turn_id': 'turn-a',
+           'tool_call_id': 'call-a', 'api_request_id': 'request-a'}
+    context = {'run_id': 'run-a', 'session_id': 'session-a', 'tool_call_id': 'call-a'}
+    monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
+    # Production enables admission with a model projection and binds the native run.
+    projection = tmp_path / 'projection.json'
+    projection.write_text('{}')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', str(projection))
+    from gateway.session_context import bind_api_run_conversation, reset_api_run_conversation
+    admitted, registered, handlers, rpc_calls = [], [], {}, []
+    monkeypatch.setattr(model_task_admission, 'preflight', lambda role: admitted.append(role))
+    def gateway_request(action, body, **kwargs):
+        rpc_calls.append((action, body))
+        if action == 'tool-context':
+            return {'context': dict(context)}
+        registered.append((action, body))
+        return {'files': {'plugin.json': '{}'}} if action == 'status' else {'candidate_id': 'b' * 64}
+    provider = SimpleNamespace(_gateway_request=gateway_request)
+    files = {'plugin.json': '{}'}
+    def build(body):
+        from gateway.session_context import current_api_run_conversation
+        assert current_api_run_conversation() == ('run-a', 'session-a')
+        assert body == {'input': 'Build sample', 'name': 'sample', 'files': files}
+        return {'name': 'sample', 'files': files}
+    monkeypatch.setattr(builder, 'build_capability', build)
+    workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})),
+                      provider, registry_factory=lambda kwargs: workshop_capability.registry_client(provider, kwargs))
+    token = bind_api_run_conversation('run-a', 'session-a')
+    try:
+        result = json.loads(handlers['skills_hub']({'action': 'build', 'name': 'sample', 'value': 'Build sample'},
+                                                **ids))
+    finally:
+        reset_api_run_conversation(token)
+    assert result['pending_id'] == 'b' * 64
+    assert admitted == ['build']
+    assert registered == [('status', {'name': 'sample', 'include_files': True, **ids, 'context': context}),
+                          ('check', {'files': files, **ids, 'context': context})]
+    assert rpc_calls == [('tool-context', ids), *registered]
+
+
+def test_native_tls_injection_preserves_server_and_pinned_client(request):
+    import truststore
+    already_injected = ssl.SSLContext is truststore.SSLContext
+    truststore.inject_into_ssl()
+    try:
+        _, client, config, other, _ = request.getfixturevalue('bridge')
+        assert client.builder_request('/build', {'fixture': 1}, config) == {'built': {'fixture': 1}}
+        assert ssl.SSLContext is truststore.SSLContext
+        with pytest.raises(URLError) as rejected_ca:
+            client.builder_request('/build', {}, {**config, 'builder_ca_file': str(other)})
+        assert isinstance(rejected_ca.value.reason, ssl.SSLCertVerificationError)
+    finally:
+        if not already_injected:
+            truststore.extract_from_ssl()
 
 
 def test_build_and_test_refuse_busy_without_queuing(bridge, monkeypatch):
@@ -139,3 +210,49 @@ def test_reasoned_and_approved_packages_are_not_stopped_by_a_second_transport_bu
     package = {'fixture': '\\u0000' * 220000}
     assert client.builder_request('/build', package, config) == {'built': package}
     assert client.builder_request('/test', package, config) == {'tested': package}
+
+
+@pytest.mark.parametrize('path', ['/build', '/test'])
+def test_legacy_body_limit_rejects_headers_before_waiting_for_payload(bridge, monkeypatch, path):
+    builder, _, config, _, server = bridge
+    called = []
+    monkeypatch.setattr(builder, 'build_tool', lambda body: called.append(body))
+    monkeypatch.setattr(builder, 'test_tool', lambda body: called.append(body))
+    connection = http.client.HTTPSConnection('127.0.0.1', server.server_port, timeout=2,
+        context=ssl.create_default_context(cafile=config['builder_ca_file']))
+    try:
+        connection.putrequest('POST', path)
+        connection.putheader('Authorization', 'Bearer fixture-bearer')
+        connection.putheader('Content-Length', str(16 * 1024 * 1024 + 1))
+        connection.endheaders()
+        assert connection.getresponse().status == 413
+    finally:
+        connection.close()
+    assert called == []
+
+
+@pytest.mark.parametrize('path', ['/build', '/test'])
+def test_caller_rejects_encoded_legacy_overflow_before_transport(bridge, monkeypatch, path):
+    _, client, config, _, _ = bridge
+    from unittest.mock import Mock
+    opener = Mock()
+    monkeypatch.setattr(client, 'build_opener', opener)
+    with pytest.raises(ValueError, match='encoded body'):
+        client.builder_request(path, {'files': {'fixture': '\x00' * (16 * 1024 * 1024 // 6 + 1)}}, config)
+    opener.assert_not_called()
+
+
+def test_legacy_truncated_body_is_not_dispatched(bridge, monkeypatch):
+    from io import BytesIO
+    builder, _, _, _, server = bridge
+    called, statuses = [], []
+    monkeypatch.setattr(builder, 'build_tool', lambda body: called.append(body))
+    handler = object.__new__(server.RequestHandlerClass)
+    handler.path = '/build'
+    handler.headers = {'Authorization': 'Bearer fixture-bearer', 'Content-Length': '3'}
+    handler.rfile = BytesIO(b'{}')
+    handler.send_error = lambda status: statuses.append(status)
+    handler.respond = lambda status, output: statuses.append(status)
+    handler.do_POST()
+    assert statuses == [400]
+    assert called == []

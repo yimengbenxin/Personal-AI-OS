@@ -5,11 +5,24 @@ struct ModelSettingsThinking: Codable, Equatable, Sendable {
     var budget: Int? = nil
 }
 struct ModelSettingsParameters: Codable, Equatable, Sendable {
+    var voice: String? = nil
     var thinking: ModelSettingsThinking? = nil
     var max_output_tokens: Int? = nil
     var temperature: Double? = nil
     var context_limit: Int? = nil
+    var dimensions: Int? = nil
     var reasoning_effort: String? = nil
+    var extra_body: [String: AssistantModelSettingsWire.Value]? = nil
+    mutating func setExtraBodyJSON(_ value: String) throws {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        extra_body = text.isEmpty ? nil : try JSONDecoder().decode(
+            [String: AssistantModelSettingsWire.Value].self, from: Data(text.utf8))
+    }
+    static let liveVoices = [
+        "alloy", "ash", "ballad", "beacon", "bossa", "cedar", "cinder", "coral",
+        "delta", "echo", "gleam", "marin", "meridian", "quartz", "ripple", "sage",
+        "shida", "shimmer", "stone", "tempo", "verse", "vesper", "willow"
+    ]
 }
 struct ModelSettingsProvider: Codable, Equatable, Identifiable, Sendable {
     var id: String
@@ -17,6 +30,7 @@ struct ModelSettingsProvider: Codable, Equatable, Identifiable, Sendable {
     var wire_protocol: String
     var base_url: String
     var credential_ref: String?
+    var egress_proxy: String? = nil
     var region: String? = nil
     var catalog_capability: String? = nil
     var usage_capability: String? = nil
@@ -38,8 +52,18 @@ struct ModelSettingsRole: Codable, Equatable, Sendable {
     var disabled: Bool? = nil
     var read_only: Bool? = nil
     var activation_boundary: String
+    static var optionalCallVoice: Self {
+        Self(id: "call.voice", profile: "owner", disabled: true, activation_boundary: "brain_idle")
+    }
+    var isCallVoice: Bool { profile == "owner" && id == "call.voice" }
     var key: String { profile + "/" + id }
     var editable: Bool { read_only != true && activation_boundary != "read_only" && profile != "local" }
+    var isClientStartupModel: Bool { activation_boundary == "client_restart" }
+    var isInstalledOCR: Bool { profile == "executor" && ["executor.ocr.det", "executor.ocr.cls", "executor.ocr.rec"].contains(id) }
+    var isInstalledArtifactModel: Bool { isClientStartupModel || isInstalledOCR }
+    var activationDescription: String {
+        activation_boundary == "client_restart" ? "已保存的启动快照；客户端初始化或重连读取，此页不确认设备已加载" : activation_boundary
+    }
     var isDaily: Bool { editable && profile == "owner" && ["brain", "main", "vision", "delegation"].contains(id) }
     var routeDescription: String {
         let provider = provider_ref ?? "继承"
@@ -48,11 +72,17 @@ struct ModelSettingsRole: Codable, Equatable, Sendable {
     }
     var displayName: String {
         switch id {
+        case "client.apple.wakeword": "iPhone 本地唤醒模型"
+        case "client.glasses.wakeword": "眼镜本地唤醒模型"
+        case "executor.ocr.det": "执行手机 OCR 文本检测"
+        case "executor.ocr.cls": "执行手机 OCR 方向分类"
+        case "executor.ocr.rec": "执行手机 OCR 文字识别"
         case "brain", "main": "主脑"
         case "vision": "看图与文字识别"
         case "delegation": "子代理"
         case "compression": "上下文压缩"
         case "build": "构建"
+        case "call.voice": "通话语音"
         default: id
         }
     }
@@ -70,6 +100,10 @@ struct ModelSettingsGroup: Codable, Equatable, Sendable {
     var effective: Int
     var status: String
     var error: String?
+    var failureText: String? {
+        guard let error else { return nil }
+        return error == "MODEL_SETTINGS_QUARANTINED" ? "设置已隔离，请检查存储审计后重新配置" : "应用失败，仍用原设置：" + error
+    }
 }
 struct ModelSettingsUsage: Codable, Equatable, Sendable {
     var local_date: String
@@ -85,6 +119,23 @@ struct ModelSettingsUsage: Codable, Equatable, Sendable {
     var paused: Bool
     var resumed_local_date: String?
 }
+struct ModelSettingsIntegrity: Codable, Equatable, Sendable {
+    struct Object: Codable, Equatable, Identifiable, Sendable {
+        var kind: String
+        var object_id: String
+        var revision: Int?
+        var code: String
+        var paths: String
+        var id: String { kind + "/" + object_id }
+    }
+    var status: String
+    var blocked: Bool
+    var object_count: Int
+    var objects: [Object]
+    var notice: String {
+        blocked ? "设置已隔离，请检查存储审计后重新配置" : "部分存储记录已隔离，请检查存储审计"
+    }
+}
 struct ModelSettingsSnapshot: Codable, Equatable, Sendable {
     var environment_id: String
     var revision: Int
@@ -94,12 +145,14 @@ struct ModelSettingsSnapshot: Codable, Equatable, Sendable {
     var roles: [ModelSettingsRole] = []
     var credentials: [ModelSettingsCredential] = []
     var usage: ModelSettingsUsage? = nil
+    var integrity: ModelSettingsIntegrity? = nil
     var activationText: String {
+        if let group = groups.values.first(where: { $0.error == "MODEL_SETTINGS_QUARANTINED" }) { return group.failureText! }
         if groups.values.contains(where: { $0.status == "failed" }) { return "应用失败，仍用原设置" }
-        if groups.values.contains(where: { $0.effective != desired || $0.status != "effective" }) {
+        if groups.values.contains(where: { $0.effective != $0.desired || $0.status != "effective" }) {
             return "已保存，当前任务结束后生效"
         }
-        return "已生效"
+        return roles.contains(where: { $0.activation_boundary == "client_restart" }) ? "服务端已生效；客户端模型按启动快照读取" : "已生效"
     }
 }
 struct ModelSettingsDraft: Decodable, Equatable, Sendable {

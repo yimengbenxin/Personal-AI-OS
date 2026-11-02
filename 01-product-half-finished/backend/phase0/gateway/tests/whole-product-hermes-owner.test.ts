@@ -18,8 +18,6 @@ import { createRayneoPersistentProductionHandoff, startRayneoPersistentProductio
   type WholeProductOwnerPorts, type HermesProductLauncherInput } from '../src/rayneo-persistent-production-entrypoint.ts';
 import { createPersistentPublicExecutionOwner, type CentralTextResources } from '../src/persistent-public-execution-owner.ts';
 import { FORMAL_TEXT_INPUT_TOPIC } from '../src/personal-aios-formal-text.ts';
-import { Phase0SharedSessionOwner } from '../src/phase0-shared-session-owner.ts';
-import type { RayneoPairingRecord } from '../src/rayneo-pairing-registry.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import type { NativeClient, NativeRun } from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import type { RealtimeBootstrapConnectedInput } from '../src/realtime-public-control-runtime.ts';
@@ -32,24 +30,6 @@ const SECRET = Buffer.alloc(32, 1).toString('base64url');
 const DEVICE = 'rayneo_device_bbbbbbbbbbbbbbbbbbbb';
 const INSTALL = 'rayneo_install_aaaaaaaaaaaaaaaaaaaa';
 const CLIENT = 'rayneo_client_cccccccccccccccccccc';
-class Registry {
-  value: RayneoPairingRecord | undefined;
-  read() { return this.value; }
-  writePaired(input: {installId:string;deviceId:string;keyId:string;publicKeySpkiB64url:string;pairedAtUtc:string}) {
-    this.value = {schema:'paios.rayneo.pairing.registry.v1',generation:1,state:'paired',
-      install_id:input.installId,device_id:input.deviceId,key_id:input.keyId,
-      public_key_spki_b64url:input.publicKeySpkiB64url,gateway_hostname:'paios-gateway.local',
-      root_spki_sha256:'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
-      paired_at_utc:input.pairedAtUtc,revoked_at_utc:null,revoke_reason:null} as RayneoPairingRecord;
-    return this.value;
-  }
-  revoke(input: {deviceId:string;keyId:string;revokedAtUtc:string}) {
-    assert.equal(this.value?.device_id,input.deviceId);
-    assert.equal(this.value?.key_id,input.keyId);
-    this.value = {...this.value!,state:'revoked',generation:2,revoked_at_utc:input.revokedAtUtc,revoke_reason:'owner_revoke'};
-    return this.value;
-  }
-}
 function http(path:string,body:unknown,headers:Record<string,string>={}) {
   const bytes = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
   const localOwner = ['/phase0/rayneo/pairing/v1/owner-decision','/phase0/rayneo/pairing/v1/revoke'].includes(path)
@@ -101,7 +81,6 @@ test('whole-product constructor selects Hermes before FinalTranscript/SourceMedi
   assert.deepEqual(calls,['pool','pg.probe','public.owner']);
   assert.equal('memory' in result.launcherInput,false);assert.equal('t13' in result.launcherInput,false);
   await assert.rejects(createRayneoPersistentProductionHandoff({executionOwner:'legacy'} as never,ports),/PUBLIC_EXECUTION_OWNER_INVALID/);
-  await result.launcherInput.owner.close();
   const fail=new Error('PG_PROBE_FAILURE');
   await assert.rejects(createRayneoPersistentProductionHandoff({executionOwner:'hermes_text',product_resources:resources.config,central,inputReadiness},
     {...ports,inspectPostgres:async()=>{throw fail;}}),error=>error===fail);
@@ -144,13 +123,10 @@ test('formal production start retires scratch RayNeo routes and retains Public R
   retire=()=>owned.assembly.close();
   assert.equal(owned.executionOwner,'hermes_text');
   if (owned.executionOwner !== 'hermes_text') throw new Error('OWNER_MISMATCH');
-  const fixture=makePublicControl();const registry=new Registry();let ends=0;
+  const fixture=makePublicControl();let ends=0;
   const handoff={...fixture.handoff,centralTextAssembly:owned.assembly,
     composition:{...fixture.handoff.composition,assistantBridge:owned.bridge}};
-  const owner=new Phase0SharedSessionOwner();
-  const launch:HermesProductLauncherInput={executionOwner:'hermes_text',owner,pool:{end:async()=>{ends++;}} as never,
-    pairingRegistry:registry,environment:{PAIOS_DEMO_ROAMING:'1',PAIOS_GATE_A_LOCAL_DEVICE:'1',
-      PAIOS_RAYNEO_LIVEKIT_URL:'ws://127.0.0.1:7880',PAIOS_RAYNEO_PROXY_ATTESTATION_SECRET:SECRET},inputReadiness};
+  const launch:HermesProductLauncherInput={executionOwner:'hermes_text',pool:{end:async()=>{ends++;}} as never,inputReadiness};
   const oldEnv=process.env.PAIOS_DEBUG_RAYNEO_STT_URL;
   const handle=await startRayneoPersistentProduction(launch,{executionOwner:'hermes_text',publicControl:handoff});
   retire=()=>handle.close();assert.equal(process.env.PAIOS_DEBUG_RAYNEO_STT_URL,oldEnv);
@@ -161,7 +137,6 @@ test('formal production start retires scratch RayNeo routes and retains Public R
     '/phase0/rayneo/v1/bootstrap','/phase0/rayneo/v1/debug-local/bootstrap']) {
     assert.equal((await http(path,{})).status,404);
   }
-  assert.equal(registry.read(),undefined);
   const input={request:{request_id:'controlled-bootstrap',requested_media:{data:true,audio:false,video:false},start:{modalities:['data']}},
     bearer:{principal,deviceId:'phone'},governance:{controlled:true},authority:{gateway:{identity:'controlled-gateway',roomName:'room'}},
     currentBinding:{realtimeSessionRef:sessionRef,deviceLeaseRef:leaseRef,continuityId:'continuity',connectionEpoch:'1',credentialIdentity:'terminal',credentialRoom:'room'},
@@ -180,20 +155,17 @@ test('formal production start retires scratch RayNeo routes and retains Public R
   assert.ok(packets.some(packet=>packet.operation==='accepted'));
   assert.equal((await readdir(root)).some(name=>name!=='run-conversation-releases'&&/history|remember|conversation/.test(name)),false);
   await Promise.all([handle.close(),handle.close()]);assert.equal(ends,1);
-  assert.equal(fixture.gatewayClose(),1);assert.equal(fixture.bundleClose(),1);
+  assert.equal(fixture.bundleClose(),1);
   assert.equal(listeners.has(RoomEvent.DataReceived),false);
 });
 
 test('Hermes startup failure closes concrete public owner and native shared owner before borrowed pool',async()=>{
   const fixture=makePublicControl();let ends=0;
-  const owner=new Phase0SharedSessionOwner();
-  const launch:HermesProductLauncherInput={executionOwner:'hermes_text',owner,pool:{end:async()=>{ends++;}} as never,
-    environment:{PAIOS_RAYNEO_PROXY_ATTESTATION_SECRET:SECRET},pairingRegistry:new Registry(),
+  const launch:HermesProductLauncherInput={executionOwner:'hermes_text',pool:{end:async()=>{ends++;}} as never,
     inputReadiness:{owner:'controlled-ING',isReady:()=>false}};
   await assert.rejects(startRayneoPersistentProduction(launch,{publicControl:{...fixture.handoff,
     centralTextAssembly:{} as never}}),/HERMES_EXECUTION_NOT_READY/);
-  assert.equal(ends,1);assert.equal(fixture.gatewayClose(),1);assert.equal(fixture.bundleClose(),1);
-  await owner.close();
+  assert.equal(ends,1);assert.equal(fixture.bundleClose(),1);
 });
 
 
@@ -204,8 +176,7 @@ test('partial HTTP body cannot delay runtime retirement beyond shared shutdown d
     runtime:{bootstrap:unused,resolveE2eeKey:unused,refresh:unused,stop:unused,endContinuity:unused,close:async()=>{runtimeCloses++;}} as never,
     schemaRegistry:{validateRequest:()=>false,validateResponse:()=>false,validateTerminal:()=>false}});
   const realHandle=controller.handle.bind(controller);t.mock.method(controller,'handle',async(...args:Parameters<typeof realHandle>)=>{entered.resolve();return realHandle(...args);});
-  const handle=await startDemoRoamingGateway(undefined,{listenerBinding:{host:'127.0.0.1',port:GATEWAY_PORT},installDemoSignalHandlers:false,
-    publicRtcControl:controller,hermes:{isReady:()=>true,gateway:{config:{deviceLanSecurity:{publicHost:'shutdown.invalid'}},adapter:{}}} as never});
+  const handle=await startDemoRoamingGateway({listenerBinding:{host:'127.0.0.1',port:GATEWAY_PORT},publicRtcControl:controller,hermes:{isReady:()=>true}});
   const client=connect(GATEWAY_PORT,'127.0.0.1');client.on('error',()=>{});t.after(()=>client.destroy());
   await new Promise<void>(resolve=>client.once('connect',resolve));
   client.write('POST /v1/realtime/credentials/refresh HTTP/1.1\r\nHost: shutdown.invalid\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{');

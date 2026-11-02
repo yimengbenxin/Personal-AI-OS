@@ -212,7 +212,7 @@ struct YimiCallView: View {
 
     private var avatarStatus: some View {
         VStack(spacing: 4) {
-            Text(vm.call.avatarAllowed ? avatar.label : "思考模式不提供数字人，镜头仍可使用").font(.footnote.weight(.semibold))
+            Text(vm.call.avatarAllowed ? avatar.label : "当前通话模式不提供数字人，镜头仍可使用").font(.footnote.weight(.semibold))
                 .accessibilityIdentifier("yimi.call.avatarStatus")
             if vm.call.avatarAllowed && avatar == .waiting { Text("等待开启 · 她的画面正在准备，镜头与声音继续").font(.system(size: 13)) }
             if vm.call.avatarAllowed && avatar == .unavailable { Text("暂不可用 · 她的画面没接上，可在更多中重试或保持关闭").font(.system(size: 13)) }
@@ -259,7 +259,7 @@ struct YimiCallView: View {
     // MARK: chrome
 
     @ViewBuilder private var conversationControls: some View {
-        if let mode = vm.call.conversationMode {
+        if let mode = vm.call.conversationMode, mode != .unknown {
             VStack(spacing: 8) {
                 Picker("通话模式", selection: Binding(get: { mode }, set: { selected in
                     Task { await vm.setCallConversationMode(selected) }
@@ -344,12 +344,12 @@ struct YimiCallView: View {
             }
             Spacer()
             Menu {
-                Button(vm.call.avatarAllowed ? "数字人：" + avatar.optionState : "数字人：思考模式不可用") {
+                Button(vm.videoCallRequested && !vm.call.avatarAllowed ? "关闭数字人" : vm.call.avatarAllowed ? "数字人：" + avatar.optionState : "数字人：当前模式不可用") {
                     if vm.videoCallRequested { Task { _ = await vm.setCallAvatarEnabled(false) } }
                     else { pendingPrice = vm.avatarPrice; showingPrice = true }
                 }.accessibilityIdentifier("yimi.call.avatarToggle")
                 .accessibilityHint(vm.videoCallRequested ? "关闭她的画面，镜头和通话继续" : avatar == .unavailable ? "重试，开启前确认费用" : "打开前确认费用")
-                .disabled(connecting || !vm.call.avatarAllowed)
+                .disabled(!vm.videoCallRequested && (connecting || !vm.call.avatarAllowed))
                 if avatar == .unavailable {
                     Button("保持关闭") { Task { _ = await vm.setCallAvatarEnabled(false) } }
                         .accessibilityIdentifier("yimi.call.keepAvatarOff")
@@ -456,16 +456,6 @@ struct YimiCallView: View {
             }
             selfFlip = reduceMotion ? 0 : -90
             withAnimation(reduceMotion ? nil : Yimi.Motion.component) { selfFlip = 0 }
-        }
-    }
-}
-
-/// mm:ss since the call started, ticking once a second.
-struct CallClock: View {
-    let start: Date
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            Text(yimiClock(Int(context.date.timeIntervalSince(start))))
         }
     }
 }

@@ -1,3 +1,4 @@
+import {check} from '../contracts.ts';
 import {qualifyWorkItems} from './work-items.ts';
 import type {WorkItemReceipt} from '../../../../../../capability/contracts/work-items.ts';
 import Ajv2020Module from 'ajv/dist/2020.js';
@@ -12,6 +13,11 @@ ajv.addFormat('date-time', value =>
   Number.isFinite(Date.parse(value)));
 const validate = ajv.compile<Receipt>(schema);
 const uncertainReason = /(?:^|_)(?:TIMEOUT|DISCONNECTED)(?:_|$)/u;
+
+/** Trusted source publication must satisfy the same receipt contract before admission. */
+export function assertSourceReceipt(raw:unknown):asserts raw is Receipt {
+  check(validate(raw),'CAPABILITY_RECEIPT_INVALID');
+}
 
 /** Package trust boundary. Call with MCP structuredContent, not its text summary. */
 export function admitReceipt(raw: unknown): WorkItemReceipt {

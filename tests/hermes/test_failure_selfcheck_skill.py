@@ -5,13 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_skill_authority import profile, manage, PRODUCT
+from test_skill_authority import setup_profile, profile, manage, PRODUCT, read_skill
 
 
 def test_selfcheck_is_native_product_skill(profile):
     from tools.skills_tool import skill_view
     from tools.delegate_tool_progress import _build_child_system_prompt
-    result = json.loads(skill_view('failure-selfcheck'))
+    result = json.loads(read_skill('personal_aios:failure-selfcheck'))
     assert result['success'], result
     assert (Path(result['skill_dir']) / 'SKILL.md') == PRODUCT / 'errands/failure-selfcheck/SKILL.md'
     child = _build_child_system_prompt('自检：查店铺', context=result['content'])
@@ -23,15 +23,17 @@ def test_selfcheck_is_native_product_skill(profile):
 def test_delivery_failure_selfcheck_reads_the_recorded_cause_not_log_channel(profile):
     from tools.skills_tool import skill_view
     from tools.delegate_tool_progress import _build_child_system_prompt
-    from gateway.platforms.api_run_delegation import RunDelegation
     app = {'kind': 'errand_delivery_failed', 'job_id': 'job-63e081726062', 'title': '在 fixture 微信中给联系人', 'task': '发送文本',
            'terminal_reason': 'failed', 'error_code': 'ERRAND_REPORT_NOT_DELIVERED', 'stage': 'report_run',
            'reason': 'report run run-1 ended failed before recipient selection',
            'evidence_ref': {'tool': 'phone_status', 'job_id': 'job-63e081726062'}}
-    failure = RunDelegation.failure_metadata({'delegation_id': app['job_id'], 'source': 'errand', 'goal': app['title'],
-        'status': app['terminal_reason'], 'error': app['error_code'], 'task': app['task'], 'evidence_ref': app['evidence_ref']}, {})
-    content = json.loads(skill_view('failure-selfcheck'))['content']
-    child = _build_child_system_prompt('自检：' + failure['title'], context=content + '\nFailure evidence:\n' + json.dumps(failure, ensure_ascii=False))
+    content = json.loads(read_skill('personal_aios:failure-selfcheck'))['content']
+    child = _build_child_system_prompt('自检：' + app['title'],
+        context=content + '\nSource failure observation:\n' + json.dumps(app, ensure_ascii=False))
+    assert app['error_code'] in child and app['stage'] in child and app['reason'] in child
+    assert app['evidence_ref']['job_id'] in child
+    assert 'request_context_complete 不为 true' in child
+    assert '禁止任何复跑' in child
     assert 'execution、delivery、task_retry_allowed' in child
     assert '只报告记录支持的事实' in child
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
@@ -56,20 +58,36 @@ def test_recovery_tools_are_registered_native_contracts(profile):
 def test_selfcheck_product_lesson_is_candidate_and_repair_rejects_child(profile, monkeypatch):
     from tools.skills_tool import skill_view
     from integrations.hermes.personal_aios import workshop
-    from gateway import run_scope
-    result = json.loads(skill_view('failure-selfcheck'))
+    from hermes_cli import config
+    result = json.loads(read_skill('personal_aios:failure-selfcheck'))
     assert result['success'], result
     original = result['content']
-    proposal = manage('patch', 'failure-selfcheck', old_string='# 失败自检',
+    proposal = manage('patch', 'personal_aios:failure-selfcheck', old_string='# 失败自检',
                       new_string='# 失败自检\n已验证的通用经验。')
     assert proposal['success'] and proposal['applied'] is False, proposal
     assert Path(proposal['release_candidate']).is_file()
-    assert json.loads(skill_view('failure-selfcheck'))['content'] == original
-    registered = {}
+    assert json.loads(read_skill('personal_aios:failure-selfcheck'))['content'] == original
+
+    ids = {'session_id': 'session-a', 'task_id': 'task-a', 'turn_id': 'turn-a',
+           'tool_call_id': 'call-a', 'api_request_id': 'request-a'}
+    admitted_origin = {'kind': 'system_selfcheck', 'failed_card': 'failed:0',
+                       'principal_id': 'owner-a', 'origin_processed_event_id': 'event-a'}
+    current = {'origin': None}
+    calls, builds, registered = [], [], {}
+    from integrations.hermes import yimi_call_context as yimi_gateway
+    monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
+    provider = SimpleNamespace(_gateway_request=lambda path, body, **kwargs:
+        calls.append((path, body)) or dict(current))
+    monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://builder.invalid'}})
+    monkeypatch.setattr(workshop, 'builder_request', lambda path, body, service, **kwargs:
+        builds.append((path, body)) or {'status': 'queued'})
     workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, handler:
-                                      registered.update({name: (schema, handler)})))
+                                      registered.update({name: (schema, handler)})), provider)
     schema, hub = registered['skills_hub']
     assert 'repair' in schema['parameters']['properties']['action']['enum']
-    monkeypatch.setattr(run_scope, 'current_scope', lambda: 'child')
-    with pytest.raises(ValueError, match='background build task'):
+    with pytest.raises(ValueError, match='admitted build origin'):
         hub({'action': 'repair', 'value': 'Data-free executor timeout defect.'})
+    current['origin'] = admitted_origin
+    assert json.loads(hub({'action': 'repair', 'value': 'Data-free executor timeout defect.'})) == {'status': 'queued'}
+    assert calls == [('tool-context', ids), ('tool-context', ids)]
+    assert builds == [('/repair', {'input': 'Data-free executor timeout defect.', 'origin': admitted_origin})]

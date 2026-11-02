@@ -5,6 +5,17 @@ import os
 import re
 from pathlib import Path
 
+LAYOUT = json.loads((Path(__file__).parents[2] /
+    'integrations/hermes/personal_aios/model-settings-projection-layout.json').read_text())
+
+
+def immutable_directory(projection):
+    # N15's real format omitted projection_version and used version 1.
+    version = projection.get('projection_version', 1)
+    if type(version) is not int or str(version) not in LAYOUT['immutable_directories']:
+        raise ValueError('Unsupported model-settings projection version')
+    return LAYOUT['immutable_directories'][str(version)]
+
 
 def staging_environment(value):
     if not value or not re.fullmatch(r'staging-[a-z0-9][a-z0-9_.-]{0,119}', value):
@@ -24,6 +35,7 @@ def load_projection(path, environment, secrets, profile='owner', group='brain'):
     transport = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(transport)
     projection = transport.read_projection(path)
+    immutable_directory(projection)
     if not projection['configured']:
         raise ValueError('Model credentials must be configured before staging restore')
     if (projection['environment_id'] != environment or projection['profile'] != profile
@@ -57,10 +69,11 @@ def install_projections(projections, home, directory=None):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chown(directory, 10000, 10000)
     for group, projection in projections.items():
+        immutable = immutable_directory(projection)
         serialized = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n'
-        revision = directory / 'revisions' / str(projection['revision']) / (projection['profile'] + '.json')
+        revision = directory / immutable / str(projection['revision']) / (projection['profile'] + '.json')
         revision.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for parent in (directory / 'revisions', revision.parent):
+        for parent in (directory / immutable, revision.parent):
             parent.chmod(0o700)
             os.chown(parent, 10000, 10000)
         if revision.exists():

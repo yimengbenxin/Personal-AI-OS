@@ -1124,18 +1124,6 @@
     },
     {
       "rule": "app-key",
-      "file": "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-production.test.ts",
-      "line_pattern": "apiSecret:\\ 'raw\\-top\\-level\\-secret\\-value',",
-      "reason": "Reviewed synthetic test credential or redaction sentinel; no usable external secret."
-    },
-    {
-      "rule": "key-literal",
-      "file": "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-production.test.ts",
-      "line_pattern": "apiSecret:\\ 'raw\\-top\\-level\\-secret\\-value',",
-      "reason": "Reviewed synthetic test credential or redaction sentinel; no usable external secret."
-    },
-    {
-      "rule": "app-key",
       "file": "01-product-half-finished/backend/phase0/gateway/tests/room-loopback.test.ts",
       "line_pattern": "LIVEKIT_API_SECRET:\\ 'bprime\\-api\\-secret\\-with\\-sufficient\\-length\\-0123456789',",
       "reason": "Reviewed synthetic test credential or redaction sentinel; no usable external secret."
@@ -1390,12 +1378,6 @@
       "rule": "domain",
       "file": "01-product-half-finished/backend/services/personal-aios-integration/package-lock.json",
       "line_pattern": "\"url\":\\ \"https://opencollective\\.com/fastify\"",
-      "reason": "公开服务/下载/协议 namespace 或 TypeScript/Python/Swift 成员访问；不是私有部署。"
-    },
-    {
-      "rule": "domain",
-      "file": "01-product-half-finished/backend/services/personal-aios-integration/src/media/mimo-worker.ts",
-      "line_pattern": "export\\ const\\ MIMO_BASE\\ =\\ 'https://api\\.xiaomimimo\\.com/v1';",
       "reason": "公开服务/下载/协议 namespace 或 TypeScript/Python/Swift 成员访问；不是私有部署。"
     },
     {
@@ -2348,8 +2330,8 @@
     },
     {
       "rule": "domain",
-      "file": "integrations/hermes/personal_aios/native-context.patch",
-      "line_pattern": "\\+\\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ \\ max_tokens=2048,\\ is_custom_provider=True,\\ base_url=\"https://api\\.xiaomimimo\\.com/v1\"\\)",
+      "file": "tests/hermes/test_provider_context.py",
+      "line_pattern": "max_tokens=2048,\\ is_custom_provider=True,\\ base_url=\"https://api\\.xiaomimimo\\.com/v1\"\\)",
       "reason": "公开服务/下载/协议 namespace 或 TypeScript/Python/Swift 成员访问；不是私有部署。"
     },
     {
@@ -2366,8 +2348,8 @@
     },
     {
       "rule": "domain",
-      "file": "integrations/hermes/personal_aios/native-context.patch",
-      "line_pattern": "\\+\\ \\ \\ \\ \\ \\ \\ \\ with\\ OpenAI\\(api_key=\"synthetic\\-test\\-only\",\\ base_url=\"https://api\\.xiaomimimo\\.com/v1\",",
+      "file": "tests/hermes/test_provider_context.py",
+      "line_pattern": "with\\ OpenAI\\(api_key=\"synthetic\\-test\\-only\",\\ base_url=\"https://api\\.xiaomimimo\\.com/v1\",",
       "reason": "公开服务/下载/协议 namespace 或 TypeScript/Python/Swift 成员访问；不是私有部署。"
     },
     {
@@ -3021,7 +3003,14 @@
         {
           "file": "deploy/cloud/model-settings-import.example.json",
           "line_patterns": [
-            "\"base_url\":\\ \"https://opencode\\.ai/zen/go/v1\","
+            "\"base_url\":\\ \"https://opencode\\.ai/zen/go/v1\",",
+            "\"base_url\":\\ \"https://api\\.vidu\\.cn\","
+          ]
+        },
+        {
+          "file": "deploy/mac-product/model-settings-import.example.json",
+          "line_patterns": [
+            "\"base_url\":\\ \"https://api\\.vidu\\.cn\","
           ]
         },
         {
@@ -3430,12 +3419,6 @@
       "reason": "Public OpenCode API origin in an offline recorded protocol fixture; it carries no credential."
     },
     {
-      "rule": "domain",
-      "file": "deploy/cloud/data_reset_cold.py",
-      "line_pattern": "target\\ =\\ self\\.local\\ /\\ relative",
-      "reason": "Python pathlib expression self.local / relative, not a network domain or deployed endpoint."
-    },
-    {
       "rule": "home-path",
       "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiConversation.swift",
       "line_pattern": "let\\ line\\ =\\ \"directories\\[0\\]\\.path：/Users/fixture/Desktop，来源\\ desktop\\ relay。\\\\n\"",
@@ -3508,18 +3491,6 @@
       "reason": "Explicit synthetic credential in an isolated local test; no provider account, deployed endpoint or real credential."
     },
     {
-      "rule": "domain",
-      "file": "deploy/cloud/data_reset_cold.py",
-      "line_pattern": "path\\ =\\ self\\.local/relative",
-      "reason": "Local filesystem path expressions using the self.local attribute; neither line contains a network hostname."
-    },
-    {
-      "rule": "domain",
-      "file": "deploy/cloud/data_reset_cold.py",
-      "line_pattern": "original,\\ destination\\ =\\ self\\.local/source,\\ self\\.local/target",
-      "reason": "Local filesystem path expressions using the self.local attribute; neither line contains a network hostname."
-    },
-    {
       "rule": "key-literal",
       "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/call-intent-fallback.test.ts",
       "line_pattern": "const\\ token='fake\\-rq115\\-service\\-token\\-abcdefghijklmnop',service=createServer\\(async\\(req,res\\)=>\\{",
@@ -3527,15 +3498,93 @@
     },
     {
       "rule": "domain",
-      "file": "tests/hermes/fixtures/data_reset_legacy/deploy/cloud/data_reset_cold.py",
-      "line_pattern": "path\\ =\\ self\\.local/relative",
-      "reason": "Local filesystem path expressions using the self.local attribute; neither line contains a network hostname."
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-route.test.ts",
+          "line_patterns": [
+            "assert\\.equal\\(snapshot\\.providers\\.find\\(value=>value\\.id===vision\\.provider_ref\\)!\\.base_url,'https://opencode\\.ai/zen/go/v1'\\);",
+            "assert\\.deepEqual\\(\\[vision\\.provider,vision\\.model,vision\\.base_url,vision\\.fallback_chain\\],\\['opencode\\-paios','glm\\-5\\.3\\-flash','https://opencode\\.ai/zen/go/v1',\\[\\]\\]\\);"
+          ]
+        }
+      ],
+      "reason": "Public OpenCode Go API endpoint asserted by the offline model-settings route tests; no account identifier or credential; exact complete line only."
     },
     {
       "rule": "domain",
-      "file": "tests/hermes/fixtures/data_reset_legacy/deploy/cloud/data_reset_cold.py",
-      "line_pattern": "original,\\ destination\\ =\\ self\\.local/source,\\ self\\.local/target",
-      "reason": "Local filesystem path expressions using the self.local attribute; neither line contains a network hostname."
+      "scope": [
+        {
+          "file": "integrations/connectors/phone_executor/mobilerun-config.example.yaml",
+          "line_patterns": [
+            "base_url:\\ https://opencode\\.ai/zen/go/v1"
+          ]
+        },
+        {
+          "file": "integrations/connectors/phone_executor/test_model_refusal.py",
+          "line_patterns": [
+            "self\\.assertEqual\\(self\\.requests,\\ \\[\\(\"opencode\\.ai\",\\ \"glm\\-5\\.3\\-flash\"\\)\\]\\)",
+            "self\\.assertIn\\(\"opencode\\.ai\",\\ fact\\[\"text\"\\]\\)"
+          ]
+        },
+        {
+          "file": "integrations/connectors/phone_executor/test_thorough_budget.py",
+          "line_patterns": [
+            "self\\.assertEqual\\(\\{row\\[:3\\]\\ for\\ row\\ in\\ headers\\},\\ \\{\\(\"opencode\\.ai\",\\ \"/zen/go/v1/chat/completions\",\\ \"Bearer\\ offline\\-test\\-key\"\\)\\}\\)"
+          ]
+        }
+      ],
+      "reason": "Public OpenCode Go API endpoint of the configured phone executor thorough profile and its offline tests; no account identifier or credential; exact complete line only."
+    },
+    {
+      "rule": "email",
+      "file": "tests/hermes/test_mac_model_settings_first_import_continuity.py",
+      "line_pattern": "'https://user:synthetic\\-url\\-secret@actual\\.invalid/v1\\?token=synthetic\\-query\\-secret\\#secret\\-fragment'\\)",
+      "reason": "Explicit synthetic URL userinfo/query/fragment in an offline redaction regression; no real email address, account or credential. Exact complete fixture line only."
+    },
+    {
+      "rule": "gitleaks:generic-api-key",
+      "file": "integrations/connectors/phone_executor/test_model_refusal.py",
+      "line_pattern": "WIRE_KEY\\ =\\ \"synthetic\\-vault\\-key\\-0\"",
+      "reason": "Explicit synthetic inference credential echoed only by a local MockTransport to verify refusal redaction; no provider account or real key. Exact complete fixture line only."
+    },
+    {
+      "rule": "domain",
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-approved-thorough.test.ts",
+          "line_patterns": [
+            "assert\\.equal\\(route\\.provider\\.base_url,'https://opencode\\.ai/zen/go/v1',`\\$\\{name\\}\\ thorough\\ endpoint`\\);"
+          ]
+        },
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-runtime-migration.test.ts",
+          "line_patterns": [
+            "\\[\\['deepseek\\-v4\\.1\\-flash','https://opencode\\.ai/zen/go/v1'\\]\\]\\);",
+            "const\\ route=resolve\\(profile,role\\);assert\\.equal\\(route\\.provider\\?\\.base_url,'https://opencode\\.ai/zen/go/v1'\\);",
+            "assert\\.equal\\(ownerVision\\.model_id,'glm\\-5\\.3\\-flash'\\);assert\\.equal\\(ownerVision\\.provider\\?\\.base_url,'https://opencode\\.ai/zen/go/v1'\\);",
+            "assert\\.equal\\(workshopVision\\.model_id,'glm\\-5\\.3\\-flash'\\);assert\\.equal\\(workshopVision\\.provider\\?\\.base_url,'https://opencode\\.ai/zen/go/v1'\\);",
+            "assert\\.equal\\(thorough\\.model_id,'glm\\-5\\.3\\-flash'\\);assert\\.equal\\(thorough\\.provider\\?\\.base_url,'https://opencode\\.ai/zen/go/v1'\\);"
+          ]
+        },
+        {
+          "file": "deploy/cloud/model-settings-n16-approval.json",
+          "line_patterns": [
+            "\"base_url\":\\ \"https://opencode\\.ai/zen/go/v1\","
+          ]
+        }
+      ],
+      "reason": "Public OpenCode Go API endpoint in the RQ-143 approved migration action and offline authority/continuity tests; no account identifier or credential. Exact complete lines only."
+    },
+    {
+      "rule": "home-path",
+      "file": "tests/hermes/test_owner_mac.py",
+      "line_pattern": "home='/Users/alice',\\ visitor_port=22001\\)\\)",
+      "reason": "Fictional Mac account/path input exercises file contracts and quoting; no personal home path."
+    },
+    {
+      "rule": "home-path",
+      "file": "tests/hermes/test_owner_mac.py",
+      "line_pattern": "home='/Users/alice',\\ visitor_port=port\\)\\)",
+      "reason": "Fictional Mac account/path input exercises file contracts and quoting; no personal home path."
     }
   ],
   "public_namespaces": [

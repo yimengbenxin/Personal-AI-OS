@@ -15,7 +15,7 @@ For structure and terms see the [Technical plan](technical-plan.md); for mechani
 | F3 | First-time confirmation and payment confirmation | An action or payment that needs confirmation | Executed once, or truthfully cancelled |
 | F4 | Yimi building her own capability | A wish or a missing capability | The package goes live; per-package monitoring and rollback |
 | F5 | Self-repair and self-evolution of the kernel | A bug or an improvement | A new version goes live, or the attempt ends truthfully |
-| F6 | Platform release and rollback | A candidate version | The new version is stable, or the previous one is back |
+| F6 | Platform release and rollback | A candidate version | The new version is stable, or a compatible previous release is back (see F6) |
 | F7 | Memory: from raw records to recall | One record on a device | An accurate recall, or one L3 assertion forgotten |
 
 ## F1 One sentence to a reply on its originating device, with multi-device sync
@@ -121,7 +121,7 @@ This publishing flow for self-built packages does not go through staging and add
 | 6 Staging (in progress) | Release flow | Runs the full system on the latest snapshot, with every external action caught by stand-ins | Regression fails: rejected |
 | 7 Re-check | Production host | The base must equal the commit live right now | Not equal: void; redo the fix on the current live version |
 | 8 Wait for idle | Production host | No calls, no runs or background delegations, no session write leases or compression locks, no phone tasks, no fault logs in 5 minutes, no out-of-memory | Not idle: keep waiting |
-| 9 Switch | Production host | Back up the database → stop writes → switch the pointer → start → verify images and health | Verification fails: back to the previous version |
+| 9 Switch | Production host | Dump PostgreSQL → stop writes → back up timeline SQLite as required by the upgrade contract → switch the pointer → start → verify images and health | Verification fails: back to a compatible previous release; see the 0.1.6 exception in F6 |
 | 10 Watchdog and notice | Watchdog | Takes over watching the new version; a system message tells the user what was fixed | See F6 |
 
 ## F6 Platform release and rollback
@@ -134,13 +134,15 @@ This publishing flow for self-built packages does not go through staging and add
 |---|---|---|---|
 | 1 Candidate | Release flow | Builds an immutable image; offline tests show no new failures | Rejected |
 | 2 Re-check and wait for idle | Production host | Same as F5 steps 7 and 8 | Same as above |
-| 3 Switch | Production host | Back up the database, stop writes; `previous ← current`, `current ← candidate`; start and verify | Verification fails: back to the previous version |
-| 4 Watch | Watchdog (independent of Yimi) | Records the start of unhealthiness $t_b$ and the restart count $R_W$ within window $W$; notifies the user if it stays healthy | $t-t_b\ge U$ or $R_W\ge L$: write the rollback intent first, then switch back to the previous version, one attempt only |
+| 3 Switch | Production host | Dump PostgreSQL, stop writes, then back up timeline SQLite as required by the upgrade contract; `previous ← current`, `current ← candidate`; start and verify | Verification fails: back to a compatible previous release; see the 0.1.6 exception in F6 |
+| 4 Watch | Watchdog (independent of Yimi) | Records the start of unhealthiness $t_b$ and the restart count $R_W$ within window $W$; notifies the user if it stays healthy | For compatible releases, $t-t_b\ge U$ or $R_W\ge L$: write the rollback intent first, then switch back, one attempt only |
 | 5 Step aside | Watchdog | A third image appears, meaning a newer release has taken over | Stop this rollback; do not overwrite the newer release |
-| 6 User-requested rollback | Yimi → production host | `skills_hub(action="release_rollback")` with the user's own words as the reason; switches back at the next idle moment | The running version is not the one brought up by the latest switch: refused with the reason |
-| 7 Cleanup | Production host | The cleanup command keeps only the current and previous versions | — |
+| 6 User-requested rollback | Yimi → production host | `skills_hub(action="release_rollback")` with the user's own words as the reason; switches back to a compatible release at the next idle moment | The running version is not the one brought up by the latest switch: refused with the reason |
+| 7 Cleanup | Production host | Cleanup preserves current and previous by default; previous can be retired when explicitly requested | — |
 
 There are two boundaries. First, rollback swaps only programs and configuration; it does not restore the database or undo external actions that already happened. Second, $U$, $W$ and $L$ have no built-in defaults and must be configured from measured switch and health-check durations.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 ## F7 Memory: from raw records to recall
 

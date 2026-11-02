@@ -1,0 +1,23 @@
+[Unit]
+Description=Deployment OpenAI HTTPS CONNECT relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -B /opt/paios-openai-connect/relay.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=128M
+TasksMax=72
+LimitNOFILE=256
+
+[Install]
+WantedBy=multi-user.target

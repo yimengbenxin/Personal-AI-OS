@@ -26,7 +26,7 @@ final class AssistantWakeListening: AudioRenderer, @unchecked Sendable {
          captureTimeMs: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 * 1000 }) {
         let pcm = WakePcmBuffer()
         pcm.setCallbacks(onAvailable: onPcmReady, onFailure: onPcmFailure)
-        let listening = WakeListeningController(onWake: { generation in
+        let listening = WakeListeningController(modelID: nil, onWake: { generation in
             pcm.begin(generation: generation)
             onWake(generation)
         }, onState: onState)

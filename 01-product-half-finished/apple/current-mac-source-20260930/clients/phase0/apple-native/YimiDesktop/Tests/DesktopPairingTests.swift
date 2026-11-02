@@ -31,7 +31,7 @@ final class DesktopPairingTests: XCTestCase {
                     let body = try XCTUnwrap(JSONSerialization.jsonObject(with: CapabilityDeclarationURLProtocol.body(request)) as? [String: [String]])
                     XCTAssertEqual(Set(body.keys), ["capabilities"])
                     XCTAssertEqual(Set(body["capabilities"] ?? []), Set(["display", "speaker", "microphone", "camera", "notifications", "chat_ui", "desktop_tools"] + (ownerUnlock ? ["owner_unlock"] : [])))
-                    return try JSONSerialization.data(withJSONObject: ["governance": governance.wireObject, "media": ["data"], "capabilities": granted])
+                    return try JSONSerialization.data(withJSONObject: ["governance": governance.wireObject, "media": ["data"], "capabilities": granted, "added_by_a_newer_server": 1])
                 }
                 let result = try await controller.declareCapabilities()
                 XCTAssertEqual(result.capabilities, granted)

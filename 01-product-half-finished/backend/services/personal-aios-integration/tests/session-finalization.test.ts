@@ -5,14 +5,14 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {finalizeSession} from '../src/session-finalization.ts';
-import {RawArchive} from '../src/archive.ts';
+import {RawArchive,FOLD_UNREAD_MS} from '../src/archive.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {AudioConsumption} from '../src/media/audio-consumption.ts';
 import {canonical,digest,EVENT_SCHEMA,sha256,type RawEvent,type TrustedContext} from '../src/contracts.ts';
 import {type TrackChunk} from '../src/stream-archive.ts';
 import type {FinalSession} from '../src/session-records.ts';
 import {webdav} from './stream-materialized-fixture.ts';
-const at='2026-10-01T00:00:00.000Z';
+const at='2026-10-01T00:00:00.000Z',mature=()=>Date.now()+FOLD_UNREAD_MS+60000;
 const trusted:TrustedContext={principal_id:'owner',device_id:'glasses',device_type:'glasses',consent_ref:'consent',channel:'livekit',submission:'observation'};
 const budget={max_chunk_bytes:3200,max_total_bytes:100000,max_chunks:64,max_revisions:64,max_seq:100};
 const raw=(seq:number,event='session'):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:event,device_id:'glasses',device_type:'glasses',captured_at:at,
@@ -41,8 +41,8 @@ test('session final preserves journal raw_ref, old hashes, turn references and i
   const final=await writer.finalizeSession(saved[2]!.event.raw_ref,'capture_stopped');
   assert.ok(final);
   assert.equal(final.objects.length,3);assert.equal(final.bytes,9600);
-  assert.deepEqual(await fs.readdir(join(root,'objects')),[final.object_hash]);
-  for(const namespace of ['stream-revisions','audio-consumer-attempts','audio-consumer-accepted','audio-consumer-results'])assert.deepEqual(await fs.readdir(join(root,namespace)),[]);
+  assert.deepEqual(await storage.listHot('objects'),[final.object_hash]);
+  for(const namespace of ['stream-revisions','audio-consumer-attempts','audio-consumer-accepted','audio-consumer-results'])assert.deepEqual(await storage.listHot(namespace),[]);
   assert.deepEqual(await storage.pendingFinals(),[]);
   await writer.close();await storage.close();
   const reopened=new PosixStorage(root),reader=archive(reopened);t.after(()=>reopened.close());
@@ -97,22 +97,22 @@ class CrashStorage extends PosixStorage {
 }
 for(const boundary of ['before_end','after_end','before_object','after_object','readback','before_fold','after_fold','before_unlink_0','after_unlink_0','after_unlink_3','after_unlink_7','before_directory_flush','after_directory_flush','before_clean','after_clean'])
   test(`session final restart boundary: ${boundary}`,async t=>{
-    const root=await fixture(t),storage=new CrashStorage(root),writer=archive(storage),saved=[];
+    const root=await fixture(t),storage=new CrashStorage(root,{layout:'files'}),writer=archive(storage),saved=[];
     for(let seq=0;seq<3;seq++)saved.push(await writer.streams.append(raw(seq),trusted,at,chunk(seq)));
     const ref=saved[2]!.event.raw_ref;storage.fault=boundary;storage.armed=true;
     await assert.rejects(writer.finalizeSession(ref,'source_stopped'),boundary==='readback'?/SESSION_FINAL_READBACK_FAILED/:/CRASH:/);
     await writer.close();await storage.close();
-    const disk=new PosixStorage(root),restarted=archive(disk);t.after(()=>disk.close());
+    const disk=new PosixStorage(root,{layout:'files'}),restarted=archive(disk);t.after(()=>disk.close());
     await restarted.recover();assert.equal(await disk.readFinal(ref)!==null,boundary.startsWith('after_fold')||['before_unlink_0','after_unlink_0','after_unlink_3','after_unlink_7','before_directory_flush','after_directory_flush','before_clean','after_clean'].includes(boundary));
-    await restarted.maintenance(2,Date.parse(at)+1000);
+    await restarted.maintenance(2,boundary==='before_end'?Date.parse(at)+1000:mature());
     // A crash before publishing the end fact intentionally leaves an ambiguous live stream untouched.
     if(boundary==='before_end')assert.equal(await disk.readFinal(ref),null);
     else assert.ok(await disk.readFinal(ref));
     for(const a of saved)assert.deepEqual(Buffer.from((await restarted.readExactChunk(a.event,chunk(a.chunk.seq),3200)).bytes),Buffer.from(raw(a.chunk.seq).payload));
     await restarted.finalizeSession(ref,'source_stopped');
     const final=(await disk.readFinal(ref))!;
-    assert.deepEqual(await fs.readdir(join(root,'objects')),[final.object_hash]);
-    assert.deepEqual(await fs.readdir(join(root,'stream-revisions')),[]);
+    assert.deepEqual(await disk.listHot('objects'),[final.object_hash]);
+    assert.deepEqual(await disk.listHot('stream-revisions'),[]);
     assert.deepEqual(await disk.pendingFinals(),[]);
   });
 
@@ -141,17 +141,17 @@ for(const previous of [false,true])test(`ended source recovers detached admitted
   const disk=new PosixStorage(root),restarted=archive(disk);t.after(async()=>{await restarted.close();await disk.close();});
   await restarted.recover();
   for(let n=0;n<1000;n++){
-    await restarted.maintenance(2,Date.parse(at)+1000);
+    await restarted.maintenance(2,mature());
     if(await disk.readFinal(ref)&&(await disk.pendingFinals()).length===0)break;
     await new Promise(resolve=>setTimeout(resolve,5));
   }
   const final=await disk.readFinal(ref);assert.ok(final);assert.equal(final.ended_by,'source_closed');assert.equal(final.bytes,9600);
-  assert.deepEqual(await disk.list('raw-ingress'),[]);assert.deepEqual(await fs.readdir(join(root,'objects')),[final.object_hash]);
+  assert.deepEqual(await disk.list('raw-ingress'),[]);assert.deepEqual(await disk.listHot('objects'),[final.object_hash]);
   assert.deepEqual(Buffer.from(await disk.read('objects',final.object_hash)),Buffer.concat([0,1,2].map(seq=>Buffer.from(raw(seq).payload))));
   await restarted.close();
 });
 
-test('cold eligibility excludes live journals and chunk proofs; finalized prefix reads survive hot eviction',async t=>{
+test('cold eligibility protects recently read unsealed journals; finalized prefix reads survive hot eviction',async t=>{
   const root=await fixture(t),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config}),writer=archive(storage);
   const saved=[];for(let seq=0;seq<3;seq++)saved.push(await writer.streams.append(raw(seq),trusted,at,chunk(seq)));
   const live=await writer.streams.append(raw(9,'open-source'),trusted,at,chunk(0));
@@ -159,7 +159,9 @@ test('cold eligibility excludes live journals and chunk proofs; finalized prefix
   const final=await writer.finalizeSession(saved[2]!.event.raw_ref);assert.ok(final);
   const transferred:{namespace:string;key:string}[]=[],move=storage.moveCold.bind(storage);
   storage.moveCold=records=>{transferred.push(...records.map(({namespace,key})=>({namespace,key})));return move(records);};
-  await writer.moveCold(2,Date.now()+5*86400000);
+  const future=Date.now()+5*86400000;t.mock.timers.enable({apis:['Date'],now:future});
+  await writer.readExactChunk(live.event,chunk(0),3200);
+  await writer.moveCold(2,future);
   assert.deepEqual(transferred.map(r=>r.namespace).sort(),['objects','session-finals']);
   assert.equal(await storage.cold!.contains('objects',live.chunk.object_hash),false);
   assert.deepEqual(Buffer.from(await storage.readHot('objects',live.chunk.object_hash)),Buffer.from(raw(9).payload));
@@ -181,7 +183,7 @@ test('archive close joins the end-intent scan before retiring recovery and canno
 });
 
 test('an already-open raw chunk remains readable when finalization unlinks its name before stat',{timeout:10000},async t=>{
-  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage),saved=[];
+  const root=await fixture(t),storage=new PosixStorage(root,{layout:'files'}),writer=archive(storage),saved=[];
   t.after(async()=>{await writer.close();await storage.close();});
   for(let seq=0;seq<3;seq++)saved.push(await writer.streams.append(raw(seq),trusted,at,chunk(seq)));
   const key=saved[0]!.chunk.object_hash,target=join(await fs.realpath(root),'objects',key),open=fs.open;
@@ -203,7 +205,7 @@ test('an already-open raw chunk remains readable when finalization unlinks its n
 
 for(const namespace of ['audio-consumer-routes','objects'])
 test(`publication survives session folding unlinking an open ${namespace} target before stat`,{timeout:10000},async t=>{
-  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage),consumer=new AudioConsumption(storage,1048576);
+  const root=await fixture(t),storage=new PosixStorage(root,{layout:'files'}),writer=archive(storage),consumer=new AudioConsumption(storage,1048576);
   t.after(async()=>{await writer.close();await storage.close();});
   const saved=[];
   for(let seq=0;seq<3;seq++)saved.push(await writer.streams.append(raw(seq),trusted,at,chunk(seq)));
@@ -258,32 +260,32 @@ test('disabled folding retains source bytes and processing proofs across restart
   await writer.close();await storage.close();
   const disk=new PosixStorage(root),restarted=archive(disk);restarted.setSessionFolding(false);
   await restarted.recover();assert.equal(await disk.readFinal(ref),null);
-  for(const [path,bytes] of retained)assert.deepEqual(await fs.readFile(join(root,path)),bytes);
+  for(const [path,bytes] of retained){const [namespace,key]=path.split('/');assert.deepEqual(await disk.read(namespace!,key!),bytes);}
   await restarted.close();await disk.close();
-  const enabledDisk=new PosixStorage(root),enabled=archive(enabledDisk);await enabled.recover();await enabled.maintenance(2,Date.parse(at)+1000);
+  const enabledDisk=new PosixStorage(root),enabled=archive(enabledDisk);await enabled.recover();await enabled.maintenance(2,mature());
   const final=await enabledDisk.readFinal(ref);assert.ok(final);
   await enabled.recover();assert.deepEqual(await enabled.finalizeSession(ref),final);
   assert.deepEqual(await enabledDisk.list('session-finals'),[ref.slice(3)]);
   assert.deepEqual(await enabledDisk.pendingFinals(),[]);
-  assert.deepEqual(await fs.readdir(join(root,'objects')),[final.object_hash]);
+  assert.deepEqual(await enabledDisk.listHot('objects'),[final.object_hash]);
   await enabled.close();await enabledDisk.close();
 });
 
 test('disabled folding does not resume cleanup of an already committed final',async t=>{
-  const root=await fixture(t),storage=new CrashStorage(root),writer=archive(storage);let ref='';
+  const root=await fixture(t),storage=new CrashStorage(root,{layout:'files'}),writer=archive(storage);let ref='';
   for(let seq=0;seq<3;seq++)ref=(await writer.streams.append(raw(seq),trusted,at,chunk(seq))).event.raw_ref;
   storage.fault='after_fold';storage.armed=true;
   await assert.rejects(writer.finalizeSession(ref,'capture_stopped'),/CRASH:after_fold/);
-  const originals=await fs.readdir(join(root,'objects')),revisions=await fs.readdir(join(root,'stream-revisions'));
+  const originals=await storage.listHot('objects'),revisions=await fs.readdir(join(root,'stream-revisions'));
   await writer.close();await storage.close();
   const disk=new PosixStorage(root),disabled=archive(disk);disabled.setSessionFolding(false);
   await disabled.recover();assert.deepEqual(await disk.pendingFinals(),[ref]);
-  assert.deepEqual(await fs.readdir(join(root,'objects')),originals);
+  assert.deepEqual(await storage.listHot('objects'),originals);
   assert.deepEqual(await fs.readdir(join(root,'stream-revisions')),revisions);
   await disabled.close();await disk.close();
-  const enabledDisk=new PosixStorage(root),enabled=archive(enabledDisk);await enabled.recover();await enabled.maintenance(2,Date.parse(at)+1000);
+  const enabledDisk=new PosixStorage(root),enabled=archive(enabledDisk);await enabled.recover();await enabled.maintenance(2,mature());
   assert.deepEqual(await enabledDisk.pendingFinals(),[]);
-  assert.deepEqual(await fs.readdir(join(root,'objects')),[(await enabledDisk.readFinal(ref))!.object_hash]);
+  assert.deepEqual(await enabledDisk.listHot('objects'),[(await enabledDisk.readFinal(ref))!.object_hash]);
   await enabled.close();await enabledDisk.close();
 });
 
@@ -380,26 +382,26 @@ test('streamed object publication and verification exceed the old64MiB payload b
 test('interruption between streamed chunks preserves originals and permits recovery',async t=>{
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);t.after(async()=>{await writer.close();await storage.close();});
   let ref='';for(let seq=0;seq<3;seq++)ref=(await writer.streams.append(raw(seq),trusted,at,chunk(seq))).event.raw_ref;
-  const before=await fs.readdir(join(root,'objects'));let checkpoints=0;
+  const before=await storage.listHot('objects');let checkpoints=0;
   await assert.rejects(finalizeSession(storage,writer.streams,ref,'capture_stopped',true,{checkpoint:async()=>{
     if(++checkpoints===2)throw new Error('INTERRUPTED');
   }}),/INTERRUPTED/);
-  assert.equal(await storage.readFinal(ref),null);assert.deepEqual(await fs.readdir(join(root,'objects')),before);
+  assert.equal(await storage.readFinal(ref),null);assert.deepEqual(await storage.listHot('objects'),before);
   assert.ok(await writer.finalizeSession(ref));assert.deepEqual(await storage.pendingFinals(),[]);
 });
 
 test('fold verifies every replacement chunk range before publishing metadata or unlinking originals',async t=>{
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);t.after(async()=>{await writer.close();await storage.close();});
   let ref='';for(let seq=0;seq<3;seq++)ref=(await writer.streams.append(raw(seq),trusted,at,chunk(seq))).event.raw_ref;
-  const originals=await fs.readdir(join(root,'objects')),readRange=storage.readObjectRange.bind(storage);
+  const originals=await storage.listHot('objects'),readRange=storage.readObjectRange.bind(storage);
   storage.readObjectRange=async function*(key,offset,bytes){for await(const block of readRange(key,offset,bytes))yield offset===3200?Buffer.alloc(block.length):block;};
   await assert.rejects(writer.finalizeSession(ref),/SESSION_FINAL_RANGE_FAILED/);
   assert.equal(await storage.readFinal(ref),null);
-  for(const key of originals)assert.ok((await fs.readdir(join(root,'objects'))).includes(key));
+  for(const key of originals)assert.ok((await storage.listHot('objects')).includes(key));
 });
 
 test('eight-hour session retains all115MB audio and cold-uploads bounded old-reader-compatible objects',async t=>{
-  const root=await fixture(t),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config});
+  const root=await fixture(t),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config,layout:'records'});
   const chunkBytes=1600000,count=72,total=chunkBytes*count;
   const writer=new RawArchive(storage,chunkBytes,()=>at,{max_chunk_bytes:chunkBytes,max_total_bytes:total,max_chunks:count,max_revisions:count,max_seq:count});
   t.after(async()=>{await writer.close();await storage.close();});
@@ -415,8 +417,14 @@ test('eight-hour session retains all115MB audio and cold-uploads bounded old-rea
   assert.equal(final.bytes,8000000);assert.equal(final.objects.length,5);assert.equal(final.retained_objects!.length,67);
   assert.equal(final.bytes+final.retained_objects!.length*chunkBytes,total);
   const now=Date.now()+86400000+1000;
-  for(let tick=0;tick<24;tick++)if((await writer.moveCold(2,now)).segments===0)break;
-  for(const key of [final.object_hash,...final.retained_objects!.map(object=>object.key)])assert.ok(await storage.cold!.contains('objects',key));
+  assert.equal((await writer.moveCold(2,now,{budget_ms:1})).segments,0);
+  const pending=new Set([final.object_hash,...final.retained_objects!.map(object=>object.key)]),progress:{packs:number;bytes:number;missing:number}[]=[];
+  for(let tick=0;tick<96&&pending.size;tick++){
+    const receipt=await writer.moveCold(2,now);
+    for(const key of pending)if(await storage.cold!.contains('objects',key))pending.delete(key);
+    progress.push({packs:receipt.segments,bytes:receipt.cold_bytes,missing:pending.size});
+  }
+  assert.equal(pending.size,0,`all session objects must reach cold storage within the bounded sweep: ${JSON.stringify(progress)}`);
   for(let tick=0;tick<4;tick++)await writer.moveCold(2,now+2*86400000);
   for(let seq=0;seq<count;seq++){
     const receipt=saved[seq]!,read=await writer.readExactChunk(receipt.event,receipt.chunk,chunkBytes);

@@ -20,7 +20,7 @@ const internal='synthetic-consent-internal-token';
 function python(script:string,request:object,folder:string,name:string):Promise<string> {
   return fs.writeFile(join(folder,name),JSON.stringify(request)).then(()=>new Promise((resolve,reject)=>{
     const child=spawn(process.env.PAIOS_HERMES_PYTHON!,[join(root,'tests/hermes',script),join(folder,name)],
-      {env:{...process.env,PYTHONPATH:process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT},stdio:['ignore','pipe','pipe']});
+      {env:{...process.env,PYTHONPATH:`${root}:${process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT}`},stdio:['ignore','pipe','pipe']});
     let output='',errors='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>errors+=data);
     child.on('error',reject);child.on('exit',code=>code===0?resolve(output):reject(new Error(errors)));
   }));
@@ -66,7 +66,7 @@ async function platform(t:import('node:test').TestContext){
   // A real native cron job created by the product cron tool from this owner request, fired once through its adapter.
   const cron=async(ownerRun:string,session:string,prompt:string,name:string)=>{
     const context=await runtime.scheduleContext({run_id:ownerRun,session_id:session,tool_call_id:`create-${name}`});
-    const line=(await python('capability_cron_probe.py',{home:join(folder,`native-home-${name}`),root,context,prompt},folder,`cron-${name}.json`))
+    const line=(await python('capability_cron_probe.py',{home:join(folder,`native-home-${name}`),root,context,prompt,config,run:ownerRun,session,input:nativeSubmission(native,ownerRun).input},folder,`cron-${name}.json`))
       .split('\n').find(row=>row.startsWith('CRON_DELIVERY='))!;
     const {native_job:job,...delivery}=JSON.parse(line.slice('CRON_DELIVERY='.length));
     const fired=await runtime.scheduledTask(delivery);

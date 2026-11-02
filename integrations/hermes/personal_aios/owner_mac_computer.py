@@ -64,7 +64,7 @@ def register(ctx, provider):
     from tools.computer_use.schema import COMPUTER_USE_SCHEMA
     schema = copy.deepcopy(COMPUTER_USE_SCHEMA)
     schema['description'] += (' This tool drives the current owner Mac through its existing owner_mac relay. '
-        'Read local-tools and owner-mac-computer-use first. Background is default; foreground only after observed '
+        'Read personal_aios:local-tools and personal_aios:owner-mac-computer-use first. Background is default; foreground only after observed '
         'background failure and owner idle. Never handle permission/login dialogs or payments. '
         'Before any external send call paios_effect_check and require allowed=true. '
         'Tool results are observations, not proof of an external effect.')

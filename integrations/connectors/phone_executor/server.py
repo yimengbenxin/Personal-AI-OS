@@ -3,7 +3,7 @@
 The agent phone (USB or remote Android, PAIOS_PHONE_SERIAL) is logged in to the user's apps. Mobilerun
 (MIT, droidrun/mobilerun) does the step-by-step UI work; this file only adapts it to MCP for Hermes.
 Run with the Mobilerun venv's python and requirements.lock.txt (RapidOCR's bundled Chinese models and ONNX
-Runtime CPU serve the pay guard on macOS and Linux). Telemetry is forced off; the model key comes from a file.
+Runtime CPU serve the pay guard on macOS and Linux). Telemetry is forced off; each task resolves its models from the settings service.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import copy
 import fcntl
 import io
 import json
@@ -43,6 +44,9 @@ from payment_guard import (
 )
 import mac_android
 import step_trace
+from executor_models import resolve as _resolve_models, profiles as _model_profiles
+from executor_models import prepare_ocr, ocr_scope
+from executor_models import transports as _model_transports
 from errand_status import RECENT_S, SPOOL_CONTRACT, TERMINAL_STATES, terminal_records, job_status
 
 os.environ["MOBILERUN_TELEMETRY_ENABLED"] = "false"
@@ -58,9 +62,6 @@ def _load_model() -> None:
     from mobilerun.agent.fast_agent.events import FastAgentResponseEvent
     from mobilerun.config_manager import ConfigLoader
     from mobilerun_core_local.driver.android import AndroidDriver
-    key_file = os.environ.get("PAIOS_DEEPSEEK_KEY_FILE")
-    if key_file and not os.environ.get("DEEPSEEK_API_KEY"):
-        os.environ["DEEPSEEK_API_KEY"] = Path(key_file).read_text().strip()
 
 
 CONFIG = os.environ.get("PAIOS_MOBILERUN_CONFIG", "config.yaml")
@@ -522,11 +523,13 @@ async def _device_lease(mac_binding=None):
 
 @contextlib.asynccontextmanager
 async def _errand(latitude: float | None, longitude: float | None, payment_intent: str | None = None,
-                  *, continuation: bool = False, mac_binding=None):
+                  *, continuation: bool = False, mac_binding=None, ocr=None):
     """One errand on the agent phone: wake and unlock it, mainland identity, GPS to the user; afterwards give the
     owner's keyboard and real GPS back (the agent phone may be the owner's own phone)."""
     global _cloud_phone, SERIAL
-    async with _one_phone, (_device_lease(mac_binding) if PHONE_PROVIDER == "mac-android" else _device_lease()):
+    async with contextlib.AsyncExitStack() as task_scope, _one_phone, (_device_lease(mac_binding) if PHONE_PROVIDER == "mac-android" else _device_lease()):
+        if ocr is not None:
+            task_scope.enter_context(ocr_scope(ocr))
         if (job := _jobs.get(_job_id.get() or "")) is not None and job["state"] == "waiting":
             job.update(state="running", since=time.time())
             job["payment_owner"] = payment_lineage.capture(SPOOL, job)
@@ -862,35 +865,50 @@ def _observation(kind: str) -> bytes:
     return _ScreenImage(data, session.size) if kind == "screen" else data
 
 
-# Two tiers, chosen by the main brain per task difficulty. Models and endpoints are configuration (the Mobilerun config
-# file), never code: each deployment and user may pick their own.
-#   fast     — the role profiles, accessibility tree only: clear errands. Default DeepSeek-V4.1-Flash, thinking off.
-#   thorough — the `thorough` profile with screenshots for every role: comparing, searching, unlabeled screens, or after
-#              the fast tier failed. Default GLM-5.3-Flash on SiliconFlow.
+# The brain chooses a tier; settings service resolves all five roles at one revision per task.
 ROLES = ("fast_agent", "app_opener", "structured_output", "manager", "executor")
+# Statuses with which a model service refuses the account, key or model itself. Mobilerun ends the run on them and keeps
+# only the error text; the same tier keeps failing until that account or the model settings are fixed.
+MODEL_REFUSALS = {401: "未通过认证，需要检查密钥", 402: "要求付费，需要给该账户充值",
+                  403: "无权使用，需要检查账户权限或模型开通", 404: "找不到模型或接口，需要检查模型设置"}
 
 
-def _ipv4_clients() -> dict:
+def _ipv4_clients(refused: list, transport, stack) -> dict:
+    """Model transport for one run; it records each refusal's service host and status in `refused`."""
     import httpx  # some endpoints publish AAAA records; the async client does not fall back to IPv4 without an IPv6 route
-    return dict(http_client=httpx.Client(transport=httpx.HTTPTransport(local_address="0.0.0.0"), timeout=90),
-                async_http_client=httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"), timeout=90))
+    def observe(response):
+        if response.status_code in MODEL_REFUSALS:
+            refused.append((response.request.url.host, response.status_code))
+
+    async def observe_async(response):
+        observe(response)
+    sync = stack.enter_context(httpx.Client(transport=transport, timeout=90, follow_redirects=False,
+                                           event_hooks={"response": [observe]}, trust_env=False))
+    try:
+        asynchronous = httpx.AsyncClient(transport=transport, timeout=90, follow_redirects=False,
+                                        event_hooks={"response": [observe_async]}, trust_env=False)
+    except BaseException:
+        stack.push_async_callback(transport.aclose)
+        raise
+    stack.push_async_callback(asynchronous.aclose)
+    return dict(http_client=sync, async_http_client=asynchronous)
+
+
+def _refusal(tier: str, refused: list, answer: str) -> dict:
+    host, status = refused[-1]
+    fact = f"{tier} 档模型服务 {host} 返回 HTTP {status}（{MODEL_REFUSALS[status]}）"
+    return {"error_code": "PHONE_MODEL_REFUSED", "observed_content": [{"key": "模型服务", "text": fact, "provenance": "observed"}],
+            "answer": f"【执行手机模型服务拒绝调用】{fact}。修好该账户或这一档的模型设置之前，用这一档重派仍会失败。\n原始错误：{answer}"}
 
 
 def _thorough(config) -> None:
-    for role in ROLES:
-        config.llm_profiles[role] = config.llm_profiles["thorough"]
     config.agent.fast_agent.vision = True
     config.agent.use_normalized_coordinates = True  # vision models answer in 0–1000 coordinates; as pixels they landed ~170 px high
 
 
-def _bind(config) -> None:
-    """Give each role's profile IPv4 transport and its key; a profile names the variable that holds its key file's path."""
-    clients = _ipv4_clients()
-    for profile in {id(config.llm_profiles[role]): config.llm_profiles[role] for role in ROLES if role in config.llm_profiles}.values():
-        kwargs = {**profile.kwargs, **clients}
-        if env := kwargs.pop("api_key_file_env", None):
-            kwargs["api_key"] = Path(os.environ[env]).read_text().strip()
-        profile.kwargs = kwargs
+def _bind(config, settings, tier, clients) -> None:
+    """Bind handles and task-owned transports without copying credentials into configuration."""
+    config.llm_profiles = _model_profiles(settings, tier, clients, uuid.uuid4().hex)
 
 
 async def _finished(handler):
@@ -936,7 +954,16 @@ QWEN_TOOLS = {"open_qwen_order_history": {
 
 async def _agent(goal: str, max_steps: int, payment_intent: str | None, tier: str = "fast",
                  screenshot_only: bool = False, driver: AndroidDriver | None = None, ride_ok: bool = False,
-                 app: str | None = None) -> dict:
+                 app: str | None = None, model_settings=None, model_clients=None) -> dict:
+    tier = "thorough" if screenshot_only else tier
+    settings = model_settings if model_settings is not None else await _resolve_models(tier)
+    scope = contextlib.nullcontext(model_clients) if model_clients is not None else _model_transports(settings, _ipv4_clients, _join_cleanup)
+    with ocr_scope(await asyncio.to_thread(prepare_ocr, settings)):
+        async with scope as clients:
+            return await _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, driver, ride_ok, app, settings, clients)
+
+
+async def _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, driver, ride_ok, app, model_settings, model_clients):
     """The general Mobilerun agent on the current screen (inside an errand)."""
     _load_model()
     if job := _jobs.get(_job_id.get() or ""):
@@ -949,7 +976,8 @@ async def _agent(goal: str, max_steps: int, payment_intent: str | None, tier: st
     config.agent.max_steps = max(1, min(max_steps, 120))
     if tier == "thorough":
         _thorough(config)
-    _bind(config)
+    clients, refused = model_clients
+    _bind(config, model_settings, tier, clients)
     driver, before, rides_before = await payment_guard.begin_agent(
         sys.modules[__name__], driver or await _driver(), payment_intent, ride_ok)
     agent = MobileAgent(goal=OPERATING_RULES + goal, config=config, timeout=TASK_TIMEOUT_S, driver=driver,
@@ -971,6 +999,8 @@ async def _agent(goal: str, max_steps: int, payment_intent: str | None, tier: st
                     raise asyncio.TimeoutError()
                 result = running.result()
                 outcome = {"success": bool(result.success), "answer": str(result.reason or ""), "steps": result.steps}
+                if refused and not result.success:
+                    outcome.update(_refusal(tier, refused, outcome["answer"]))
         except (asyncio.TimeoutError, asyncio.CancelledError) as stop:
             if job := _jobs.get(_job_id.get() or ""):
                 if trace := job.get("_trace"):
@@ -1067,8 +1097,9 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
         return await _errand_task(**task)
     if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id)) is not None:
         return same
-    if not repeat and (same := _same_errand(goal, app, principal_id)) is not None:
-        return same
+    if (same := _same_errand(goal, app, principal_id)) is not None:
+        if not repeat or same["status"] in ("already_running", "retryable"):
+            return same
     job_id = job_id or f"job-{uuid.uuid4().hex[:12]}"
     _start(job_id, task, title, principal_id, origin_processed_event_id, self_check_of)
     return {"status": "started", "job_id": job_id,
@@ -1106,7 +1137,7 @@ def _spool(job_id: str, record: dict, state: str) -> None:
     """Atomically write <job>.<state>.json (owner-only); a done file replaces the job's running marker."""
     folder = Path(SPOOL)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if _receipt_stamp is not None and record.get("kind") != "sms":
+    if _receipt_stamp is not None and record.get("kind") != "sms" and record is not (_jobs.get(job_id) or {}).get("terminal"):
         _receipt_stamp(job_id, record, _jobs.get(job_id))
     tmp = folder / f"{job_id}.{state}.json.tmp"
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
@@ -1147,12 +1178,15 @@ def _dedup_retryable() -> dict:
 def _same_errand(goal: str, app: str | None, principal_id: str, *, job_id: str | None = None) -> dict | None:
     """A repeated dispatch of the same request (a retried tool call, or the model asking twice) must not act on the phone
     again: return the running job, a just-finished result, or a fresh user stop instead of starting another job."""
+    _flush_finishing()
     key = _errand_key(goal, app)
     for jid, job in _jobs.items():
         if job_id is not None and jid == job_id and job.get("principal_id") != principal_id:
             raise ValueError("ERRAND_JOB_PRINCIPAL_MISMATCH")
         if (jid == job_id if job_id is not None else
                 job.get("principal_id") == principal_id and _errand_key(job["goal"], job["app"]) == key):
+            if job.get("storage_error"):
+                return {**_dedup_retryable(), "job_id": jid, "error_code": job["storage_error"]}
             return {"status": "already_running", "job_id": jid,
                     "answer": f"这件事已经在办（{jid}），不要重复派；用户问进度就查 phone_status。"}
     now = time.time()
@@ -1210,10 +1244,9 @@ def _title(title: str, goal: str) -> str:
 
 
 def _write_running(job_id: str, force: bool = False, *, durable: bool = False) -> None:
-    """Rewrite the running marker the gateway shows as progress. Only while the job is in _jobs: _job drops it before the
-    done record is written, so a late step event can never resurrect a finished job's marker. Step writes: <= 1 per second."""
+    """Publish progress only before completion is frozen. Step writes: <= 1 per second."""
     job = _jobs.get(job_id)
-    if job is None or job.get("tier") == "deterministic" or not SPOOL or (not force and time.time() - job["written"] < 1):
+    if job is None or job.get("state") == "finishing" or job.get("tier") == "deterministic" or not SPOOL or (not force and time.time() - job["written"] < 1):
         return
     job["written"] = time.time()
     try:
@@ -1267,8 +1300,7 @@ async def _job(job_id: str, task: dict) -> None:
         result = {"success": False, "answer": f"执行手机出错：{type(exc).__name__}: {exc}"[:500]
                   + (("\n" + " ".join(_repairs.get())) if _repairs.get() else ""),
                   **({"error_code": exc.code} if _receipt_stamp is not None and hasattr(exc, "code") else {})}
-    finally:
-        job = _jobs.pop(job_id, None)
+    job = _jobs[job_id]
     if "operation" in task and not result.get("success"):
         import agentbay_phone
         agentbay_phone.progress("failed", "云手机步骤失败，请检查状态", error=result["answer"][:500])
@@ -1276,7 +1308,7 @@ async def _job(job_id: str, task: dict) -> None:
     answer = str(result.get("answer") or "")
     reason = ("cancelled_by_user" if (job or {}).get("state") == "stopping" or answer == STOPPED else
               "completed" if result.get("success") else "timed_out" if result.get("terminal_reason") == "timed_out" or "仍未完成" in answer else "failed")
-    _spool(job_id, step_trace.partial_result({"principal_id": job["principal_id"], "job_id": job_id, "task": task["goal"][:4000], "app": task["app"], "tier": task["tier"],
+    terminal = step_trace.partial_result({"principal_id": job["principal_id"], "job_id": job_id, "task": task["goal"][:4000], "app": task["app"], "tier": task["tier"],
                     **({"payment_intent": task["payment_intent"]} if task.get("payment_intent") else {}),
                     **{key: job[key] for key in ("payment_owner", "payment_binding", "phone_started_at", "payment_page_left", "started_at", "origin_processed_event_id", "self_check_of", "receipt_revision", "task_type") if job and key in job},
                     **payment_lineage.terminal(job or task, result),
@@ -1285,13 +1317,47 @@ async def _job(job_id: str, task: dict) -> None:
                     **step_trace.snapshot(job, terminal=True),
                     **{key: result[key] for key in ("status", "error_code", "login_app", "effect_evidence", "observed_values", "observed_content") if key in result},
                     "terminal_reason": reason, "retryable": reason in ("failed", "timed_out") and not task.get("payment_intent")
-                    and result.get("error_code") != "APP_LOGIN_REQUIRED" and "operation" not in task}), TERMINAL_STATES["pending"])
+                    and result.get("error_code") not in ("APP_LOGIN_REQUIRED", "PHONE_MODEL_REFUSED") and "operation" not in task})
+    terminal = copy.deepcopy(terminal)
+    if _receipt_stamp is not None:
+        _receipt_stamp(job_id, terminal, job)
+    job.update(state="finishing", terminal=terminal)
+    _flush_finishing()
+
+
+def _flush_finishing() -> None:
+    """Retry publication of frozen results; never invoke the phone again."""
+    for jid, job in list(_jobs.items()):
+        if job.get("state") != "finishing":
+            continue
+        try:
+            Path(SPOOL).mkdir(mode=0o700, parents=True, exist_ok=True)
+            # A prior rename may have committed, and the gateway may already have moved it.
+            published = [item for item in terminal_records(Path(SPOOL), time.time(), job_id=jid)
+                         if not (item[1][1] or {}).get("_orphan_running")] if job.get("storage_error") else []
+            if published:
+                if not published[0][1][2]:
+                    raise OSError("ERRAND_TERMINAL_UNREADABLE")
+                fd = os.open(SPOOL, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                (Path(SPOOL) / f"{jid}.running.json").unlink(missing_ok=True)
+            else:
+                _spool(jid, job["terminal"], TERMINAL_STATES["pending"])
+        except OSError as exc:
+            job["storage_error"] = "ERRAND_TERMINAL_STORAGE_FAILED"
+            logging.error("ERRAND_TERMINAL_STORAGE_FAILED job=%s: %s", jid, exc)
+        else:
+            _jobs.pop(jid)
 
 
 @mcp.tool()
 async def phone_status(context: dict | None = None, principal_id: str = "", job_id: str | None = None) -> dict:
     """查询当前主人的运行中任务和最近 600 秒的持久终态（state/success/terminal_reason/answer/finished_at）。
     job_id 可精确读取超过 600 秒的终态及内部 trace。principal_id 由原生 run 绑定。Mac 安卓另含宿主状态，云手机另含控制链接；空列表不证明结果或确认状态。"""
+    _flush_finishing()
     result = job_status(SPOOL, _jobs, principal_id, job_id=job_id)
     if PHONE_PROVIDER == "agentbay":
         import agentbay_phone
@@ -1429,7 +1495,7 @@ async def phone_cancel(job_id: str | None = None) -> dict:
 
 
 def _request_stop(jid: str, job: dict) -> None:
-    if job["state"] != "stopping":
+    if job["state"] not in ("stopping", "finishing"):
         job["state"] = "stopping"
         _write_running(jid, force=True)
         # Let a newly queued job enter its cleanup handler before cancellation.
@@ -1635,6 +1701,7 @@ def _scan_requests() -> None:
 async def _cancel_poller() -> None:
     while True:
         try:
+            _flush_finishing()
             _scan_requests()
             _scan_cancels()
         except Exception as exc:  # noqa: BLE001
@@ -1656,7 +1723,7 @@ def _recover_interrupted() -> None:
             not isinstance(started.get("principal_id"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", started["principal_id"])):
             marker.replace(marker.with_name(marker.name.replace(".running.json", f".{TERMINAL_STATES['quarantined']}.json")))
             continue
-        if started.get("kind") == "sms" and any((Path(SPOOL) / f"{started['job_id']}.{state}.json").exists()
+        if any((Path(SPOOL) / f"{started['job_id']}.{state}.json").exists()
                                                for state in TERMINAL_STATES.values()):
             marker.unlink(missing_ok=True)
             continue
@@ -1690,7 +1757,11 @@ async def _errand_task(goal: str, max_steps: int, latitude: float | None, longit
     _repairs.set(notes)
     continuation = goal.startswith("从当前页面继续")
     try:
-        async with _errand(latitude, longitude, payment_intent, continuation=continuation, mac_binding=mac_binding):
+        tier = "thorough" if app in SCREENSHOT_ONLY else tier
+        model_settings = await _resolve_models(tier)
+        async with _model_transports(model_settings, _ipv4_clients, _join_cleanup) as model_clients, \
+                _errand(latitude, longitude, payment_intent, continuation=continuation, mac_binding=mac_binding,
+                        ocr=await asyncio.to_thread(prepare_ocr, model_settings)):
             owner = (job or {}).get("payment_owner")
             driver = None
             if app:
@@ -1719,7 +1790,7 @@ async def _errand_task(goal: str, max_steps: int, latitude: float | None, longit
                 from payment_checkpoint import PaymentError
                 observer = CheckoutStop(driver or await _driver())
             result = await _agent(goal, max_steps, payment_intent, tier, screenshot_only=app in SCREENSHOT_ONLY, driver=driver,
-                                  ride_ok=ride_ok, app=app)
+                                  ride_ok=ride_ok, app=app, model_settings=model_settings, model_clients=model_clients)
             if owner:
                 try:
                     current = await _payment_screen(observer)

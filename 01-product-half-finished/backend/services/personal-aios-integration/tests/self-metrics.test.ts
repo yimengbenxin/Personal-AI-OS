@@ -57,7 +57,7 @@ test('windowed channel voiceprint counts separate verdict rates from score cover
 
 test('memory counts reuse paged L3 authority, hot object metadata and public voiceprint owner status',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'self-layers-'));t.after(()=>rm(directory,{recursive:true,force:true}));
-  const storage=new PosixStorage(directory);await storage.publish('objects','a'.repeat(64),Buffer.from('private original'));
+  const storage=new PosixStorage(directory);await storage.putObject(Buffer.from('private original'));
   let page=0;const l3={query:async(ctx:any,_id:any,_status:any,options:any)=>{
     assert.equal(ctx.principal_id,'owner');assert.equal(options.cursor,page?'next':undefined);
     return {assertions:Array(page++?1:2).fill({}),next_cursor:page===1?'next':null,truncated:page===1};}};

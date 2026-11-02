@@ -1,4 +1,4 @@
-"""Loopback-only fake drive implementing the scoped WebDAV operations used by the release tool."""
+"""Loopback-only fake drive implementing the scoped WebDAV operations used by the reset and the kit."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,7 +9,7 @@ from xml.sax.saxutils import escape
 
 
 @contextmanager
-def drive(directory, moves=True, events=None, metadata=True):
+def drive(directory, events=None, metadata=True, etags=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -39,7 +39,7 @@ def drive(directory, moves=True, events=None, metadata=True):
                 href = '/dav/' + (quote(name) if name != '.' else '') + ('/' if p.is_dir() and name != '.' else '')
                 kind = '<d:collection/>' if p.is_dir() else ''
                 info = p.stat()
-                tag = str(info.st_ino)+'-'+str(info.st_mtime_ns)+'-'+str(info.st_ctime_ns)
+                tag = (etags or {}).get(name, str(info.st_ino)+'-'+str(info.st_mtime_ns)+'-'+str(info.st_ctime_ns))
                 metadata_xml = '<d:getetag>'+tag+'</d:getetag>' if metadata else ''
                 return ('<d:response><d:href>'+escape(href)+'</d:href><d:propstat><d:prop><d:resourcetype>'+kind+
                     '</d:resourcetype><d:getcontentlength>'+str(0 if p.is_dir() else p.stat().st_size)+
@@ -47,34 +47,20 @@ def drive(directory, moves=True, events=None, metadata=True):
             self.reply(207, ('<d:multistatus xmlns:d="DAV:">'+''.join(map(resource,values))+'</d:multistatus>').encode())
 
         def do_GET(self):
-            self.target(); self.reply(405)
+            path = self.target()
+            if not path.is_file():
+                self.reply(404); return
+            self.reply(200, path.read_bytes())
 
         def do_DELETE(self):
             path = self.target()
+            if not path.exists():
+                self.reply(404); return
             if path.is_dir():
                 shutil.rmtree(path)
             else:
                 path.unlink()
             self.reply(204)
-
-        def do_MKCOL(self):
-            path = self.target()
-            if path.exists():
-                self.reply(405)
-            else:
-                path.mkdir(); self.reply(201)
-
-        def do_MOVE(self):
-            source = self.target()
-            if not moves:
-                self.reply(405); return
-            name = unquote(urlsplit(self.headers['Destination']).path)
-            assert name.startswith('/dav/') and self.headers['Overwrite'] == 'F'
-            target = (directory/name[5:]).resolve()
-            assert target.is_relative_to(directory)
-            if target.exists():
-                self.reply(412); return
-            source.rename(target); self.reply(201)
 
         def do_PUT(self):
             path = self.target()

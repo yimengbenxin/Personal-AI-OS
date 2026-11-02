@@ -13,6 +13,7 @@ import {waiting,cancelled,unknown,value,to_mcp_result,type Receipt} from '../../
 export interface ConfirmationPorts {
   gates(call:FrozenCall,approved:boolean):ConsentPorts;
   execute(call:FrozenCall):Promise<Receipt>;
+  finalize?(call:FrozenCall,body:Receipt):Promise<void>;
   /** The ledger keeps one current phase per call; replaying a phase is idempotent. */
   receipt(call:FrozenCall,body:Receipt,phase:'waiting'|'result'):Promise<void>;
   /** Must admit a new run, idempotent by eventId, with the receipt attached to that run's tree. */
@@ -28,7 +29,8 @@ interface Notification {state:'pending'|'admitted'|'undeliverable';reason?:strin
 /** Durable frozen calls use the existing confirmation records; execution markers only prevent duplicate effects. */
 export class CapabilityConfirmations {
   private readonly flights=new Map<string,Promise<Receipt>>();
-  private readonly executions=new Map<string,FrozenCall>();
+  private readonly executions=new Map<string,Pick<FrozenCall,'admission'>>();
+  private readonly preparations=new Map<string,Promise<void>>();
   private recovery:Promise<void>|undefined;
   private closed=false;
   private readonly storage:StoragePort;private readonly cards:VoiceConfirmations;private readonly ports:ConfirmationPorts;
@@ -43,8 +45,12 @@ export class CapabilityConfirmations {
     while(this.flights.size)await Promise.allSettled([...this.flights.values()]);
   }
   private executionKey(context:ToolCall['context']):string{return digest([context.run_id,context.session_id,context.tool_call_id]);}
-  /** A view of the approved execution's original admission, valid only while that exact call is executing. */
-  executing(context:ToolCall['context']):FrozenCall|undefined{return this.executions.get(this.executionKey(context));}
+  /** Original admission while this exact call executes or its preparing owner finalizes its resource. */
+  executing(context:ToolCall['context']):Pick<FrozenCall,'admission'>|undefined{return this.executions.get(this.executionKey(context));}
+  async withCallOwner<T>(context:ToolCall['context'],admission:FrozenCall['admission'],work:()=>Promise<T>):Promise<T>{
+    const key=this.executionKey(context);this.executions.set(key,{admission});
+    try{return await work();}finally{this.executions.delete(key);}
+  }
   private async read<T>(namespace:string,key:string):Promise<T|undefined>{
     try{return JSON.parse(Buffer.from(await this.storage.read(namespace,key)).toString());}
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
@@ -55,6 +61,44 @@ export class CapabilityConfirmations {
   private identity(call:FrozenCall):string{
     const {admission,...execution}=call;
     return canonical({...execution,principal_id:admission.d.principal_id,processed_event_id:admission.d.processed_event_id});
+  }
+  async preparing<T>(key:string,work:()=>Promise<T>):Promise<T>{
+    const prior=this.preparations.get(key);
+    let release!:()=>void;
+    const barrier=new Promise<void>(resolve=>{release=resolve;});
+    this.preparations.set(key,barrier);
+    await prior;
+    try{return await work();}
+    finally{release();if(this.preparations.get(key)===barrier)this.preparations.delete(key);}
+  }
+  /** The confirmation id this call's preparation will have; a package may name its prepared resource by it. */
+  preparationId(principal:string,context:ToolCall['context'],taskId:string,idempotencyKey:string):string{
+    return nativeApprovalId(principal,context.run_id,digest({key:idempotencyKey,context,task_id:taskId}));
+  }
+  async replayPreparation(principal:string,context:ToolCall['context'],taskId:string,idempotencyKey:string,
+    toolName:string,input:Record<string,unknown>):Promise<Decision|undefined>{
+    const id=this.preparationId(principal,context,taskId,idempotencyKey);
+    const record=await this.read<VoiceConfirmation>('voice-confirmations',id),call=record?.capability_call;
+    if(!call?.preparation)return;
+    check(call.tool_name===toolName&&canonical(call.preparation.input)===canonical(input),'CAPABILITY_FROZEN_CALL_CONFLICT',409);
+    const saved=await this.read<Receipt>('capability-call-results',id),body=saved??this.waiting(record!);
+    await this.ports.receipt(call,body,saved?'result':'waiting');
+    return {action:'block',message:JSON.stringify(to_mcp_result(body))};
+  }
+  async holdsPreparation(principal:string,context:ToolCall['context'],taskId:string,idempotencyKey:string,
+    resource:Record<string,unknown>):Promise<boolean>{
+    const record=await this.read<VoiceConfirmation>('voice-confirmations',this.preparationId(principal,context,taskId,idempotencyKey));
+    return !!record?.capability_call?.preparation&&canonical(record.capability_call.preparation.resource)===canonical(resource);
+  }
+  async originalCall(principal:string,packageId:string,confirmationId:string):Promise<{
+    confirmation_id:string;tool_name:string;summary?:string|undefined;args:Record<string,unknown>}>{
+    check(/^[a-f0-9]{64}$/.test(confirmationId),'CAPABILITY_ORIGINAL_CALL_REQUIRED',403);
+    const record=await this.read<VoiceConfirmation>('voice-confirmations',confirmationId),call=record?.capability_call;
+    check(record?.kind==='capability_call'&&record.principal_id===principal&&call?.package===packageId,
+      'CAPABILITY_ORIGINAL_CALL_REQUIRED',403);
+    const result=await this.read<Receipt>('capability-call-results',confirmationId);
+    check(result&&!['waiting','running','accepted'].includes(result.status.state),'CAPABILITY_ORIGINAL_CALL_NOT_SETTLED',409);
+    return {confirmation_id:confirmationId,tool_name:call!.tool_name,summary:call!.consent.summary,args:structuredClone(call!.args)};
   }
   async decide(input:FrozenCall):Promise<Decision>{
     const call=JSON.parse(JSON.stringify(input)) as FrozenCall;
@@ -71,7 +115,7 @@ export class CapabilityConfirmations {
       await this.ports.receipt(call,body,saved?'result':'waiting');
       return {action:'block',message:JSON.stringify(to_mcp_result(body))};
     }
-    const decision=await decideConsent(this.ports.gates(call,false),call.consent);
+    const decision=await decideConsent(this.ports.gates(call,false),call.consent,undefined,requestId);
     if(decision.action!=='approve')return decision;
     const record=await this.cards.openCall(call,requestId,decision.message),body=this.waiting(record);
     await this.ports.receipt(call,body,'waiting');
@@ -125,7 +169,7 @@ export class CapabilityConfirmations {
   private uncertain(call:FrozenCall,reason:string):Receipt{
     return unknown({status:{reason_code:reason},unknowns:[{about:call.consent.target,why:reason}],
       values:[value('idempotency_key',call.idempotency_key,'key','observed','platform:frozen-call',new Date().toISOString())],
-      next:{retry:'after_check',check_with:call.check_with,waiting_on:'none'}});
+      next:{retry:call.retry??'after_check',check_with:call.check_with,waiting_on:'none'}});
   }
   private async finish(record:VoiceConfirmation):Promise<Receipt>{
     const key=record.confirmation_id,call=record.capability_call!;
@@ -145,15 +189,32 @@ export class CapabilityConfirmations {
             const token=randomUUID(),claim=await this.publish('capability-call-executions',key,{token});
             if(claim.token!==token)body=this.uncertain(call,'EXECUTION_RECOVERY_CHECK_REQUIRED');
             else {
-              const executionKey=this.executionKey(call.consent.context);this.executions.set(executionKey,call);
-              try{body=await this.ports.execute(structuredClone(call));}
+              try{body=await this.withCallOwner(call.consent.context,call.admission,()=>this.ports.execute(structuredClone(call)));}
               catch{body=this.uncertain(call,'TRANSPORT_DISCONNECTED');}
-              finally{this.executions.delete(executionKey);}
             }
           }
         }
       }
+      const decision=await this.read<VoiceConfirmationDecision>('voice-confirmation-decisions',key);
+      if(decision){
+        const confirmation=decision.confirmation,source='platform:owner-decision',at=decision.confirmed_at;
+        body={...body,values:[...body.values,
+          value('confirmation_id',decision.confirmation_id,'none','observed',source,at),
+          value('decision',decision.choice??decision.reason??'unresolved','none','observed',source,at),
+          value('confirmed_at',at,'none','observed',source,at),
+          value('decision_device',decision.device_id,'none','observed',source,at),
+          ...(confirmation?[
+            value('confirmed_by',confirmation.confirmed_by,'none','observed',source,at),
+            value('confirmation_card',confirmation.confirmation_id,'none','observed',source,at),
+            value('confirmation_surface',JSON.stringify(confirmation.surface),'none','observed',source,at)]:[]) ]};
+      }
+      if(call.preparation)body={...body,values:[...body.values,
+        value('preparation_confirmation_id',key,'confirmation','observed','platform:frozen-call',new Date().toISOString())]};
       body=await this.publish('capability-call-results',key,body);
+    }
+    if(call.preparation){
+      check(this.ports.finalize,'CAPABILITY_PREPARATION_FINALIZER_REQUIRED',503);
+      await this.withCallOwner(call.consent.context,call.admission,()=>this.ports.finalize!(structuredClone(call),body!));
     }
     await this.ports.receipt(call,body,'result');
     const notification=await this.read<Notification>('capability-call-notifications',key);

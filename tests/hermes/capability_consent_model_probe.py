@@ -36,7 +36,6 @@ def main(request):
     from tools.mcp_tool_lifecycle import shutdown_mcp_servers
     discover_mcp_tools()
     from gateway.session_context import set_session_vars, clear_session_vars, bind_api_run_conversation, reset_api_run_conversation
-    from gateway.run_scope import restrict_agent
     from tools import approval, approval_context
     cards = []
 
@@ -49,7 +48,6 @@ def main(request):
     key = approval_context.set_current_session_key(request["run"])
     policy = bind_api_run_conversation(request["run"], request["session"])
     agent = brain(config, tools=["mcp-mijia"], session=request["session"], max_tokens=None)
-    restrict_agent(agent, "owner")
     try:
         result = agent.run_conversation(request["input"], system_message=SYSTEM)
         messages = result.get("messages") or []

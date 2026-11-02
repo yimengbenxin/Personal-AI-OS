@@ -33,7 +33,7 @@ test('RQ-115 deployment CLI previews, CAS-stages only the missing list, and leav
   let authority=ModelSettingsAuthority.open(db,{environment_id:'test',master_key_file:master});
   try{
     const snapshot=imported();snapshot.roles.find(role=>role.id==='call.intent')!.ordered_fallbacks=[];
-    authority.bootstrap(snapshot,{deepseek:'fake-deepseek-key',opencode:'fake-opencode-key',siliconflow:'fake-siliconflow-key'});authority.close();
+    authority.bootstrap(snapshot,{deepseek:'fake-deepseek-key',opencode:'fake-opencode-key',siliconflow:'fake-siliconflow-key',dashscope:'fake-dashscope-key'});authority.close();
     const command=[new URL('../../../../../deploy/cloud/model-settings-call-intent.ts',import.meta.url).pathname,
       '--directory',db,'--master',master,'--environment','test','--profile','owner','--principal-id','owner'];
     const run=(...args:string[])=>spawnSync(process.execPath,[...command,...args],{encoding:'utf8'});

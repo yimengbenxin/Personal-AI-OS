@@ -66,7 +66,7 @@ test('a linked regular winner may have multiple names and remains immutable',asy
 
 test('startup recovery after SIGKILL removes only unpublished names and preserves snapshot pins',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'storage-recovery-')),lock=join(root,'owner.lock');
-  const storageRoot=join(root,'archive'),storage=new PosixStorage(storageRoot),key=digest('durable');
+  const storageRoot=join(root,'archive'),storage=new PosixStorage(storageRoot,{layout:'files'}),key=digest('durable');
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
   await storage.publish('objects',key,Buffer.from('durable'));
   const snapshot='a'.repeat(64),pin='b'.repeat(64),pendingSnapshot=join(storageRoot,'.snapshots',`.pending-${pin}`);
@@ -88,7 +88,7 @@ test('startup recovery after SIGKILL removes only unpublished names and preserve
     import {PosixStorage} from ${JSON.stringify(new URL('../src/storage.ts',import.meta.url).href)};
     await acquireProcessLock(process.argv[1]);
     fs.link=async()=>{console.log('writing');await new Promise(()=>{setInterval(()=>{},1000);});};
-    await new PosixStorage(process.argv[2]).publish('objects', 'c'.repeat(64),Buffer.from('unfinished'));
+    await new PosixStorage(process.argv[2],{layout:'files'}).publish('objects', 'c'.repeat(64),Buffer.from('unfinished'));
     `;
   const child=spawn(process.execPath,['--input-type=module','-e',code,lock,storageRoot],{stdio:['ignore','pipe','pipe']});
   let errors='';child.stderr.on('data',block=>{errors+=block;});
@@ -100,7 +100,7 @@ test('startup recovery after SIGKILL removes only unpublished names and preserve
   const release=await acquireProcessLock(lock);
   try{
     await storage.recoverPending();
-    const restarted=new PosixStorage(storageRoot);
+    const restarted=new PosixStorage(storageRoot,{layout:'files'});
     try{await restarted.recoverPending();}finally{await restarted.close();}
     assert.deepEqual((await fs.readdir(join(storageRoot,'objects'))).sort(),[unknown.split('/').at(-1)!,symlink.split('/').at(-1)!,key].sort());
     assert.equal(await fs.readFile(join(completed,'objects',key),'utf8'),'durable');

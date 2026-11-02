@@ -13,11 +13,12 @@ import {HermesClient,NATIVE_RUN_SHAPE_SHA256} from '../src/hermes-client.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {OutputAuthority} from '../src/output.ts';
-import {EVENT_SCHEMA,canonical,digest,sha256} from '../src/contracts.ts';
+import {ContractError,EVENT_SCHEMA,canonical,digest,sha256} from '../src/contracts.ts';
 import type {ActivityUpdate} from '../src/activity.ts';
 import type {ErrandResult} from '../src/runtime.ts';
 import {policy} from './sealed-replay-check.ts';
 import {sourceClient} from './native-source-fixture.ts';
+import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
 import {receipt} from '../../../../../capability/sdk/ts/receipt.ts';
 import {createErrandSpool} from '../../../phase0/gateway/src/errand-spool.ts';
 
@@ -55,7 +56,7 @@ async function fixture(t:test.TestContext){
   const runs=new Map<string,Record<string,unknown>>(),streams=new Map<string,ReadableStreamDefaultController<Uint8Array>>();
   const sequences=new Map<string,number>();
   const children=new Map<string,{id:string;ended_at:number|null;end_reason:string|null}>();
-  const streamGets:string[]=[],errors:unknown[]=[],instances:PersonalAIOSRuntime[]=[];
+  const streamGets:string[]=[],errors:unknown[]=[],instances:(PersonalAIOSRuntime|ReturnType<typeof createPersonalAIOSAssembly>)[]=[];
   const native=new HermesClient('http://127.0.0.1:1','fixture-token-abcdefghijklmnop',1000000,1048576,undefined,async(input,init)=>{
     const path=new URL(String(input)).pathname;
     if(path.startsWith('/v1/paios/sessions/')&&path.endsWith('/state'))return Response.json({session:children.get(decodeURIComponent(path.split('/')[4]!))});
@@ -63,7 +64,7 @@ async function fixture(t:test.TestContext){
     if(path==='/v1/runs'){
       const body=JSON.parse(String(init?.body)),run={schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,
         profile_home:'/fixture',run_id:`run-${runs.size+1}`,session_id:body.session_id,conversation_session_id:body.session_id,
-        status:'running',granted_toolsets:body.grant_toolsets};runs.set(run.run_id,run);return Response.json(run,{status:202});
+        status:'running'};runs.set(run.run_id,run);return Response.json(run,{status:202});
     }
     const runId=path.split('/')[3]!,run=runs.get(runId);assert.ok(run);
     if(path.endsWith('/events')){
@@ -75,9 +76,11 @@ async function fixture(t:test.TestContext){
   });
   const device={principal_id:'owner',device_id:'phone',device_type:'phone' as const,channel:'formal',consent_ref:'consent',
     route_version:'r1',output_modes:['text'],token_sha256:sha256('fixture')};
+  const sourceAuthority=Object.assign(new StaticFixtureDeviceAuthority([device,{...device,channel:'background_scheduled',token_sha256:sha256('scheduled-fixture')}]),
+    {scheduled:async()=>sourceAuthority.authenticate('scheduled-fixture')});
   const make=async(automatic=false)=>{
     const admission=new RunAdmission(storage,native,policy),runtime=new PersonalAIOSRuntime({storage,admission,native,
-      archive:new RawArchive(storage,65536),output:new OutputAuthority(storage),devices:[device],skill:'fixed',max_read_bytes:65536,
+      archive:new RawArchive(storage,65536),output:new OutputAuthority(storage),sourceAuthority,skill:'fixed',max_read_bytes:65536,
       ...(automatic?{automatic_output:{onError:(error:unknown)=>errors.push(error)}}:{})});
     instances.push(runtime);return {runtime,admission,source:await runtime.authenticate('fixture')};
   };
@@ -94,7 +97,7 @@ async function fixture(t:test.TestContext){
     streams.get(runId)!.enqueue(new TextEncoder().encode(`data: ${canonical({run_id:runId,timestamp:Date.now()/1000,seq,tool_call_id:'tool-fixture',...event,
       ...(event.event==='run.completed'?{event:'run.updated',run}: {})})}\n\n`));
   };
-  return {storage,native,device,runs,streams,streamGets,errors,children,make,raw,send};
+  return {storage,native,device,sourceAuthority,runs,streams,streamGets,errors,children,instances,make,raw,send};
 }
 
 test('a failed local activity load is retried and its successful result is shared',async t=>{
@@ -504,6 +507,33 @@ test('duplicate events are ignored and a sequence gap recovers from the same nat
   assert.equal(f.runs.size,1);assert.ok(!JSON.stringify(packets).includes('重复事件不可覆盖'));stop();
 });
 
+test('activity reconciliation waits for its durable terminal snapshot before resolving',async t=>{
+  const f=await fixture(t),{runtime,admission,source}=await f.make(),packets:ActivityUpdate[]=[];
+  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
+  const accepted=await runtime.submit(f.raw('reconcile-durable'),source,'session',true);
+  await until(()=>f.streams.has('run-1'));
+  f.children.set('child-session',{id:'child-session',ended_at:null,end_reason:null});
+  f.send('run-1',{event:'subagent.start',subagent_id:'child',child_session_id:'child-session',goal:'fixture child'});
+  await until(()=>packets.at(-1)?.card.items.some(item=>item.state==='running')===true);
+  f.send('run-1',{event:'run.completed'});
+  await until(async()=>(await admission.readOnly('owner','session',accepted.processed_event.processed_event_id))?.state==='completed');
+  (f.runs.get('run-1')!.activity_events as Record<string,unknown>[]).push({event:'subagent.complete',run_id:'run-1',
+    subagent_id:'child',status:'failed',timestamp:Date.now()/1000});
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),replace=f.storage.replace.bind(f.storage);
+  t.mock.method(f.storage,'replace',async(...args:Parameters<typeof replace>)=>{
+    if(args[0]==='activity-cards'){entered.resolve();await release.promise;}return replace(...args);
+  });
+  let finished=false;
+  const reconciliation=runtime.reconcileActivities().then(()=>{finished=true;});
+  try {
+    await entered.promise;await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(finished,false,'maintenance must not report completion before its snapshot is durable');
+  }finally{release.resolve();await reconciliation;}
+  const key=(await f.storage.list('activity-cards'))[0]!;
+  const saved=JSON.parse(Buffer.from(await f.storage.read('activity-cards',key)).toString());
+  assert.equal(saved.items[0].state,'failed');stop();assert.deepEqual(f.errors,[]);
+});
+
 const stale=JSON.parse(readFileSync(new URL('./fixtures/activity-stale-events.json',import.meta.url),'utf8')) as
   {events:Record<string,unknown>[];ended_at:number};
 
@@ -528,14 +558,16 @@ test('release order: refused Hermes cannot poison card load or owner dispatch; m
   t.mock.method(f.native,'status',async(...args:Parameters<typeof status>)=>{
     if(args[0]==='run-1'){queries++;if(refuse){await unavailable();throw Error('unreachable');}}return status(...args);
   });
-  t.mock.method(globalThis,'setTimeout',((fn:()=>void,ms:number,...args:unknown[])=>{
+  t.mock.method(globalThis,'setTimeout',((fn:(...values:unknown[])=>void,ms:number,...args:unknown[])=>{
     if(ms>59000&&ms<=60000){ticks.push(()=>fn(...args));const timer=realTimeout(()=>{},ms);timer.unref();t.after(()=>clearTimeout(timer));return timer;}
     return realTimeout(fn,ms,...args);
   }) as typeof setTimeout);
-  const a=createPersonalAIOSAssembly({storage:f.storage,native:f.native,devices:[f.device],admission:policy,skill:'fixed',
+  const a=createPersonalAIOSAssembly({storage:f.storage,native:f.native,sourceAuthority:f.sourceAuthority,admission:policy,skill:'fixed',
     max_event_bytes:65536,max_read_bytes:65536,session_folding:false,archive_tiering:{hot_days:2},
     http:{internal_token:'fixture-internal-key-abcdefghijklmnop',max_request_bytes:65536,request_timeout_ms:1000}});
-  t.after(()=>a.close());await new Promise<void>(resolve=>a.server.listen(0,'127.0.0.1',resolve));
+  // This assembly shares the fixture's storage. Join its server and maintenance
+  // in the fixture's existing owner fence, before storage.close() and rm().
+  f.instances.push(a);await new Promise<void>(resolve=>a.server.listen(0,'127.0.0.1',resolve));
   const central=a.server.address() as {port:number};assert.equal((await fetch(`http://127.0.0.1:${central.port}/health`)).status,200);
   const source=await a.runtime.authenticate('fixture'),replayed:ActivityUpdate[]=[];
   await a.runtime.replayActivity(source,async packet=>{replayed.push(packet);});
@@ -546,11 +578,17 @@ test('release order: refused Hermes cannot poison card load or owner dispatch; m
   const tick=async()=>{const before=reconciles;await until(()=>ticks.length>0);ticks.shift()!();
     await until(()=>ticks.length>0&&reconciles>before);await new Promise(resolve=>setImmediate(resolve));};
   const owner=await a.runtime.submit(f.raw('after-cold-start'),source,'session',true);
-  ready=true;await tick();await until(()=>f.streams.has('run-2')&&errors.some(error=>error[0]==='ACTIVITY_RECONCILE_FAILED'));
-  await a.runtime.tool('paios_open_reply',{context:{run_id:'run-2',session_id:'session',tool_call_id:'open'},args:{reply_mode:'text'}});
-  await a.runtime.submit(f.raw('after-owner-terminal'),source,'session',true);
-  f.runs.get('run-2')!.output='已完成核验';f.send('run-2',{event:'tool.started'});f.send('run-2',{event:'run.completed'});
-  await until(()=>f.streams.has('run-3'));
+  let ownerRun='';ready=true;await tick();await until(async()=>{
+    ownerRun=(await a.runtime.event(source,'session',owner.processed_event.processed_event_id)).admission.run_id??'';
+    return f.streams.has(ownerRun)&&errors.some(error=>error[0]==='ACTIVITY_RECONCILE_FAILED');
+  });
+  await a.runtime.tool('paios_open_reply',{context:{run_id:ownerRun,session_id:'session',tool_call_id:'open'},args:{reply_mode:'text'}});
+  const next=await a.runtime.submit(f.raw('after-owner-terminal'),source,'session',true);
+  f.runs.get(ownerRun)!.output='已完成核验';f.send(ownerRun,{event:'tool.started'});f.send(ownerRun,{event:'run.completed'});
+  await until(async()=>{
+    const run=(await a.runtime.event(source,'session',next.processed_event.processed_event_id)).admission.run_id;
+    return !!run&&f.streams.has(run);
+  });
   const admissionKey=digest({principal_id:'owner',session_id:'session',processed_event_id:owner.processed_event.processed_event_id});
   await until(async()=>!(await f.storage.list('admission-inputs')).includes(admissionKey));
   assert.ok((await f.storage.list('output-journal')).length>0,'the automatic terminal owner sealed the reply');
@@ -663,6 +701,86 @@ for(const restore of [false,true])test(`receipt-backed 81c8 shape: ${restore?'re
   const saved=JSON.parse(Buffer.from(await f.storage.read('activity-cards',key)).toString());
   assert.equal(saved.packet.card.state,'unknown');assert.equal(saved.items[0].state,'failed');
   assert.ok(saved.items.every((item:{state:string})=>item.state!=='running'));
+  stop();assert.deepEqual(f.errors,[]);
+});
+
+const orphan=JSON.parse(readFileSync(new URL('./fixtures/activity-orphan-81c8.json',import.meta.url),'utf8')) as
+  {events:Record<string,unknown>[];polled_revision:number;job_revision:number};
+const agedOut=(t:test.TestContext,native:HermesClient,run:string)=>{
+  // Hermes keeps a settled run's status only for a while; afterwards it answers 404 for that run.
+  const status=native.status.bind(native);
+  t.mock.method(native,'status',async(...args:Parameters<typeof status>)=>{if(args[0]===run)throw new ContractError('HERMES_HTTP_404',404);return status(...args);});
+};
+for(const mode of ['restart','upgrade','unreadable'] as const)test(`orphaned 81c8 card after ${mode}: another run's polled job and an aged-out native run no longer hold it running`,async t=>{
+  const f=await fixture(t),{runtime,admission,source}=await f.make(),packets:ActivityUpdate[]=[];
+  await runtime.wireCapabilities({enabled:['phone'],gateway:['phone']});
+  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
+  // An earlier request of the same session started the phone job: run-1 is the job's own run.
+  const first=await runtime.submit(f.raw('job-owner'),source,'session',true);await until(()=>f.streams.has('run-1'));
+  const job=await runtime.phoneTaskContext({run_id:'run-1',session_id:'session',tool_call_id:'phone-task'});
+  f.send('run-1',{event:'run.completed'});
+  await until(async()=>(await admission.readOnly('owner','session',first.processed_event.processed_event_id))?.state==='completed');
+  // The card's delegate only polls that job, last seeing it running, and completes; then its own run completes.
+  const accepted=await runtime.submit(f.raw('stale-delegate'),source,'session',true),processed=accepted.processed_event.processed_event_id;
+  await until(()=>f.streams.has('run-2'));
+  const [start,complete,...rest]=orphan.events,end=orphan.events.at(-1)!;
+  f.send('run-2',start!);await until(()=>packets.some(packet=>packet.processed_event_id===processed));
+  await admission.observeHook({hook:'pre_llm_call',payload:{session_id:'session',task_id:'delegate',turn_id:'turn',
+    user_message:(await nativeRunInput(accepted.processed_event,f.storage)).input}});
+  await runtime.capabilityCall('receipt',{tool_name:'mcp__phone__phone_status',args:{job_id:job.job_id},
+    task_id:'delegate',tool_call_id:'poll',turn_id:'turn',api_request_id:'opaque-poll',session_id:'session',
+    duration_ms:1,status:'success',error_type:null,error_message:null,
+    result:{structuredContent:receipt('running',{job:{id:job.job_id,revision:orphan.polled_revision}})}});
+  for(const event of [complete,...rest])f.send('run-2',event!);
+  await until(async()=>(await admission.readOnly('owner','session',processed))?.state==='completed');
+  await until(()=>packets.at(-1)?.processed_event_id===processed&&packets.at(-1)?.card.items.length===2&&packets.at(-1)?.card.summary==='还在办。');
+  // The card N13 left had applied the failed self-check and the run's final live: wait for both, so no mode starts from a half-applied stream.
+  await until(async()=>{const live=JSON.parse(Buffer.from(await f.storage.read('activity-cards',digest(['owner','session',processed]))).toString());
+    return live.final==='completed'&&live.items.some((item:{state:string})=>item.state==='failed');});
+  // The job ends in its own run; nothing writes that revision into the card's run. This is the card N13 left running.
+  await runtime.deliverErrand({...job,task:'fixture',answer:'fixture',success:true,finished_at:new Date().toISOString(),
+    capability_receipt:receipt('unknown',{job:{id:job.job_id,revision:orphan.job_revision},unknowns:[{about:'执行结果',why:'fixture timeout'}]})},
+    error=>f.errors.push(error));
+  const key=digest(['owner','session',processed]),checkpoint=await f.storage.read('activity-cards',key);
+  assert.equal(JSON.parse(Buffer.from(checkpoint).toString()).packet.card.state,'running');
+  stop();await runtime.close();await f.storage.replace('activity-cards',key,checkpoint);
+  const logged:unknown[][]=[];t.mock.method(console,'error',(...args:unknown[])=>{logged.push(args);});
+  if(mode==='upgrade')agedOut(t,f.native,'run-2');
+  if(mode==='unreadable'){
+    // L08: Hermes answers for the settled run in a shape we cannot use; the durable terminal settles the card.
+    const status=f.native.status.bind(f.native);
+    t.mock.method(f.native,'status',async(...args:Parameters<typeof status>)=>{if(args[0]==='run-2')throw new ContractError('HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID',502);return status(...args);});
+  }
+  const next=await f.make();
+  await next.runtime.reconcileActivities();await next.runtime.replayActivity(next.source,async()=>{});
+  const saved=JSON.parse(Buffer.from(await f.storage.read('activity-cards',key)).toString());
+  assert.equal(saved.packet.card.state,'unknown');assert.equal(saved.packet.card.summary,'结果还不清楚。');
+  assert.deepEqual(saved.items.map((item:{state:string})=>item.state),['unknown','failed']);
+  // Settled at the run's own end, from its native events or its durable terminal, never at the reload time.
+  assert.equal(saved.packet.card.completed_at,new Date((end.timestamp as number)*1000).toISOString());
+  assert.equal(saved.items[0].completed_at,new Date(((mode==='unreadable'?end:complete)!.timestamp as number)*1000).toISOString());
+  assert.equal(saved.packet.card.elapsed_ms,Date.parse(saved.packet.card.completed_at)-Date.parse(saved.packet.card.started_at));
+  // The card's own ledger keeps the poll exactly as admitted.
+  const polled=(await next.runtime.capabilityGateway.ledger.records({principal_id:'owner',run_id:'run-2'})).find(row=>row.tool_call_id==='poll');
+  assert.equal(polled?.receipt.status.state,'running');
+  assert.equal(logged.filter(args=>args[0]==='ACTIVITY_RECONCILE_FAILED').length,mode==='unreadable'?1:0);assert.deepEqual(f.errors,[]);
+});
+
+for(const mode of ['stop','child-ended'] as const)test(`a delegate still running when Hermes ages out its settled run settles from the durable terminal snapshot (${mode})`,async t=>{
+  const f=await fixture(t),{runtime,admission,source}=await f.make(),packets:ActivityUpdate[]=[];
+  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
+  const accepted=await runtime.submit(f.raw('background-delegate'),source,'session',true),processed=accepted.processed_event.processed_event_id;
+  await until(()=>f.streams.has('run-1'));
+  f.children.set('delegate-session',{id:'delegate-session',ended_at:null,end_reason:null});
+  for(const event of stale.events)f.send('run-1',event);
+  await until(async()=>(await admission.readOnly('owner','session',processed))?.state==='completed');
+  await until(()=>packets.at(-1)?.card.items.length===2);
+  assert.deepEqual(packets.at(-1)!.card.items.map(item=>item.state),['running','failed']);
+  agedOut(t,f.native,'run-1');
+  if(mode==='stop')await runtime.activityStopped({run_id:'run-1',session_id:'session',child_session_id:'delegate-session',status:'failed',duration_ms:126165});
+  else {Object.assign(f.children.get('delegate-session')!,{ended_at:stale.ended_at,end_reason:'agent_close'});await runtime.reconcileActivities();}
+  await until(()=>packets.at(-1)?.card.state===(mode==='stop'?'failed':'unknown'));
+  assert.deepEqual(packets.at(-1)!.card.items.map(item=>item.state),[mode==='stop'?'failed':'unknown','failed']);
   stop();assert.deepEqual(f.errors,[]);
 });
 

@@ -97,7 +97,7 @@ final class YimiModelSettingsRenderingTests: XCTestCase {
         let step = max(1, (scroll?.bounds.height ?? size.height) * 0.75)
         var texts: [String] = []
         var index = 0
-        var offset = CGFloat.zero
+        var offset = -(scroll?.adjustedContentInset.top ?? 0)
         while true {
             scroll?.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
             host.view.layoutIfNeeded()

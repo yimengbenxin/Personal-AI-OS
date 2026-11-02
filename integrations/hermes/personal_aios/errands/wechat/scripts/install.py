@@ -12,7 +12,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
-ENTRIES = ("activate", "ax-read", "ax-write", "click", "clipboard", "key", "paste", "restore", "screenshot")
+ENTRIES = ("activate", "ax-read", "ax-write", "ax-send", "click", "clipboard", "key", "paste", "restore", "screenshot")
 
 
 def sources(root):
@@ -47,6 +47,9 @@ def install(root, cache, key):
                 inputs = [staged / "scripts/Support.swift", staged / f"scripts/{name}.swift"]
                 if name.startswith("ax-"):
                     inputs.append(staged / "scripts/AX.swift")
+                if name == "ax-send":
+                    inputs.append(staged / "scripts/Send.swift")
+                    inputs.append(staged / "scripts/Attachment.swift")
                 subprocess.run(["/usr/bin/xcrun", "swiftc", "-module-cache-path", str(staged / "modules"),
                                 *map(str, inputs), "-o", str(staged / name)], check=True)
             shutil.rmtree(staged / "modules")

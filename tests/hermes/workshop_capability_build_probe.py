@@ -10,6 +10,7 @@ import time
 import yaml
 
 REPO, HOME, OUTPUT, DEPS = map(Path, sys.argv[1:5])
+sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'integrations/hermes'))
 from personal_aios import workshop_builder as builder
 from hermes_cli.env_loader import install_profile_secret_source_values

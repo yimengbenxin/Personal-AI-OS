@@ -73,9 +73,9 @@ async function owner(prompt:string){
   const record=await until(()=>admission.getAsync('owner',session,result.processed_event.processed_event_id),x=>!!x?.run_id);
   return {run:record!.run_id!,session,processed:result.processed_event.processed_event_id};
 }
-async function turn(name:string,bound:{run:string;session:string},prompt:string,tools:string[],system:string,scope='owner'){
+async function turn(name:string,bound:{run:string;session:string},prompt:string,tools:string[],system:string){
   const next=Promise.withResolvers<any>();pending.set(name,next);
-  child.stdin.write(JSON.stringify({name,...bound,prompt,input:nativeSubmission(native,bound.run).input,tools,system,scope})+'\n');
+  child.stdin.write(JSON.stringify({name,...bound,prompt,reserved_native_input:nativeSubmission(native,bound.run).input,tools,system})+'\n');
   const result=await next.promise;pending.delete(name);evidence.push(result);
   await writeFile(join(out!,'model-turns.json'),JSON.stringify(evidence,null,2));
   console.log(name,JSON.stringify({calls:result.calls?.map((c:any)=>c.tool),final:result.final,error:result.error,sent:result.sent}));
@@ -130,7 +130,7 @@ try{
     captured_at:new Date().toISOString(),prompt:buildPrompt,skills:[],origin_processed_event_id:buildOwner.processed,build_input_ref:buildOwner.processed});
   const buildRecord=await until(()=>admission.getAsync('owner',build.admission.session_id,build.processed_event.processed_event_id),x=>!!x?.run_id);
   const built=await turn('yimi-build',{run:buildRecord!.run_id!,session:buildRecord!.session_id},buildPrompt,['skills_hub'],
-    '你是依米，当前是有真实主人来源的隔离 build 运行。先 capability_find 查复用，再 skills_hub(action=build,name=text-stats,value=完整需求) 构建标准包；它会自动登记。拿到64位 candidate_id 后 skills_hub(action=promote,value=candidate_id) 直接上线。不要调用 package_write，也不要自己写源码：远程隔离构建器使用真实模型。成功上线后结束。', 'build');
+    '你是依米，当前是有真实主人来源的隔离 build 运行。先 capability_find 查复用，再 skills_hub(action=build,name=text-stats,value=完整需求) 构建标准包；它会自动登记。拿到64位 candidate_id 后 skills_hub(action=promote,value=candidate_id) 直接上线。不要调用 package_write，也不要自己写源码：远程隔离构建器使用真实模型。成功上线后结束。');
   assert.ok(built.calls.some((c:any)=>c.tool==='skills_hub'&&c.args.action==='promote'));
   assert.ok(built.dynamic.length);const connection=built.host_connection;
   const usePrompt='用刚上线的 text-stats 能力统计“你好\n世界”的字符数和行数。';

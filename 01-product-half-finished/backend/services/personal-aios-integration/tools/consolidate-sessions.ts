@@ -11,11 +11,13 @@ export interface ConvertOptions {apply?:boolean;gatewayStopped?:boolean;closedRe
 export async function consolidateSessions(root:string,options:ConvertOptions={}){
   const started=performance.now();
   if(options.apply&&!options.gatewayStopped)throw new Error('APPLY_REQUIRES_GATEWAY_STOPPED');
+  const inspect=new PosixStorage(root,{read_only:true});
+  try{if(await inspect.hasRecordLayout())throw new Error('RECORDS_LAYOUT_LEGACY_CONVERTER_UNSUPPORTED');}finally{await inspect.close();}
   let storage:PosixStorage|undefined;const converted:string[]=[];
   try{
     const plan=await discoverSessions(root,options.closedRefs??[]);
     const discovery_ms=performance.now()-started;
-    if(options.apply)storage=new PosixStorage(root);
+    if(options.apply)storage=new PosixStorage(root,{layout:'files'});
     const resuming=storage?await storage.pendingFinals():[];
     for(const raw_ref of resuming){let session=plan.sessions.find(session=>session.raw_ref===raw_ref);
       if(!session){session={raw_ref,closed_by:[],issues:[],records:[],budget:{max_chunk_bytes:1,max_total_bytes:1,max_chunks:1,max_revisions:1,max_seq:1}};plan.sessions.push(session);}

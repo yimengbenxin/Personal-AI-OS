@@ -118,6 +118,103 @@ def test_initial_release_reverts_to_absence(lifecycle):
     assert not lifecycle.status('fixture-tool')['installed']
 
 
+@pytest.mark.parametrize('installed', [False, True])
+@pytest.mark.parametrize('ledger_failure', ['none', 'exception', 'committed'])
+def test_release_ledger_recovery_after_restart(lifecycle, tmp_path, monkeypatch, installed, ledger_failure):
+    from tools import skill_ledger, write_approval
+    from hermes_constants import get_hermes_home
+    if installed:
+        release(lifecycle, package('previous'))
+    pending = lifecycle.stage('fixture-tool', package('next'))['pending_id']
+    assert lifecycle.test(pending)['success']
+    original = skill_ledger.record_mutation
+
+    def fail(action, *args, **kwargs):
+        if action != 'tool-release':
+            return original(action, *args, **kwargs)
+        if ledger_failure == 'committed':
+            original(action, *args, **kwargs)
+        if ledger_failure != 'none':
+            raise OSError('fixture ledger interruption')
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_ledger, 'record_mutation', fail)
+        with pytest.raises((RuntimeError, OSError)):
+            lifecycle.promote(pending)
+    assert lifecycle.monitor('fixture-tool')['verification']['stdout'] == 'next\n'
+    worker = '''
+import json, sys
+sys.path[:0] = sys.argv[1:3]
+from personal_aios import tool_lifecycle
+from tools import skill_manager_tool
+original_lock = skill_manager_tool._skill_mutation_lock
+held = []
+from contextlib import contextmanager
+@contextmanager
+def locked(name):
+    with original_lock(name):
+        held.append(name)
+        try:
+            yield
+        finally:
+            held.pop()
+skill_manager_tool._skill_mutation_lock = locked
+def no_apply(payload):
+    raise AssertionError('recovery must not reapply installed files')
+tool_lifecycle._apply = no_apply
+from tools import skill_ledger
+record = skill_ledger.record_mutation
+def commit(*args, **kwargs):
+    assert held == ['fixture-tool']
+    return record(*args, **kwargs)
+skill_ledger.record_mutation = commit
+print(json.dumps(tool_lifecycle.ToolLifecycle(None).promote(sys.argv[3])))
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', worker, str(NATIVE),
+        str(REPO / 'integrations/hermes'), pending], capture_output=True, text=True, timeout=30,
+        env={**os.environ, 'HERMES_HOME': str(get_hermes_home()), 'PYTHONDONTWRITEBYTECODE': '1'})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)['success']
+    releases = [row for row in skill_ledger.list_entries() if row['action'] == 'tool-release'
+                and row['evidence'].get('pending_id') == pending]
+    assert len(releases) == 1
+    assert write_approval.get_pending(write_approval.SKILLS, pending) is None
+    assert lifecycle.revert('fixture-tool')['success']
+    if installed:
+        assert lifecycle.monitor('fixture-tool')['verification']['stdout'] == 'previous\n'
+    else:
+        assert not lifecycle.status('fixture-tool')['installed']
+
+
+@pytest.mark.parametrize('edit', ['change', 'add', 'remove', 'restore_previous'])
+def test_release_ledger_recovery_fences_later_owner_content(lifecycle, monkeypatch, edit):
+    from tools import skill_ledger
+    release(lifecycle, package('previous'))
+    pending = lifecycle.stage('fixture-tool', package('next'))['pending_id']
+    assert lifecycle.test(pending)['success']
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_ledger, 'record_mutation', lambda *args, **kwargs: None)
+        with pytest.raises(RuntimeError, match='release ledger failed'):
+            lifecycle.promote(pending)
+    root = lifecycle._skill('fixture-tool')
+    if edit == 'change':
+        (root / 'scripts/run.py').write_text('print("owner")\n')
+    elif edit == 'add':
+        (root / 'owner.txt').write_text('Owner addition.\n')
+    elif edit == 'remove':
+        (root / 'scripts/run.py').unlink()
+    else:
+        (root / 'scripts/run.py').write_text(package('previous')['scripts/run.py'])
+    # A new lifecycle instance loads the durable intent, rather than keeping in-memory state.
+    restarted = type(lifecycle)(lifecycle.verifier)
+    before = {p.relative_to(root): p.read_text() for p in root.rglob('*') if p.is_file()}
+    with pytest.raises(ValueError, match='Production changed'):
+        restarted.promote(pending)
+    assert {p.relative_to(root): p.read_text() for p in root.rglob('*') if p.is_file()} == before
+    assert len(restarted.status('fixture-tool')['releases']) == 1
+
+
 def test_candidate_requires_test_and_rejects_production_drift(lifecycle):
     candidate = lifecycle.stage('fixture-tool', package())['pending_id']
     with pytest.raises(ValueError, match='pass testing'):
@@ -532,17 +629,19 @@ def test_builder_exports_a_structured_budget_outcome(lifecycle, tmp_path, monkey
 
 def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(lifecycle, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO / 'integrations/hermes'))
-    from personal_aios import workshop
+    from personal_aios import workshop, call_context
     from hermes_cli import config
-    from gateway import run_scope
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
     from tools import approval, approval_context
     from types import SimpleNamespace
     handlers, calls, prompts = {}, [], []
     files = budget_package(2.5)
     monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://fixture.invalid'}})
-    scope = ['build']
-    monkeypatch.setattr(run_scope, 'current_scope', lambda: scope[0])
+    production = get_hermes_home()
+    build_home = production / 'profiles/yimi-build'
+    build_home.mkdir(parents=True)
+    monkeypatch.setattr(call_context, 'tool_context', lambda provider: {'workshop': {
+        'build_home': str(build_home), 'publication_home': str(production)}})
     monkeypatch.setattr(approval_context, 'get_current_session_key', lambda: 'bridge-owner')
     def remote(path, body, service):
         calls.append(path)
@@ -551,19 +650,18 @@ def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(li
         assert path == '/test'
         return {'success': True, 'stdout': 'original\n'}
     monkeypatch.setattr(workshop, 'builder_request', remote)
-    workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})))
+    workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})), SimpleNamespace())
     hub = lambda action, value, **args: json.loads(handlers['skills_hub']({'action': action, 'value': value, **args}))
-    token = set_hermes_home_override(get_hermes_home() / 'workshop')
+    token = set_hermes_home_override(build_home)
     try:
         staged = hub('build', 'Build this tool.', name='fixture-tool')
         pending = staged['pending_id']
         assert staged['status'] == 'needs_approval' and staged['run_id'] == 'builder-run'
         assert staged['output'] == 'Built with a reason.' and staged['budget']['reason']
-        with pytest.raises(ValueError, match='owner conversation'):
+        with pytest.raises(ValueError, match='Unknown tool candidate'):
             hub('approve', pending)
     finally:
         reset_hermes_home_override(token)
-    scope[0] = 'owner'
     def notify(data):
         prompts.append(data)
         approval.resolve_gateway_approval('bridge-owner', 'once', request_id=data['request_id'])
@@ -573,8 +671,7 @@ def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(li
         assert hub('approve', pending)['status'] == 'approved' and len(prompts) == 1
     finally:
         approval.unregister_gateway_notify('bridge-owner')
-    scope[0] = 'build'
-    token = set_hermes_home_override(get_hermes_home() / 'workshop')
+    token = set_hermes_home_override(build_home)
     try:
         assert hub('test', pending)['success']
         assert hub('promote', pending)['budget']['approval']['choice'] == 'once'
@@ -616,16 +713,18 @@ def test_adapter_module_contract_blocks_untested_release(lifecycle, declaration,
 def test_workshop_promotes_directly_to_production_and_reverts_without_staging(lifecycle, tmp_path, monkeypatch, action):
     from types import SimpleNamespace
     monkeypatch.syspath_prepend(str(REPO / 'integrations/hermes'))
-    from personal_aios import workshop
+    from personal_aios import workshop, call_context
     from hermes_cli import config
-    from gateway import run_scope
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
     from tools import skill_ledger
     production = get_hermes_home()
     handlers, calls = {}, []
     files = package()
     monkeypatch.delenv('PAIOS_RELEASE_SPOOL', raising=False)
-    monkeypatch.setattr(run_scope, 'current_scope', lambda: 'build')
+    build_home = production / 'profiles/yimi-build'
+    build_home.mkdir(parents=True)
+    monkeypatch.setattr(call_context, 'tool_context', lambda provider: {'workshop': {
+        'build_home': str(build_home), 'publication_home': str(production)}})
     monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://builder.invalid'}})
 
     def remote(route, body, service):
@@ -645,11 +744,11 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
         return lifecycle.verifier(test_root)
 
     monkeypatch.setattr(workshop, 'builder_request', remote)
-    workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})))
+    workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})), SimpleNamespace())
     def hub(operation, value, **extra):
         return json.loads(handlers['skills_hub']({'action': operation, 'value': value, **extra}))
 
-    token = set_hermes_home_override(production / 'workshop')
+    token = set_hermes_home_override(build_home)
     try:
         candidate = hub(action, 'Build the fixture.' if action == 'build' else 'fixture/fixture-tool', name='fixture-tool')
         pending = candidate['pending_id']
@@ -671,7 +770,7 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
         assert hub('revert', 'fixture-tool')['success'] and not root.exists()
     finally:
         reset_hermes_home_override(token)
-    assert not (production / 'workshop/skills').exists()
+    assert not (build_home / 'skills').exists()
     assert not (tmp_path / 'staging').exists()
     assert calls == [('/build' if action == 'build' else '/hub'), '/test', '/test', '/build', '/test', '/test', '/test']
     assert [entry['action'] for entry in reversed(skill_ledger.list_entries())].count('tool-release') == 2

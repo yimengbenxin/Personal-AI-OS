@@ -13,17 +13,65 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--profile', required=True, choices=['yimi-build'],
+                        help='Profile selected by platform native admission.')
+    parser.add_argument('--public-ids', required=True, type=Path,
+                        help='JSON file with the admitted session/task/turn/tool/API call IDs.')
+    parser.add_argument('--reserved-native-input', required=True, type=Path,
+                        help='Exact native input reserved by platform admission.')
     parser.add_argument('--output', required=True)
     parser.add_argument('--close-only', action='store_true', help='Isolate close/export from native per-turn cleanup')
     parser.add_argument('--test-command', help='Run the repository test entry point while the native kernel remains alive')
     parser.add_argument('--exercise-code', action='store_true', help='Exercise the same native remote Python kernel as repair tools')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(root / 'integrations/hermes/personal_aios'))
+    sys.path.insert(0, str(root))
+    sys.path.insert(1, str(root / 'integrations/hermes/personal_aios'))
     import workshop_builder as builder
     import run_agent
     import tools.terminal_tool as terminal
-    from gateway.run_scope import runtime_scope
+    from integrations.hermes.personal_aios import PersonalAIOSProvider
+    from integrations.hermes.personal_aios.call_context import tool_context
+    from yimi_gateway import register as register_gateway
+
+    public_ids = json.loads(args.public_ids.read_text())
+    required_ids = {'session_id', 'task_id', 'turn_id', 'tool_call_id', 'api_request_id'}
+    if not isinstance(public_ids, dict) or set(public_ids) != required_ids or any(
+            not isinstance(public_ids[key], str) or not public_ids[key] for key in required_ids):
+        raise ValueError('Expected the exact admitted public call IDs')
+    native_input = args.reserved_native_input.read_text()
+    if not native_input:
+        raise ValueError('Expected the exact reserved native input')
+    provider = PersonalAIOSProvider()
+    if provider.profile != args.profile:
+        raise ValueError('Configured Hermes profile does not match admitted build profile')
+    hooks, middleware = {}, {}
+    personal_config = {'internal_base_url': provider.base_url, 'internal_key_file': provider.key_file,
+                       'capability_tools': list(provider.capability_tools), 'profile': provider.profile}
+    class PublicContext:
+        def get_config(self, key, default=None):
+            return personal_config.get(key, default)
+        def register_hook(self, name, callback):
+            hooks[name] = callback
+        def register_middleware(self, kind, callback):
+            middleware[kind] = callback
+    register_gateway(PublicContext())
+    hooks['pre_llm_call'](**{**public_ids, 'user_message': native_input})
+
+    def with_public_call(callback):
+        return middleware['tool_execution']({}, lambda _args: callback(), **public_ids)
+
+    binding = with_public_call(lambda: tool_context(provider))
+    workshop = binding.get('workshop')
+    origin = binding.get('origin')
+    if (binding.get('scope') != 'build' or not isinstance(origin, dict)
+            or not isinstance(workshop, dict) or not isinstance(workshop.get('build_home'), str)
+            or not isinstance(workshop.get('publication_home'), str)):
+        raise ValueError('Platform admission did not bind this call to an authorized build origin')
+    build_home = Path(workshop['build_home']).resolve()
+    from hermes_constants import get_hermes_home
+    if get_hermes_home().resolve() != build_home:
+        raise ValueError('Hermes home does not match the admitted build profile')
 
     events, workspaces = [], []
     original_agent, original_ensure = run_agent.AIAgent, terminal.ensure_task_env
@@ -130,7 +178,9 @@ for directory in ('/srv/source.git',workspace):
             (spool / 'base.json').write_bytes((source_spool / 'base.json').read_bytes())
             os.environ['PAIOS_RELEASE_REQUESTS'] = directory
             run_agent.AIAgent, terminal.ensure_task_env = ScriptedAgent, ensure
-            result = builder.repair_product({'input': 'Isolated source export lifecycle probe; no model inference.'})
+            result = with_public_call(lambda: builder.repair_product({
+                'input': 'Isolated source export lifecycle probe; no model inference.',
+                'origin': origin}))
             patch = (spool / result['request_id'] / 'candidate.patch').read_text()
             assert patch.startswith('From ') and 'isolated lifecycle probe' in patch
             proof.update(passed=True, request_id=result['request_id'], files=result['files'])
@@ -142,7 +192,7 @@ for directory in ('/srv/source.git',workspace):
         os.environ['PAIOS_RELEASE_REQUESTS'] = original_spool
         try:
             if workspaces:
-                with runtime_scope('build'):
+                def cleanup_workspaces():
                     task = 'lifecycle-probe-cleanup'
                     try:
                         env = original_ensure(task)
@@ -158,6 +208,7 @@ for directory in ('/srv/source.git',workspace):
                             raise RuntimeError('product left a repair workspace behind')
                     finally:
                         terminal._evict_environment_for_task(task)
+                with_public_call(cleanup_workspaces)
         except BaseException as error:
             proof.update(passed=False, cleanup_error=type(error).__name__)
             raise

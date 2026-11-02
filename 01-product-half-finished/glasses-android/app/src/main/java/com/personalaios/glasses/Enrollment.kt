@@ -74,6 +74,22 @@ class Enrollment internal constructor(private val preferences: android.content.S
 
     val isPaired: Boolean get() = preferences.contains("pairing")
     fun pairing(): JSONObject? = synchronized(pairingLock) { read("pairing")?.let { JSONObject(String(it, Charsets.UTF_8)) } }
+    fun clientWakeSnapshot(): JSONObject? = synchronized(pairingLock) {
+        val pair = pairing() ?: return@synchronized null
+        pair.optJSONObject("client_wake_snapshot")?.also {
+            require(it.getString("device_id") == pair.getString("device_id") && it.getString("user_id") == pair.getString("user_id"))
+        }
+    }
+    fun saveClientWakeSnapshot(state: JSONObject, deviceID: String, userID: String? = null) = synchronized(pairingLock) {
+        val pair = checkNotNull(pairing())
+        require(pair.getString("device_id") == deviceID)
+        require(userID == null || pair.getString("user_id") == userID)
+        val cached = JSONObject().put("environment_id",state.getString("environment_id")).put("desired",state.getLong("desired"))
+            .put("device_id",deviceID).put("user_id",pair.getString("user_id"))
+        if (state.has("client_models")) cached.put("client_models",JSONObject(state.getJSONObject("client_models").toString()))
+        val updated = JSONObject(pair.toString()).put("client_wake_snapshot",cached)
+        check(saveOrigin(pair,updated)) { "Wake snapshot pairing changed" }
+    }
 
     internal fun saveOrigin(expected: JSONObject, updated: JSONObject): Boolean = synchronized(pairingLock) {
         try {
@@ -123,11 +139,14 @@ class Enrollment internal constructor(private val preferences: android.content.S
     fun importPairing(text: String, configuredGateway: String): JSONObject = synchronized(pairingLock) {
         require(text.toByteArray().size in 2..16384) { "Pairing file is too large" }
         val value = JSONObject(text)
+        value.remove("client_wake_snapshot")
         require(value.getString("schema") == "paios.device-pairing.v1") { "Unsupported pairing schema" }
         require(value.getString("origin") == gatewayOrigin(configuredGateway)) { "Pairing belongs to a different gateway" }
         require(value.getString("device_type") == "glasses") { "This pairing is for another terminal" }
         val previous = pairing()
-        val replacing = previous?.getString("device_id") != value.getString("device_id") || previous?.getString("paired_at") != value.getString("paired_at")
+        val replacing = previous?.getString("device_id") != value.getString("device_id") || previous?.getString("paired_at") != value.getString("paired_at") ||
+            previous?.getString("user_id") != value.getString("user_id") || previous?.getString("token") != value.getString("token")
+        if (!replacing && previous?.has("client_wake_snapshot") == true) value.put("client_wake_snapshot",previous.getJSONObject("client_wake_snapshot"))
         check(!replacing || controlJournal() == null) { "先停止旧连接，再导入新的配对" }
         write("pairing", value.toString().toByteArray(Charsets.UTF_8))
         if (replacing) { saveControlJournal(null); saveReplyJournal(null) }

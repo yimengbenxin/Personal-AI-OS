@@ -499,8 +499,6 @@ export class RealtimeExternalEffectCoordinator implements RealtimeExternalEffect
   #closeFlight: Promise<void> | undefined;
 
   constructor(pool: Pool, options: Omit<RealtimeExternalEffectCoordinatorOptions, "pool">) {
-    if (!pool || typeof pool.connect !== "function") throw new TypeError("pool is required");
-    if (!options || !options.executor) throw new TypeError("external effect executor is required");
     this.#pool = pool;
     this.#executor = options.executor;
     this.#credentialFence = options.credentialFence ?? createRealtimeCredentialFence(pool);

@@ -15,11 +15,13 @@ protocol WatchUtteranceRecording: AnyObject {
 
 @MainActor
 final class WatchTalkClient: ObservableObject {
+    typealias HTTPTransport = @MainActor (URLRequest) async throws -> (Data, URLResponse)
+
     @Published private(set) var state = WatchTalkState()
     private let credential: () -> WatchCredential?
     private let refreshCredential: () -> Void
     private let recorder: any WatchUtteranceRecording
-    private let session: URLSession
+    private let transport: HTTPTransport
     private var task: Task<Void, Never>?
     private var foreground = true
     private var generation = UUID()
@@ -27,11 +29,12 @@ final class WatchTalkClient: ObservableObject {
     private var polling = false
 
     init(credential: @escaping () -> WatchCredential?, refreshCredential: @escaping () -> Void = {},
-         recorder: any WatchUtteranceRecording, session: URLSession = .shared) {
+         recorder: any WatchUtteranceRecording,
+         transport: @escaping HTTPTransport = { try await URLSession.shared.data(for: $0) }) {
         self.credential = credential
         self.refreshCredential = refreshCredential
         self.recorder = recorder
-        self.session = session
+        self.transport = transport
         self.recorder.onFinish = { [weak self] result in self?.recorded(result) }
     }
 
@@ -119,7 +122,7 @@ final class WatchTalkClient: ObservableObject {
             guard let self else { return }
             do {
                 let wire = try WatchTalkHTTP.request(request, credential: value)
-                let (data, response) = try await session.data(for: wire)
+                let (data, response) = try await transport(wire)
                 guard generation == run, self.scope == scope, !Task.isCancelled else { return }
                 guard let response = response as? HTTPURLResponse else { throw WatchTalkHTTP.WireError.invalidResponse }
                 let reply = try WatchTalkHTTP.decode(data, statusCode: response.statusCode, action: request)
@@ -136,6 +139,7 @@ final class WatchTalkClient: ObservableObject {
                 case .failed(let reason):
                     state.receivedFailure(reason, polling: wasPolling)
                     if reason.needsCredential { refreshCredential() }
+                case .unrecognized: state.transportFailed(screen: .server)
                 }
             } catch {
                 guard generation == run, self.scope == scope, !Task.isCancelled else { return }

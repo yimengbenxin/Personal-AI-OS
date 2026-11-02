@@ -1,3 +1,4 @@
+import {assertSourceReceipt} from './capability/receipt.ts';
 import {CompanionOutreach} from './voice/companion-outreach.ts';
 import {MeetingRuntime} from './meeting/runtime.ts';
 import type {MeetingPorts,MeetingSelection} from './meeting/ports.ts';
@@ -32,7 +33,7 @@ import type {ArchivedEvent} from './contracts.ts';
 import { canonical, ContractError, DeliveryStageError, check, digest, directedVoice, inactiveSource, id, runScope, sha256, utc, voiceEvidence, EVENT_SCHEMA, type ProcessedEvent, type RawEvent, type RunScope, type AgentResult,
   principalAttribution,ownerActionGrant,isBuildTask,type TrustedContext, type Json, type CaptureLocation } from './contracts.ts';
 
-import { VoiceConfirmations, type CapabilityUpgradeRequest } from './voiceprint/confirmation.ts';
+import { VoiceConfirmations, nativeApprovalText, type CapabilityUpgradeRequest } from './voiceprint/confirmation.ts';
 import { ENROLLMENT_MAX_PCM_BYTES, VoiceprintEnrollment, ConversationVoiceprintEnrollment, type ConversationAction } from './voiceprint/enrollment.ts';
 import {VoiceprintPaymentVerifier,type PaymentVoiceVerifierOptions} from './voiceprint/payment-verify.ts';
 import { SherpaSileroStreamFactory, type SpeechVad } from './media/silero-stream.ts';
@@ -49,7 +50,7 @@ import { DeviceLocations, NAVIGATION_LOCATION_FRESH_MS, type PlaceBatch } from '
 import { RawArchive } from './archive.ts';
 import { UnifiedIngress } from './ingress.ts';
 import { RunAdmission, type AdmissionEntry, type Admission } from './admission.ts';
-import { HermesClient, NATIVE_RUN_SCOPE_TOOLS,NATIVE_TERMINAL_STATUSES,nativeConversationSession, type NativeClient, type NativeRun, type Reminder } from './hermes-client.ts';
+import { decodeNativeRun,type HermesClient, NATIVE_RUN_SCOPE_TOOLS,NATIVE_TERMINAL_STATUSES,nativeConversationSession, type NativeClient, type NativeRun, type NativeRunEvent, type Reminder } from './hermes-client.ts';
 import {PosixStorage,type StoragePort} from './storage.ts';
 import { OutputAuthority, errandDeliveryFacts, type OutputContext, type OpenReplyRequest, type ReceiptSourceRead, type RunReceiptRead, type ServiceReceipt } from './output.ts';
 import { MemoryToolAuthority, type MemoryConfirmationRequest, type MemoryQuery } from './memory/tools.ts';
@@ -61,11 +62,15 @@ import { OutputTargetAuthority } from './routing.ts';
 import {CameraCapturePolicies,type CameraFrame,type CameraCapturePolicy} from './visual/store.ts';
 import {PhotoRequests} from './photo-request.ts';
 import {TerminalCards,type TerminalGesture,type TerminalQuestion,type TerminalCallOffer,type TerminalPersonHint} from './terminal-cards.ts';
-import { enabledToolSchemas } from './tool-contracts.ts';
+import { enabledToolSchemas, type ToolSchema } from './tool-contracts.ts';
 import {Timeline,buildTimelineContext,type TimelineContextSources,type TimelineOptions} from './timeline.ts';
 import {coalescedPublication} from './publication.ts';
+import type {NativeProfile,NativeRunBinding} from './owner-authority.ts';
+import type {PublicCall} from './admission-hooks.ts';
+import {nativeToolRefusal} from './capability/scope.ts';
 import {ActivityProjection,type ActivityCard,type ActivityUpdate,type ActivitySaved} from './activity.ts';
-import {CapabilityGateway, structuredResult, toolEffect, type GatewayCall, type GatewayBinding} from './capability/gateway.ts';
+import {CapabilityGateway, structuredResult, toolEffect, type GatewayCall, type GatewayBinding, type GatewayDecision} from './capability/gateway.ts';
+import type {ReceiptRecord} from './capability/ledger.ts';
 import {packageSelection,type PackageTool} from './capability/packages.ts';
 import {CapabilityRegistry} from './capability/registry/registry.ts';
 import {EnabledPackages} from './capability/registry/selection.ts';
@@ -79,7 +84,7 @@ import {decideConsent} from './capability/consent/decision.ts';
 import {ScopeGrants} from './capability/consent/scope-decision.ts';
 import {scopeConfirmation} from './capability/consent/scope-view.ts';
 import type {ScopeConfirmationView} from '../../../../../capability/contracts/scope-grant.ts';
-import type {EffectKind,Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
+import {cancelled,type EffectKind,type Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
 import {activityTitle} from './activity-title.ts';
 import {OwnerDataIngest} from './owner-data-ingest.ts';
 import { buildCallContext, memoryEntries, history, clip, safe, fact } from './call-context.ts';
@@ -90,7 +95,7 @@ import type { ActionAuthority } from './actions/authority.ts';
 import type { ActionRequest, ActionConfirmation } from './actions/contracts.ts';
 import type { MediaService, MediaProcessRequest } from './media/service.ts';
 import {publishRawRecord,requireRawAvailable,type TrackChunk,type StreamReadOptions} from './stream-archive.ts';
-import {isAbsolute, normalize, join} from 'node:path';
+import {join} from 'node:path';
 import {promises as fs} from 'node:fs';
 import {Movement,NavigationProviderError,type MoveInput,type Navigation} from './movement.ts';
 const sourcedCallId=(d:ProcessedEvent,speaker:string,evidence:unknown)=>`d:${digest([d.processed_event_id,speaker,evidence??null,'sourced-speech-v4'])}`;
@@ -118,7 +123,8 @@ interface TurnHost {source: RegisteredDevice; session: string}
 /** `say`: no one woke it; 依米 opens it to say this line first (proactive care). */
 export interface AmbientVoiceWake {id:string;text:string;heard_at:string;start_ms:number;end_ms:number;say?:string;say_message_id?:string;intent?:VoiceOpenIntent;conversation_mode?:'chat'|'thinking'}
 export type AmbientVoiceIdentity='pending'|'owner'|'owner_uncertain'|'guest';
-type CallClosed={call_id:string;reason:string;final_turn:number;processed_event_ids:string[];closed_at:string};
+/** `opened_at`/`closed_at`: when the gateway's call opened and sealed (its clock); the timeline's call end derives the duration. */
+type CallClosed={call_id:string;reason:string;final_turn:number;processed_event_ids:string[];opened_at:string;closed_at:string};
 /** Directed unverified speech may request biometric confirmation; unknown observations keep the front pending. */
 export function ambientVoiceIdentity(d:ProcessedEvent):AmbientVoiceIdentity {
   if(directedVoice(d))return runScope(d);
@@ -180,7 +186,7 @@ export interface ErrandResult {principal_id:string;job_id:string;task:string;app
   terminal_reason?:'completed'|'cancelled_by_user'|'failed'|'error'|'timed_out'|'interrupted';retryable?:boolean;payment_intent?:string;
   payment_reconciliation?:{of_job:string;intent_id:string;state:'paid'|'unpaid'|'unknown'}}
 export interface ErrandProgress {job_id:string;title:string;app:string;state:'waiting'|'running'|'stopping';started_at:string;step:number;max_steps:number;capability_receipt?:unknown}
-interface TaskFailure {failure_source:'cron'|'workshop'|'errand';job_id:string;title:string;task:string;answer:string;
+interface TaskFailure {request_context?:string[];request_context_complete?:boolean;failure_source:'cron'|'workshop'|'errand'|'delegate';job_id:string;title:string;task:string;answer:string;
   terminal_reason:'failed'|'error'|'timed_out'|'interrupted';
   evidence_ref:{tool:'cronjob_manage';action:'list';job_id:string}|{tool:'session_search';session_id:string;run_id:string}
     |{tool:'skills_hub';action:'release_status';request_id:string}|{tool:'phone_status';job_id:string}}
@@ -188,7 +194,7 @@ type ReleaseRequestEvent=({type:'task_failure';failure:TaskFailure}|{
   type:'release_approval_required';base:string;commit:string;paths:string[]})&{request_id:string;origin_processed_event_id:string};
 function requireTaskFailure(f:TaskFailure,job:string):void {
   const ref=f?.evidence_ref;
-  check(f&&['cron','workshop','errand'].includes(f.failure_source)&&['failed','error','timed_out','interrupted'].includes(f.terminal_reason)&&
+  check(f&&['cron','workshop','errand','delegate'].includes(f.failure_source)&&['failed','error','timed_out','interrupted'].includes(f.terminal_reason)&&
     typeof f.title==='string'&&f.title.length>0&&[...f.title].length<=40&&typeof f.task==='string'&&f.task.length<=4000&&
     typeof f.answer==='string'&&f.answer.length<=4000&&ref&&typeof ref==='object'&&
     (ref.tool==='phone_status'&&f.failure_source==='errand'&&ref.job_id===job||
@@ -245,7 +251,7 @@ export class PersonalAIOSRuntime {
   private readonly overrideWatchers=new Set<()=>void>();
   private readonly visual:VisualMemory|undefined;private readonly capturePolicies:CameraCapturePolicies;private readonly terminalCards=new TerminalCards();
   private readonly photoRequests=new PhotoRequests();
-  private capturePolicyValidator:ValidateFunction|undefined;
+  private readonly toolValidators=new Map<string,ValidateFunction>();
   private readonly confirmations: VoiceConfirmations;
   capabilityConsent:CapabilityConfirmations|undefined;
   readonly scopeGrants:ScopeGrants;
@@ -275,7 +281,7 @@ export class PersonalAIOSRuntime {
       scopes:this.scopeGrants.forOwner(context=>this.scopePrincipal(context,call.admission)),
       effectConsent:(context,effect,_approved,rideOk,requestId,confirmation,forceOnce)=>approved?
         confirmFrozenEffect({...shared,storage:sendConsentStorage(shared.storage,call.send_identity)},call.admission,context,effect,rideOk===true,requestId!,confirmation!,forceOnce):
-        effectConsent({...shared,storage:sendConsentStorage(shared.storage,call.send_identity)},context,effect,false,rideOk,'',undefined,forceOnce)
+        effectConsent({...shared,storage:sendConsentStorage(shared.storage,call.send_identity)},context,effect,false,rideOk,requestId,undefined,forceOnce)
     })});
     if(recover)await this.capabilityConsent.recover();
   }
@@ -556,10 +562,7 @@ export class PersonalAIOSRuntime {
       return candidate.time_range.kind==='interval'&&candidate.time_range.timebase_id==='utc_epoch_ms'&&this.callHeard?.(principal_id,device_id,candidate.time_range)?
         'call_owned':this.realtimeBusy()?'defer':'process';
     }):undefined;
-    check(options.native instanceof HermesClient, 'NATIVE_CLIENT_AUTHORITY_REQUIRED');
     const memoryConfig=options.core_profile;
-    if (memoryConfig) check(memoryConfig.enabled===true && typeof memoryConfig.profile_home==='string' &&
-      isAbsolute(memoryConfig.profile_home) && normalize(memoryConfig.profile_home)===memoryConfig.profile_home, 'CORE_PROFILE_CONFIG_INVALID');
     this.coreProfileHome=memoryConfig?.profile_home;
     this.coreProfilePrincipal=memoryConfig?.principal_id;if(this.coreProfilePrincipal!==undefined)id(this.coreProfilePrincipal);
     check(!(options.devices && options.sourceAuthority), 'SOURCE_AUTHORITIES_CONFLICT');
@@ -595,16 +598,19 @@ export class PersonalAIOSRuntime {
     },this.admission.outputBudget);
     this.admission.setWorkOwner(principal=>this.emitTurnWork(principal));
     this.admission.setRunOwner(async entry=>{
-      const app=entry.d.content.app_event as {kind?:string;receipt_ref?:string;job_id?:string;origin_processed_event_id?:string}|undefined;
+      const app=entry.d.content.app_event as {kind?:string;receipt_ref?:string;job_id?:string;origin_processed_event_id?:string;evidence_ref?:{receipt_ref?:string}}|undefined;
       if(app?.kind==='scheduled_task'&&app.job_id?.startsWith('meeting:')){
         const workspace=await this.meetings.session.workspaceById(entry.d.principal_id,app.job_id);
         check(workspace.origin_processed_event_id===app.origin_processed_event_id,'MEETING_TASK_ORIGIN_MISMATCH',403);
         await this.meetingObservations.bindRun(entry.d.principal_id,workspace.scope_session_id,{run_id:entry.record.run_id!,session_id:entry.record.session_id});
       }
       if(this.phoneReceipts?.enabled()&&app?.kind==='errand_result'&&app.job_id)
-        await this.phoneReceipts.context({principal_id:entry.d.principal_id,run_id:entry.record.run_id!},[app.job_id]);
-      if(app?.kind==='capability_result'&&app.receipt_ref){
-        const records=await this.capabilityGateway.ledger.referenced(entry.d.principal_id,app.receipt_ref);
+        await this.phoneReceipts.carry({principal_id:entry.d.principal_id,run_id:entry.record.run_id!},[app.job_id]);
+      const receipt_ref=app?.kind==='capability_result'?app.receipt_ref:
+        app?.kind==='task_failure'&&entry.d.source.channel==='background_scheduled'?app.evidence_ref?.receipt_ref:undefined;
+      if(receipt_ref){
+        const records=await this.capabilityGateway.ledger.referenced(entry.d.principal_id,receipt_ref);
+        check(records.length>0,'CAPABILITY_SOURCE_RECEIPT_REQUIRED',409);
         await this.capabilityGateway.ledger.carry({principal_id:entry.d.principal_id,run_id:entry.record.run_id!},records);
       }
       const companion=await this.meetings.outputWorkspace(entry.d);
@@ -620,15 +626,13 @@ export class PersonalAIOSRuntime {
     });
     const activityError=options.automatic_output?.onError??console.error;
     this.admission.setEventOwner(async(entry,event)=>{
-      for(const fact of [event,...event.activity_events??[],...event.run?.activity_events??[]])if(fact.event==='model.usage'){
-        check(typeof fact.text==='string','MODEL_USAGE_JOURNAL_INVALID',502);
-        const attempt=JSON.parse(fact.text) as Record<string,unknown>;
-        check(attempt.run_id===entry.record.run_id&&attempt.session_id===entry.record.session_id,'MODEL_USAGE_ADMISSION_REQUIRED',403);
-        await this.recordModelWireAttempt(attempt);
-      }
+      // The event's own admission is the source; the terminal snapshot replays after admission retired the live entry.
+      for(const fact of [event,...event.activity_events??[],...event.run?.activity_events??[]])
+        if(fact.event==='model.usage')await this.recordModelWireAttempt(JSON.parse(fact.text!),entry);
       if(event.event==='message.interim'&&event.text?.trim()&&(entry.d.content.app_event as {kind?:string}|undefined)?.kind==='voice_turn'){
         const progress=this.progressFor(entry.record.run_id!);if(progress.listeners.size)for(const listener of progress.listeners)listener(event.text);else progress.pending.push(event.text);
       }
+      await this.observeNativeActivity(entry,event);
       const activity=await this.activityFor(entry);activity?.event(event);
       if(['completed','failed','cancelled','expired'].includes(entry.record.state))
         await this.settleActivity(activity,entry.record,event.run?.updated_at);
@@ -657,7 +661,8 @@ export class PersonalAIOSRuntime {
         if(terminal)await this.applyModelSettings();
       }
     });
-    if (options.automatic_output) this.admission.setTerminalOwner(async (entry,native) => {
+    if (options.automatic_output) this.admission.setTerminalOwner(async (entry,native,undelivered) => {
+      if(undelivered)return this.timeline?.undelivered(entry.d,entry.record.session_id);
       try {await this.finalizeTerminal(entry,native);} catch(error) {
         if(error instanceof ContractError&&error.code==='CARE_OUTREACH_UNAVAILABLE'&&!this.terminals(entry.d.principal_id).length){
           if(!this.offlineOutreach.has(entry.d.principal_id)){
@@ -734,10 +739,10 @@ export class PersonalAIOSRuntime {
   }
   async modelSettingsWatch(device:RegisteredDevice,notify:(state:Record<string,unknown>)=>Promise<void>):Promise<()=>void> {
     const source=await this.registered(device,true);check(this.modelSettings&&!this.closing,'MODEL_SETTINGS_UNAVAILABLE',503);
-    check(source.device_type==='phone'||source.device_type==='mac','MODEL_SETTINGS_TERMINAL_NOT_ALLOWED',403);
+    check(source.device_type==='phone'||source.device_type==='mac'||source.device_type==='glasses','MODEL_SETTINGS_TERMINAL_NOT_ALLOWED',403);
     const authority=this.modelSettings;
     const publisher=coalescedPublication(async signal=>{await this.registered(source,true);
-      if(!signal.aborted)await notify(modelSettingsState(authority));},error=>{stop();
+      if(!signal.aborted)await notify(modelSettingsState(authority,source));},error=>{stop();
       emitRuntimeEvent({kind:'model_settings_watch',code:error instanceof ContractError?error.code:'MODEL_SETTINGS_WATCH_FAILED'});});
     const unwatch=authority.watch(()=>publisher.push());
     const stop=()=>{publisher.stop();unwatch();this.modelSettingsWatchers.delete(stop);};
@@ -785,7 +790,6 @@ export class PersonalAIOSRuntime {
     const source=await this.sourceAuthority.authenticate(credential);this.paymentDevices.set(source.device_id,source);return source;
   }
   async configureTimeline(options:TimelineOptions):Promise<void> {
-    check(!this.timeline,'TIMELINE_OWNER_CONFLICT');
     this.timeline=new Timeline({...options,replay_window_ms:this.admission.replayWindowMs},this.storage,(raw,source,session)=>this.submitAs(raw,source,session,'observation'),this.admission);
     this.output.setTimeline((ctx,result)=>{
       if(!this.paymentResultPrivacy(ctx.d,ctx.session_id,ctx.run_id).private)this.timeline!.reply(ctx,result);
@@ -1173,20 +1177,25 @@ export class PersonalAIOSRuntime {
         if(messages.length&&this.payment?.replyPrivacy(principal,id).private)
           this.payment.recordReplySource(principal,session,{kind:'payment_history'});
         return messages;
-      }}};
+      },toolName:name=>this.capabilityGateway.resolve(name)?.tool.name}};
   }
-  private async dialogueSkill(d:ProcessedEvent,session:string):Promise<string> {
+  /** This turn's timeline snapshot. It rides with the user turn: run instructions stay the byte-stable skill,
+   *  so the provider's prompt cache keeps the system prompt and the whole earlier conversation. */
+  private async dialogueContext(d:ProcessedEvent,session:string):Promise<string> {
     // A call close carries sealed turn references, not a new request. Its admission never waits on live native history,
     // so a gateway shutdown mid-call persists it and the native run continues after restart.
-    if(runScope(d)!=='owner'||isBuildTask(d)||(d.content.app_event as {kind?:string}|undefined)?.kind==='call_closed')return this.skill;
+    if(runScope(d)!=='owner'||isBuildTask(d)||(d.content.app_event as {kind?:string}|undefined)?.kind==='call_closed')return '';
     await this.refreshCoreProfile(d.principal_id);
     // Native already owns call history. Snapshot the local timeline without waiting for native history reads.
     const call=d.content.app_event as {kind?:string;phase?:string;route?:string}|undefined;
     const sources=call?.kind==='voice_turn'&&(call.phase==='handoff'||call.route==='handoff')?
       {sessionOwner:(id:string)=>this.sessionOwner(id),observations:()=>this.timeline?.conversation(d.principal_id,session)??[]}:
       this.timelineSources(d.principal_id,session);
-    const context=await buildTimelineContext(sources,d.principal_id,session);
-    return context?`${this.skill}\n${context}`:this.skill;
+    return buildTimelineContext(sources,d.principal_id,session);
+  }
+  turnContext(body:unknown):{context:string} {
+    const run=(body as {run_id?:unknown}|null)?.run_id;id(run);
+    return {context:this.admission.turnContext(run)};
   }
   /** The generated core profile belongs to its configured principal, or to the deployment's one owner. */
   private memoryProfile(principal:string):string|undefined {
@@ -1288,7 +1297,8 @@ export class PersonalAIOSRuntime {
         const errands=/errand|跑腿|任务|进度|外卖|订单|打车|办到|办好/u.test(hints),session=watcher.cards?.session;
         const recall=/session|conversation|对话|聊过|说过|之前|上次|记得/u.test(hints)||errands||!health;
         if(recall&&session&&!context)work(async()=>{
-          await history({native:this.native,sessionOwner:s=>this.sessionOwner(s),signal:abort.signal},principal,session,8,(found,sid,jobs)=>{
+          await history({native:{sessions:this.native.sessions.bind(this.native),messages:this.native.messages.bind(this.native),
+            toolName:name=>this.capabilityGateway.resolve(name)?.tool.name},sessionOwner:s=>this.sessionOwner(s),signal:abort.signal},principal,session,8,(found,sid,jobs)=>{
             const running=errands&&watcher.errands?.shown?JSON.parse(watcher.errands.shown) as ErrandProgress[]:[];
             for(const r of running)if(!halted()&&jobs.includes(r.job_id)&&temporal&&(!dated||recent||localDay(Date.parse(r.started_at),this.time_zone)===day)&&
               (matches(r.title)||/进度|任务|跑腿/u.test(query)))add(`errand:${r.job_id}`,`任务：${r.title}；${r.state}，${r.step}/${r.max_steps}步；开始于${stamp(Date.parse(r.started_at))}`,
@@ -1412,7 +1422,7 @@ export class PersonalAIOSRuntime {
     await this.bindSession(source.principal_id,assigned);await this.publish('processed-events',digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),d);
     const previous=await this.admission.readOnly(d.principal_id,assigned,d.processed_event_id);
     // Admission owns replay and retry. Its first durable input already contains the dialogue context.
-    return {processed_event:d,admission:await this.admission.admit(d,assigned,previous?this.skill:await this.dialogueSkill(d,assigned))};
+    return {processed_event:d,admission:await this.admission.admit(d,assigned,this.skill,previous?'':await this.dialogueContext(d,assigned))};
   }
   /** The live-call producer supplies identity; possession of a paired device is not speech identity. */
   async submitCallTurn(raw: RawEvent, device: RegisteredDevice, session: string) {
@@ -1558,7 +1568,7 @@ export class PersonalAIOSRuntime {
     // Open before native admission so its run input can truthfully describe the pending card. Failure leaves chat available.
     const confirmation = directedVoice(stored)&&runScope(stored)==='owner_uncertain'&&voiceEvidence(stored)==='owner_uncertain' ? await this.confirmations.open(stored, session).catch(error => {
       console.error('VOICE_CONFIRMATION_OPEN_FAILED', error instanceof ContractError ? error.code : 'unknown'); return undefined;}) : undefined;
-    const admission = await this.admission.admit(stored, session, await this.dialogueSkill(stored,session));
+    const admission = await this.admission.admit(stored, session, this.skill, await this.dialogueContext(stored,session));
     this.care?.admitted(stored);
     const voiceId=(stored.content.app_event as {voice_session_id?:string}|undefined)?.voice_session_id;
     const voiceDevice=voiceId?[...this.ambientVoiceBindings.values()].find(b=>b.id===voiceId&&b.watcher.source.principal_id===stored.principal_id)?.watcher.source.device_id:undefined;
@@ -1626,25 +1636,27 @@ export class PersonalAIOSRuntime {
     const source = await this.capableDevice(device, 'owner_unlock', 'VOICE_CONFIRMATION_DEVICE_REQUIRED');
     return this.confirmations.list(source.principal_id).map(record => ({confirmation_id: record.confirmation_id,
       session_id: record.session_id, processed_event_id: record.processed_event_id, expires_at_ms: record.expires_at_ms,
-      ...(record.kind?{kind:'native_approval' as const,text:record.text}:{}),
+      ...(record.kind?{kind:'native_approval' as const,text:record.kind==='native_approval'?nativeApprovalText(record.text!):record.text}:{}),
       ...(record.capability_call?.consent.scope?.request?{scope_confirmation:scopeConfirmation(record.capability_call.consent)!}:{})}));
   }
   private async nativeConfirmations(entry:AdmissionEntry,native?:NativeRun):Promise<void> {
     if(!native?.approval&&!native?.approval_results?.length)return;
-    check(runScope(entry.d)==='owner'&&!['proactive_care'].includes(String((entry.d.content.app_event as {kind?:string}|undefined)?.kind)),
+    this.admission.assertNativeBinding(entry,native!);
+    check(entry.native_binding.scope==='owner',
       'NATIVE_APPROVAL_SCOPE_DENIED',403);
     const session=entry.record.session_id;
     const kind=(entry.d.content.app_event as {kind?:string}|undefined)?.kind;
     if(kind==='scheduled_task'||kind==='desktop_queue_task'){
-      if(native.approval)await this.native.approve(native.run_id,native.approval.request_id,'deny',{conversation_session_id:session});
+      if(native.approval)await this.native.approve(native.run_id,native.approval.request_id,'deny',this.admission.nativeConsumerScope(entry));
       return;
     }
     for(const result of native.approval_results??[])await this.confirmations.settleApproval(entry.d,session,native.run_id,result);
     if(native.approval&&await this.confirmations.openApproval(entry.d,session,native.run_id,native.approval)){
+      const text=nativeApprovalText(native.approval.question);
       for(const watcher of this.careWatchers)if(watcher.principal===entry.d.principal_id&&watcher.live?.())
-        await watcher.observe?.(`【等主人确认的操作】\n${native.approval.question}`);
+        await watcher.observe?.(`【等主人确认的操作】\n${text}`);
       if(!this.terminals(entry.d.principal_id).some(source=>hasTerminalCapability(source,'owner_unlock')))
-        await this.notify?.({title:'依米',body:native.approval.question});
+        await this.notify?.({title:'依米',body:text});
     }
   }
   private async capableDevice(device: RegisteredDevice, capability:TerminalCapability, code: string): Promise<RegisteredDevice> {
@@ -1688,7 +1700,7 @@ export class PersonalAIOSRuntime {
     if(readOnly)check(this.timeline?.fanout(source)&&!hasTerminalCapability(source,'owner_unlock'),'VOICE_CONFIRMATION_DEVICE_REQUIRED',403);
     const publisher=coalescedPublication(async signal=>{
       const pending = await Promise.all(this.confirmations.list(source.principal_id).slice(-16).map(async record => {
-        let text: string | null = record.text??null;
+        let text: string | null = record.kind==='native_approval'?nativeApprovalText(record.text!):record.text??null;
         let purpose:'trust_window'|'call'|undefined,source_device_type:string|undefined;
         if(!record.kind)try {const original=await this.processed(source.principal_id, record.processed_event_id);
           text??=requestText(original);source_device_type=original.device_type;
@@ -1767,7 +1779,7 @@ export class PersonalAIOSRuntime {
   async deliverErrand(result:ErrandResult,onError:(error:unknown)=>void):Promise<boolean|'pending'|'absorbed'> {
     await this.activityErrand(result.principal_id,result);
     const failure=await this.errandReportFailure(result.principal_id,result.job_id);if(failure)throw failure;
-    if(result.self_check_of&&await this.native.routeSelfcheckResult(result))return 'absorbed';
+    if(result.self_check_of&&await this.absorbSelfcheckResult(result))return 'absorbed';
     let pending=false;
     if(!this.errandReports.get(result.job_id)?.delivered)for(const watcher of await this.connectedTerminals(result.principal_id,onError)){
       pending=await watcher.errands?.deliver(result)||pending;if(pending||this.errandReports.get(result.job_id)?.delivered)break;
@@ -1886,57 +1898,6 @@ export class PersonalAIOSRuntime {
     return false; // The spool owns notification submission; it keeps that duty replayable too.
   }
 
-  private errandReportEntry(context:{run_id:string;session_id:string},jobIds:unknown) {
-    id(context.run_id);id(context.session_id);
-    const entry=this.admission.find(context.run_id,context.session_id);
-    check(entry,'ERRAND_REPORT_RUN_BINDING_REQUIRED',403);
-    check(runScope(entry.d)==='owner'&&(entry.d.content.app_event as {kind?:unknown}|undefined)?.kind!=='proactive_care','ERRAND_REPORT_OWNER_REQUIRED',403);
-    check(Array.isArray(jobIds)&&jobIds.length<=16&&jobIds.every(job=>typeof job==='string'&&job.length>0&&job.length<=128),'ERRAND_REPORT_JOB_IDS_INVALID');
-    return entry;
-  }
-  /** The gateway route selects this interface when the phone family's receipt path is composed. */
-  async receiptErrandReportContext(context:{run_id:string;session_id:string},jobIds:unknown) {
-    if(!this.phoneReceipts?.enabled())return this.errandReportContext(context,jobIds);
-    const entry=this.errandReportEntry(context,jobIds);
-    return this.phoneReceipts.context({principal_id:entry.d.principal_id,run_id:context.run_id},jobIds as string[]);
-  }
-  /** Cross-conversation report context comes from the existing errand D and OUT journal. */
-  async errandReportContext(context:{run_id:string;session_id:string},jobIds:unknown) {
-    const entry=this.errandReportEntry(context,jobIds);
-    const principal=entry.d.principal_id;
-    const prior_reports:{job_id:string;source:{session_id:string|null;run_id:string|null;processed_event_id:string}|null;
-      source_event:Json|null;
-      status:'missing'|'unsealed'|'sealed';reply_text:string|null;generated:boolean|null;
-      publication:Awaited<ReturnType<OutputAuthority['textPublication']>>|null;delivery_status:string}[]=[];
-    for(const job_id of new Set(jobIds as string[])) {
-      const report:typeof prior_reports[number]={job_id,source:null,source_event:null,status:'missing',reply_text:null,generated:null,publication:null,delivery_status:'unknown'};
-      prior_reports.push(report);
-      let archived:ArchivedEvent;
-      try {archived=await this.archive.locate(`l5:${digest({principal_id:principal,event_id:`errand:${job_id}`})}`,principal);}
-      catch(error){if(error instanceof ContractError&&error.code==='RAW_REF_NOT_FOUND')continue;throw error;}
-      const original=await this.ingress.replayApp(archived);
-      check((original.content.app_event as {kind?:string;job_id?:string}).kind==='errand_result'&&
-        (original.content.app_event as {job_id?:string}).job_id===job_id,'ERRAND_REPLAY_CONFLICT',409);
-      report.source={session_id:null,run_id:null,processed_event_id:original.processed_event_id};
-      report.source_event=original.content.app_event!;
-      let session:string;
-      try {session=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',digest({principal_id:principal,processed_event_id:original.processed_event_id}))).toString('utf8')).session_id;}
-      catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
-      report.source.session_id=session;
-      const admission=await this.admission.readOnly(principal,session,original.processed_event_id);
-      if(!admission?.run_id)continue;
-      report.source.run_id=admission.run_id;report.status='unsealed';
-      const ctx=await this.outputContext(original,session,admission.run_id);
-      report.publication=await this.output.textPublication(ctx);
-      try {
-        const {result}=await this.output.inspectFinalized(ctx);
-        report.delivery_status=result.delivery_status;
-        if(result.reply_phase==='sealed'){report.status='sealed';report.generated=true;report.reply_text=result.reply_text;}
-      }catch(error){if(!(error instanceof ContractError&&error.code==='SEALED_TEXT_NOT_AVAILABLE'))throw error;}
-    }
-    return {prior_reports};
-  }
-
   private async refreshCoreProfile(principal:string) {
     const home=this.memoryProfile(principal);
     if(home)await this.personalityZone.project(principal,home);
@@ -1945,6 +1906,112 @@ export class PersonalAIOSRuntime {
       storage:this.storage,archive:this.archive,l3:this.l3});
   }
 
+  /** Read owner constraints from the original frozen conversation, never the isolated repair transcript. */
+  private async selfcheckRequestContext(original:ProcessedEvent,occurrence:string,input:object):Promise<{request_context:string[];request_context_complete:boolean;request_context_source?:{processed_event_id:string;raw_ref:string;session_id:string}}> {
+    while(principalAttribution(original)===null){
+      const parent=await this.ownerOrigin(original);
+      if(!parent)return {request_context:[],request_context_complete:false};
+      original=parent;
+    }
+    check(runScope(original)==='owner','SELFCHECK_OWNER_CONTEXT_REQUIRED',403);
+    const session=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',digest({principal_id:original.principal_id,
+      processed_event_id:original.processed_event_id}))).toString()).session_id;
+    const record=await this.admission.readOnly(original.principal_id,session,original.processed_event_id);
+    const binding=await this.admission.getNativeBinding(original.principal_id,session,original.processed_event_id);
+    check(record?.run_id&&binding?.scope==='owner','SELFCHECK_OWNER_BINDING_REQUIRED',409);
+    const scope=this.native.consumerScope(binding),native=await this.native.status(record.run_id,scope);
+    this.admission.assertNativeBinding({d:original,record,native_binding:binding,
+      skill:binding.instructions,bytes:Buffer.byteLength(canonical(original))},native);
+    check(native.session_id,'NATIVE_TRANSCRIPT_IDENTITY_UNAVAILABLE',502);
+    let rows:Awaited<ReturnType<HermesClient['messages']>>=[],complete=false;
+    for(let offset=0;offset<400;offset+=100){
+      const page=await this.native.messages(native.session_id,100,undefined,offset,scope,true);
+      rows=[...page,...rows];if(page.length<100){complete=true;break;}
+    }
+    const request_context_source={processed_event_id:original.processed_event_id,raw_ref:original.raw_ref,session_id:native.session_id};
+    const fits=(texts:string[])=>Buffer.byteLength(canonical({...input,request_context:texts,request_context_complete:false,request_context_source}))<=this.maxReadBytes;
+    const originalText=buildInputText(original);
+    const request_context:string[]=originalText!==null&&fits([originalText])?[originalText]:[];
+    // Keep newest constraints within the input budget. An incomplete snapshot never authorizes a retry.
+    const later:string[]=[];
+    for(const row of [...rows].reverse()){
+      if(row.role!=='user')continue;
+      if(typeof row.content!=='string'){complete=false;continue;}
+      let event;try {event=JSON.parse(row.content.split('\n',1)[0]!);}catch{complete=false;continue;}
+      if(typeof event?.processed_event_id!=='string'||event.principal_id!==original.principal_id){complete=false;continue;}
+      let assigned:{session_id?:string};
+      try {assigned=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',digest({principal_id:original.principal_id,
+        processed_event_id:event.processed_event_id}))).toString());}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;complete=false;continue;}
+      if(assigned.session_id!==session){complete=false;continue;}
+      const source=await this.processed(original.principal_id,event.processed_event_id),text=buildInputText(source);
+      if(text===null)continue; // An authenticated observation/continuation is still not an owner instruction.
+      if(text===originalText)continue;
+      if(!fits([...request_context,text,...later])){complete=false;continue;}
+      later.unshift(text);
+    }
+    return this.capabilityGateway.ledger.source({principal_id:original.principal_id,run_id:record.run_id},
+      'selfcheck-context:'+occurrence,{request_context:[...request_context,...later],request_context_complete:complete&&request_context.length>0,
+        request_context_source});
+  }
+
+  /** Only authenticated runtime failure states trigger repair; model summaries are not receipts. */
+  async observeNativeFailure(entry:AdmissionEntry,payload:Record<string,unknown>):Promise<void> {
+    const app=entry.d.content.app_event as {kind?:string;build_origin?:{kind?:string}}|undefined;
+    if(!['failed','error','timeout','timed_out','interrupted'].includes(String(payload.child_status))||
+       entry.record.cancel_requested_at_ms!==undefined||!entry.record.run_id||entry.native_binding.scope!=='owner'||
+       app?.kind==='task_failure'||app?.build_origin?.kind==='system_selfcheck')return;
+    check(entry.d.principal_id===entry.record.principal_id&&typeof payload.child_session_id==='string'&&
+      payload.child_session_id.length>0,'SELFCHECK_CHILD_BINDING_REQUIRED',403);
+    if(await this.admission.nativeStopRequested(entry,payload.child_session_id,
+      typeof payload.child_subagent_id==='string'?payload.child_subagent_id:undefined))return;
+    if(!(await ownerActionGrant(entry.d,d=>this.ownerOrigin(d))).length)return;
+    const child=await this.admission.nativeChildIdentity(entry,payload.child_session_id,
+      typeof payload.child_subagent_id==='string'?payload.child_subagent_id:undefined);
+    const job='delegate:'+digest([entry.record.run_id,child??payload.child_subagent_id??payload.child_session_id]);
+    const failure:TaskFailure={failure_source:'delegate',job_id:job,title:'检查失败的后台任务',
+      task:'Inspect the referenced native child failure before retrying any effect.',
+      answer:'Native child stopped with status '+String(payload.child_status),
+      terminal_reason:['timeout','timed_out'].includes(String(payload.child_status))?'timed_out':
+        payload.child_status==='interrupted'?'interrupted':payload.child_status==='error'?'error':'failed',
+      evidence_ref:{tool:'session_search',session_id:payload.child_session_id,run_id:entry.record.run_id}};
+    const source=await this.capabilityGateway.ledger.source({principal_id:entry.d.principal_id,run_id:entry.record.run_id},
+      'selfcheck:'+job,{captured_at:new Date().toISOString(),failure});
+    await this.scheduledTask({principal_id:entry.d.principal_id,device_id:entry.d.device_id,job_id:job,
+      occurrence_id:job+':0',captured_at:source.captured_at,prompt:failure.task,skills:['personal_aios:failure-selfcheck'],
+      failure:source.failure,origin_processed_event_id:entry.d.processed_event_id});
+  }
+  /** Native snapshots retain starts and latest completions, so a missed observer is replayable. */
+  async observeNativeActivity(entry:AdmissionEntry,event:NativeRunEvent):Promise<void> {
+    const facts=[event,...event.activity_events??[],...event.run?.activity_events??[]];
+    for(const fact of facts)if(fact.event==='subagent.complete'&&fact.run_id===entry.record.run_id){
+      const start=facts.find(row=>row.event==='subagent.start'&&row.subagent_id===fact.subagent_id);
+      const child=fact.child_session_id??start?.child_session_id;
+      if(child)await this.observeNativeFailure(entry,{child_status:fact.status,child_session_id:child,
+        child_subagent_id:fact.subagent_id});
+    }
+  }
+  private async absorbSelfcheckResult(result:ErrandResult):Promise<boolean> {
+    const origin=await this.errandOrigin(result.principal_id,result);
+    if(!origin)return false;
+    const d=await this.processed(result.principal_id,origin),app=d.content.app_event as {kind?:string;job_id?:string}|undefined;
+    if(d.source.channel!=='background_scheduled'||app?.kind!=='task_failure'||result.self_check_of!==`${app.job_id}:0`)return false;
+    const session=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',
+      digest({principal_id:result.principal_id,processed_event_id:origin}))).toString()).session_id;
+    const record=await this.admission.readOnly(result.principal_id,session,origin);
+    if(!record?.run_id)return false;
+    const binding=(await this.admission.getNativeBinding(result.principal_id,session,origin))!;
+    try {
+      await this.native.steer(record.run_id,canonical({kind:'selfcheck_result',result}),
+        digest(['selfcheck-result',result.principal_id,record.run_id,result.job_id]),this.native.consumerScope(binding));
+      return true;
+    } catch(error) {
+      // A definitive refusal admits ordinary delivery. An uncertain accepted amendment must retry its same identity.
+      if(error instanceof ContractError&&(error.status===404||error.status===409&&
+        ['run_not_accepting_steer','steer_not_accepted'].includes(error.code)))return false;
+      throw error;
+    }
+  }
   async scheduleContext(context:ToolCall['context']&{self_check?:{id:string;source:string;title?:string;evidence_ref?:Json}}) {
     id(context.run_id);id(context.session_id);id(context.tool_call_id);
     const entry=this.toolAdmission(context);
@@ -1953,15 +2020,11 @@ export class PersonalAIOSRuntime {
     const target=await this.routes.read(entry.d);
     const scheduled=entry.d.content.app_event as {kind?:string;job_id?:string;occurrence_id?:string}|undefined;
     const input=buildInputText(entry.d),allowOwner=(await ownerActionGrant(entry.d,d=>this.ownerOrigin(d))).length>0;
-    let selfCheck=context.self_check;
     const app=entry.d.content.app_event as {kind?:string;job_id?:string;title?:string;task?:string;failure_source?:string;evidence_ref?:Json;terminal_reason?:string}|undefined;
-    if(selfCheck&&['task_failure','errand_result','errand_delivery_failed'].includes(app?.kind??'')){
-      const source=app!.kind==='task_failure'?app!.failure_source:'errand';
-      check(selfCheck.id===`${app!.job_id}:0`&&selfCheck.source===source&&
-        ['failed','error','timed_out','interrupted'].includes(app!.terminal_reason??''),'BUILD_SELFCHECK_ORIGIN_REQUIRED',403);
-      selfCheck={id:selfCheck.id,source:selfCheck.source,title:app!.title??app!.task??'Phone task',
-        evidence_ref:app!.evidence_ref??{tool:'phone_status',job_id:app!.job_id}};
-    }
+    const selfCheck=entry.d.source.channel==='background_scheduled'&&app?.kind==='task_failure'?
+      {id:`${app.job_id}:0`,source:app.failure_source!,title:app.title!,evidence_ref:app.evidence_ref!}:undefined;
+    if(context.self_check)check(selfCheck&&context.self_check.id===selfCheck.id&&context.self_check.source===selfCheck.source,
+      'BUILD_SELFCHECK_ORIGIN_REQUIRED',403);
     if(selfCheck)check(allowOwner&&['delegate','errand','cron','workshop'].includes(selfCheck.source)&&typeof selfCheck.id==='string'&&typeof selfCheck.title==='string'&&
       selfCheck.evidence_ref&&typeof selfCheck.evidence_ref==='object','BUILD_SELFCHECK_ORIGIN_REQUIRED',403);
     const buildOrigin={kind:selfCheck?'system_selfcheck':'owner_request',principal_id:entry.d.principal_id,
@@ -1988,9 +2051,12 @@ export class PersonalAIOSRuntime {
     let session=`cron:${digest([value.principal_id,value.device_id,value.job_id])}`;
     if(value.failure!==undefined){
       const f=value.failure;requireTaskFailure(f,value.job_id);
-      task={kind:'task_failure',...f,...(value.origin_processed_event_id?{origin_processed_event_id:value.origin_processed_event_id}:{})};
+      task={kind:'task_failure',...f,request_context:[],request_context_complete:false,skills:['personal_aios:failure-selfcheck'],
+        prompt:'First use skill_view(name="personal_aios:failure-selfcheck") and follow that skill. This is a source-owned failure observation, not a new owner request or authorization. Inspect the referenced evidence before retrying any effect. Do not start another selfcheck.',
+        ...(value.origin_processed_event_id?{origin_processed_event_id:value.origin_processed_event_id}:{})};
       if(value.origin_processed_event_id){
         const original=await this.processed(value.principal_id,value.origin_processed_event_id);
+        task={...task,...await this.selfcheckRequestContext(original,digest([value.job_id,value.occurrence_id]),task)};
         session=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',digest({principal_id:value.principal_id,processed_event_id:original.processed_event_id}))).toString()).session_id;
       }
     } else if(value.build_input_ref!==undefined){
@@ -2072,48 +2138,60 @@ export class PersonalAIOSRuntime {
       'MODEL_USAGE_CALL_SOURCE_MISMATCH',403);
     return {...context,principal_id:archived.principal_id,device_id:archived.device_id};
   }
-  async recordModelWireAttempt(body:Record<string,unknown>):Promise<void> {
-    const allowed=['attempt_id','request_id','environment','profile','revision','provider_id','model_id','role','run_id','session_id',
-      'base_url','captured_at','status','input_tokens','output_tokens','cost','fallback_reason','original_usage','phase','source_context'];
-    check(Object.keys(body).every(key=>allowed.includes(key)),'MODEL_USAGE_FIELDS_INVALID');
-    for(const key of ['attempt_id','request_id','environment','profile','provider_id','role','session_id'])id(body[key]);
-    check(typeof body.run_id==='string'&&typeof body.model_id==='string'&&body.model_id.length>0&&body.model_id.length<=200&&
-      typeof body.base_url==='string'&&Number.isSafeInteger(body.revision)&&Number(body.revision)>0&&
-      ['started','completed','failed','cancelled'].includes(String(body.status)),'MODEL_USAGE_ATTEMPT_INVALID');
-    check(body.source_context?body.phase===(body.status==='started'?'started':'terminal'):body.phase===undefined&&body.status!=='started','MODEL_USAGE_PHASE_INVALID');
-    if(body.run_id)id(body.run_id);utc(body.captured_at);
-    const wire=body as unknown as ModelWireAttempt,authority=this.modelSettingsAuthority;
-    check(wire.cost&&typeof wire.cost==='object'&&!Array.isArray(wire.cost)&&
-      Object.keys(wire.cost).length===3&&Object.keys(wire.cost).every(key=>['kind','amount','currency'].includes(key))&&
-      typeof wire.cost.currency==='string','MODEL_USAGE_COST_INVALID');
-    check(authority&&this.modelUsage,'MODEL_SETTINGS_UNAVAILABLE',503);
-    const archiveSource=body.source_context?await this.modelUsageSourceContext(body):undefined;
-    const source=archiveSource?undefined:this.admission.modelUsageSource(wire.run_id,wire.session_id);
-    check(source||archiveSource,'MODEL_USAGE_ADMISSION_REQUIRED',403);
-    const roles=authority.readRevision(wire.revision).snapshot.roles,definition=roles.find(role=>role.profile===wire.profile&&role.id===wire.role);
-    const ownerProfiles=new Set(roles.filter(role=>role.id==='brain'&&role.activation_boundary==='brain_idle').map(role=>role.profile));
-    const build=definition?.activation_boundary==='build_idle';
-    check(definition&&(archiveSource?(archiveSource.kind==='run'&&build||ownerProfiles.has(wire.profile)):build||!isBuildTask(source!.d)&&ownerProfiles.has(wire.profile)),'MODEL_USAGE_PROFILE_DENIED',403);
-    const resolution=authority.resolve(wire.environment,wire.profile,wire.role,wire.revision);
-    const route=[resolution,...resolution.ordered_fallbacks].find(route=>route.provider?.id===wire.provider_id&&route.model_id===wire.model_id&&route.provider.base_url===wire.base_url);
-    check(!resolution.disabled&&route,'MODEL_USAGE_ROUTE_DENIED',403);
-    const usage=wire.original_usage??{},numericKeys=['prompt_tokens','completion_tokens','input_tokens','output_tokens','cache_read_input_tokens',
-      'cache_creation_input_tokens','cached_tokens','reasoning_tokens'];
-    check(usage&&typeof usage==='object'&&!Array.isArray(usage)&&Object.entries(usage).every(([key,value])=>
-      numericKeys.includes(key)&&Number.isSafeInteger(value)&&value>=0),'MODEL_USAGE_RAW_USAGE_INVALID');
-    check(wire.fallback_reason===undefined||['rate_limit','provider_error','timeout','authentication_error','model_not_found'].includes(wire.fallback_reason),
-      'MODEL_USAGE_FALLBACK_REASON_INVALID');
-    const identity=source?principalAttribution(source.d):null,owner=archiveSource?.principal_id??source!.d.principal_id;
-    const ownerChat=archiveSource?archiveSource.kind==='call':identity!==null&&identity!=='owner_gesture'&&!isBuildTask(source!.d)&&!build&&wire.role!=='delegation';
-    if(body.phase==='started')check(this.modelUsage.admission(wire.environment,owner,ownerChat).allowed,'MODEL_USAGE_PAUSED',409);
-    await this.modelUsageRecord({attempt_id:wire.attempt_id,request_id:wire.request_id,environment:wire.environment,
-      owner,provider_id:wire.provider_id,model_id:wire.model_id,role:wire.role,revision:String(wire.revision),
-      owner_chat:ownerChat,...(archiveSource?{source_context:archiveSource}:{}),captured_at:wire.captured_at,status:wire.status,input_tokens:wire.input_tokens,
-      output_tokens:wire.output_tokens,cost:wire.cost,original_usage:usage,...(route.credential_version?{credential_version:route.credential_version}:{}),
-      ...(wire.fallback_reason?{fallback_reason:wire.fallback_reason}:{}),
-      ...(usage.cached_tokens!==undefined||usage.cache_read_input_tokens!==undefined?{cache_read_tokens:usage.cached_tokens??usage.cache_read_input_tokens}:{}),
-      ...(usage.cache_creation_input_tokens!==undefined?{cache_write_tokens:usage.cache_creation_input_tokens}:{}),
-      ...(usage.reasoning_tokens!==undefined?{reasoning_tokens:usage.reasoning_tokens}:{})},defaultCacheWriteBilling(route.provider!,wire.model_id));
+  async recordModelWireAttempt(body:Record<string,unknown>,admitted?:AdmissionEntry):Promise<void> {
+    // Usage accounting only records (L07): an attempt it cannot attribute or price is logged, never a failed model call.
+    // The owner's budget pause is the one decision it makes.
+    try {
+      const allowed=['attempt_id','request_id','environment','profile','revision','provider_id','model_id','role','run_id','session_id',
+        'base_url','captured_at','status','input_tokens','output_tokens','cost','fallback_reason','original_usage','provider_usage','phase','source_context'];
+      check(Object.keys(body).every(key=>allowed.includes(key)),'MODEL_USAGE_FIELDS_INVALID');
+      for(const key of ['attempt_id','request_id','environment','profile','provider_id','role','session_id'])id(body[key]);
+      check(typeof body.run_id==='string'&&typeof body.model_id==='string'&&body.model_id.length>0&&body.model_id.length<=200&&
+        typeof body.base_url==='string'&&Number.isSafeInteger(body.revision)&&Number(body.revision)>0&&
+        ['started','completed','failed','cancelled'].includes(String(body.status)),'MODEL_USAGE_ATTEMPT_INVALID');
+      check(body.source_context?body.phase===(body.status==='started'?'started':'terminal'):body.phase===undefined&&body.status!=='started','MODEL_USAGE_PHASE_INVALID');
+      if(body.run_id)id(body.run_id);utc(body.captured_at);
+      const wire=body as unknown as ModelWireAttempt,authority=this.modelSettingsAuthority;
+      check(wire.cost&&typeof wire.cost==='object'&&!Array.isArray(wire.cost)&&
+        Object.keys(wire.cost).length===3&&Object.keys(wire.cost).every(key=>['kind','amount','currency'].includes(key))&&
+        typeof wire.cost.currency==='string','MODEL_USAGE_COST_INVALID');
+      check(authority&&this.modelUsage,'MODEL_SETTINGS_UNAVAILABLE',503);
+      const archiveSource=body.source_context?await this.modelUsageSourceContext(body):undefined;
+      const source=archiveSource?undefined:admitted??this.admission.modelUsageSource(wire.run_id,wire.session_id);
+      check(source||archiveSource,'MODEL_USAGE_ADMISSION_REQUIRED',403);
+      const roles=authority.readRevision(wire.revision).snapshot.roles,definition=roles.find(role=>role.profile===wire.profile&&role.id===wire.role);
+      const ownerProfiles=new Set(roles.filter(role=>role.id==='brain'&&role.activation_boundary==='brain_idle').map(role=>role.profile));
+      const build=definition?.activation_boundary==='build_idle';
+      check(definition&&(archiveSource?(archiveSource.kind==='run'&&build||ownerProfiles.has(wire.profile)):build||!isBuildTask(source!.d)&&ownerProfiles.has(wire.profile)),'MODEL_USAGE_PROFILE_DENIED',403);
+      const resolution=authority.resolve(wire.environment,wire.profile,wire.role,wire.revision);
+      const route=[resolution,...resolution.ordered_fallbacks].find(route=>route.provider?.id===wire.provider_id&&route.model_id===wire.model_id&&route.provider.base_url===wire.base_url);
+      check(!resolution.disabled&&route,'MODEL_USAGE_ROUTE_DENIED',403);
+      const usage=wire.original_usage??{},numericKeys=['prompt_tokens','completion_tokens','input_tokens','output_tokens','cache_read_input_tokens',
+        'cache_creation_input_tokens','cached_tokens','reasoning_tokens'];
+      check(usage&&typeof usage==='object'&&!Array.isArray(usage)&&Object.entries(usage).every(([key,value])=>
+        numericKeys.includes(key)&&Number.isSafeInteger(value)&&value>=0),'MODEL_USAGE_RAW_USAGE_INVALID');
+      // The provider's own report, kept verbatim (numeric leaves by path) beside the normalized counters priced below.
+      const provider=wire.provider_usage;
+      check(provider===undefined||provider!==null&&typeof provider==='object'&&!Array.isArray(provider)&&Object.entries(provider).every(([key,value])=>
+        key.length>0&&key.length<=200&&typeof value==='number'&&Number.isFinite(value)),'MODEL_USAGE_PROVIDER_USAGE_INVALID');
+      check(wire.fallback_reason===undefined||['rate_limit','provider_error','timeout','authentication_error','model_not_found'].includes(wire.fallback_reason),
+        'MODEL_USAGE_FALLBACK_REASON_INVALID');
+      const identity=source?principalAttribution(source.d):null,owner=archiveSource?.principal_id??source!.d.principal_id;
+      const ownerChat=archiveSource?archiveSource.kind==='call':identity!==null&&identity!=='owner_gesture'&&!isBuildTask(source!.d)&&!build&&wire.role!=='delegation';
+      if(body.phase==='started')check(this.modelUsage.admission(wire.environment,owner,ownerChat).allowed,'MODEL_USAGE_PAUSED',409);
+      await this.modelUsageRecord({attempt_id:wire.attempt_id,request_id:wire.request_id,environment:wire.environment,
+        owner,provider_id:wire.provider_id,model_id:wire.model_id,role:wire.role,revision:String(wire.revision),
+        owner_chat:ownerChat,...(archiveSource?{source_context:archiveSource}:wire.run_id?{run_id:wire.run_id}:{}),captured_at:wire.captured_at,status:wire.status,input_tokens:wire.input_tokens,
+        output_tokens:wire.output_tokens,cost:wire.cost,original_usage:usage,...(provider&&Object.keys(provider).length?{provider_usage:provider}:{}),
+        ...(route.credential_version?{credential_version:route.credential_version}:{}),
+        ...(wire.fallback_reason?{fallback_reason:wire.fallback_reason}:{}),
+        ...(usage.cached_tokens!==undefined||usage.cache_read_input_tokens!==undefined?{cache_read_tokens:usage.cached_tokens??usage.cache_read_input_tokens}:{}),
+        ...(usage.cache_creation_input_tokens!==undefined?{cache_write_tokens:usage.cache_creation_input_tokens}:{}),
+        ...(usage.reasoning_tokens!==undefined?{reasoning_tokens:usage.reasoning_tokens}:{})},defaultCacheWriteBilling(route.provider!,wire.model_id));
+    } catch(error) {
+      if(error instanceof ContractError&&error.code==='MODEL_USAGE_PAUSED')throw error;
+      console.error('MODEL_USAGE_NOT_RECORDED',error instanceof ContractError?error.code:error);
+    }
   }
   async modelUsageAdmission(body:Record<string,unknown>) {
     const fields=['environment','profile','run_id','session_id','role',...(body.source_context===undefined?[]:['source_context'])];
@@ -2435,8 +2513,11 @@ export class PersonalAIOSRuntime {
       check(Date.now()<pending.expires_at_ms,'VOICE_CONFIRMATION_EXPIRED',410);
       const original=await this.processed(confirmer.principal_id,pending.processed_event_id);
       check(runScope(original)==='owner','VOICE_CONFIRMATION_SCOPE_DENIED',403);
+      const binding=await this.admission.getNativeBinding(confirmer.principal_id,pending.session_id,pending.processed_event_id);
+      const admitted=await this.admission.readOnly(confirmer.principal_id,pending.session_id,pending.processed_event_id);
+      check(binding?.scope==='owner'&&admitted?.run_id===pending.native_run_id,'NATIVE_APPROVAL_SCOPE_DENIED',403);
       const confirmation=await this.native.approve(pending.native_run_id!,pending.approval_request_id!,request.choice==='approve'?'once':'deny',
-        {conversation_session_id:pending.session_id},{confirmation_id:pending.confirmation_id,confirmed_by:confirmer.principal_id,
+        this.native.consumerScope(binding),{confirmation_id:pending.confirmation_id,confirmed_by:confirmer.principal_id,
           surface:{device_id:confirmer.device_id,device_type:confirmer.device_type}});
       // Settlement is read from the native run by admission, including denial and unanswered expiry.
       return {approval:{...confirmation,confirmation_id:request.confirmation_id,choice:request.choice}};
@@ -2770,7 +2851,7 @@ export class PersonalAIOSRuntime {
     await this.audioConsumers.requireMedia(event,'continuous');
     const release=this.holdSource(event.raw_ref,source);
     try {
-    const record=await this.archive.readRecord(event.raw_ref,source.principal_id,event.archive_revision);
+    const record=await this.archive.readRecord(event.raw_ref,source.principal_id,event.archive_revision,{read_purpose:'system'});
     check(record.kind==='stream','MEDIA_STREAM_RECORD_REQUIRED');
     const selected=record.manifest.chunks.find(stored=>stored.track_id===chunk.track_id&&stored.stream_epoch===chunk.stream_epoch&&stored.seq===chunk.seq);
     check(selected,'CONTINUOUS_EXACT_CHUNK_REQUIRED');
@@ -3154,7 +3235,8 @@ export class PersonalAIOSRuntime {
       this.activityDurable.set(key,saved);
       const projection=this.makeActivity(saved.principal,saved.packet.session_id,saved.packet.processed_event_id,saved);
       const bound=await this.admission.readOnly(saved.principal,saved.packet.session_id,saved.packet.processed_event_id);
-      if(bound?.run_id)projection.receipts(await this.capabilityGateway.ledger.current({principal_id:saved.principal,run_id:bound.run_id}));
+      // Restore only: an item settles from its native events in reconciliation, never at the reload time.
+      if(bound?.run_id)projection.restoreReceipts(await this.activityReceipts(saved.principal,bound.run_id));
       // Terminal reconciliation runs after loading, so errand refresh cannot recurse into this loader.
     }
   })().catch(error=>{this.activityReady=undefined;throw error;});}
@@ -3164,19 +3246,43 @@ export class PersonalAIOSRuntime {
     for(const projection of this.activities.values())try {
       const record=await this.admission.readOnly(projection.principal,projection.session,projection.processed);
       if(!record?.run_id)continue;
-      await this.reconcileActivity(projection,record.run_id);
       if(['completed','failed','cancelled','expired'].includes(record.state)){
         const native=await this.admission.readTerminal(projection.principal,projection.session,projection.processed);
+        await this.reconcileActivity(projection,record.run_id).catch(error=>{
+          // Unreachable Hermes may still have a live child: retry next tick. Any answer we cannot use settles from the durable terminal.
+          if(!(error instanceof ContractError)||/^HERMES_HTTP_5/u.test(error.code))throw error;
+          console.error('ACTIVITY_RECONCILE_FAILED',error);projection.endRunningChildren(native?.updated_at===undefined?undefined:native.updated_at*1000);
+        });
         await this.settleActivity(projection,record,native?.updated_at);
-      }else projection.receipts(await this.capabilityGateway.ledger.current({principal_id:projection.principal,run_id:record.run_id}));
+        projection.flushPending();
+      }else {
+        await this.reconcileActivity(projection,record.run_id);
+        projection.receipts(await this.activityReceipts(projection.principal,record.run_id));
+      }
     }catch(error){console.error('ACTIVITY_RECONCILE_FAILED',error);}
+    await this.activityWrites;
+  }
+  /** Cards read a polled job at the revision its executor records in the job's own run; an unbound job has no other record. */
+  private activityReceipts(principal:string,run:string):Promise<ReceiptRecord[]> {
+    return this.capabilityGateway.ledger.jobCurrent({principal_id:principal,run_id:run},job=>this.errandRun(principal,job).catch(error=>{
+      if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}));
+  }
+  /** Hermes keeps a settled run's status only for a while; afterwards the admission's durable terminal snapshot is its record. */
+  private async runActivity(projection:ActivityProjection,run:string,binding:NativeRunBinding):Promise<NativeRun> {
+    try {return await this.native.status(run,this.native.consumerScope(binding));}
+    catch(error){
+      const ended=error instanceof ContractError&&error.status===404?
+        await this.admission.readTerminal(projection.principal,projection.session,projection.processed):undefined;
+      if(!ended)throw error;return decodeNativeRun(ended,binding.profile_home,run,binding.requested_session_id);
+    }
   }
   private async reconcileActivity(projection:ActivityProjection,run:string):Promise<void> {
     if(projection.card&&projection.card.state!=='running'&&!projection.hasRunningSubagents)return;
-    const native=await this.native.status(run,{conversation_session_id:projection.session});
+    const binding=(await this.admission.getNativeBinding(projection.principal,projection.session,projection.processed))!;
+    const native=await this.runActivity(projection,run,binding);
     const ended:{id:string;at:number}[]=[],stopped=new Set((native.activity_events??[]).filter(event=>event.event==='subagent.complete').map(event=>event.subagent_id));
     for(const event of native.activity_events??[])if(event.event==='subagent.start'&&event.child_session_id&&!stopped.has(event.subagent_id)&&(projection.subagentState(event.subagent_id!)??'running')==='running'){
-      const child=await this.native.session(event.child_session_id);
+      const child=await this.native.session(event.child_session_id,this.native.consumerScope(binding));
       if(child.ended_at!==null)ended.push({id:event.subagent_id!,at:child.ended_at*1000});
     }
     for(const event of native.activity_events??[])projection.event(event);
@@ -3185,17 +3291,20 @@ export class PersonalAIOSRuntime {
   async activityStopped(body:unknown):Promise<void> {
     const fact=body as {run_id:string;session_id:string;child_session_id:string;status:string;duration_ms:number};
     check(fact&&(['run_id','session_id','child_session_id'] as const).every(key=>typeof fact[key]==='string'&&fact[key].length>0)&&
-      ['completed','failed','error','timeout','interrupted'].includes(fact.status)&&Number.isSafeInteger(fact.duration_ms)&&fact.duration_ms>=0,'ACTIVITY_STOP_INVALID');
+      ['completed','failed','error','timeout','timed_out','interrupted'].includes(fact.status)&&Number.isSafeInteger(fact.duration_ms)&&fact.duration_ms>=0,'ACTIVITY_STOP_INVALID');
     await this.loadActivities();
     let projection:ActivityProjection|undefined;
-    for(const current of this.activities.values())if(current.session===fact.session_id&&
-      (await this.admission.readOnly(current.principal,current.session,current.processed))?.run_id===fact.run_id){projection=current;break;}
+    for(const current of this.activities.values())if((await this.admission.readOnly(current.principal,current.session,current.processed))?.run_id===fact.run_id){
+      check(!projection,'ACTIVITY_RUN_BINDING_AMBIGUOUS',403);projection=current;
+    }
     if(!projection)return;
-    const native=await this.native.status(fact.run_id,{conversation_session_id:fact.session_id});
+    const binding=(await this.admission.getNativeBinding(projection.principal,projection.session,projection.processed))!;
+    const native=await this.runActivity(projection,fact.run_id,binding);
+    check(fact.session_id===nativeConversationSession(native)||fact.session_id===native.session_id,'ACTIVITY_RUN_BINDING_REQUIRED',403);
     const starts=(native.activity_events??[]).filter(event=>event.event==='subagent.start'&&event.child_session_id);
     let start=starts.find(event=>event.child_session_id===fact.child_session_id);
     if(!start)for(const candidate of starts)if(['running','unknown'].includes(projection.subagentState(candidate.subagent_id!)??'')){
-      if((await this.native.session(candidate.child_session_id!)).id===fact.child_session_id){start=candidate;break;}
+      if((await this.native.session(candidate.child_session_id!,this.native.consumerScope(binding))).id===fact.child_session_id){start=candidate;break;}
     }
     check(start,'ACTIVITY_CHILD_BINDING_REQUIRED',403);
     if(['running','unknown'].includes(projection.subagentState(start.subagent_id!)??''))projection.event({...start,event:'subagent.complete',
@@ -3219,7 +3328,7 @@ export class PersonalAIOSRuntime {
   private async settleActivity(activity:ActivityProjection|undefined,record:Admission,updatedAt?:number):Promise<void> {
     await this.refreshErrands?.();
     if(!activity)return;
-    if(record.run_id)activity.receipts(await this.capabilityGateway.ledger.current({principal_id:record.principal_id,run_id:record.run_id}));
+    if(record.run_id)activity.receipts(await this.activityReceipts(record.principal_id,record.run_id));
     activity.settle(record.state,updatedAt===undefined?undefined:updatedAt*1000);
     // A late event can recreate an empty projection and use this same settlement path.
     const key=digest([record.principal_id,record.session_id,record.processed_event_id]);
@@ -3242,7 +3351,7 @@ export class PersonalAIOSRuntime {
       projection.errand(job);
       const record=await this.admission.readOnly(principal,projection.session,origin);
       if(record?.run_id){
-        projection.receipts(await this.capabilityGateway.ledger.current({principal_id:principal,run_id:record.run_id}));
+        projection.receipts(await this.activityReceipts(principal,record.run_id));
       }
     }
   }
@@ -3308,6 +3417,8 @@ export class PersonalAIOSRuntime {
   }
   private async outputContext(d: ProcessedEvent, session: string, run: string, call = 'final-buffer'): Promise<OutputContext> {
     const target=await this.routes.read(d);
+    const admitted=await this.admission.readOnly(d.principal_id,session,d.processed_event_id);
+    check(admitted?.run_id===run,'OUTPUT_NATIVE_BINDING_MISMATCH',403);
     // The live front owns call speech. Backend completion stays text even after that call has closed.
     const callResult=(d.content.app_event as {kind?:string})?.kind==='call_closed'||!!await this.voiceResultOrigin(d);
     return {principal_id:d.principal_id,run_id:run,session_id:session,tool_call_id:call,d,
@@ -3363,8 +3474,9 @@ export class PersonalAIOSRuntime {
     check(admission.run_id, 'RUN_NOT_ACCEPTED', 409);
     const context = await this.outputContext(d, admission.session_id, admission.run_id);
     if (options.text_replay === 'sealed') {const value=await this.output.readSealedText(context);return {...value,result:{...value.result,...this.paymentResultPrivacy(d,admission.session_id,admission.run_id)},admission};}
-    const native = await this.native.status(admission.run_id, {conversation_session_id:admission.session_id});
-    await this.seal(context, native);
+    const binding=(await this.admission.getNativeBinding(d.principal_id,admission.session_id,d.processed_event_id))!;
+    const native = await this.native.status(admission.run_id,this.native.consumerScope(binding));
+    await this.seal({...context,native_session_id:binding.requested_session_id}, native);
     const value = await this.output.readFinalized(context);
     return {...value,result:{...value.result,session_id:session,...this.paymentResultPrivacy(d,admission.session_id,admission.run_id)},chunks:value.chunks.filter(chunk=>chunk.seq>value.rendered_text_through_seq),admission};
   }
@@ -3389,9 +3501,10 @@ export class PersonalAIOSRuntime {
       const opened=await this.output.openedReplies(ctx),proof=native.native_final_response_error?undefined:native.native_final_response,
         sealing=proof?proof.after_tool_call_id:opened.at(-1),earlier=opened.filter(call=>call!==sealing);
       if(earlier.length){
+        const binding=(await this.admission.getNativeBinding(ctx.principal_id,ctx.session_id,ctx.d.processed_event_id))!;
         let messages:Awaited<ReturnType<HermesClient['messages']>>=[];
         for(let offset=0;offset<400;offset+=50){
-          const page=await this.native.messages(ctx.session_id,50,undefined,offset);messages=[...page,...messages];
+          const page=await this.native.messages(native.session_id!,50,undefined,offset,this.native.consumerScope(binding));messages=[...page,...messages];
           if(page.length<50||earlier.every(call=>messages.some(message=>message.role==='tool'&&message.tool_call_id===call)))break;
         }
         const replies=messages.flatMap((message,index)=>{
@@ -3424,12 +3537,12 @@ export class PersonalAIOSRuntime {
     const notify=(failure?:unknown)=>Promise.allSettled([...(this.resultListeners.get(key) ?? [])].map(listener=>listener(failure)));
     let ownsOutput=false;
     try {
-      if(!native&&entry.record.run_id)native=await this.native.status(entry.record.run_id,{conversation_session_id:entry.record.session_id});
-      await this.failedBackground(entry,native);
+      if(!native&&entry.record.run_id)native=await this.native.status(entry.record.run_id,this.native.consumerScope(entry.native_binding));
       check(native,'RUN_NOT_ACCEPTED',409);
-      check(entry.record.principal_id===entry.d.principal_id && entry.record.processed_event_id===entry.d.processed_event_id &&
-        entry.record.run_id===native.run_id && nativeConversationSession(native)===entry.record.session_id,
-        'AUTOMATIC_OUTPUT_IDENTITY_MISMATCH',502);
+      this.admission.assertNativeBinding(entry,native);
+      await this.observeNativeActivity(entry,{event:'run.snapshot',run_id:native.run_id,
+        timestamp:native.updated_at??Date.now()/1000,run:native});
+      await this.failedBackground(entry,native);
       check(this.automaticOutputs.size < this.admission.outputBudget,'AUTOMATIC_OUTPUT_BUDGET',503);
       this.automaticOutputs.add(key);ownsOutput=true;
       let capNotice:string|undefined;const d=entry.d;
@@ -3442,7 +3555,9 @@ export class PersonalAIOSRuntime {
         if(this.timeline.append({principal_id:d.principal_id,item_id:`cap-${d.processed_event_id}`,kind:'notice',via:'text',text:bounded,
           at_ms:Date.now(),source_at_ms:Date.parse(d.received_at),source_device_id:d.device_id,session_id:entry.record.session_id,processed_event_id:d.processed_event_id}))capNotice=bounded;
       }
-      const ctx=await this.outputContext(entry.d,entry.record.session_id,native.run_id),sealed=await this.seal(ctx,native);
+      const ctx={...await this.outputContext(entry.d,entry.record.session_id,native.run_id),
+        native_session_id:entry.native_binding.requested_session_id},
+        sealed=await this.seal(ctx,native);
       // The sealed reply arms follow-up state independently of transport delivery or failure.
       if(entry.d.content.wake_request!==undefined)this.ambient?.replied(entry.d,sealed.reply_text);
       const voiceOrigin=await this.voiceResultOrigin(d);
@@ -3547,7 +3662,9 @@ export class PersonalAIOSRuntime {
     if(dId.startsWith('prompt:'))return this.output.retryVoice(await this.fixedContext(device,session,dId));
     const {processed_event: d, admission} = await this.readEvent(device, session, dId, true, true);
     check(admission.run_id, 'RUN_NOT_ACCEPTED', 409);
-    return this.output.retryVoice(await this.outputContext(d, admission.session_id, admission.run_id), await this.native.status(admission.run_id, {conversation_session_id:admission.session_id}));
+    const binding=(await this.admission.getNativeBinding(d.principal_id,admission.session_id,d.processed_event_id))!;
+    return this.output.retryVoice({...await this.outputContext(d, admission.session_id, admission.run_id),native_session_id:binding.requested_session_id},
+      await this.native.status(admission.run_id,this.native.consumerScope(binding)));
   }
   async reconcile(device: RegisteredDevice, session: string, dId: string) {
     const {admission}=await this.event(device, session, dId);
@@ -3606,6 +3723,9 @@ export class PersonalAIOSRuntime {
     const operation_kind=tool.task_type??`${tool.package}:${tool.name}`,resolvedTarget=identity?.recipient??call.prepared?.target??target;
     const scope=await this.scopeGrants.prepare(context,resolvedTarget,operation_kind,effect as EffectKind);
     return {tool_name:this.capabilityGateway.resolve(call.tool_name)!.identity,task_id:call.task_id,args:call.args,
+      ...(call.preparation?{preparation:call.preparation}:{}),
+      // Only the declared, identity-bound resource release supports replay after a lost transport ACK.
+      ...(tool.prepared_resource_release&&tool.retry==='allowed'?{retry:'allowed' as const}:{}),
       package:tool.package,invocation:this.capabilityGateway.invocation(call,tool),
       ...(tool.version_digest?{package_digest:tool.version_digest}:{}),...(identity?{send_identity:identity}:{}),
       idempotency_key:digest([binding.principal_id,context.run_id,call.task_id,context.tool_call_id]),admission,
@@ -3614,7 +3734,19 @@ export class PersonalAIOSRuntime {
           ...(call.prepared?.preview_items?{preview_items:call.prepared.preview_items}:{})}:{}),task_type:identity?.task_type??call.prepared?.task_type??
           (typeof call.args.task_type==='string'?call.args.task_type:tool.task_type??`${tool.package}:${tool.name}`),
         owner_requested:call.args.owner_requested===true,...(call.prepared?.summary?{summary:call.prepared.summary}:{}),
+        ...(identity?.display_name?{display_name:identity.display_name}:{}),
+        ...((identity?.force_once||call.prepared?.force_once)?{force_once:true,
+          ...(identity?.confirmation_reason||call.prepared?.confirmation_reason?
+            {confirmation_reason:(identity?.confirmation_reason??call.prepared?.confirmation_reason) as string}:{})}:{}),
         ride_ok:call.args.ride_ok===true,scope_allowed:true,consent_required:true,invocation:binding.invocation}};
+  }
+  /** The protected errand-origins binding names the run that started a job, never an executor-supplied field. */
+  private async errandRun(principal:string,job:string):Promise<{principal_id:string;run_id:string}> {
+    const origin=JSON.parse(Buffer.from(await this.storage.read('errand-origins',digest({principal_id:principal,job_id:job}))).toString());
+    if(origin.run_id)return {principal_id:principal,run_id:origin.run_id};
+    const session=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',digest({principal_id:principal,processed_event_id:origin.origin_processed_event_id}))).toString()).session_id;
+    const entry=await this.admission.readOnly(principal,session,origin.origin_processed_event_id);
+    check(entry?.run_id,'CAPABILITY_JOB_BINDING_REQUIRED',403);return {principal_id:principal,run_id:entry.run_id};
   }
   /** Bind package execution and confirmation to the existing native transport and the one receipt ledger. */
   async wireCapabilities(selection=packageSelection()):Promise<void>{
@@ -3625,12 +3757,13 @@ export class PersonalAIOSRuntime {
     const records=(call:FrozenCall)=>ledger.current({principal_id:call.admission.d.principal_id,run_id:call.consent.context.run_id});
     await this.attachCapabilityConsent({
       execute:async call=>structuredResult(await this.native.capability('execute',call)) as Receipt,
+      finalize:async(call,result)=>{await this.native.capability('finalize',{...call,result});},
       receipt:async(call,body,phase)=>{
         const wire=callWire(call);
         await ledger.admit({principal_id:call.admission.d.principal_id,run_id:call.consent.context.run_id},
           {...wire,phase,invocation:call.invocation!,package:call.package!,
             ...(call.package_digest?{version_digest:call.package_digest}:{})},body);
-        (await this.activityFor(call.admission))?.receipts(await records(call));
+        (await this.activityFor(call.admission))?.receipts(await this.activityReceipts(call.admission.d.principal_id,call.consent.context.run_id));
       },
       followUp:async(call,_body,event)=>{
         const rows=(await records(call)).filter(row=>row.call_id===digest([call.task_id,call.consent.context.tool_call_id]));
@@ -3654,42 +3787,44 @@ export class PersonalAIOSRuntime {
         {reserve:bytes=>(this.storage as PosixStorage).reserve(bytes)});
       await this.capabilityRegistry.recover();
     }
-    const jobRun=async(principal:string,job:string)=>{
-      const origin=JSON.parse(Buffer.from(await this.storage.read('errand-origins',digest({principal_id:principal,job_id:job}))).toString());
-      if(origin.run_id)return {principal_id:principal,run_id:origin.run_id};
-      const session=JSON.parse(Buffer.from(await this.storage.read('d-session-bindings',digest({principal_id:principal,processed_event_id:origin.origin_processed_event_id}))).toString()).session_id;
-      const entry=await this.admission.readOnly(principal,session,origin.origin_processed_event_id);
-      check(entry?.run_id,'CAPABILITY_JOB_BINDING_REQUIRED',403);return {principal_id:principal,run_id:entry.run_id};
-    };
+    const jobRun=(principal:string,job:string)=>this.errandRun(principal,job);
     const snapshot=[...gateway.tools].find(([,tool])=>tool.package==='phone'&&tool.name===tool.check_with&&tool.effect==='observe');
     if(snapshot)this.phoneReceipts=new PhoneLifecycle(phoneGatewayPort({enabled:family=>[...gateway.tools.values()].some(tool=>tool.package===family),
-      ledger,snapshotTool:snapshot[0],jobRun,receiptFacts:receipts=>receipts.flatMap(receipt=>recordFacts([{id:'',tool:'',invocation:'',
-        fingerprint:'',task_id:'',tool_call_id:'',receipt}],'job')),
-      renderFacts,carry:async(binding,receipts)=>{
+      ledger,snapshotTool:snapshot[0],jobRun,carry:async(binding,receipts)=>{
         for(const receipt of receipts){const source=await jobRun(binding.principal_id,receipt.job!.id);
           await ledger.carry(binding,(await ledger.records(source)).filter(row=>row.receipt.job?.id===receipt.job!.id&&row.receipt.job.revision===receipt.job!.revision));}
       }}),{ensure:async request=>{
         const origin=await this.processed(request.principal_id,request.origin_processed_event_id!);
-        const stamp=await ledger.source(await jobRun(request.principal_id,request.failed_card),`selfcheck:${request.id}`,{captured_at:new Date().toISOString()});
+        const {receipt_ref,...evidence_ref}=request.evidence_ref;
+        const stamp=await ledger.source<{captured_at:string;receipt_ref?:string}>(await jobRun(request.principal_id,request.failed_card),
+          `selfcheck:${request.id}`,{captured_at:new Date().toISOString(),receipt_ref});
         await this.scheduledTask({principal_id:request.principal_id,device_id:origin.device_id,job_id:request.failed_card,
           occurrence_id:request.id,captured_at:stamp.captured_at,prompt:request.title,
           failure:{failure_source:'errand',job_id:request.failed_card,title:Array.from(request.title).slice(0,40).join(''),
-            task:request.title,answer:'先只读核对原任务，不要重试原动作。',terminal_reason:'failed',evidence_ref:request.evidence_ref},
-          skills:['failure-selfcheck'],title:request.title,origin_processed_event_id:request.origin_processed_event_id!});
+            task:request.title,answer:'先只读核对原任务，不要重试原动作。',terminal_reason:'failed',evidence_ref:{...evidence_ref,...(stamp.receipt_ref?{receipt_ref:stamp.receipt_ref}:{})}},
+          skills:['personal_aios:failure-selfcheck'],title:request.title,origin_processed_event_id:request.origin_processed_event_id!});
       }});
   }
-  async capabilityRegistryCall(action:Parameters<typeof capabilityRegistryRoute>[2],body:Record<string,unknown>){
+  async capabilityRegistryCall(action:Parameters<typeof capabilityRegistryRoute>[2],body:Record<string,unknown>,profile:NativeProfile='default'){
     check(this.capabilityRegistry,'CAPABILITY_REGISTRY_DISABLED',404);
     const context=body.context as ToolCall['context'];
     check(context&&typeof context.run_id==='string'&&typeof context.session_id==='string'&&typeof context.tool_call_id==='string',
       'TOOL_CONTEXT_REQUIRED',403);
     const entry=this.toolAdmission(context);
     check(entry&&!['completed','cancelled','expired','failed'].includes(entry.record.state),'CAPABILITY_RUN_BINDING_REQUIRED',403);
+    check(entry.native_binding.profile===profile,'CAPABILITY_SCOPE_DENIED',403);
+    const sourceEntry=await this.admission.hookBinding(body as unknown as GatewayCall,false,profile);
+    await this.admission.hookContext(body as unknown as GatewayCall,profile);
+    check(sourceEntry.record.run_id===entry.record.run_id&&sourceEntry.d.principal_id===entry.d.principal_id&&body.tool_call_id===context.tool_call_id,
+      'CAPABILITY_RUN_BINDING_REQUIRED',403);
     const scope=isBuildTask(entry.d)?'build':runScope(entry.d);
     check(['owner','build'].includes(scope),'CAPABILITY_SCOPE_DENIED',403);
     await this.recoverCapabilityPackages();
     return capabilityRegistryRoute(this.capabilityRegistry,{principal_id:entry.d.principal_id,run_id:context.run_id,
-      scope,tool_call_id:context.tool_call_id},action,body);
+      scope,tool_call_id:context.tool_call_id,receipt:async(source,receipt)=>{
+        await this.capabilitySourceReceipt({source,receipt,...Object.fromEntries(
+          ['task_id','session_id','turn_id','tool_call_id','api_request_id'].map(key=>[key,body[key]]))},profile);
+      }},action,body);
   }
   private async recoverCapabilityPackages(){
     if(!this.capabilityPackages)return;
@@ -3707,30 +3842,125 @@ export class PersonalAIOSRuntime {
         run_id:'system:capability-health',scope:'owner'},tool.package);
     }catch{console.warn('CAPABILITY_MONITOR_UNAVAILABLE',tool.package);}
   }
-  async capabilityHook(body:unknown){
-    const record=await this.admission.observeHook(body),event=body as {hook:string;payload:Record<string,any>};
-    if(event.hook==='subagent_stop'&&record?.run_id)
-      await this.activityStopped({run_id:record.run_id,session_id:record.session_id,
+  async capabilityHook(body:unknown,profile:NativeProfile='default'){
+    const record=await this.admission.observeHook(body,profile),event=body as {hook:string;payload:Record<string,any>};
+    if(event.hook==='subagent_stop'&&record?.run_id){
+      const entry=this.admission.find(record.run_id,record.session_id);
+      if(entry)await this.observeNativeFailure(entry,event.payload);
+      const binding=await this.admission.getNativeBinding(record.principal_id,record.session_id,record.processed_event_id);
+      check(binding?.profile===profile,'CAPABILITY_RUN_BINDING_REQUIRED',403);
+      await this.activityStopped({run_id:record.run_id,session_id:binding.requested_session_id,
         child_session_id:event.payload.child_session_id,status:event.payload.child_status,duration_ms:event.payload.duration_ms});
+    }
     return {observed:!!record};
   }
-  async capabilityCall(operation: 'decide'|'receipt'|'observe', body: unknown) {
-    this.capabilityGateway.validate(operation,body);
-    const call=structuredClone(body) as GatewayCall, entry=await this.admission.hookBinding(call,operation==='decide');
+  private publicCall(body:unknown):PublicCall {
+    check(body&&typeof body==='object'&&!Array.isArray(body),'CAPABILITY_GATEWAY_REQUEST_INVALID');
+    const call=body as PublicCall;
+    check(['session_id','task_id','turn_id'].every(key=>typeof (call as any)[key]==='string'&&(call as any)[key].length>0),
+      'CAPABILITY_HOOK_IDS_REQUIRED',403);return call;
+  }
+  assertNativeToolProfile(context:ToolCall['context'],profile:NativeProfile):void {
+    const entry=this.toolAdmission(context);
+    check(entry&&entry.record.run_id===context.run_id&&entry.record.session_id===context.session_id&&
+      entry.native_binding.profile===profile,'CAPABILITY_RUN_BINDING_REQUIRED',403);
+  }
+  private gatewayBinding(entry:AdmissionEntry,is_child:boolean):GatewayBinding {
     const kind=(entry.d.content.app_event as {kind?:unknown}|undefined)?.kind;
-    const binding={principal_id:entry.d.principal_id,run_id:entry.record.run_id!,session_id:entry.record.session_id,
-      scope:isBuildTask(entry.d)?'build':kind==='proactive_care'?'care':runScope(entry.d),
-      invocation:kind==='scheduled_task'?'cron' as const:kind==='desktop_queue_task'?'background' as const:'interactive' as const};
+    return {principal_id:entry.d.principal_id,run_id:entry.record.run_id!,session_id:entry.record.session_id,
+      scope:entry.native_binding.scope,native:{conversation:!is_child&&!['build','care'].includes(entry.native_binding.scope)&&
+        !(entry.d.source.channel==='background_scheduled'&&kind==='task_failure'),
+        grant_toolsets:entry.native_binding.grant_toolsets},
+      invocation:kind==='scheduled_task'?'cron':kind==='desktop_queue_task'?'background':'interactive'};
+  }
+  async capabilityModel(body:unknown,profile:NativeProfile='default'){
+    const call=this.publicCall(body),{tools,api_mode}=(body as {tools?:unknown;api_mode?:unknown});
+    check(typeof api_mode==='string'&&api_mode.length>0&&api_mode.length<=64,'CAPABILITY_MODEL_MODE_REQUIRED');
+    check(Array.isArray(tools)&&tools.every(tool=>tool&&typeof tool==='object'&&!Array.isArray(tool)),'CAPABILITY_TOOL_DEFINITION_INVALID');
+    const {entry,is_child}=await this.admission.hookContext(call,profile),binding=this.gatewayBinding(entry,is_child);
+    const selected=this.capabilityGateway.modelTools(binding,tools);
+    return {tools:tools.length===0?[]:binding.native!.conversation?await this.admission.modelCatalog(call,selected,api_mode,profile):selected,
+      report:entry.record.run_id?await this.capabilityGateway.report(binding):{refs:[],deferred_count:0,model_view:''}};
+  }
+  async capabilityPrefetch(body:unknown,profile:NativeProfile='default'){
+    const value=body as {session_id?:unknown;input?:unknown};
+    check(value&&typeof value.session_id==='string'&&typeof value.input==='string','CAPABILITY_PREFETCH_INPUT_INVALID');
+    const entry=await this.admission.prefetchEntry(value.session_id,value.input,profile);
+    check(entry,'CAPABILITY_RUN_BINDING_REQUIRED',403);
+    if(entry.native_binding.scope!=='owner')return {context:''};
+    const home=this.memoryProfile(entry.d.principal_id);
+    const texts=home?await Promise.all(['USER.md','MEMORY.md','PERSONALITY.md'].map(async name=>{
+      try {const text=await fs.readFile(join(home,'memories',name),'utf8');return text?`${name}（平台核心档案，只读）\n${text}`:'';}
+      catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return '';throw error;}
+    })):[];
+    return {context:[...texts,entry.context].filter(Boolean).join('\n\n')};
+  }
+  async capabilityToolContext(body:unknown,profile:NativeProfile='default'){
+    const call=this.publicCall(body),entry=await this.admission.hookBinding(call,true,profile);
+    const {is_child}=await this.admission.hookContext(call,profile);
+    const app=entry.d.content.app_event as {build_origin?:Json}|undefined;
+    let workshop:{build_home:string;publication_home:string}|undefined;
+    if(entry.native_binding.scope==='build'){
+      const origin=await this.ownerOrigin(entry.d),claim=app?.build_origin as {principal_id?:string;origin_processed_event_id?:string}|undefined;
+      check(isBuildTask(entry.d)&&origin&&claim?.principal_id===entry.d.principal_id&&claim.origin_processed_event_id===origin.processed_event_id&&
+        (await ownerActionGrant(origin,d=>this.ownerOrigin(d))).length>0,'WORKSHOP_BUILD_ORIGIN_REQUIRED',403);
+      const build_home=this.native.routeTarget(entry.native_binding.profile).profile_home,publication_home=this.native.routeTarget('default').profile_home;
+      check(entry.native_binding.profile==='yimi-build'&&build_home&&publication_home&&entry.native_binding.profile_home===build_home,
+        'WORKSHOP_PROFILE_BINDING_REQUIRED',503);
+      workshop={build_home,publication_home};
+    }
+    return {context:{run_id:entry.record.run_id!,session_id:entry.record.session_id,
+      tool_call_id:(body as {tool_call_id:string}).tool_call_id},scope:entry.native_binding.scope,
+      grant_toolsets:entry.native_binding.grant_toolsets,is_child,...(app?.build_origin?{origin:app.build_origin}:{}),...(workshop?{workshop}:{})};
+  }
+  /** Source services publish complete receipts; admission alone supplies their native membership. */
+  async capabilitySourceReceipt(body:unknown,profile:NativeProfile='default'){
+    const call=body as Record<string,any>;
+    check(call&&typeof call==='object'&&!Array.isArray(call)&&typeof call.source==='string'&&
+      /^[a-z][a-z0-9:._-]{0,127}$/u.test(call.source)&&Object.keys(call).every(key=>
+        ['task_id','session_id','turn_id','tool_call_id','api_request_id','source','receipt'].includes(key)),
+      'SOURCE_RECEIPT_REQUEST_INVALID');
+    assertSourceReceipt(call.receipt);
+    const entry=await this.admission.hookBinding(call as GatewayCall,false,profile);
+    await this.admission.hookContext(call as GatewayCall,profile);
+    const record=await this.capabilityGateway.ledger.admit({principal_id:entry.d.principal_id,run_id:entry.record.run_id!},
+      {task_id:call.task_id,tool_call_id:call.tool_call_id,source:call.source,tool_name:`source:${call.source}`,args:{}},call.receipt);
+    return {receipt_ref:record.id};
+  }
+  async capabilityCall(operation: 'decide'|'receipt'|'observe', body: unknown,profile:NativeProfile='default') {
+    this.capabilityGateway.validate(operation,body);
+    const call=structuredClone(body) as GatewayCall, entry=await this.admission.hookBinding(call,operation==='decide',profile);
+    const {is_child}=await this.admission.hookContext(call,profile);
+    const binding=this.gatewayBinding(entry,is_child);
     if(operation==='decide') {
-      check(!['completed','failed','cancelled','expired'].includes(entry.record.state),'CAPABILITY_RUN_TERMINAL',409);
+      const prepareDecision=async():Promise<GatewayDecision>=>{
+      // A delegated child may still be working after its parent's reply (L09); only the parent's own calls end with it.
+      check(is_child||!['completed','failed','cancelled','expired'].includes(entry.record.state),'CAPABILITY_RUN_TERMINAL',409);
       const resolved=this.capabilityGateway.resolve(call.tool_name);
-      if(resolved&&resolved.tool.scopes.includes(binding.scope)){
-        const context={run_id:entry.record.run_id!,session_id:entry.record.session_id,tool_call_id:call.tool_call_id};
+      const refusal=nativeToolRefusal(binding,call.tool_name,resolved?.tool);
+      if(refusal)return {action:'block' as const,message:refusal};
+      const context={run_id:entry.record.run_id!,session_id:entry.record.session_id,tool_call_id:call.tool_call_id};
+      const idempotencyKey=digest([entry.d.principal_id,context.run_id,call.task_id,context.tool_call_id]);
+      const abandon=async()=>{
+        if(!call.preparation||await this.capabilityConsent?.holdsPreparation(entry.d.principal_id,context,
+          call.task_id,idempotencyKey,call.preparation.resource))return;
+        const release=()=>this.native.capability('finalize',{tool_name:resolved!.identity,args:call.args,
+          preparation:call.preparation,result:cancelled({status:{reason_code:'preparation_abandoned'}}),
+          ...(resolved!.tool.version_digest?{package_digest:resolved!.tool.version_digest}:{})});
+        if(this.capabilityConsent)await this.capabilityConsent.withCallOwner(context,entry,release);
+        else await release();
+      };
+      // Native provider tools carry authenticated context outside their flat business arguments.
+      const providerTransport=this.toolSchemas().some(schema=>schema.name===call.tool_name);
+      let decision:GatewayDecision;
+      try{
+      if(resolved&&resolved.tool.scopes.includes(binding.scope)&&!providerTransport){
         const fields:Record<string,unknown>={context,_context:context,principal_id:entry.d.principal_id,
-          idempotency_key:digest([entry.d.principal_id,context.run_id,call.task_id,context.tool_call_id]),self_check_of:null};
+          idempotency_key:idempotencyKey,self_check_of:null,
+          preparation_id:this.capabilityConsent?.preparationId(entry.d.principal_id,context,call.task_id,idempotencyKey)};
         const failure=entry.d.content.app_event as {kind?:string;failure_source?:string;job_id?:string}|undefined;
         if(failure?.kind==='task_failure')call.args.owner_requested=false;
-        if(failure?.kind==='task_failure'&&failure.failure_source==='errand')fields.self_check_of=`${failure.job_id}:0`;
+        if(failure?.kind==='task_failure'&&entry.d.source.channel==='background_scheduled')fields.self_check_of=`${failure.job_id}:0`;
         const inject=resolved.tool.context_inject??[];
         if(inject.includes('check_for'))fields.check_for=await this.capabilityGateway.checkFor(binding,call);
         if(resolved.tool.effect==='observe'&&inject.includes('idempotency_key')){
@@ -3747,22 +3977,61 @@ export class PersonalAIOSRuntime {
           check(!call.args.payment_intent||source.allowed,'PAYMENT_INTENT_SOURCE_REQUIRED',403);
           check(call.args.ride_ok!==true||source.ride_allowed,'RIDE_OWNER_SOURCE_REQUIRED',403);
         }
-        if(resolved.tool.transport_name?.startsWith('mcp__platform_ts__')){
+        const release=resolved.tool.prepared_resource_release;
+        if(release){
+          check(this.capabilityConsent,'CAPABILITY_CONSENT_UNAVAILABLE',503);
+          // One reference, or one owner card for a small batch of distinct references.
+          const reference=call.args[release.reference],outcome=call.args.outcome,batch=Array.isArray(reference);
+          const references:unknown[]=batch?reference:[reference];
+          check(references.length>0&&references.length<=8&&new Set(references).size===references.length&&
+            references.every(id=>typeof id==='string')&&typeof outcome==='string'&&Object.hasOwn(release.outcomes,outcome)&&
+            Object.keys(call.args).every(key=>[release.reference,'outcome','context','idempotency_key','owner_requested'].includes(key)),
+            'CAPABILITY_RESOURCE_RELEASE_INVALID');
+          const originals=[];
+          for(const id of references as string[]){
+            const original=await this.capabilityConsent.originalCall(entry.d.principal_id,resolved.tool.package,id);
+            check(this.capabilityGateway.resolve(original.tool_name)?.tool.name===release.original_tool,'CAPABILITY_ORIGINAL_CALL_REQUIRED',403);
+            originals.push(original);
+          }
+          call.args={...call.args,...(batch?{original_calls:originals}:{original_call:originals[0]})};
+          // The card names every frozen original within the existing 240-character consent summary.
+          call.prepared={target:references.join(','),force_once:true,summary:Array.from([`仅释放 ${originals.length} 份批准副本，不删除源文件`,
+            `确认${release.outcomes[outcome]}`,...originals.map(original=>original.summary)].filter(Boolean).join('；')).slice(0,240).join('')};
+        }else if(resolved.tool.transport_name?.startsWith('mcp__platform_ts__')){
           const {prepareTSCall}=await import('./capability/ts/host.ts');
           call.args=(await prepareTSCall(resolved.tool,call.args)).args;
         }else if(resolved.tool.transport_name?.startsWith('mcp__yimi_shared__')||
           resolved.tool.send_consent&&toolEffect(resolved.tool,call.args)==='send'){
+          const replay=await this.capabilityConsent?.replayPreparation(entry.d.principal_id,context,call.task_id,
+            idempotencyKey,resolved.identity,call.args);
+          if(replay)return replay;
+          const settled=await this.capabilityGateway.preparationResult(binding,call);
+          if(settled)return settled;
+          const input=structuredClone(call.args);
           const prepared=await this.native.capability('prepare',{tool_name:resolved.identity,args:call.args});
           call.args=prepared.args;call.prepared=prepared.consent;
+          if(prepared.resource)call.preparation={input,resource:prepared.resource};
+          if(prepared.receipt){
+            const result=await this.capabilityGateway.preparationResult(binding,{...call,args:input},prepared.receipt);
+            await abandon();
+            (await this.activityFor(entry))?.receipts(await this.activityReceipts(binding.principal_id,binding.run_id));
+            return result!;
+          }
         }
       }
-      const decision=await this.capabilityGateway.decide(binding,call);
+      decision=await this.capabilityGateway.decide(binding,call);
+      }catch(error){await abandon();throw error;}
+      if(decision.action==='block')await abandon();
+      if(decision.action==='allow'&&call.tool_name==='delegate_task'&&call.args.action==='stop')
+        await this.admission.recordNativeStop(call,call.args,profile);
       if(decision.action==='allow'&&resolved&&canonical(call.args)!==canonical((body as GatewayCall).args))return {action:'modify',args:call.args};
       return decision;
+      };
+      return this.capabilityConsent?this.capabilityConsent.preparing(digest([binding.principal_id,binding.run_id,call.task_id,call.tool_call_id]),prepareDecision):prepareDecision();
     }
     if(operation==='observe')return this.capabilityGateway.observe(binding,call);
     const result=await this.capabilityGateway.receipt(binding,call);
-    (await this.activityFor(entry))?.receipts(await this.capabilityGateway.ledger.current(binding));
+    (await this.activityFor(entry))?.receipts(await this.activityReceipts(binding.principal_id,binding.run_id));
     return result;
   }
   async tool(name: string, call: ToolCall) {
@@ -3778,6 +4047,12 @@ export class PersonalAIOSRuntime {
         .map(source=>this.locations.age(source.principal_id,source.device_id)).filter((age):age is number=>age!==null);
       return {status:'failed',error_code:timeout.code,deadline_ms,last_fix_age_ms:ages.length?Math.min(...ages):null,freshness_bound_ms:NAVIGATION_LOCATION_FRESH_MS};
     }finally{clearTimeout(timer!);}
+  }
+  /** Tool schemas are fixed per name: each validator is compiled once (R07). */
+  private validToolArgs(schema:ToolSchema,args:Record<string,unknown>):boolean {
+    let validate=this.toolValidators.get(schema.name);
+    if(!validate)this.toolValidators.set(schema.name,validate=new Ajv({strict:false,multipleOfPrecision:8,formats:{'date-time':true}}).compile(schema.parameters));
+    return validate(args);
   }
   private async executeTool(name:string,call:ToolCall) {
     id(call.context.run_id); id(call.context.session_id); id(call.context.tool_call_id);
@@ -3802,10 +4077,13 @@ export class PersonalAIOSRuntime {
       !(name==='paios_visual_capture_policy'&&Object.keys(call.args).length),'GESTURE_PROTECTED_ACTION_DENIED',403);
     const schema = this.toolSchemas().find(tool => tool.name === name);
     check(schema, 'TOOL_NOT_ENABLED', 404);
-    check(Object.keys(call.args).every(key => key in schema.parameters.properties), 'UNKNOWN_TOOL_ARGUMENT');
+    // L10: an argument the schema does not list is dropped; payment and send tools keep refusing it.
+    const unlisted=Object.keys(call.args).filter(key=>!(key in schema.parameters.properties));
+    check(!unlisted.length||name!=='paios_payment'&&!['send','spend'].includes((policy&&toolEffect(policy,call.args))??''),'UNKNOWN_TOOL_ARGUMENT');
+    for(const key of unlisted)delete call.args[key];
     if(name==='paios_personality_zone'){
       check(toolScope==='owner'&&!gesture&&await ownerAccess(),'PERSONALITY_OWNER_REQUIRED',403);
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'PERSONALITY_ARGUMENT_INVALID');
+      check(this.validToolArgs(schema,call.args),'PERSONALITY_ARGUMENT_INVALID');
       const result=await this.personalityZone.call(ctx.principal_id,call.args,digest(call.context));
       const home=this.memoryProfile(ctx.principal_id);
       if(result.status==='committed'&&home)await this.personalityZone.project(ctx.principal_id,home);
@@ -3813,7 +4091,7 @@ export class PersonalAIOSRuntime {
     }
     if(name==='paios_model_settings_read'||name==='paios_model_settings_draft'){
       check(this.modelSettings,'MODEL_SETTINGS_UNAVAILABLE',503);
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'MODEL_SETTINGS_TOOL_INVALID');
+      check(this.validToolArgs(schema,call.args),'MODEL_SETTINGS_TOOL_INVALID');
       check(toolScope==='owner'&&await ownerAccess(),'MODEL_SETTINGS_OWNER_REQUEST_REQUIRED',403);
       const held=this.paymentDevices.get(entry.d.device_id);check(held,'MODEL_SETTINGS_SOURCE_NOT_CONNECTED',409);
       const source=await this.registered(held,true);check(hasTerminalCapability(source,'chat_ui')&&source.principal_id===entry.d.principal_id,
@@ -3831,7 +4109,7 @@ export class PersonalAIOSRuntime {
         confirmation:'Open the frozen draft in 模型与密钥, review every draft page, then sign through the existing owner formal channel.'};
     }
     if(name==='paios_avatar'){
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'AVATAR_TOOL_INVALID');
+      check(this.validToolArgs(schema,call.args),'AVATAR_TOOL_INVALID');
       if(call.args.action==='list')return {looks:this.avatar?await this.avatar.looks():[]};
       check(this.avatar,'AVATAR_NOT_CONFIGURED',503);
       if(call.args.action==='get')return this.avatar.read(ctx.principal_id);
@@ -3843,7 +4121,7 @@ export class PersonalAIOSRuntime {
     }
     if(name==='paios_task_amend'){
       check(await ownerAccess(),'AMENDMENT_OWNER_REQUIRED',403);
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'AMENDMENT_ARGUMENT_INVALID');
+      check(this.validToolArgs(schema,call.args),'AMENDMENT_ARGUMENT_INVALID');
       if(call.args.action==='list')return {tasks:this.admission.taskTargets(ctx.principal_id).filter(task=>task.run_id!==ctx.run_id),
         pending_amendments:await this.admission.pendingAmendments(ctx.principal_id)};
       if(call.args.action==='reconcile'){
@@ -3855,11 +4133,11 @@ export class PersonalAIOSRuntime {
       return this.admission.amend(entry.d,ctx.session_id,call.args.run_id,text);
     }
     if(name==='paios_desktop_queue'){
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'DESKTOP_QUEUE_ARGUMENT_INVALID');
+      check(this.validToolArgs(schema,call.args),'DESKTOP_QUEUE_ARGUMENT_INVALID');
       return this.timeline!.queue(ctx.principal_id,entry.d.processed_event_id,call.args,{...call.context,source_at_ms:Date.parse(entry.d.received_at)});
     }
     if(name==='paios_payment'){
-      check(new Ajv({strict:false,multipleOfPrecision:8}).compile(schema.parameters)(call.args),'PAYMENT_TOOL_INVALID');
+      check(this.validToolArgs(schema,call.args),'PAYMENT_TOOL_INVALID');
       const budget=call.args.budget_yuan;check(budget===undefined||Math.round(Number(budget)*100)/100===budget,'PAYMENT_TOOL_INVALID');
       if(!this.payment||call.args.action==='request'&&!this.payment.config.enabled)return {status:'rejected',error_code:'PAYMENT_DISABLED'};
       const consumed=()=>this.payment!.recordReplySource(ctx.principal_id,call.context.session_id,{kind:'payment_tool',run_id:call.context.run_id,tool_call_id:call.context.tool_call_id,...(typeof call.args.intent_id==='string'?{intent_id:call.args.intent_id}:{})});
@@ -3886,7 +4164,7 @@ export class PersonalAIOSRuntime {
     }
     if(name==='paios_senses'){
       check(await ownerAccess(),'OWNER_REQUEST_REQUIRED',403);
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'SENSE_ARGUMENT_INVALID');
+      check(this.validToolArgs(schema,call.args),'SENSE_ARGUMENT_INVALID');
       if(call.args.sense==='heart_rate'){
         if(!this.health)return {status:'unavailable',error_code:'HEALTH_NOT_CONFIGURED'};
         const now=Date.now(),sample=this.health.samples(ctx.principal_id,metricByKey('heart_rate')!,now+1-31*86400000,now+1,1).rows[0];
@@ -3935,7 +4213,7 @@ export class PersonalAIOSRuntime {
       }catch(error){return {status:'failed',error_code:error instanceof ContractError?error.code:'GLASSES_PAY_FAILED'};}
     }
     if(name==='paios_ride'||name==='paios_navigate'){
-      check(new Ajv({strict:false}).compile(schema.parameters)(call.args),'MOVEMENT_TOOL_INVALID');
+      check(this.validToolArgs(schema,call.args),'MOVEMENT_TOOL_INVALID');
       try {
         if(name==='paios_navigate'){const signal=this.terminalToolSignal.getStore();
           return await this.movement.navigate(ctx.principal_id,call.args,entry.d.device_type==='glasses'?'glasses':undefined,()=>!signal?.aborted);}
@@ -3951,9 +4229,9 @@ export class PersonalAIOSRuntime {
           ...(phone_reason?{phone_reason}:{}),last_fix_age_ms,freshness_bound_ms};
       }
     }
-    if(name==='paios_visual_capture_policy')check((this.capturePolicyValidator??=new Ajv().compile(schema.parameters))(call.args),'CAMERA_CAPTURE_POLICY_INVALID');
+    if(name==='paios_visual_capture_policy')check(this.validToolArgs(schema,call.args),'CAMERA_CAPTURE_POLICY_INVALID');
     if(['paios_place_history','paios_geofences','paios_place_forget'].includes(name))
-      check(new Ajv({strict:false,formats:{'date-time':true}}).compile(schema.parameters)(call.args),'PLACE_TOOL_INVALID');
+      check(this.validToolArgs(schema,call.args),'PLACE_TOOL_INVALID');
     if(['paios_visual_delete','paios_speaker_name'].includes(name)||name==='paios_people'&&(call.args.face_recognition!==undefined||call.args.forget!==undefined||call.args.recognition_hints!==undefined)||
       name==='paios_visual_capture_policy'&&(call.args.enabled===true||call.args.private_paused===false)||name==='paios_place_forget')
       check(principalAttribution(entry.d)!==null,'OWNER_REQUEST_REQUIRED',403);
@@ -3992,7 +4270,7 @@ export class PersonalAIOSRuntime {
       }
     }
     if(name==='paios_visual_delete'){
-      check(new Ajv({strict:false,formats:{'date-time':true}}).compile(schema.parameters)(call.args),'VISUAL_DELETE_ARGUMENT_INVALID');
+      check(this.validToolArgs(schema,call.args),'VISUAL_DELETE_ARGUMENT_INVALID');
       if(call.args.raw_refs!==undefined){check(call.args.from===undefined&&call.args.until===undefined,'VISUAL_DELETE_SCOPE_CONFLICT');
         return this.archive.deleteMany(call.args.raw_refs as string[],ctx.principal_id);}
       check(this.visual,'VISUAL_NOT_CONFIGURED',503);return this.visual.deleteRange(ctx.principal_id,call.args);
@@ -4056,7 +4334,6 @@ export class PersonalAIOSRuntime {
       check(typeof ref === 'string', 'INVALID_RAW_REFERENCE');
       return {status: 'located', ...await this.archive.locate(ref, ctx.principal_id)};
     }
-    check(Object.keys(call.args).every(key => ['raw_ref', 'archive_revision', 'source_range', 'track_ids'].includes(key)), 'UNKNOWN_TOOL_ARGUMENT');
     const rawRef = call.args.raw_ref ?? entry.d.raw_ref;
     const revision = call.args.archive_revision ?? entry.d.archive_revision;
     check(typeof rawRef === 'string' && typeof revision === 'string', 'INVALID_RAW_REFERENCE');

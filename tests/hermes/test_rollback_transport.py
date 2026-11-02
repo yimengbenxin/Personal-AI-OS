@@ -111,7 +111,7 @@ def test_watchdog_rollback_retires_before_compose_starts_the_old_build(tmp_path,
     calls = []
     run = compose_runner(home, calls)
     monkeypatch.setattr(watchdog_platform.subprocess, 'run', lambda args, **options: run(args[args.index('--profile') + 2:]))
-    monkeypatch.setattr(watchdog_platform, 'restore_front', lambda release: False)
+    monkeypatch.setattr(watchdog_platform, 'restore_front', lambda release, attempt: False)
     monkeypatch.setattr(watchdog_platform, 'point', lambda *args: None)
     monkeypatch.setitem(sys.modules, 'release_watchdog', SimpleNamespace(release_files=lambda release: {
         'compose': str(legacy / 'deploy/cloud/compose.yaml'), 'env_file': 'env', 'public_env_file': 'public'}))
@@ -124,8 +124,11 @@ def test_watchdog_rollback_retires_before_compose_starts_the_old_build(tmp_path,
     platform.lock = SimpleNamespace(fileno=lambda: 0)
     monkeypatch.setattr(watchdog_platform.os, 'set_inheritable', lambda *args: None)
     record = {'candidate_release': str(authority), 'previous_release': str(legacy), 'root': str(tmp_path),
-              'project': 'paios', 'previous_compose': 'compose.yaml', 'profile': 'production',
+              'release_id': 'watchdog-transport', 'project': 'paios', 'previous_compose': 'compose.yaml', 'profile': 'production',
               'services': [{'service': 'gateway'}, {'service': 'hermes'}]}
+    (tmp_path / 'current').symlink_to(authority)
+    (tmp_path / 'previous').symlink_to(legacy)
+    (tmp_path / 'release.json').write_text(json.dumps(record))
     with pytest.raises(Started) as started:
         platform.rollback(record)
     assert 'up' in started.value.args[0] and calls and calls[0][:2] == ['run', '--rm']

@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {RawArchive} from '../src/archive.ts';
+import {RawArchive,FOLD_UNREAD_MS} from '../src/archive.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {EVENT_SCHEMA,digest,type RawEvent,type TrustedContext} from '../src/contracts.ts';
 import {webdav} from './stream-materialized-fixture.ts';
 import {AudioConsumption} from '../src/media/audio-consumption.ts';
-const at='2026-10-01T00:00:00.000Z',time=Date.parse(at);
+const at='2026-10-01T00:00:00.000Z',time=Date.parse(at),mature=Date.now()+FOLD_UNREAD_MS+3600000;
 const trusted:TrustedContext={principal_id:'owner',device_id:'glasses',device_type:'glasses',consent_ref:'fixture',channel:'livekit',submission:'observation'};
 async function fixture(t:test.TestContext,cold=false){
   const root=await fs.mkdtemp(join(tmpdir(),'fold-maintenance-')),remote=cold?await webdav(t,root):undefined;
@@ -30,24 +30,24 @@ test('startup leaves the ended backlog intact; maintenance folds oldest first an
   f.archive.setSessionFolding(true);await f.archive.recover();assert.deepEqual(await f.storage.list('session-finals'),[]);
   const order:string[]=[],publish=f.storage.publishFinal.bind(f.storage);
   f.storage.publishFinal=async final=>{order.push(final.raw_ref);return publish(final);};
-  await f.archive.maintenance(1,time+2000,{busy:()=>true});assert.deepEqual(order,[]);
-  await f.archive.maintenance(1,time+2000);assert.deepEqual(order,[first.event.raw_ref,second.event.raw_ref]);
+  await f.archive.maintenance(1,time+FOLD_UNREAD_MS+2000,{busy:()=>true});assert.deepEqual(order,[]);
+  await f.archive.maintenance(1,time+FOLD_UNREAD_MS+2000);assert.deepEqual(order,[first.event.raw_ref,second.event.raw_ref]);
   assert.equal(f.archive.maintenanceSnapshot().sessions_remaining,0);assert.equal(f.archive.maintenanceSnapshot().files_remaining,0);
 });
 test('an interrupted fold resumes next tick, releases capture and closes without waiting for another tick',async t=>{
   const f=await fixture(t),a=await f.add('a');await f.add('a',1);await f.archive.endSession(a.event.raw_ref);
   let busy=false,reads=0;const read=f.storage.read.bind(f.storage);
   f.storage.read=async(ns,key)=>{const bytes=await read(ns,key);if(ns==='objects'&&++reads===1)busy=true;return bytes;};
-  await f.archive.maintenance(1,time,{busy:()=>busy});assert.equal(f.archive.maintenanceSnapshot().phase,'yielded');
+  await f.archive.maintenance(1,mature,{busy:()=>busy});assert.equal(f.archive.maintenanceSnapshot().phase,'yielded');
   assert.equal(await f.storage.readFinal(a.event.raw_ref),null);await f.add('live');
-  busy=false;await f.archive.maintenance(1,time);assert.ok(await f.storage.readFinal(a.event.raw_ref));
+  busy=false;await f.archive.maintenance(1,mature);assert.ok(await f.storage.readFinal(a.event.raw_ref));
   const next=await f.add('next');await f.archive.endSession(next.event.raw_ref);
-  await f.archive.maintenance(1,time,{budget_ms:0});assert.equal(f.archive.maintenanceSnapshot().phase,'yielded');
+  await f.archive.maintenance(1,mature,{budget_ms:0});assert.equal(f.archive.maintenanceSnapshot().phase,'yielded');
   await f.archive.close();
 });
 test('idle orphan ends through the normal authority; recently received chunks remain live',async t=>{
-  const f=await fixture(t),orphan=await f.add('orphan'),live=await f.add('live',0,new Date(time+29*60000).toISOString());
-  await f.archive.maintenance(1,time+31*60000);
+  const f=await fixture(t),orphan=await f.add('orphan'),live=await f.add('live',0,new Date(mature-60000).toISOString());
+  await f.archive.maintenance(1,mature);
   assert.equal((await f.storage.readFinal(orphan.event.raw_ref))?.ended_by,'idle_timeout');
   assert.equal(await f.storage.readFinal(live.event.raw_ref),null);
   await assert.rejects(f.add('orphan',1),/STREAM_ALREADY_FINAL/);await f.add('live',1);
@@ -55,13 +55,13 @@ test('idle orphan ends through the normal authority; recently received chunks re
 test('fold failures stay visible and preserve originals; the next sweep can recover',async t=>{
   const f=await fixture(t),a=await f.add('a');await f.archive.endSession(a.event.raw_ref);
   const publish=f.storage.publishFinal.bind(f.storage);f.storage.publishFinal=async()=>{throw new Error('fixture disk failure');};
-  await f.archive.maintenance(1,time);assert.match(f.archive.maintenanceSnapshot().last_error!,/fixture disk failure/);
+  await f.archive.maintenance(1,mature);assert.match(f.archive.maintenanceSnapshot().last_error!,/fixture disk failure/);
   assert.deepEqual(await f.storage.readHot('objects',a.chunk.object_hash),Buffer.alloc(3200,'a'.charCodeAt(0)));
-  f.storage.publishFinal=publish;await f.archive.maintenance(1,time);assert.ok(await f.storage.readFinal(a.event.raw_ref));
+  f.storage.publishFinal=publish;await f.archive.maintenance(1,mature);assert.ok(await f.storage.readFinal(a.event.raw_ref));
 });
 test('one-day hot policy preserves bytes until 24h and materializes original keys after eviction',async t=>{
   const f=await fixture(t,true),a=await f.add('a');await f.add('a',1);await f.archive.endSession(a.event.raw_ref);
-  await f.archive.maintenance(1,time);const final=(await f.storage.readFinal(a.event.raw_ref))!;
+  const final=(await f.archive.finalizeSession(a.event.raw_ref))!;
   const modified=await f.storage.modifiedAt('objects',final.object_hash);
   await f.archive.moveCold(1,modified+86400000-1);
   assert.equal((await f.storage.readHot('objects',final.object_hash)).length,6400);
@@ -75,7 +75,7 @@ test('an abandoned visual-only stream ends, folds, reads cold and deletes throug
     source:{channel:'livekit'},media_type:'livekit_tracks',mime:'image/jpeg',representation:'received_decoded_sample',payload:Buffer.from('camera frame')};
   const receipt=await f.archive.streams.append(raw,trusted,at,{track_id:'camera',stream_epoch:'video',seq:0,modality:'visual',format:'jpeg',
     source_range:{kind:'instant',timebase_id:'samples',stream_epoch:'video',at_ms:0}});
-  await f.archive.maintenance(1,time+31*60000);
+  await f.archive.maintenance(1,mature);
   assert.equal((await f.storage.readFinal(receipt.event.raw_ref))?.ended_by,'idle_timeout');
   await f.archive.moveCold(1,Date.now()+2*86400000);
   assert.deepEqual(Buffer.from((await f.archive.readExactChunk(receipt.event,receipt.chunk,320000)).bytes),raw.payload);
@@ -87,7 +87,7 @@ test('source end publication does not wait for an in-flight cold upload',async t
   const f=await fixture(t,true),first=await f.add('first');await f.archive.endSession(first.event.raw_ref);
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),move=f.storage.moveCold.bind(f.storage);
   f.storage.moveCold=async(...args)=>{entered.resolve();await release.promise;return move(...args);};
-  const tick=f.archive.maintenance(1,time);await entered.promise;
+  const tick=f.archive.maintenance(1,mature);await entered.promise;
   const live=await f.add('live');let timer:ReturnType<typeof setTimeout>|undefined;
   try{await Promise.race([f.archive.endSession(live.event.raw_ref,'call_hangup'),
     new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('SOURCE_END_BLOCKED_BY_COLD_UPLOAD')),1000);})]);
@@ -108,12 +108,12 @@ test('large proof overflow yields to capture before publishing the final',async 
     await track(ref,records);
     if(records.some(record=>record.namespace==='processed-media')){registered+=records.length;maxBatch=Math.max(maxBatch,records.length);busy=true;}
   };
-  for(let tick=0;tick<20&&!registered;tick++)await f.archive.maintenance(1,time,{busy:()=>busy});
+  for(let tick=0;tick<20&&!registered;tick++)await f.archive.maintenance(1,mature,{busy:()=>busy});
   assert.ok(registered,'Maintenance must reach overflow ownership registration');
   assert.equal(await f.storage.readFinal(receipt.event.raw_ref),null,'Busy capture must park before final publication');
   assert.ok(maxBatch<=64,'One ownership transaction must stay within the maintenance batch budget');
   await f.add('live-during-overflow');f.storage.trackSessionRecords=track;busy=false;
-  for(let tick=0;tick<20&&!await f.storage.readFinal(receipt.event.raw_ref);tick++)await f.archive.maintenance(1,time);
+  for(let tick=0;tick<20&&!await f.storage.readFinal(receipt.event.raw_ref);tick++)await f.archive.maintenance(1,mature);
   assert.ok(await f.storage.readFinal(receipt.event.raw_ref));
 });
 
@@ -122,7 +122,7 @@ test('maintenance adopts pre-index producer proofs and discovers unended legacy 
   // These are real producer writes with the pre-SessionRecords ownership capability absent.
   f.storage.trackSessionRecords=async()=>{};
   const first=await f.add('ancient'),second=await f.add('ancient',1);
-  const orphan=await f.add('also-ancient',0,new Date(time+29*60000).toISOString());
+  const orphan=await f.add('also-ancient',0,new Date(mature-60000).toISOString());
   const audio=new AudioConsumption(f.storage,1048576);
   await audio.select(first.event,'continuous');
   for(const receipt of [first,second])await audio.chunk(receipt.event,{seq:receipt.chunk.seq},receipt.chunk.object_hash,
@@ -134,9 +134,9 @@ test('maintenance adopts pre-index producer proofs and discovers unended legacy 
     for(const key of await f.storage.listHot(namespace))proofs.push({namespace,key,bytes:await f.storage.read(namespace,key)});
   assert.equal(await f.storage.sessionRecordCount(first.event.raw_ref),0);
   await f.archive.recover();assert.equal(await f.storage.readFinal(first.event.raw_ref),null);
-  await f.archive.maintenance(1,time+31*60000,{busy:()=>true});
+  await f.archive.maintenance(1,mature,{busy:()=>true});
   assert.equal(await f.storage.sessionRecordCount(first.event.raw_ref),0,'busy tick must not adopt historical files');
-  for(let tick=0;tick<20&&!await f.storage.readFinal(first.event.raw_ref);tick++)await f.archive.maintenance(1,time+31*60000);
+  for(let tick=0;tick<20&&!await f.storage.readFinal(first.event.raw_ref);tick++)await f.archive.maintenance(1,mature);
   assert.ok(await f.storage.readFinal(first.event.raw_ref));
   for(const proof of proofs){
     assert.deepEqual(await f.storage.read(proof.namespace,proof.key),proof.bytes);
@@ -148,7 +148,7 @@ test('maintenance adopts pre-index producer proofs and discovers unended legacy 
   for(const proof of proofs)assert.deepEqual(await f.storage.read(proof.namespace,proof.key),proof.bytes);
   await f.archive.delete(first.event.raw_ref,'owner');
   assert.deepEqual(Buffer.from((await f.archive.readExactChunk(orphan.event,orphan.chunk,3200)).bytes),Buffer.alloc(3200,'a'.charCodeAt(0)));
-  await f.archive.maintenance(1,time+61*60000);
+  await f.archive.maintenance(1,mature+FOLD_UNREAD_MS);
   assert.equal((await f.storage.readFinal(orphan.event.raw_ref))?.ended_by,'idle_timeout');
 });
 
@@ -166,7 +166,7 @@ test('legacy fact bundles and partially tracked retry claims keep every winning 
     for(const key of await f.storage.listHot(namespace))proofs.push({namespace,key,bytes:await f.storage.read(namespace,key)});
   // A replay may register an existing root while its historical children remain unregistered.
   await track(first.event.raw_ref,proofs.filter(p=>p.namespace==='audio-consumer-attempts'));
-  for(let tick=0;tick<20&&!await f.storage.readFinal(first.event.raw_ref);tick++)await f.archive.maintenance(1,time);
+  for(let tick=0;tick<20&&!await f.storage.readFinal(first.event.raw_ref);tick++)await f.archive.maintenance(1,mature);
   assert.ok(await f.storage.readFinal(first.event.raw_ref),f.archive.maintenanceSnapshot().last_error??'fold missing');
   assert.equal(f.archive.maintenanceSnapshot().discovery.unresolved,0);
   for(const proof of proofs){assert.deepEqual(await f.storage.read(proof.namespace,proof.key),proof.bytes);

@@ -51,12 +51,15 @@ struct YimiItem: Codable, Identifiable, Equatable {
     var queued: Bool? = nil
     var submissionEventID: String? = nil
     var submissionProcessedID: String? = nil
+    var sourceClass: String? = nil
+    /// Server call-end duration in milliseconds; absent on transcript lines and old caches.
+    var callDuration: Int? = nil
 
     var processedEventID: String? {
         if let submissionProcessedID { return submissionProcessedID }
         if kind == .her && id.hasPrefix("her-") { return String(id.dropFirst(4)) }
         if kind == .me && id.hasPrefix("me-ambient-") { return String(id.dropFirst(11)) }
-        if kind == .her && callID == nil && id.hasPrefix("call-") { return String(id.dropFirst(5)) }
+        if kind == .her && seq != nil && id.hasPrefix("call-") { return String(id.dropFirst(5)) }
         if kind == .me && id.hasPrefix("task-") { return String(id.dropFirst(5)) }
         return nil
     }
@@ -112,6 +115,122 @@ struct YimiItem: Codable, Identifiable, Equatable {
     }
 }
 
+extension YimiItem {
+    static func deviceName(_ device: String) -> String {
+        switch device { case "iphone": "iPhone"; case "mac": "Mac"; case "glasses": "眼镜"; case "watch": "手表"; default: "设备" }
+    }
+
+    func sourceNote(localDevice: String) -> (icon: String, text: String)? {
+        let note: (String, String)?
+        if kind == .me {
+            switch via {
+            case "ptt": note = ("mic", "按住说话")
+            case "ambient": note = ("waveform", "随身模式")
+            case "queue": note = ("clock", "排队的事")
+            default: note = nil
+            }
+        } else {
+            switch via {
+            case "proactive": note = ("bell", "她主动说")
+            case "errand": note = ("bag", "办事结果")
+            case "queue": note = ("clock", "排队的事")
+            default: note = nil
+            }
+        }
+        let otherDevice = sourceClass.flatMap { $0 != localDevice ? Self.deviceName($0) : nil }
+        if let note { return (note.0, note.1 + (otherDevice.map { " · " + $0 } ?? "")) }
+        guard kind == .me, via == nil || via == "text", let otherDevice else { return nil }
+        let icon = sourceClass == "mac" ? "laptopcomputer" : sourceClass == "watch" ? "applewatch" : sourceClass == "glasses" ? "eyeglasses" : "iphone"
+        return (icon, otherDevice)
+    }
+}
+
+
+/// Derived presentation only. The shared timeline still owns membership, order and call duration.
+struct YimiCallSection: Identifiable, Equatable {
+    let id: String
+    let callID: String
+    let resumed: Bool
+    var members: [YimiItem] = []
+    var lines: [YimiItem] = []
+    var record: YimiItem?
+    var end: YimiItem?
+    var continues = false
+    var date: Date {
+        if let record, let first = lines.first { return min(record.date, first.date) }
+        return record?.date ?? lines.first?.date ?? end!.date
+    }
+    var isFooterOnly: Bool { record == nil && lines.isEmpty }
+    var foldedCount: Int { lines.count > 8 ? lines.count - 6 : 0 }
+    func deviceName(localDevice: String) -> String { YimiItem.deviceName(lines.first?.sourceClass ?? localDevice) }
+    func displayedLines(expanded: Bool) -> [YimiItem] {
+        foldedCount > 0 && !expanded ? Array(lines.prefix(2)) + lines.suffix(4) : lines
+    }
+    static func durationLabel(_ milliseconds: Int) -> String {
+        let seconds = milliseconds / 1000
+        return "\(seconds / 60) 分 " + String(format: "%02d 秒", seconds % 60)
+    }
+    func accessibilityLabel(localDevice: String, live: Bool) -> String {
+        let calendar = Calendar.current
+        let time = String(format: "%d点%02d分", calendar.component(.hour, from: date), calendar.component(.minute, from: date))
+        let duration = end.map { Self.durationLabel($0.callDuration!) + "，" } ?? ""
+        return "\(live ? "通话中" : resumed ? "通话继续" : "语音通话")，\(deviceName(localDevice: localDevice))，\(time)，\(duration)\(lines.count)句"
+    }
+}
+
+enum YimiChatRow: Identifiable, Equatable {
+    case message(YimiItem), call(YimiCallSection)
+    var id: String { switch self { case .message(let item): item.id; case .call(let section): section.id } }
+    var date: Date { switch self { case .message(let item): item.date; case .call(let section): section.date } }
+
+    static func build(_ items: [YimiItem]) -> [YimiChatRow] {
+        var rows: [YimiChatRow] = [], active: Int?
+        var lastSection: [String: Int] = [:]
+        let records = Dictionary(uniqueKeysWithValues: items.filter { $0.kind == .call && $0.via == "call" }.map { ($0.callID!, $0) })
+        let transcribed = Set(items.filter { $0.via == "call" && $0.kind != .call && $0.callDuration == nil }.compactMap(\.callID))
+        for item in items {
+            // A local record is metadata. Receiving live state after shared history cannot add an empty second section.
+            if item.kind == .call, let callID = item.callID, transcribed.contains(callID) { continue }
+            guard item.via == "call", let callID = item.callID else {
+                active = nil; rows.append(.message(item)); continue
+            }
+            if item.callDuration != nil {
+                if let index = active, case .call(var section) = rows[index], section.callID == callID {
+                    section.end = item; section.members.append(item); rows[index] = .call(section)
+                } else {
+                    rows.append(.call(YimiCallSection(id: "call-end-" + item.id, callID: callID,
+                        resumed: false, members: [item], end: item)))
+                }
+                active = nil; continue
+            }
+            if active.flatMap({ index -> String? in
+                if case .call(let section) = rows[index] { return section.callID }; return nil
+            }) != callID {
+                let resumed = lastSection[callID] != nil
+                if let prior = lastSection[callID], case .call(var section) = rows[prior], section.end == nil {
+                    section.continues = true; rows[prior] = .call(section)
+                }
+                let id = "call-" + callID + (resumed ? "/section-\(item.turn!)-\(item.role!)" : "")
+                rows.append(.call(YimiCallSection(id: id, callID: callID, resumed: resumed, record: resumed ? nil : records[callID])))
+                active = rows.count - 1; lastSection[callID] = active
+            }
+            let index = active!
+            guard case .call(var section) = rows[index] else { preconditionFailure() }
+            section.members.append(item)
+            if item.kind == .call { section.record = item } else { section.lines.append(item) }
+            rows[index] = .call(section)
+        }
+        return rows.map { row in
+            guard case .call(var section) = row else { return row }
+            let roles = ["user": 0, "assistant": 1, "main_agent": 2]
+            section.lines.sort {
+                $0.turn == $1.turn ? roles[$0.role!]! < roles[$1.role!]! : $0.turn! < $1.turn!
+            }
+            return .call(section)
+        }
+    }
+}
+
 /// Local history belongs to a provisioned pairing, just like the shared terminal cache.
 /// A server history generation also retires legacy and previously paired owners' caches.
 struct YimiConversationStore: Sendable {
@@ -162,6 +281,12 @@ struct YimiConversationTimeline {
     private var positions = YimiItemPositions()
     private var positionBase = 0
     private var callMembers: [String: [String]] = [:]
+    private struct CallTurn: Hashable { let callID: String; let turn: Int; let role: String }
+    private var serverCallTurns: [CallTurn: String] = [:]
+    private func callTurn(_ item: YimiItem) -> CallTurn? {
+        guard let callID = item.callID, let turn = item.turn, let role = item.role else { return nil }
+        return CallTurn(callID: callID, turn: turn, role: role)
+    }
     private var latestAssistantByOwner: [String: String] = [:]
     private var unsettled = Set<String>()
     private var serverCount = 0, recordCount = 0
@@ -172,7 +297,7 @@ struct YimiConversationTimeline {
     private var changedIDs = Set<String>(), removedIDs = Set<String>()
     private var mergedRevision: UUID?
     private var mergedOwner: String?
-    var chatItems: [YimiItem] { items.filter { $0.kind == .call ? $0.recordKind == .call : $0.recordKind != .call } }
+    var chatItems: [YimiItem] { items.filter { $0.kind != .call || $0.recordKind != .ambient } }
 
     private func position(_ id: String) -> Int? { positions[id].map { $0 - positionBase } }
     func item(id: String) -> YimiItem? { position(id).map { items[$0] } }
@@ -206,18 +331,22 @@ struct YimiConversationTimeline {
     }
 
     init(items: [YimiItem] = []) {
-        let ambientReplies = Set(items.filter { $0.id.hasPrefix("me-ambient-") }.map { "her-" + $0.id.dropFirst("me-ambient-".count) })
-        let ambientCalls = Set(items.filter { $0.via == "ambient" }.compactMap(\.callID))
+        let ambientReplies = Set(items.filter { $0.seq == nil && $0.id.hasPrefix("me-ambient-") }.map { "her-" + $0.id.dropFirst("me-ambient-".count) })
+        let ambientCalls = Set(items.filter { $0.seq == nil && $0.via == "ambient" }.compactMap(\.callID))
         for var item in items {
-            let callID = item.kind == .call ? String(item.id.dropFirst("call-".count)) : item.callID
+            if item.seq == nil, item.kind == .call, item.callID == nil {
+                item.callID = String(item.id.dropFirst("call-".count))
+            }
+            if item.seq == nil, item.kind == .call, item.via == nil { item.via = "call" }
+            let callID = item.callID
             // The gateway's ambient call IDs predate persisted mode; paired wake requests identify older replies.
-            if callID.map({ $0.hasPrefix("ambient-") || ambientCalls.contains($0) }) == true ||
-                ambientReplies.contains(item.id) || item.id.hasPrefix("her-care:") { item.via = "ambient" }
+            if item.seq == nil && (callID.map({ $0.hasPrefix("ambient-") || ambientCalls.contains($0) }) == true ||
+                ambientReplies.contains(item.id) || item.id.hasPrefix("her-care:")) { item.via = "ambient" }
             let lines = item.lines
             item.lines = []
             upsert(item, preserveDelivery: item.seq != nil)
             if item.kind == .call {
-                let callID = String(item.id.dropFirst("call-".count))
+                let callID = item.callID!
                 for (index, line) in lines.enumerated() {
                     // Older saved call records predate the turn field; their stored sequence is authoritative.
                     let turn = line.turn ?? index
@@ -229,10 +358,20 @@ struct YimiConversationTimeline {
     }
 
     mutating func upsert(_ incoming: YimiItem, preserveDelivery: Bool = false) {
+        let key = callTurn(incoming)
+        if incoming.seq == nil, let key, serverCallTurns[key] != nil { return }
+        var replaced = Set<String>()
+        if incoming.seq != nil, let key {
+            replaced = Set((callMembers[key.callID] ?? []).filter { id in
+                guard let saved = self.item(id: id) else { return false }
+                return saved.seq == nil && callTurn(saved) == key
+            })
+            if !replaced.isEmpty { discard(replaced) }
+        }
         if let index = position(incoming.id), items[index] == incoming {
             if incoming.seq != nil {
                 let settled = settleReply(incoming)
-                if !settled.isEmpty { changed(settled) }
+                if !settled.isEmpty || !replaced.isEmpty { changed(settled, removed: replaced) }
             }
             return
         }
@@ -248,27 +387,30 @@ struct YimiConversationTimeline {
                 item.submissionEventID = old.submissionEventID
                 item.submissionProcessedID = old.submissionProcessedID
             }
-            guard item != old else { return }
+            guard item != old else {
+                if !replaced.isEmpty { changed([], removed: replaced) }
+                return
+            }
             // A server item's unique sequence and retained timestamp fix its position.
             if item.seq == old.seq {
                 items[index] = item
-                if item.kind != old.kind || item.ownerIdentity != old.ownerIdentity {
+                if item.kind != old.kind || item.ownerIdentity != old.ownerIdentity || item.callDuration != old.callDuration {
                     updateLatestAssistant(old: old, item: item, at: index)
                 }
                 if item.callID != old.callID || item.turn != old.turn || item.role != old.role { reindex() }
                 updateUnsettled(item)
-                changed(item.seq == nil ? [item.id] : settleReply(item).union([item.id]))
+                changed(item.seq == nil ? [item.id] : settleReply(item).union([item.id]), removed: replaced)
                 return
             }
             items.remove(at: index)
             reindex()
         }
         var insertion: Int?
-        if let callID = item.callID, item.turn != nil {
-            let members = callMembers[callID] ?? []
-            if let last = members.last, Self.follows(items[position(last)!], item) {
-                if let next = members.first(where: { Self.follows(items[position($0)!], item) }) { insertion = position(next) }
-            }
+        if item.seq == nil, let callID = item.callID, item.turn != nil,
+           items.last?.callID == callID, items.last?.via == item.via, items.last?.callDuration == nil {
+            // Order live captions only within the current uninterrupted call segment.
+            let start = items.lastIndex { $0.callID != callID || $0.via != item.via || $0.callDuration != nil }.map { $0 + 1 } ?? 0
+            insertion = (start..<items.endIndex).first { Self.follows(items[$0], item) }
         }
         if insertion == nil, let seq = item.seq, seq < newestSeq || item.date < newestLocalDate {
             insertion = items.firstIndex { $0.seq.map { $0 > seq } ?? ($0.date > item.date) }
@@ -285,11 +427,11 @@ struct YimiConversationTimeline {
             retired.formUnion(items.lazy.filter { $0.seq != nil }.prefix(serverCount - 5000).map(\.id))
         }
         if recordCount > 600 {
-            let records = Set(items.lazy.filter { $0.seq == nil && $0.callID == nil }.prefix(recordCount - 600).map(\.id))
-            retired.formUnion(items.compactMap { records.contains($0.id) || $0.callID.map { records.contains("call-" + $0) } == true ? $0.id : nil })
+            let records = Set(items.lazy.filter { $0.seq == nil && ($0.kind == .call || $0.callID == nil) }.prefix(recordCount - 600).map(\.id))
+            retired.formUnion(items.compactMap { records.contains($0.id) || $0.seq == nil && $0.callID.map { records.contains("call-" + $0) } == true ? $0.id : nil })
         }
         if !retired.isEmpty { discard(retired) }
-        changed(touched.subtracting(retired), removed: retired)
+        changed(touched.subtracting(retired), removed: retired.union(replaced))
     }
 
     private mutating func updateUnsettled(_ item: YimiItem) {
@@ -310,26 +452,27 @@ struct YimiConversationTimeline {
     }
     private mutating func index(_ item: YimiItem, at index: Int) {
         positions[item.id] = index + positionBase
-        if item.kind == .her, let owner = item.ownerIdentity { latestAssistantByOwner[owner] = item.id }
+        if item.kind == .her, item.callDuration == nil, let owner = item.ownerIdentity { latestAssistantByOwner[owner] = item.id }
+        if item.seq != nil, let key = callTurn(item) { serverCallTurns[key] = item.id }
         if let callID = item.callID { callMembers[callID, default: []].append(item.id) }
         if let seq = item.seq { serverCount += 1; newestSeq = max(newestSeq, seq) }
         else {
             newestLocalDate = max(newestLocalDate, item.date)
-            if item.callID == nil { recordCount += 1 }
+            if item.kind == .call || item.callID == nil { recordCount += 1 }
         }
         updateUnsettled(item)
     }
     private mutating func updateLatestAssistant(old: YimiItem, item: YimiItem, at index: Int) {
         if let owner = old.ownerIdentity, latestAssistantByOwner[owner] == old.id {
-            latestAssistantByOwner[owner] = items.last { $0.kind == .her && $0.ownerIdentity == owner }?.id
+            latestAssistantByOwner[owner] = items.last { $0.kind == .her && $0.callDuration == nil && $0.ownerIdentity == owner }?.id
         }
-        if item.kind == .her, let owner = item.ownerIdentity,
+        if item.kind == .her, item.callDuration == nil, let owner = item.ownerIdentity,
            latestAssistantByOwner[owner].flatMap({ position($0) }).map({ $0 > index }) != true {
             latestAssistantByOwner[owner] = item.id
         }
     }
     private mutating func reindex() {
-        positions = YimiItemPositions(); positionBase = 0; callMembers = [:]; unsettled = []; latestAssistantByOwner = [:]
+        positions = YimiItemPositions(); positionBase = 0; callMembers = [:]; serverCallTurns = [:]; unsettled = []; latestAssistantByOwner = [:]
         serverCount = 0; recordCount = 0; newestSeq = 0; newestLocalDate = .distantPast
         for (offset, item) in items.enumerated() { index(item, at: offset) }
     }
@@ -375,13 +518,14 @@ struct YimiConversationTimeline {
         let lines = call.lines.filter { $0.callID == callID }
         if let record = item(id: id) {
             var record = record
+            record.callID = callID
             record.via = call.isAmbient ? "ambient" : "call"
             record.ownerIdentity = ownerIdentity
             if !call.isActive, record.endedAt == nil { record.endedAt = date }
             upsert(record)
         } else if call.isActive || !lines.isEmpty {
             upsert(YimiItem(id: id, kind: .call, text: "", date: date, endedAt: call.isActive ? nil : date,
-                via: call.isAmbient ? "ambient" : "call", ownerIdentity: ownerIdentity))
+                via: call.isAmbient ? "ambient" : "call", callID: callID, ownerIdentity: ownerIdentity))
         }
         let via = call.isAmbient ? "ambient" : "call"
         for line in lines {
@@ -440,7 +584,7 @@ struct YimiConversationTimeline {
 
     func callLines(_ callID: String?) -> [YimiItem] {
         guard let callID else { return [] }
-        return (callMembers[callID] ?? []).compactMap { item(id: $0) }.filter { $0.kind != .call }
+        return (callMembers[callID] ?? []).compactMap { item(id: $0) }.filter { $0.kind != .call && $0.callDuration == nil }
     }
 }
 

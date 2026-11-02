@@ -216,6 +216,7 @@ final class AssistantComposition: ObservableObject {
             cyclingWatchOriginBinding: cyclingWatchOriginBinding,
             watchControl: watchControlRelay,
             moveSensors: MoveSessionSensors(),
+            wakeModelPairingStore: KeychainRealtimeDevicePairingStore(),
             ringback: CallRingback(),
             artc: AliyunARTCCallClient(preview: videoPreviewModel),
             localDatabase: localDatabase
@@ -291,8 +292,9 @@ final class AssistantComposition: ObservableObject {
             let owner = RealtimePairingSessionIdentity.shared.snapshot()
             guard let identity = owner.identity,
                   await relay?.acceptsWorkoutSnapshot(snapshot.scope) == true,
-                  RealtimePairingSessionIdentity.shared.snapshot() == owner else { return }
-            await coordinator.handleCyclingWorkoutSnapshot(snapshot, identity: identity)
+                  RealtimePairingSessionIdentity.shared.snapshot() == owner else { return false }
+            let accepted = await coordinator.handleCyclingWorkoutSnapshot(snapshot, identity: identity)
+            return accepted && RealtimePairingSessionIdentity.shared.snapshot() == owner
         }
         adapter.setActivationHandler { [weak self, weak lifecycle] in
             await MainActor.run { self?.refreshWatch(force: true) }

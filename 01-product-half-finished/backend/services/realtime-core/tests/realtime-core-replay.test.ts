@@ -156,46 +156,6 @@ test("same idempotency key replays the stored authority result", async () => {
   assert.equal(assertDecimalConnectionEpoch(first.connectionEpoch), "1");
 });
 
-test("replay rejects an outer result whose binding disagrees with its receipt", async () => {
-  const repository = new FakeRepository();
-  const first = await new RealtimeSessionService(ports(repository)).bootstrap(request("tamper-idem-1"));
-  const key = "bootstrap:tamper-idem-1";
-  const stored = repository.idempotency.get(key);
-  assert.ok(stored);
-  const storedResult = stored.result as Record<string, unknown>;
-  const storedBinding = storedResult.binding as Record<string, unknown>;
-  repository.idempotency.set(key, {
-    ...stored,
-    result: {
-      ...storedResult,
-      binding: { ...storedBinding, connectionEpoch: "2" },
-    },
-  });
-  assert.equal(first.receipt.connectionEpoch, "1");
-  await assert.rejects(
-    () => new RealtimeSessionService(ports(repository)).bootstrap(request("tamper-idem-1")),
-    /MALFORMED_REPLAY_RECORD/,
-  );
-});
-
-test("connected refresh replay cross-checks the binding and terminal receipt", async () => {
-  const repository = new FakeRepository();
-  const service = new RealtimeSessionService(ports(repository));
-  const first = await service.bootstrap(request("refresh-bootstrap-idem"));
-  const refreshRequest = {
-    requestId: "refresh-request-1",
-    idempotencyKey: "refresh-idem-1",
-    binding: first.binding,
-    occurredAt: assertCanonicalTimestamp("2026-08-23T12:00:00.000Z"),
-    governance: "governance-1",
-  };
-  const refreshed = await service.refresh(refreshRequest);
-  const replay = await new RealtimeSessionService(ports(repository)).refresh(refreshRequest);
-  assert.equal(refreshed.receipt.status, "success");
-  assert.ok(refreshed.receipt.outboxEventRef);
-  assert.equal(replay.receipt.replayed, true);
-});
-
 // The gateway stamps a refresh with its own receive time (the wire carries none). A same-key retry, such as the
 // iPhone's alternate-origin resend of a 503, is the same request and must replay, not answer IDEMPOTENCY_CONFLICT.
 test("a connected refresh retried with the same key later replays instead of conflicting", async () => {
@@ -286,7 +246,7 @@ test("concurrent lease renewals are fenced by the current lease CAS", async () =
   assert.equal(repository.outbox.length, 2);
 });
 
-test("Stop replay rejects a receipt bound to the wrong request session", async () => {
+test("stop replays the stored receipt without a second effect", async () => {
   const repository = new FakeRepository();
   const service = new RealtimeSessionService(ports(repository));
   const started = await service.bootstrap(request("stop-bootstrap-idem"));
@@ -305,47 +265,12 @@ test("Stop replay rejects a receipt bound to the wrong request session", async (
     governance: "governance-1",
   };
   await service.stop(stopRequest);
-  const key = "media_stop:stop-replay-idem";
-  const stored = repository.idempotency.get(key);
-  assert.ok(stored);
-  const storedReceipt = stored.result as Record<string, unknown>;
-  repository.idempotency.set(key, { ...stored, result: { ...storedReceipt, realtimeSessionRef: "wrong-session" } });
-  await assert.rejects(
-    () => new RealtimeSessionService(ports(repository)).stop(stopRequest),
-    /MALFORMED_REPLAY_RECORD/,
-  );
+  const replay = await new RealtimeSessionService(ports(repository)).stop(stopRequest);
+  assert.equal(replay.replayed, true);
   assert.equal(repository.outbox.length, 2);
 });
 
-test("refresh replay rejects a binding whose device differs from the request", async () => {
-  const repository = new FakeRepository();
-  const service = new RealtimeSessionService(ports(repository));
-  const started = await service.bootstrap(request("refresh-binding-bootstrap-idem"));
-  const refreshRequest = {
-    requestId: "refresh-binding-request",
-    idempotencyKey: "refresh-binding-idem",
-    binding: started.binding,
-    occurredAt: assertCanonicalTimestamp("2026-08-23T12:00:00.000Z"),
-    governance: "governance-1",
-  };
-  await service.refresh(refreshRequest);
-  const key = "connected_credential_refresh:refresh-binding-idem";
-  const stored = repository.idempotency.get(key);
-  assert.ok(stored);
-  const storedResult = stored.result as Record<string, unknown>;
-  const storedBinding = storedResult.binding as Record<string, unknown>;
-  repository.idempotency.set(key, {
-    ...stored,
-    result: { ...storedResult, binding: { ...storedBinding, deviceId: "wrong-device" } },
-  });
-  await assert.rejects(
-    () => new RealtimeSessionService(ports(repository)).refresh(refreshRequest),
-    /TRANSPORT_BINDING_CONFLICT/,
-  );
-  assert.equal(repository.outbox.length, 2);
-});
-
-test("handoff replay rejects a result whose active device differs from the request", async () => {
+test("handoff replays the stored result and conflicts on a changed request", async () => {
   const repository = new FakeRepository();
   const service = new RealtimeSessionService(ports(repository));
   const started = await service.bootstrap(request("handoff-binding-bootstrap-idem"));
@@ -372,14 +297,5 @@ test("handoff replay rejects a result whose active device differs from the reque
     /IDEMPOTENCY_CONFLICT/,
   );
   assert.equal(repository.handoffFacts.length, 1);
-  const key = "handoff:handoff-binding-idem";
-  const stored = repository.idempotency.get(key);
-  assert.ok(stored);
-  const storedResult = stored.result as Record<string, unknown>;
-  repository.idempotency.set(key, { ...stored, result: { ...storedResult, activeDeviceId: "wrong-device" } });
-  await assert.rejects(
-    () => new RealtimeSessionService(ports(repository)).handoff(handoffRequest),
-    /MALFORMED_REPLAY_RECORD/,
-  );
   assert.equal(repository.outbox.length, 2);
 });

@@ -6,17 +6,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from gateway.run_scope import tool_block
-
-source = Path(__file__).parents[2] / 'integrations/hermes/personal_aios/effects.py'
+source = Path(__file__).parent / 'fixtures/pre_p111_effects.py'
 spec = importlib.util.spec_from_file_location('legacy_effects', source)
 effects = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(effects)
 
 
 def scope_allowed(tool, scope):
-    agent = SimpleNamespace(_paios_run_scope=scope if scope not in {'background', 'cron', 'owner_observation', 'background_unattributed'} else 'owner')
-    return tool_block(agent, tool) is None
+    # Historical comparison oracle only: frozen 25007dcb2 tool_block outcomes.
+    # Runtime admission and current gateway decisions are tested at their source boundaries.
+    assert tool in {'send_message', 'phone_task', 'computer_use', 'paios_effect_check'}
+    return scope not in {'guest', 'care', 'owner_uncertain', 'build'}
 
 
 if sys.argv[1] == 'scopes':

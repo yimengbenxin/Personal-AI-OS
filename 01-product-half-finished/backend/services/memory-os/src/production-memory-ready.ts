@@ -237,13 +237,6 @@ function validateEvidenceRecord(
 }
 
 function assertOptions(value: ProductionMemoryReadyOptions): Readonly<ProductionMemoryReadyOptions> {
-  if (!isPlainRecord(value) || !isPlainRecord(value.evidenceReader) ||
-      typeof value.evidenceReader.read !== "function" || !isPlainRecord(value.memory) ||
-      typeof value.memory.rememberExplicit !== "function" ||
-      typeof value.memory.recallForAnswerContext !== "function" ||
-      typeof value.memory.close !== "function") {
-    fail("MEMORY_READY_CONFIGURATION_INVALID");
-  }
   const binding = normalizeBinding(value.binding);
   const sensitivity = normalizeSensitivity(value.sensitivity);
   if (value.memory.userId !== binding.userId || value.memory.purposeScope !== binding.purpose) {

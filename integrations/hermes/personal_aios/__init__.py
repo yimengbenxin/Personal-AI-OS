@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 from agent.memory_provider import MemoryProvider
 from .effects import http_error_result, http_error_block
 from .ts_packages import legacy_schemas
+from . import cron, kanban, owner_mac_tools, self_tools
 
 EXPERIENCE_REVIEW_CONTEXT = """【成功经验的保存门槛】
 复用原生后台复盘和 skill_manage，不另建成长回路。判断操作方法是否值得保存时，本产品门槛优先于复盘中“每次都应更新技能／不保存是 missed opportunity”的通用鼓励；不合格时不写 how-to 是正确结果。
@@ -22,13 +23,11 @@ class PersonalAIOSProvider(MemoryProvider):
     name = "personal_aios"
 
     def __init__(self):
-        from hermes_constants import get_hermes_home
-        from hermes_cli.config import _expand_env_vars
-        import yaml
-        config_path = get_hermes_home() / "config.yaml"
-        config = yaml.safe_load(config_path.read_text()) if config_path.exists() else {}
-        self.owner_mac_enabled = 'owner_mac' in (config or {}).get('mcp_servers', {})
-        config = _expand_env_vars((config or {}).get("personal_aios", {}))
+        from hermes_cli.config import load_config
+        config = load_config()
+        self.owner_mac_enabled = 'owner_mac' in config.get('mcp_servers', {})
+        config = config.get("personal_aios", {})
+        self.profile = config.get("profile", "default")
         self.base_url = config.get("internal_base_url", "")
         # One tool RPC may include a cold download and the bounded native vision call.
         self.timeout = float(config.get("timeout_seconds", 600))
@@ -38,11 +37,7 @@ class PersonalAIOSProvider(MemoryProvider):
 
     def capability_enabled(self, package):
         """Use the loader's active gateway catalog, including its rollback and single-host filtering."""
-        if not self.capability_tools:
-            return False
         manifest=Path(__file__).resolve().parents[3]/'capability/packages'/package/'plugin.json'
-        if not manifest.is_file():
-            return False
         server=json.loads(manifest.read_text())['extensions']['ai.yimi.capability']['runtime']['server']
         return any(tool.startswith(f'mcp__{server}__') for tool in self.capability_tools)
 
@@ -52,19 +47,13 @@ class PersonalAIOSProvider(MemoryProvider):
                 and not url.username and Path(self.key_file).is_file())
 
     def initialize(self, session_id, **kwargs):
-        # The provider stays bound to the profile selected by the native loader.
-        self.profile_home = Path(kwargs["hermes_home"])
+        pass
 
     def prefetch(self, query, *, session_id=""):
-        from gateway.run_scope import current_scope
-        if current_scope() != "owner":
-            return ""
-        core = '\n\n'.join(f"{name}（平台核心档案，只读）\n{text}"
-            for name in ('USER.md', 'MEMORY.md')
-            if (path := self.profile_home / 'memories' / name).is_file() and (text := path.read_text()))
-        # Same platform-owned, read-only volume; no native/persona writer owns this document.
-        zone = self.profile_home / 'memories' / 'PERSONALITY.md'
-        return '\n\n'.join(part for part in (core, zone.read_text() if zone.exists() else '') if part)
+        return self._gateway_request('prefetch', {'session_id': session_id, 'input': query})['context']
+
+    def _gateway_request(self, operation, body, **kwargs):
+        return self._request('/internal/hermes/gateway/' + quote(self.profile, safe='') + '/' + operation, body, **kwargs)
 
     def _request(self, path, body=None, max_bytes=1048576):
         if not self.is_available():
@@ -72,6 +61,7 @@ class PersonalAIOSProvider(MemoryProvider):
         request = Request(self.base_url.rstrip("/") + path,
             data=None if body is None else json.dumps(body).encode(), headers={
                 "Content-Type": "application/json",
+                "X-Yimi-Profile": self.profile,
                 "Authorization": "Bearer " + Path(self.key_file).read_text().strip()})
         with urlopen(request, timeout=self.timeout) as response:
             payload = response.read(max_bytes + 1)
@@ -79,27 +69,14 @@ class PersonalAIOSProvider(MemoryProvider):
             raise ValueError("internal_response_budget_exceeded")
         return json.loads(payload)
 
-    def errand_report_context(self, context, job_ids):
-        result = self._request('/internal/hermes/errand-report-context', {'context': context, 'job_ids': job_ids})
-        return result.get('prior_reports', [])
-
     def get_tool_schemas(self):
         if self._schemas is None:
-            schemas = self._request("/internal/hermes/tool-contracts", max_bytes=131072)
-            if not isinstance(schemas, list) or not 1 <= len(schemas) <= 40:
-                raise ValueError("invalid_tool_contract_snapshot")
-            if any(not isinstance(schema, dict) or
-                   not isinstance(schema.get("name"), str) or
-                   not isinstance(schema.get("description"), str) or
-                   not isinstance(schema.get("parameters"), dict) or
-                   not isinstance(schema["parameters"].get("properties"), dict)
-                   for schema in schemas):
-                raise ValueError("invalid_tool_contract_snapshot")
-            self._schemas = schemas
+            self._schemas = self._request("/internal/hermes/tool-contracts", max_bytes=131072)
         return copy.deepcopy(legacy_schemas(self._schemas, self.capability_tools))
 
     def handle_tool_call(self, tool_name, args, **kwargs):
-        context = {key: kwargs.get(key, "") for key in ("session_id", "run_id", "tool_call_id")}
+        from .call_context import tool_context
+        context = tool_context(self)["context"]
         try:
             result = self._request("/internal/hermes/tools/" + quote(tool_name, safe=""), {"context": context, "args": args})
         except HTTPError as exc:
@@ -112,6 +89,8 @@ class PersonalAIOSProvider(MemoryProvider):
 
 
 def register(ctx):
+    from .workshop_environment import WorkshopEnvironmentProvider
+    ctx.register_terminal_environment_provider(WorkshopEnvironmentProvider())
     from .model_transport import register_source
     register_source()
     heading = '### 只报告记录支持的事实'
@@ -120,27 +99,26 @@ def register(ctx):
     ctx.register_system_prompt_section('personal-aios.reporting', section, max_chars=4000)
     provider = PersonalAIOSProvider()
     ctx.register_memory_provider(provider)
+    for schema in provider.get_tool_schemas():
+        ctx.register_tool(schema['name'], 'personal_aios', schema,
+            lambda args, _name=schema['name'], **kwargs: provider.handle_tool_call(_name, args, **kwargs))
     ctx.register_system_prompt_section('personal-aios.experience-review', EXPERIENCE_REVIEW_CONTEXT)
-    from .self_tools import register as register_self_tools
-    register_self_tools(ctx, provider)
-    from .owner_mac_tools import register as register_owner_mac_tools
-    register_owner_mac_tools(ctx, provider)
-    from .cron import register as register_cron
-    register_cron(ctx, provider)
+    self_tools.register(ctx, provider)
+    owner_mac_tools.register(ctx, provider)
+    cron.register(ctx, provider)
+    from .skill_registry import register as register_skills
+    register_skills(ctx)
+    kanban.register(ctx, provider)
     from .effects import register as register_effects, register_execution_gate
     register_effects(ctx, provider)
     lifecycle = {"phone_start", "phone_restore_apps", "phone_save_apps", "phone_close"}
     def phone_source(tool_name, args, session_id="", **kwargs):
+        from .call_context import tool_context
         if tool_name.removeprefix('mcp__phone__') in {'phone_task','phone_status','phone_control_link',*lifecycle} and provider.capability_enabled('phone'):
             return None
         if tool_name.removeprefix("mcp__phone__") in {"phone_status", "phone_control_link"}:
-            from gateway.session_context import get_api_run_id
-            run = get_api_run_id(session_id)
-            if not run:
-                return {"action": "block", "message": "Phone status requires a bound owner run."}
             try:
-                owner = provider._request("/internal/hermes/schedule-context", {"context": {
-                    "run_id": run, "session_id": session_id, "tool_call_id": kwargs.get("tool_call_id", "")}})
+                owner = provider._request("/internal/hermes/schedule-context", {"context": tool_context(provider)["context"]})
                 return {"action": "modify", "args": {"principal_id": owner["principal_id"]}}
             except HTTPError as exc:
                 return http_error_block(exc)
@@ -149,12 +127,7 @@ def register(ctx):
                 return {"action": "block", "message": "PHONE_SOURCE_CHECK_FAILED: " + type(exc).__name__}
         if tool_name.removeprefix("mcp__phone__") in lifecycle:
             # Background cloud-phone steps carry the request's job lineage so its activity card shows them.
-            from gateway.session_context import get_api_run_id
-            run = get_api_run_id(session_id)
-            if not run:
-                return None
-            owner = provider._request("/internal/hermes/phone-task-context", {"context": {
-                "run_id": run, "session_id": session_id, "tool_call_id": kwargs.get("tool_call_id", "")}})
+            owner = provider._request("/internal/hermes/phone-task-context", {"context": tool_context(provider)["context"]})
             return {"action": "modify", "args": {key: owner[key] for key in ("principal_id", "job_id", "origin_processed_event_id")}}
         if tool_name not in {"phone_task", "mcp__phone__phone_task"}:
             return None
@@ -166,10 +139,9 @@ def register(ctx):
             return gate
         payment, ride = args.get("payment_intent"), bool(args.get("ride_ok"))
         try:
-            from gateway.session_context import get_api_run_id
-            run = get_api_run_id(session_id)
-            owner = provider._request("/internal/hermes/phone-task-context", {"context": {
-                "run_id": run, "session_id": session_id, "tool_call_id": kwargs.get("tool_call_id", "")}}) if run else {}
+            context = tool_context(provider)["context"]
+            run = context["run_id"]
+            owner = provider._request("/internal/hermes/phone-task-context", {"context": context})
             principal = owner.get("principal_id")
             body = {"run_id": run, **({"intent_id": payment} if payment else {})}
             source = provider._request("/internal/hermes/payment-source", body) if run and (payment or ride) else {}
@@ -195,3 +167,5 @@ def register(ctx):
         config = __import__('hermes_cli.config', fromlist=['load_config']).load_config().get('personal_aios', {})
         register_workshop(ctx, provider, registry_factory=(lambda kwargs: registry_client(provider, kwargs))
                           if config.get('capability_registry') else None)
+    from .spillover import register as register_spillover
+    register_spillover(ctx)

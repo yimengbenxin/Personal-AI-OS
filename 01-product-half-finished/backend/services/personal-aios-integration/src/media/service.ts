@@ -135,7 +135,7 @@ export class MediaService {
     const source_range:TimeRange={kind:'interval',timebase_id:map.source_timebase_id,stream_epoch:map.stream_epoch,
       start_ms:(time_range.start_ms-map.offset_ms)/scale,end_ms:(time_range.end_ms-map.offset_ms)/scale};
     const record=await this.config.archive.readRecord(candidate.event.raw_ref,candidate.event.principal_id,candidate.event.archive_revision,
-      {source_range,track_ids:[candidate.track.track_id],maxReadBytes:this.config.processor.config.max_input_bytes});
+      {source_range,track_ids:[candidate.track.track_id],maxReadBytes:this.config.processor.config.max_input_bytes,read_purpose:'system'});
     check(record.kind==='stream','MEDIA_STREAM_RECORD_REQUIRED');
     const audioMaps=candidate.context.clock_maps.filter(m=>m.modality==='audio');
     await this.config.authorizeClockMaps?.(candidate.event.principal_id,audioMaps,candidate.event,record.manifest);
@@ -155,7 +155,7 @@ export class MediaService {
   }
   private async processContinuousCandidate(candidate:ContinuousCandidate,ref:string,signal:AbortSignal):Promise<ProcessedEvent[]> {
     const record=await this.config.archive.readRecord(candidate.event.raw_ref,candidate.event.principal_id,candidate.event.archive_revision,
-      {source_range:candidate.source_range,track_ids:[candidate.track.track_id],maxReadBytes:this.config.processor.config.max_input_bytes});
+      {source_range:candidate.source_range,track_ids:[candidate.track.track_id],maxReadBytes:this.config.processor.config.max_input_bytes,read_purpose:'system'});
     check(record.kind==='stream','MEDIA_STREAM_RECORD_REQUIRED');
     await this.config.authorizeClockMaps?.(candidate.event.principal_id,candidate.context.clock_maps,candidate.event,record.manifest);
     check(this.config.authorizeClockMaps||this.config.fixtureOnly,'MEDIA_CLOCK_AUTHORITY_NOT_CONFIGURED',503);

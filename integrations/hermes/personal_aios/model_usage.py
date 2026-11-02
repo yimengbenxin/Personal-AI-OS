@@ -2,10 +2,11 @@
 import asyncio
 import json
 import logging
+import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -34,19 +35,19 @@ def _context():
 
 
 def publish(attempt):
-    if not attempt.get('source_context'):
-        journal_context.get()(attempt)
-    token = Path(os.environ['PAIOS_MODEL_SETTINGS_TOKEN_FILE']).read_text().strip()
-    request = Request(os.environ['PAIOS_MODEL_SETTINGS_SERVICE_URL'].rstrip('/') + '/internal/model-settings/usage',
-        data=json.dumps(attempt).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+    # Usage only records: a lost fact is logged and never fails the model call it describes.
     try:
-        with urlopen(request, timeout=15) as response:
+        journal = None if attempt.get('source_context') else journal_context.get()
+        if journal:
+            journal(attempt)
+        token = Path(os.environ['PAIOS_MODEL_SETTINGS_TOKEN_FILE']).read_text().strip()
+        request = Request(os.environ['PAIOS_MODEL_SETTINGS_SERVICE_URL'].rstrip('/') + '/internal/model-settings/usage',
+            data=json.dumps(attempt).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
+        with urlopen(request) as response:
             response.read(65536)
-    except (HTTPError, URLError, TimeoutError) as error:
+    except Exception as error:
         # The service answers {"error":{"code":...}}; keep it so a refusal names the contract check that fired.
         detail = f'{error.code} {error.read(512).decode("utf-8", "replace")}' if isinstance(error, HTTPError) else type(error).__name__
-        if attempt.get('phase') == 'started':
-            raise RuntimeError('MODEL_USAGE_START_UNAVAILABLE ' + detail) from error
         logging.getLogger(__name__).error('MODEL_USAGE_DELIVERY_FAILED attempt=%s error=%s', attempt['attempt_id'], detail)
 
 
@@ -81,26 +82,37 @@ def _usage_numbers(usage, protocol):
     return numbers
 
 
+def _provider_numbers(usage, prefix=''):
+    # The provider's own usage report, every numeric leaf by its path, so cache hit/miss and cost fields stay auditable.
+    numbers = {}
+    for key, value in usage.items():
+        if isinstance(value, dict):
+            numbers.update(_provider_numbers(value, f'{prefix}{key}.'))
+        elif isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            numbers[f'{prefix}{key}'] = value
+    return numbers
+
+
 class _Attempt:
     def __init__(self, request, projection):
         body = json.loads(request.content)
         context = _context()
-        if not context.get('source_context') and journal_context.get() is None:
-            raise RuntimeError('MODEL_USAGE_SOURCE_REQUIRED_RESCHEDULE')
+        providers = projection['config']['providers']
         selected = context.pop('_provider', None)
-        providers = [(name, value) for name, value in projection['config']['providers'].items()
-                     if (not selected or name == selected) and str(request.url).startswith(value['api'].rstrip('/') + '/')]
-        if len(providers) != 1:
-            raise ValueError('MODEL_USAGE_PROVIDER_BINDING_REQUIRED')
+        if selected not in providers:
+            # Only a route without a native provider id (auxiliary auto routing) is bound by its endpoint.
+            selected = next((name for name, value in providers.items()
+                             if str(request.url).startswith(value['api'].rstrip('/') + '/')), None)
         if context['role'] == 'brain' and projection['group'] == 'build':
             context['role'] = 'build.workshop'
         self.fact = {**context, 'attempt_id': str(uuid4()), 'environment': projection['environment_id'],
-            'profile': projection['profile'], 'revision': projection['revision'], 'provider_id': providers[0][0],
-            'model_id': body['model'], 'base_url': providers[0][1]['api'], 'captured_at': datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+            'profile': projection['profile'], 'revision': projection['revision'], 'provider_id': selected,
+            'model_id': body['model'], 'base_url': providers.get(selected, {}).get('api'), 'captured_at': datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
             'input_tokens': None, 'output_tokens': None, 'cost': {'kind': 'unknown', 'amount': None, 'currency': 'CNY'}}
         self.pending = b''
         self.protocol = request.url.path.rsplit('/', 1)[-1]
         self.usage = {}
+        self.provider_usage = {}
         self.done = False
         self.complete = False
         if context.get('source_context'):
@@ -119,6 +131,7 @@ class _Attempt:
         usage = value.get('usage') or value.get('response', {}).get('usage') or value.get('message', {}).get('usage')
         if usage:
             self.usage.update(_usage_numbers(usage, self.protocol))
+            self.provider_usage.update(_provider_numbers(usage))
 
 
     def feed(self, chunk):
@@ -137,7 +150,8 @@ class _Attempt:
         self.done = True
         self.parse(self.pending)
         self.fact.update(status=status, input_tokens=self.usage.get('prompt_tokens', self.usage.get('input_tokens')),
-            output_tokens=self.usage.get('completion_tokens', self.usage.get('output_tokens')), original_usage=self.usage)
+            output_tokens=self.usage.get('completion_tokens', self.usage.get('output_tokens')), original_usage=self.usage,
+            provider_usage=self.provider_usage)
         publish(self.fact)
 
     def fail(self, error):

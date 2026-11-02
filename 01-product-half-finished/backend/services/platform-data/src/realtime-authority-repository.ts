@@ -524,16 +524,12 @@ export class RealtimeAuthorityRepository implements T11BRealtimeAuthorityReposit
 
   constructor(pool: Pool) {
     this.pool = pool;
-    if (!pool || typeof pool.connect !== "function") throw new TypeError("pool is required");
   }
 
   async transaction<T>(
     operation: string,
     work: (transaction: T11BRealtimeAuthorityTransaction) => Promise<T>,
   ): Promise<T> {
-    if (typeof operation !== "string" || operation.length === 0 || typeof work !== "function") {
-      throw new TypeError("invalid realtime transaction");
-    }
     const context: { idempotency?: { operation: string; idempotencyKey: string } } = {};
     try {
       return await withTransaction(this.pool, (client) => work(this.createT11BTransaction(client, context)));

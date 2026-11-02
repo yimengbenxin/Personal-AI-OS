@@ -1,3 +1,19 @@
+# Personal-AI-OS 0.1.6
+
+让每个人都有自己的依米：一个私人助理，住在自己掌控的服务器上，用自己选的模型，在手机、手表、眼镜和 Mac 之间跟着使用者走。这一版把通话记录放回了聊天，手表绑定改为跟着 iPhone 配对走，手机和 Mac 上能改的模型设置也更多了；任务结果、失败回报和归档存储也一并做了整理。升级时需要协调 iPhone、Mac 和手表客户端一起更新，并保留升级前的备份。
+
+手机和 Mac 的聊天里，转写按通话归在一起，标明来源和时长；通话中如果插进一条文字消息，同一通电话可以分成前后相接的两段。服务端的通话记录一到，就替换对应的本地字幕，不会再出现本地和服务端各一份的重复话轮。Mac 会先恢复已配对的聊天缓存，连接过程不会再用一个空白视图把它盖掉；缓存读取出错时会直接提示。手表的授权改为挂在持久的 iPhone 配对上，单是换一个实时会话，不会让手表绑定失效。
+
+在手机和 Mac 的模型设置里，可以添加服务商，调整高级语音参数、向量维度和各服务商专属的请求参数，还可以选用已安装的唤醒模型和手机 OCR 模型。选择不会触发模型文件下载；通话中更换唤醒检测器，要等这通电话结束才生效。已保存的模型设置如果不安全，可以被隔离，设置页会单独显示存储审计提示。手机执行器、实时语音和朗读，都从模型设置的权威来源读取当前选择。
+
+通话中事件循环短暂卡一下，不再自动重置语音检测，也就不会因此截掉下一句话；云端配置关掉了接通时的固定开场问候。手机不可用、收不到拍照请求，数字人视频通路不可用，或者微信传输失败时，都会返回明确的结果。任务已完成、回复已开启且文本有效时，即使工具记录的证明格式变了，回复也能送达；旧任务的回复有送达时限，不会无限重试；旧任务没有可用的原生绑定时，活动卡可以按持久保存的终止状态收尾，但仍在运行或暂时联系不上的子任务，不会被直接判为完成。
+
+普通对话或配对响应里多出字段，或者部分活动卡、手表和通话的展示值有变化时，客户端可以继续处理自己认识的内容。这种放宽是有边界的：身份和格式检查照旧，付款消息保持原有的精确合同，付款、发送和花钱类工具的输入仍然拒收多余参数。服务商提供的模型用量按每次尝试保留；记录失败不会挡住模型调用，预算暂停照样生效。归档新增了记录存储和冷存储分层，存储预算会统计字节、inode 和文件名的增长。
+
+升级时请协调 iPhone、Mac 和手表一起更新：终端消息合同升到了 v5，旧客户端可能拒收或漏掉新的通话记录信息。时间线存储从 v1/v2 单向升级到 v3，发布流程会先停止写入、做好备份，再迁移；不兼容的旧版本读不了 v3，只把程序回退并不能恢复数据，所以请保留升级前的备份。会话折叠在本版仍然关闭。模型文件和第三方 SDK 需要另行准备。
+
+Personal AI OS 0.1.6 groups call transcripts by call in the phone and Mac chats, showing source and duration, and replaces matching local captions with the server's call records instead of showing both. The Mac restores its paired chat cache before connection activity can overwrite it with an empty view. Watch authorization now rests on the durable iPhone pairing, so rotating a realtime session no longer invalidates it on its own. Phone and Mac model settings can add providers, edit advanced voice, embedding-dimension and provider-specific parameters, and select installed wake and phone OCR models without downloading anything. A brief event-loop stall no longer automatically resets call voice detection. When the phone is unavailable for a camera request, the avatar video route is unavailable, or WeChat transport fails, you now get an explicit result. A completed task with an opened reply and valid text can still be delivered when the tool-transcript proof changes shape, and old replies have a delivery age limit. When ordinary conversation or pairing responses gain fields, or selected activity, Watch and call display fields gain new values, clients keep processing what they recognize, while identity checks, payment messages and payment, send and spend tool inputs stay strict. Archives gain record storage and cold tiering. Before upgrading, coordinate the iPhone, Mac and Watch client updates for terminal message contract v5, and keep a pre-upgrade backup: the timeline store moves one way from v1/v2 to v3, and an incompatible older release cannot read it. Session folding stays off. Model files and third-party SDKs are obtained separately.
+
 # Personal-AI-OS 0.1.5
 
 让每个人都有自己的依米：部署在自己的服务器上，连接自己选择的模型、数据和设备。这一版里，依米可以换用部署者自备的本地模型；新增了可选的会议助手服务端能力和 Keynote 编辑协议；对外发送的许可细化到收件人和消息类别。从这一版起，版本号跟随项目自身的发布序列，0.0.2 之后直接是 0.1.5。

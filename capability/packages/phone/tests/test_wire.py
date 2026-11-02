@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -17,6 +18,18 @@ SCHEMA = json.loads((ROOT / "capability/contracts/receipt.v1.schema.json").read_
 
 
 class Wire(unittest.IsolatedAsyncioTestCase):
+    async def test_image_smoke_accepts_manifest_catalog_before_loading_model_resources(self):
+        from capability.packages.phone.server import host
+        from capability.packages.phone.tests.launch_smoke import smoke
+
+        # Keep the real package loader and stdio host. Stop before credentials,
+        # model dependencies, or any device work can be reached.
+        with tempfile.TemporaryDirectory() as home, \
+             patch.dict(os.environ, {"HOME": home, "HERMES_HOME": home}), \
+             patch.object(host.executor, "_load_model", side_effect=RuntimeError("fixture-resource-boundary")):
+            with self.assertRaisesRegex(RuntimeError, "^fixture-resource-boundary$"):
+                await smoke(sys.executable, ROOT / "deploy/cloud/hermes-init.py")
+
     async def test_real_offline_and_fake_hosts_return_receipts_for_all_tools(self):
         for mode in ("server/main.py", "fake/server.py"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:

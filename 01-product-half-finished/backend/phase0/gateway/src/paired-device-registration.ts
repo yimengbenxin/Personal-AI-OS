@@ -248,13 +248,30 @@ function createMacPairingRequests(input: Parameters<typeof createGlassesEnrollme
   const token=(value:unknown):string=>{if(typeof value!=='string'||!/^[A-Za-z0-9_-]{43}$/u.test(value))fail('MAC_PAIRING_INVALID');return value as string;};
   return {
     requestMac:async(registration:JsonRecord)=>{
-      if(parseDeviceRegistration(Buffer.from(JSON.stringify(registration))).deviceType!=='mac')fail('DEVICE_REGISTRATION_TYPE_MISMATCH');
+      const key=parseDeviceRegistration(Buffer.from(JSON.stringify(registration)));
+      if(key.deviceType!=='mac')fail('DEVICE_REGISTRATION_TYPE_MISMATCH');
+      const stored=JSON.stringify({device_type:key.deviceType,public_raw32_base64url:key.publicKey,
+        public_sha256:key.publicKeySha256,capabilities:key.capabilities,...(key.label===undefined?{}:{label:key.label})});
       const nonce=randomBytes(32).toString('base64url'),pollToken=randomBytes(32).toString('base64url');
-      const expiresAt=new Date((input.now??Date.now)()+300_000).toISOString();
-      await input.pool.query('DELETE FROM mac_pairing_requests WHERE expires_at <= $1',[time()]);
-      await input.pool.query('INSERT INTO mac_pairing_requests (nonce_sha256,poll_token_sha256,registration,expires_at) VALUES ($1,$2,$3,$4)',
-        [sha256(nonce),sha256(pollToken),JSON.stringify(registration),expiresAt]);
-      return {schema:'paios.mac-pairing-request.v1',origin:input.origin,nonce,poll_token:pollToken,expires_at:expiresAt,public_key_sha256:registration.public_sha256};
+      const client=await input.pool.connect();
+      let expiresAt:string;
+      try{
+        await client.query('BEGIN');
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('paios.paired-device-enrollment', 0))");
+        const admittedAt=time();expiresAt=new Date(Date.parse(admittedAt)+300_000).toISOString();
+        await client.query('DELETE FROM mac_pairing_requests WHERE expires_at <= $1',[admittedAt]);
+        // This lock also serializes pairing consumption. Count every unresolved request, including approvals.
+        const usage=await client.query('SELECT count(*)::int AS rows, COALESCE(sum(octet_length(registration::text)),0)::bigint AS bytes, ' +
+          'octet_length($1::jsonb::text) AS incoming_bytes FROM mac_pairing_requests',[stored]);
+        const pending=usage.rows[0]!;
+        if(pending.rows>=128||Number(pending.bytes)+pending.incoming_bytes>128*1024)
+          throw new PairedDeviceAuthorityError('MAC_PAIRING_CAPACITY_EXCEEDED',429);
+        await client.query('INSERT INTO mac_pairing_requests (nonce_sha256,poll_token_sha256,registration,expires_at) VALUES ($1,$2,$3,$4)',
+          [sha256(nonce),sha256(pollToken),stored,expiresAt]);
+        await client.query('COMMIT');
+      }catch(error){await client.query('ROLLBACK');throw error;}
+      finally{client.release();}
+      return {schema:'paios.mac-pairing-request.v1',origin:input.origin,nonce,poll_token:pollToken,expires_at:expiresAt,public_key_sha256:key.publicKeySha256};
     },
     previewMac:async(phoneToken:string,nonce:unknown)=>{
       const nonceHash=sha256(token(nonce));

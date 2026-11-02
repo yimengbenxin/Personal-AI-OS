@@ -38,7 +38,7 @@ def test_compose_authority_includes_nested_stores_and_preserves_cold_scope(tmp_p
     gateway += ([bind('secrets','/run/secrets')] if directory_secret_mount else
         [{'type':'bind','source':str(secrets/name),'target':'/run/secrets/'+name}
          for name in ('model-settings-master.key','cold-webdav.password')])
-    definition={'services':{'gateway':{'image':'synthetic-image','volumes':gateway,'environment':{'PAIOS_SECRET_ROOT':'/run/secrets'}},
+    definition={'services':{'gateway':{'image':'synthetic-image','volumes':gateway,'environment':{'PAIOS_SECRET_ROOT':'/run/secrets','PAIOS_APPEARANCE_IMAGE_DIR':'/var/lib/paios/state/appearance-images'}},
         'hermes':{'volumes':[volume('hermes','/opt/data'),bind('release_spool','/srv/release-spool'),
             {'type':'bind','source':baselines[4],'target':'/run/workshop-access'}]},
         'workshop':{'volumes':[{'type':'bind','source':path,'target':target} for path,target in
@@ -64,17 +64,25 @@ def test_compose_authority_includes_nested_stores_and_preserves_cold_scope(tmp_p
     assert result['cold']['password_file']==str(secrets/'cold-webdav.password')
     assert result['baselines'][1:]==baselines
     assert '--network' in result['voice_command'] and 'none' in result['voice_command']
+    # RR14-P1-01: one explicit protected list for host-tree deletion; the release root itself is the selective
+    # release_dumps root (cleared file by file), so it is not protected, while its releases/ is.
+    root=str(release_root.resolve())
+    assert result['selective_roots']=={'release_dumps':root}
+    assert result['appearance_images']=='state/appearance-images/'  # the configured deployment value is the sole authority
+    assert root not in result['protected']
+    assert {root+'/releases',str(state/'data-reset'),str(pgroot.resolve()),*(stores.roots[r] for r in ('owner','hermes','secrets','release_spool')),
+            *baselines} <= set(result['protected'])
 
     if bind_driver:
-        # Quarantine actual OUT/errand/native data, even when Docker's stopped mountpoints are empty.
+        # Delete actual OUT/errand/native data, even when Docker's stopped mountpoints are empty stubs.
         import data_reset
+        from data_reset_fixtures import kit
         from data_reset_inventory import inventory, keep_hashes
         result['voice_command']=stores.settings['voice_command']
         before=inventory(result)
-        applied=data_reset.run(result,'quarantine')
+        applied=data_reset.delete(result,cold=stores.cold,cold_mode='delete',backup_command=kit(tmp_path/'kit'))
         assert applied['verification']['clear_verified']
         assert keep_hashes(inventory(result))==keep_hashes(before)
         assert not list(Path(stores.roots['desktop_out']).iterdir())
         assert all(not list(p.iterdir()) for p in stubs.iterdir())
-        assert data_reset.run(result,'rollback',receipt_path=applied['receipt'])['inode_counts_verified']
-        assert (Path(stores.roots['desktop_out'])/'completed.txt').is_file()
+        assert any(p.name.endswith('.tar') for p in (tmp_path/'kit/K').iterdir())

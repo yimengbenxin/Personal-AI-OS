@@ -105,7 +105,8 @@ async def test_api_server_binds_tool_metrics_and_forwards_real_native_events(cap
     assert rows[0] == {'hermes_stage': 'tool_metrics', 'run_id': 'run-test', 'event': 'tool.started', 'tool': 'web_search'}
     assert rows[1]['tool_event_schema'] == 'hermes.tool-metrics.v1'
     assert rows[1]['usage'] == {'input_tokens': 100, 'output_tokens': 20}
-    assert rows[1]['estimated_cost_usd'] == 0.125 and rows[1]['raw_provider_usage'] is None
+    # Cost and the raw provider report belong to the platform usage authority (per attempt and run), never this log line.
+    assert not {'estimated_cost_usd', 'raw_provider_usage', 'cost_status', 'cost_source'} & set(rows[1])
     assert 'private-content' not in json.dumps(rows) and 'private-thinking' not in json.dumps(rows)
     # A present agent with an unwrapped native callback must never certify instrumentation.
     adapter._active_run_agents['unbound'] = SimpleNamespace(tool_progress_callback=lambda *a, **kw: None)

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {HermesClient,decodeNativeRun} from '../src/hermes-client.ts';
-import {RunAdmission} from '../src/admission.ts';
 const memory=JSON.parse(await readFile(new URL('./fixtures/native-final-response/source-memory-wire.json',import.meta.url),'utf8'));
 const final=JSON.parse(await readFile(new URL('./fixtures/native-final-response/native-proof.json',import.meta.url),'utf8'));
 function client(value:unknown, profile?:string, limit=1048576){let calls=0,init:RequestInit|undefined;
@@ -12,13 +11,15 @@ const scope={conversation_session_id:memory.conversation_session_id,profile_home
 test('raw injected production Client binds the exact conversation, transcript, profile and run',async()=>{
  const f=client(memory,memory.profile_home);
  const run=await f.native.status(memory.run_id,scope);assert.equal(run.run_id,memory.run_id);assert.equal(f.calls(),1);
+ await assert.rejects(client(memory,'/foreign').native.status(memory.run_id,scope),/NATIVE_PROFILE_BINDING_CONFLICT/);
  assert.equal((f.init()!.headers as Record<string,string>)['X-Hermes-Run-Contract'],'hermes.run.v2');
  await assert.rejects(f.native.status(memory.run_id,{...scope,conversation_session_id:'foreign'}),/NATIVE_CONVERSATION_SCOPE_MISMATCH/);
  await assert.rejects(f.native.status('foreign',scope),/HERMES_NATIVE_RUN_BINDING_INVALID/);
- for(const value of [{},null,{...memory,schema:'paios.externalD.v1'},{...memory,shape_sha256:'0'.repeat(64)},{...memory,origin:'explicit_user_prompt'}])
-  await assert.rejects(client(value).native.status(memory.run_id,scope),/HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID/);
- const fake={create:async()=>memory,status:async()=>memory,cancel:async()=>memory};
- assert.throws(()=>new RunAdmission({} as never,fake as never,{} as never),/NATIVE_CLIENT_AUTHORITY_REQUIRED/);
+ for(const value of [{},null,{...memory,schema:'paios.externalD.v1'}])
+  await assert.rejects(client(value,memory.profile_home).native.status(memory.run_id,scope),/HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID/);
+ // F15: a newer Hermes may add fields or reshape its own hash; we read only the fields we use.
+ const tolerant=await client({...memory,shape_sha256:'0'.repeat(64),origin:'explicit_user_prompt'},memory.profile_home).native.status(memory.run_id,scope);
+ assert.equal(tolerant.run_id,memory.run_id);assert.equal('origin' in tolerant,false);
 });
 test('create uses trusted submitted conversation; cancel and restored status use explicit persisted scope',async()=>{
  const f=client(memory,memory.profile_home);
@@ -36,7 +37,7 @@ test('context qualification does not conflate native transcript with fixed conve
  const wire=structuredClone(memory);wire.session_id='transcript-successor';
  const decoded=decodeNativeRun(wire,scope.profile_home,memory.run_id,scope.conversation_session_id);
  assert.equal('memory_receipt_source' in decoded,false);assert.equal(decoded.session_id,'transcript-successor');
- assert.deepEqual(await client(wire).native.status(memory.run_id,scope),wire);
+ assert.deepEqual(await client(wire,memory.profile_home).native.status(memory.run_id,scope),wire);
 });
 test('original raw refusal boundary preserves known not-accepted and unknown acceptance distinction',async()=>{
  for(const [status,code,retry,expected] of [[503,'gateway_draining','2','HERMES_NOT_ACCEPTED_gateway_draining'],[429,'rate_limit_exceeded','1','HERMES_NOT_ACCEPTED_rate_limit_exceeded'],[503,'unknown','0','HERMES_HTTP_503'],[503,'gateway_draining','later','HERMES_INVALID_RETRY_AFTER']] as const){

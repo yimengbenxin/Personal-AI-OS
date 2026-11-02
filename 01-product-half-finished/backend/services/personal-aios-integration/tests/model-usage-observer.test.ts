@@ -78,6 +78,12 @@ test('recorded raw provider usage reaches runtime pricing without lost or double
     assert.equal(fact.cost.kind,item.contract.cost===null?'unknown':'estimated',item.id);
     assert.equal(fact.cost.amount,item.contract.cost,item.id);
     assert.equal(fact.reasoning_tokens,item.expected_usage.reasoning_tokens,item.id);
+    // The attempt keeps its admitted run and the provider's own report: every numeric leaf by its path.
+    const response=item.response as {usage?:object;response?:{usage?:object};message?:{usage?:object}};
+    const leaves=(value:object,path=''):[string,number][]=>Object.entries(value).flatMap(([key,entry])=>
+      entry!==null&&typeof entry==='object'?leaves(entry as object,`${path}${key}.`):typeof entry==='number'?[[path+key,entry] as [string,number]]:[]);
+    assert.equal(fact.run_id,run.run_id,item.id);
+    assert.deepEqual(fact.provider_usage,Object.fromEntries(leaves(response.usage??response.response?.usage??response.message!.usage!)),item.id);
   }
 });
 

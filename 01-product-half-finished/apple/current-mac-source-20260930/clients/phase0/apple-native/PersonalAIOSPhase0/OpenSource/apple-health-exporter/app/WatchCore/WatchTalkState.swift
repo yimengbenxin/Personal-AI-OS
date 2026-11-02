@@ -110,7 +110,7 @@ struct WatchTalkState: Equatable {
         requestActive = false
         phase = .failure
         failureScreen = screen
-        failure = screen == .network ? "连接中断。请重试，确认这句话的回复。" : "暂时联系不上她，请稍后重试。"
+        failure = screen == .network ? "连接中断。请重试，确认这句话的回复。" : "暂时无法确认这句话的状态，请稍后重试。"
         canRetry = utterance != nil
     }
     mutating func recordingFailed(_ message: String, screen: FailureScreen = .microphone) {

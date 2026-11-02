@@ -19,18 +19,19 @@ import yaml
 root, home, scenario = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(root/'integrations/hermes'))
 from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-from tools.skill_manager_tool import skill_manage
+from model_tools import handle_function_call
 from tools.skills_tool import skill_view
 from tools.write_approval import list_pending, SKILLS
 from tools.skill_provenance import BACKGROUND_REVIEW, set_current_write_origin, reset_current_write_origin
-from gateway.run_scope import runtime_scope
 for profile in (home, home/'workshop'):
  profile.mkdir(parents=True, exist_ok=True)
  (profile/'config.yaml').write_text(yaml.safe_dump({'skills': {
-  'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True}}))
+  'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
+  'plugins': {'enabled': [], 'entries': {'personal_aios': {'allow_tool_override': True}}}}))
 def doc(name):
  return '---\nname: '+name+'\ndescription: Use a learned method and verify its result.\nadapter_modules: []\n---\nFirst draft.\n'
-def manage(action, name, **kwargs): return json.loads(skill_manage(action, name, **kwargs))
+def manage(action, name, **kwargs):
+ return json.loads(handle_function_call('skill_manage', {'action': action, 'name': name, **kwargs}))
 def created(name, **kwargs):
  result = manage('create', name, content=doc(name), **kwargs)
  assert result['success'] and not result.get('staged'), result
@@ -40,6 +41,10 @@ def refused(result):
  assert not result.get('staged'), result
 token = set_hermes_home_override(home)
 try:
+ from personal_aios.skill_registry import register
+ from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+ manager = PluginManager()
+ register(PluginContext(PluginManifest(name='personal_aios', key='personal_aios'), manager))
  if scenario == 'ordinary':
   created('owner-howto')
   path = home/'skills/owner-howto/SKILL.md'
@@ -91,8 +96,6 @@ try:
    {'action': 'patch', 'old_string': 'First draft.', 'new_string': 'Batch bypass.'}]))
   assert (path/'SKILL.md').read_text() == saved
   assert lifecycle.monitor('fixture-tool')['verification']['output'] == 'fixture ready\n'
-  with runtime_scope('build'):
-   created('build-tool', category='workshop')
  assert list_pending(SKILLS) == []
  print(scenario + ' passed')
 finally: reset_hermes_home_override(token)

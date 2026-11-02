@@ -1,10 +1,9 @@
-"""Start only Hermes' official API adapter with its native configuration."""
+"""Run Hermes' native lifecycle with Personal-AIOS API extensions."""
 import asyncio
 import fcntl
 import json
 import logging
 import os
-import signal
 import shutil
 import threading
 from uuid import uuid4
@@ -15,18 +14,12 @@ from contextlib import contextmanager
 
 @contextmanager
 def auxiliary_execution(server, body, role):
-    """Bind a trusted RPC to its existing native execution and journal."""
-    from aiohttp import web
-    if not isinstance(body, dict):
-        raise web.HTTPBadRequest(text='MODEL_USAGE_EXECUTION_REQUIRED')
+    """Bind a trusted RPC to its existing native execution and journal; attribution only records, never refuses."""
+    from agent.model_usage import source_context, usage_role
     context = body.pop('_model_context', None)
     source = body.pop('source_context', None)
-    if source is not None:
-        if (context is not None or not isinstance(source, dict) or source.get('kind') not in ('call', 'capture')
-                or any(not isinstance(source.get(field), str) or not source[field]
-                       for field in ('raw_ref', 'archive_revision', 'principal_id', 'device_id'))):
-            raise web.HTTPBadRequest(text='MODEL_USAGE_SOURCE_INVALID')
-        from agent.model_usage import source_context, usage_role
+    run = server._run_statuses.get(context['run_id']) if context else None
+    if source is not None or run is None or run.get('conversation_session_id') != context['session_id']:
         token = source_context.set(source)
         try:
             with usage_role(role, str(uuid4())):
@@ -34,21 +27,10 @@ def auxiliary_execution(server, body, role):
         finally:
             source_context.reset(token)
         return
-    if context is None:
-        from agent.model_usage import usage_role
-        with usage_role(role, str(uuid4())):
-            yield
-        return
-    if (not isinstance(context, dict) or set(context) != {'run_id', 'session_id'}
-            or any(not isinstance(value, str) or not value for value in context.values())):
-        raise web.HTTPBadRequest(text='MODEL_USAGE_EXECUTION_REQUIRED')
     run_id = context['run_id']
-    source = server._run_statuses.get(run_id)
-    if source is None or source.get('conversation_session_id') != context['session_id']:
-        raise web.HTTPForbidden(text='MODEL_USAGE_ADMISSION_REQUIRED')
     from gateway.session_context import bind_api_run_conversation, reset_api_run_conversation
     from gateway.platforms.api_server_runs import _publish_run_event, _run_event, _model_usage_journal
-    from agent.model_usage import journal_context, usage_role
+    from agent.model_usage import journal_context
     from types import SimpleNamespace
     bound = bind_api_run_conversation(run_id, context['session_id'])
     loop, thread = asyncio.get_running_loop(), threading.get_ident()
@@ -74,14 +56,8 @@ async def analyze_structured_frame(image, prompt, schema):
                                         _transient_retry_count, _TRANSIENT_RETRY_BACKOFF_BASE)
     from tools.vision_tools import _aux_call_kwargs, _media_messages
     from aiohttp import web
-    from jsonschema import Draft202012Validator, SchemaError, ValidationError
+    from jsonschema import Draft202012Validator, ValidationError
     from openai import AsyncOpenAI, OpenAIError
-    if not isinstance(schema, dict) or len(json.dumps(schema)) > 4000:
-        raise web.HTTPBadRequest(text="invalid visual response schema")
-    try:
-        Draft202012Validator.check_schema(schema)
-    except SchemaError as exc:
-        raise web.HTTPBadRequest(text="invalid visual response schema") from exc
     # JSON mode is supported by the configured vision endpoint. The API enforces
     # the declared schema locally, without relying on json_schema model support.
     messages = [{"role": "system", "content": "Return JSON matching this schema: " + json.dumps(schema)}]
@@ -306,7 +282,6 @@ async def serve():
 
 async def _serve_native_api():
     from hermes_logging import setup_logging
-    from agent.redact import redact_sensitive_text
     setup_logging(hermes_home=Path(os.environ['HERMES_HOME']), mode='gateway')
     # Private frame bytes must not become Hermes or SDK debug records.
     os.environ["VISION_TOOLS_DEBUG"] = "false"
@@ -328,6 +303,42 @@ async def _serve_native_api():
         def _make_run_event_callback(self, run_id, loop):
             return measured_tool_callback(run_id, super()._make_run_event_callback(run_id, loop))
 
+        async def _handle_run_approval(self, request):
+            if request.headers.get('X-Hermes-Run-Contract') != 'hermes.run.v2':
+                return await super()._handle_run_approval(request)
+            from datetime import datetime, timezone
+            from gateway.platforms import api_server
+            from gateway.platforms.api_server_runs import _load_owned_run, _mark_run_event
+            from tools.approval import resolve_gateway_approval
+            run_id, _, _, _, error = _load_owned_run(self, request, _api_server=api_server,
+                                                    permission=None, active_fallback=False)
+            if error is not None:
+                return error
+            body, error = await self._read_json_body(request)
+            if error is not None:
+                return error
+            request_id, choice = body.get('request_id'), body.get('choice')
+            confirmation = body.get('confirmation')
+            surface = confirmation.get('surface') if isinstance(confirmation, dict) else None
+            if (set(body) - {'request_id', 'choice', 'confirmation'} or not isinstance(request_id, str)
+                    or not 0 < len(request_id) <= 256 or not isinstance(choice, str) or choice not in {'once', 'deny'}
+                    or confirmation is not None and (not isinstance(confirmation, dict)
+                    or set(confirmation) != {'confirmation_id', 'confirmed_by', 'surface'}
+                    or not isinstance(surface, dict) or set(surface) != {'device_id', 'device_type'}
+                    or not all(isinstance(value, str) and 0 < len(value) <= 256
+                               for value in (confirmation['confirmation_id'], confirmation['confirmed_by'], *surface.values())))):
+                return web.json_response(api_server._openai_error('Invalid approval request', code='invalid_approval_request'), status=400)
+            if confirmation is not None:
+                confirmation = {**confirmation, 'confirmed_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')}
+            session_key = self._run_approval_sessions.get(run_id)
+            resolved = resolve_gateway_approval(session_key, choice, request_id=request_id,
+                                                **({'confirmation': confirmation} if confirmation is not None else {}))
+            if not resolved:
+                return web.json_response(api_server._openai_error('Approval not pending', code='approval_not_pending'), status=409)
+            _mark_run_event(self, run_id, 'approval.responded', choice=choice, request_id=request_id, resolved=resolved)
+            return web.json_response({'object': 'hermes.run.approval_response', 'run_id': run_id, 'request_id': request_id,
+                                      'choice': choice, 'resolved': resolved, **({'confirmation': confirmation} if confirmation else {})})
+
         async def activate_model_settings(self, request):
             if __package__:
                 from .model_transport import activation_request
@@ -343,7 +354,8 @@ async def _serve_native_api():
                 raise web.HTTPUnauthorized(text='MODEL_SETTINGS_SERVICE_AUTH_REQUIRED')
             fact = await request.json()
             allowed = {'run_id', 'session_id', 'request_id', 'role', 'attempt_id', 'environment', 'profile', 'revision',
-                'provider_id', 'model_id', 'base_url', 'captured_at', 'input_tokens', 'output_tokens', 'cost', 'status', 'original_usage', 'fallback_reason'}
+                'provider_id', 'model_id', 'base_url', 'captured_at', 'input_tokens', 'output_tokens', 'cost', 'status', 'original_usage',
+                'provider_usage', 'fallback_reason'}
             if not isinstance(fact, dict) or set(fact) - allowed or len(json.dumps(fact)) > 16384:
                 raise web.HTTPBadRequest(text='MODEL_USAGE_FIELDS_INVALID')
             run_id = fact.get('run_id')
@@ -405,11 +417,10 @@ async def _serve_native_api():
                     "session_id": record.get("conversation_session_id"), "native_session_id": record.get("session_id"),
                     "model": getattr(agent, "model", None), "provider": getattr(agent, "provider", None),
                     "model_options": {"reasoning": getattr(agent, "reasoning_config", None)},
-                    "usage": record.get("usage"), "raw_provider_usage": None,
-                    "tool_event_schema": getattr(getattr(agent, "tool_progress_callback", None), "_paios_tool_metrics_schema", None),
-                    "estimated_cost_usd": getattr(agent, "session_estimated_cost_usd", None),
-                    "cost_status": getattr(agent, "session_cost_status", None),
-                    "cost_source": getattr(agent, "session_cost_source", None)}, ensure_ascii=False), flush=True)
+                    "usage": record.get("usage"),
+                    # Raw provider usage and cost belong to the platform usage authority, per attempt and run.
+                    "tool_event_schema": getattr(getattr(agent, "tool_progress_callback", None), "_paios_tool_metrics_schema", None)},
+                    ensure_ascii=False), flush=True)
             return record
 
         async def mirror_front(self, request):
@@ -429,9 +440,6 @@ async def _serve_native_api():
             if denied is not None:
                 return denied
             body = await request.json()
-            if (not isinstance(body, dict) or set(body) != {"query"} or
-                    not isinstance(body["query"], str) or not body["query"].strip() or len(body["query"]) > 4000):
-                raise web.HTTPBadRequest(text="invalid front search request")
             return web.json_response(await search_front_web(body["query"]))
 
         async def classify_call(self, request):
@@ -440,9 +448,6 @@ async def _serve_native_api():
                 return denied
             body = await request.json()
             with auxiliary_execution(self, body, 'call.intent'):
-                if (not isinstance(body, dict) or set(body) != {"text"} or
-                        not isinstance(body["text"], str) or not 1 <= len(body["text"]) <= 4000):
-                    raise web.HTTPBadRequest(text="invalid call intent request")
                 return web.json_response(await classify_call_intent(body["text"]))
         async def analyze_frame(self, request):
             denied = self._check_auth(request)
@@ -450,15 +455,7 @@ async def _serve_native_api():
                 return denied
             body = await request.json()
             with auxiliary_execution(self, body, 'auxiliary.vision'):
-                if not isinstance(body, dict) or set(body) not in (
-                        {"image_url", "prompt"}, {"image_url", "prompt", "response_schema"}):
-                    raise web.HTTPBadRequest(text="invalid visual analysis request")
-                image = body.get("image_url")
-                prompt = body.get("prompt")
-                if (not isinstance(image, str) or len(image) > ((5 * 1024 * 1024 + 2) // 3 * 4 + 23) or
-                        not image.startswith("data:image/jpeg;base64,") or
-                        not isinstance(prompt, str) or not 1 <= len(prompt) <= 4000):
-                    raise web.HTTPBadRequest(text="invalid visual analysis request")
+                image, prompt = body["image_url"], body["prompt"]
                 if "response_schema" in body:
                     return await analyze_structured_frame(image, prompt, body["response_schema"])
                 result = json.loads(await vision_analyze_tool(image, prompt))
@@ -470,9 +467,9 @@ async def _serve_native_api():
                     if analysis.startswith(prefix):
                         analysis = analysis[len(prefix):].strip()
                 return web.Response(text=analysis)
-    from gateway.run import _discover_gateway_mcp_tools
-    from gateway.run_profile_reconcile import _mcp_config_reconciler
-    from tools.mcp_tool_discovery import get_mcp_status
+    from gateway.run import start_gateway
+    from gateway.platform_registry import PlatformEntry, platform_registry
+    from gateway.platforms.api_server import check_api_server_requirements
     gateway_config = load_gateway_config()
     config = gateway_config.platforms.get(Platform.API_SERVER)
     if config is None or not config.enabled:
@@ -480,57 +477,12 @@ async def _serve_native_api():
     from gateway.platforms.api_server import listen_address
     if listen_address(config.extra)[0] not in {"127.0.0.1", "::1", "localhost"}:
         raise RuntimeError("Hermes API adapter must use a loopback host")
-    # Same startup MCP discovery as Hermes' full gateway; a broken MCP server must not stop the API, but "ready" must
-    # then say the MCP tools (e.g. the phone executor) are missing instead of implying the whole product works.
-    degraded = ""
-    try:
-        await _discover_gateway_mcp_tools(gateway_config)
-        failed = [server["name"] for server in get_mcp_status() if server["status"] == "failed"]
-        if failed:
-            degraded = " (DEGRADED: MCP servers failed: " + ", ".join(failed) + ")"
-            print("MCP servers failed: " + ", ".join(failed), flush=True)
-    except Exception as exc:  # noqa: BLE001
-        detail = redact_sensitive_text(str(exc))[:200]
-        degraded = f" (DEGRADED: MCP discovery failed, MCP tools such as phone_task are unavailable: {type(exc).__name__}: {detail})"
-        print(f"MCP discovery failed: {type(exc).__name__}: {detail}", flush=True)
-    from gateway.status import write_runtime_status
-    await asyncio.to_thread(write_runtime_status, gateway_state="starting", exit_reason=None,
-                            clear_profile_platforms=True, reload_existing=True)
-    adapter = PersonalAIOSAPIServer(config)
-    from cron.scheduler_provider import InProcessCronScheduler
-    from gateway.platform_registry import platform_registry
-    delivery = platform_registry.create_adapter("personal_aios", gateway_config.platforms[Platform("personal_aios")])
-    if not await adapter.connect():
-        raise RuntimeError("Hermes API adapter did not start")
-    if not await delivery.connect():
-        raise RuntimeError("Personal-AIOS delivery adapter did not start")
-    cron_stop = threading.Event()
-    ticker = asyncio.create_task(asyncio.to_thread(InProcessCronScheduler().start, cron_stop,
-        adapters={Platform("personal_aios"): delivery}, loop=asyncio.get_running_loop()))
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    reconcile_mcp = _mcp_config_reconciler()
-    try:
-        await asyncio.to_thread(reconcile_mcp)  # Native first tick belongs to startup discovery.
-        await asyncio.to_thread(write_runtime_status, gateway_state="degraded" if degraded else "running")
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop.set)
-        print("Hermes native API ready" + degraded, flush=True)
-        while not stop.is_set():
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=60)
-            except asyncio.TimeoutError:
-                await asyncio.to_thread(reconcile_mcp)
-                servers = await asyncio.to_thread(get_mcp_status)
-                ready = all(server['status'] in {'connected', 'lazy', 'disabled'} for server in servers)
-                await asyncio.to_thread(write_runtime_status, gateway_state='running' if ready else 'degraded')
-    finally:
-        await asyncio.to_thread(write_runtime_status, gateway_state="stopping")
-        cron_stop.set()
-        await ticker
-        await delivery.disconnect()
-        await adapter.disconnect()
-        await asyncio.to_thread(write_runtime_status, gateway_state="stopped")
+    # The native runner binds adapters before connecting them and owns profile
+    # reservation, session authority, MCP reconciliation, cron and shutdown.
+    platform_registry.register(PlatformEntry("api_server", "API Server",
+        PersonalAIOSAPIServer, check_api_server_requirements))
+    if not await start_gateway(gateway_config):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

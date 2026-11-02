@@ -68,8 +68,10 @@ async function fixture(t:test.TestContext,options:{consumer?:AudioRoute['consume
  const f=await mediaFixture(t,worker,{vad:{candidates:async request=>{vadCalls++;return [{start_ms:request.time_range.kind==='interval'?request.time_range.start_ms:0,
   end_ms:request.time_range.kind==='interval'?request.time_range.end_ms:0,semantic_status:'open',basis:'controlled'}];}},
   ...(options.continuous?{continuous:{detector,budget:{max_streams:2,max_pending_chunks:4,max_pending_candidates:8,max_chunk_bytes:10000,block_samples:8000,overlap_samples:1600},onError:error=>errors.push(error)}}:{}),...options.override});
- let creates=0;const native:NativeClient={create:async(body,key)=>{creates++;return {run_id:`run-${key}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'completed'};},
-  status:async id=>({run_id:id,session_id:'session',conversation_session_id:'session',status:'completed'}),cancel:async id=>({run_id:id,session_id:'session',conversation_session_id:'session',status:'cancelled'})};
+ let creates=0;const runs=new Map<string,NativeRun>();
+ const native:NativeClient={create:async(body,key)=>{creates++;const run:NativeRun={run_id:`run-${key}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'completed'};runs.set(run.run_id,run);return run;},
+  status:async id=>{const run=runs.get(id);assert.ok(run);return run;},
+  cancel:async id=>{const run=runs.get(id);assert.ok(run);run.status='cancelled';return run;}};
  const admission=new RunAdmission(f.storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'controlled'});
  let policy:AudioRoute={...route,consumer:options.consumer??'media'};
  const runtime=new PersonalAIOSRuntime({storage:f.storage,archive:f.archive,admission,native,output:new OutputAuthority(f.storage),media:f.service,

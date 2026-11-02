@@ -124,6 +124,18 @@ test('a transcribed request reaches the main agent even when the call ends befor
   assert.deepEqual(normal.turns, [{user: '今天天气怎么样', interrupted: false}], 'answered turn: handed over once, not again at close');
 });
 
+test('session_open names the device that opened the call (release ICE gate binding)', async t => {
+  const lines: string[] = [];
+  t.mock.method(process.stderr, 'write', ((chunk: unknown) => {lines.push(String(chunk));return true;}) as never);
+  const call = session({completed: true});
+  const opening = call.open('call-device-binding', {source: {principal_id: 'owner', device_id: 'phone-device', device_type: 'phone'} as never});
+  const rows = lines.join('').split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+  t.mock.restoreAll();
+  await call.close('call-device-binding', 'button');await opening.catch(() => undefined);
+  const opened = rows.filter(row => row.voice_call_stage === 'session_open');
+  assert.deepEqual(opened.map(row => [row.call, row.channel, row.device_id]), [['-binding', 'phone', 'phone-device']]);
+});
+
 test('hanging up while the call is still opening releases what the opening acquired late', async () => {
   let release!: (value: {sid?: string;waitForSubscription():Promise<void>}) => void;
   const h = harness(() => new Promise(resolve => {release = resolve;}));
@@ -1163,6 +1175,28 @@ test('mode controls reserve call ordering before authorization and replay the sa
   assert.equal(call.conversationMode('ordered'),'chat');await call.closeAll();
 });
 
+test('a result arriving after hangup cannot disturb the next call',async t=>{
+  const released=Promise.withResolvers<void>(),states:{id:string;status?:string}[]=[],errors:unknown[]=[];
+  let outputs=0;
+  const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},thinking_mode:thinkingConfig,
+    createPlayout:()=>{const first=outputs++===0;return {open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{if(first)await released.promise;}};},
+    createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>({completed:true}),context:async()=>{},close:()=>{}}),
+    onState:(id,_state,extra)=>{states.push({id,...(extra?.thinking_status?{status:extra.thinking_status.state}:{})});},
+    onTranscript:()=>{},onTurn:()=>{},onError:error=>errors.push(error)});
+  t.after(async()=>{released.resolve();await call.closeAll();});
+  await call.open('old',{conversation_mode:'thinking'});await call.thinkingStatus('old','waiting','old-event');
+  const closing=call.close('old','button');
+  await call.thinkingStatus('old','failed','old-event');
+  released.resolve();await closing;await call.thinkingStatus('old','failed','old-event');
+  await call.open('next',{conversation_mode:'thinking'});await call.thinkingStatus('next','waiting','next-event');
+  const before=states.length;
+  await Promise.resolve().then(()=>call.thinkingStatus('old','failed','old-event'));
+  await call.thinkingSettled('old','old-event');
+  assert.equal(call.active(),'next');assert.equal(states.length,before);
+  await call.thinkingStatus('next','failed','next-event');
+  assert.deepEqual(states.at(-1),{id:'next',status:'failed'});assert.deepEqual(errors,[]);
+});
+
 test('thinking status: a final result for the bound turn ends waiting or slow; another turn or a failure stays',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   const states:CallStateExtra[]=[];
@@ -1213,7 +1247,7 @@ test('thinking readout: transcript differences are archived only; a readout with
 test('thinking care and ambient pickup read authoritative text without spoken delivery instructions',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   const spoken:string[]=[],messageIds:(string|undefined)[]=[];let response=0;
-  const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},thinking_mode:{...thinkingConfig,status_text:{...thinkingConfig.status_text,greeting:'配置问候'}},
+  const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:true},thinking_mode:{...thinkingConfig,status_text:{...thinkingConfig.status_text,greeting:'配置问候'}},
     createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
     createFront:callbacks=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},context:async()=>{},close:()=>{},greet:async()=>{assert.fail('thinking care must use literal respond');},
       respond:async(text,_current,context)=>{spoken.push(text);messageIds.push(context?.message_id);const id=`care-${++response}`,ctx={...context,readout_text:text,sentence_index:0,readout_last:true};
@@ -1231,6 +1265,26 @@ test('thinking care and ambient pickup read authoritative text without spoken de
   const care=call.respond('后续关怀正文',{call_id:'care-thinking',identity:'owner',message_id:'reach-id'},true);
   await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(resolve=>setImmediate(resolve));
   assert.equal(await care,true);assert.deepEqual(spoken,['原始关怀正文','配置问候','后续关怀正文']);assert.deepEqual(messageIds,['care-timeline-id','care-thinking:greeting','reach-id']);await call.closeAll();
+});
+
+// A disabled call greeting also suppresses thinking mode's fixed pickup line.
+for(const greeting of [undefined,{enabled:true},{enabled:false}] as const)
+test(`thinking mode says its fixed pickup line only while the greeting switch is not off (${JSON.stringify(greeting)})`,async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
+  const spoken:string[]=[];
+  const call=createVoiceCallSession({room:()=>({}),...(greeting?{greeting}:{}),thinking_mode:{...thinkingConfig,status_text:{...thinkingConfig.status_text,greeting:'我在，慢慢说。'}},
+    createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
+    createFront:callbacks=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},context:async()=>{},close:()=>{},greet:async()=>{assert.fail('thinking mode uses literal respond');},
+      respond:async(text,_current,context)=>{spoken.push(text);const id=`line-${spoken.length}`,ctx={...context,readout_text:text,sentence_index:0,readout_last:true};
+        callbacks.onEvent({type:'response.created',response:{id},__voiceContext:ctx});
+        callbacks.onEvent({type:'response.audio.delta',response_id:id,delta:Buffer.from(new Int16Array(240).buffer).toString('base64'),__voiceContext:ctx});
+        callbacks.onEvent({type:'response.done',response:{id,status:'completed'},__voiceContext:ctx});
+        return {completed:true};}}),
+    onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:()=>{}});
+  await call.open('thinking-pickup',{conversation_mode:'thinking'});
+  await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(spoken,greeting?.enabled===false?[]:['我在，慢慢说。']);
+  await call.closeAll();
 });
 
 test('a rejected persisted mode preference restores the acknowledged front before rejecting control',async()=>{

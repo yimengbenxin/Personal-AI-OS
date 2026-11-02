@@ -33,15 +33,11 @@ def definition(value):
 
 def register(ctx, provider):
     from cron.jobs import get_job, update_job, _jobs_lock, _fire_job_lock
-    from gateway.session_context import get_api_run_id
-    from tools.approval_context import _approval_tool_call_id
+    from .call_context import tool_context, dispatch_nested_tool
 
     def check(args, **kwargs):
         from .cron import job_owner
-        session = kwargs.get("session_id", "")
-        owner = provider._request("/internal/hermes/schedule-context", {"context": {
-            "run_id": get_api_run_id(session), "session_id": session,
-            "tool_call_id": _approval_tool_call_id.get()}})
+        owner = provider._request("/internal/hermes/schedule-context", {"context": tool_context(provider)["context"]})
         job = get_job(owner.get("scheduled_job_id", ""))
         if not job or job_owner(job)["principal_id"] != owner["principal_id"] or not job.get("standing_watch") or not job.get("enabled", True):
             raise ValueError("Standing watch requires its admitted scheduled run.")
@@ -55,12 +51,11 @@ def register(ctx, provider):
 
     def observe(job, owner, kwargs):
         from .cron import job_owner
-        from tools.personal_aios_dispatch import dispatch_nested_tool
         state = job["standing_watch"]
         pending = state.get("pending")
         if not pending:
             watch = state["definition"]
-            raw = dispatch_nested_tool(watch["query_tool"], watch["query_args"], **kwargs)
+            raw = dispatch_nested_tool(watch["query_tool"], watch["query_args"])
             result = query_result(watch['query_tool'], raw)
             if not isinstance(result, dict) or result.get("error") or result.get("success") is False or result.get("error_code") or result.get("status") in {"failed", "rejected", "unavailable"}:
                 raise ValueError("Standing watch query failed; observation was not consumed.")

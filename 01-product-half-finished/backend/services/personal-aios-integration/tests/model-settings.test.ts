@@ -1,3 +1,5 @@
+import {modelDestinationTransport} from '../src/model-settings-destination.ts';
+import dns from 'node:dns/promises';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
@@ -18,7 +20,8 @@ test('settings probe uses one durable attempt, pause rejects before inference, a
   const home=mkdtempSync(join(tmpdir(),'model-settings-probe-'));let usage:ModelUsage,calls=0;
   const authority=ModelSettingsAuthority.open(home,{environment_id:'test',master_key:Buffer.alloc(32,7),probeUsage:()=>usage,
     probe:async input=>{calls++;assert.equal(usage.recentAttempts('test','owner')[0]!.status,'started');
-      return {status:'passed',http_status:200,safe_error:null,trace_id:input.trace_id!,actual_model:input.model_id,latency_ms:1,
+      return {status:'passed',http_status:200,safe_error:null,trace_id:input.trace_id!,actual_model:input.model_id,
+        requested_model:input.model_id,model_verification:'exact',latency_ms:1,
         usage:{input_tokens:4,output_tokens:1},max_output_tokens:16,fallback_activated:false};}});
   try{
     usage=new ModelUsage(authority.db,{notify:async()=>{}});authority.bootstrap(seed,{'credential-custom':'fake-probe-key-1234'});
@@ -42,7 +45,8 @@ test('real connection probe retains cache usage and prices it with the frozen pr
  usage=new ModelUsage(authority.db,{notify:async()=>{}});
  usage.setPrices([{environment:'test',provider_id:'custom',model_id:'deepseek-flash',currency:'CNY',price_version:'legacy',source:'Fixture standard rate',
    updated_at:'2026-10-25T00:00:00.000Z',input_per_million:2,output_per_million:8,cache_read_per_million:0.04,cache_write_per_million:0,input_tokens_include_cache:true}]);
- t.mock.method(globalThis,'fetch',async()=>Response.json({model:'deepseek-flash',usage:{prompt_tokens:100,completion_tokens:10,prompt_tokens_details:{cached_tokens:20}}}));
+ t.mock.method(dns,'lookup',async()=>[{address:'203.0.113.4',family:4}]);
+ t.mock.method(modelDestinationTransport,'request',async()=>Response.json({model:'deepseek-flash',usage:{prompt_tokens:100,completion_tokens:10,prompt_tokens_details:{cached_tokens:20}}}));
  const draft=authority.draft(actor,{expected_revision:1,...snapshot});
  const result=await authority.testConnection(actor,{draft_id:draft.draft_id,profile:'owner',role:'brain'});
  assert.equal(result.status,'passed');assert.equal(result.usage!.cached_tokens,20);
@@ -176,7 +180,7 @@ test('native acknowledgement remains effective when pointer publication fails; r
  }finally{authority.close();rmSync(home,{recursive:true,force:true});}
 });
 test('test receipts cannot mark a different live generation passed and route commit invalidates prior test',async()=>{
- const home=mkdtempSync(join(tmpdir(),'model-tests-')),authority=ModelSettingsAuthority.open(home,{environment_id:'test',master_key:Buffer.alloc(32,4),probe:async input=>({status:'passed',latency_ms:1,http_status:200,safe_error:null,trace_id:input.trace_id!,actual_model:input.model_id,usage:null,max_output_tokens:16,fallback_activated:false})});
+ const home=mkdtempSync(join(tmpdir(),'model-tests-')),authority=ModelSettingsAuthority.open(home,{environment_id:'test',master_key:Buffer.alloc(32,4),probe:async input=>({status:'passed',latency_ms:1,http_status:200,safe_error:null,trace_id:input.trace_id!,actual_model:input.model_id,requested_model:input.model_id,model_verification:'exact',usage:null,max_output_tokens:16,fallback_activated:false})});
  try{
   authority.bootstrap(seed,{'credential-custom':'fake-key-1234'});
   const matching=authority.draft(actor,{expected_revision:1,roles:[]});await authority.testConnection(actor,{draft_id:matching.draft_id,profile:'owner',role:'brain'});

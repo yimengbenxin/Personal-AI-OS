@@ -673,6 +673,7 @@ private extension BackendDataState {
         case .current: "当前"
         case .stale: "已过期"
         case .empty: "无数据"
+        case .unknown: "状态待确认"
         }
     }
 
@@ -680,7 +681,7 @@ private extension BackendDataState {
         switch self {
         case .current: PAIOSPalette.primary
         case .stale: PAIOSPalette.coral
-        case .empty: PAIOSPalette.secondaryText
+        case .empty, .unknown: PAIOSPalette.secondaryText
         }
     }
 
@@ -688,7 +689,7 @@ private extension BackendDataState {
         switch self {
         case .current: .success
         case .stale: .failure
-        case .empty: .neutral
+        case .empty, .unknown: .neutral
         }
     }
 }

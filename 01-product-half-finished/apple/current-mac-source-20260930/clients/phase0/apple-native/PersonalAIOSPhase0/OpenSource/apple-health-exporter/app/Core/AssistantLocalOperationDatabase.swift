@@ -912,8 +912,11 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
 
     /// The intent contains only identities. If Keychain installation outlives a rolled-back SQLite commit,
     /// the next import finishes retirement before treating an identical import as a no-op.
-    func replacePairing(data: Data, store: any RealtimeDevicePairingStoring) throws {
-        let incoming = try RealtimeDevicePairing.decode(data)
+    func replacePairing(data importedData: Data, store: any RealtimeDevicePairingStoring) throws {
+        var incoming = try RealtimeDevicePairing.decode(importedData)
+        let hadCache = incoming.clientWakeSnapshot != nil
+        incoming.clientWakeSnapshot = nil
+        let data = hadCache ? try JSONEncoder().encode(incoming) : importedData
         let previous = try store.loadPairingData().map(RealtimeDevicePairing.decode)
         // A launch-time copy of the original artifact must not undo an authenticated origin migration.
         if let previous, previous.anchorOrigin == incoming.origin,

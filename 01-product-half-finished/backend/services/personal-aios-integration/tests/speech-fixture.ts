@@ -4,7 +4,7 @@ import {existsSync,promises as fs} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {ContractError,digest,sha256,type RawEvent,type TrustedContext} from '../src/contracts.ts';
+import {ContractError,digest,sha256,type ProcessedEvent,type RawEvent,type TrustedContext} from '../src/contracts.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {StreamArchive} from '../src/stream-archive.ts';
@@ -191,13 +191,13 @@ export async function realAmbientLane(t:test.TestContext,directory:string,engine
     continuous:{detector,budget:{max_streams:2,max_pending_chunks:64,max_pending_candidates:16,max_chunk_bytes:8192,block_samples:160000,overlap_samples:8000},
       onError:error=>errors.push(error)}});
   t.after(()=>processor.close());
-  const bodies:{input:string;run_scope?:string;guest_key?:string;session_id:string;run_id:string}[]=[],answered=new Map<string,string>();
+  const bodies:{input:string;session_id:string;run_id:string}[]=[],answered=new Map<string,string>();
   const native:NativeClient={create:async(body,key)=>{const run_id=`run-${sha256(key).slice(0,12)}`;bodies.push({...structuredClone(body),run_id});
     return {run_id,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};},
     // Without replies a run completes at once; with them it runs until answered.
-    status:async id=>({run_id:id,session_id:'continuity',conversation_session_id:'continuity',status:replies.length&&!answered.has(id)?'running':'completed',
+    status:async id=>({run_id:id,session_id:bodies.find(body=>body.run_id===id)!.session_id,conversation_session_id:bodies.find(body=>body.run_id===id)!.session_id,status:replies.length&&!answered.has(id)?'running':'completed',
       ...(answered.has(id)?{output:answered.get(id)!}:{})}),
-    cancel:async id=>({run_id:id,session_id:'continuity',conversation_session_id:'continuity',status:'cancelled'})};
+    cancel:async id=>({run_id:id,session_id:bodies.find(body=>body.run_id===id)!.session_id,conversation_session_id:bodies.find(body=>body.run_id===id)!.session_id,status:'cancelled'})};
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:4000000,max_event_age_ms:600000,poll_interval_ms:5,
     native_idempotency_retention_ms:86400000,policy_version:'controlled'});
   const journal=await testJournal(t);let fed=0;
@@ -252,7 +252,8 @@ export async function realAmbientLane(t:test.TestContext,directory:string,engine
   const seconds=(performance.now()-started)/1000,entries=journal.search({principal_id:'owner',limit:50}).entries.reverse();
   // Nothing writes after this returns, whatever order the caller's cleanup runs in.
   await runtime.close();await processor.close();
-  return {storage,journal,bodies,entries,seconds};
+  const boundBodies=await Promise.all(bodies.map(async body=>({...body,native_binding:await admission.getNativeBinding('owner','continuity',(JSON.parse(body.input) as ProcessedEvent).processed_event_id)})));
+  return {storage,journal,bodies:boundBodies,entries,seconds};
 }
 import {EventEmitter} from 'node:events';
 import type {QwenVoiceConfiguration} from '../src/voice/qwen-resources.mjs';

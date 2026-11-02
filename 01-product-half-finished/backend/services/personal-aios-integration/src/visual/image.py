@@ -12,7 +12,8 @@ cv2.setNumThreads(1)
 data = sys.stdin.buffer.read(3 * 1024 * 1024 + 1)
 if len(data) > 3 * 1024 * 1024:
     raise ValueError('VISUAL_IMAGE_TOO_LARGE')
-image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+verify = sys.argv[1] == 'verify'
+image = np.zeros((320, 320, 3), dtype=np.uint8) if verify else cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
 if image is None:
     raise ValueError('VISUAL_IMAGE_INVALID')
 height, width = image.shape[:2]
@@ -32,8 +33,12 @@ if len(sys.argv) == 4:
     detector = cv2.FaceDetectorYN.create(sys.argv[2], '', (width, height), 0.9, 0.3, 5000,
                                        cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU)
     _, faces = detector.detect(image)
+    recognizer = cv2.FaceRecognizerSF.create(sys.argv[3], '', cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU) if verify or faces is not None and len(faces) else None
+    if verify:
+        feature = recognizer.feature(np.zeros((112, 112, 3), dtype=np.uint8))
+        if feature.size != 128 or not np.isfinite(feature).all():
+            raise ValueError('FACE_ENGINE_RESPONSE_INVALID')
     if faces is not None and len(faces):
-        recognizer = cv2.FaceRecognizerSF.create(sys.argv[3], '', cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU)
         for face in faces:
             feature = recognizer.feature(recognizer.alignCrop(image, face)).reshape(-1)
             norm = np.linalg.norm(feature)

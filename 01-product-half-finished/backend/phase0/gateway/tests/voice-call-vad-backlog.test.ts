@@ -5,7 +5,7 @@ import type {VadEvent} from '../../../services/personal-aios-integration/src/voi
 import {callVad,type CallSpeech} from '../src/call-vad.ts';
 
 const settle=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
-test('VAD backlog keeps unverified PCM local and recovers the detector without closing the call',async t=>{
+test('VAD backlog drops the oldest PCM, keeps unverified PCM local, and neither closes the call nor the detector for the burst',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   const blocked=Promise.withResolvers<VadEvent[]>(),errors:unknown[]=[],states:{id:string;state:string}[]=[];
   const fronts:{emit:(event:Record<string,unknown>)=>void;audio:number[];cancelled:number;closed:number}[]=[];
@@ -34,8 +34,8 @@ test('VAD backlog keeps unverified PCM local and recovers the detector without c
   for(let i=0;i<33;i++)session.pushPcm(new Int16Array(512).fill(200+i));
   await settle();
   assert.equal(session.active(),'blocked');assert.equal(session.pending(),'blocked');assert.equal(first.closed,0);
-  assert.equal(outputsClosed,0);assert.equal(aborts,1);assert.equal(writes,1);
-  assert.equal(errors.length,1);assert.match(String(errors[0]),/VOICE_CALL_VAD_BACKLOG/);
+  assert.equal(outputsClosed,0);assert.equal(aborts,0,'a burst over the pending limit no longer closes the detector');assert.equal(writes,1);
+  assert.deepEqual(errors,[],'it is a hole in the audio, not a failure');assert.equal(detectors,1);
   assert.deepEqual(states,[{id:'blocked',state:'opening'},{id:'blocked',state:'live'}]);
   assert.deepEqual(first.audio,[],'overflow cannot expose microphone input to automatic provider interruption during playback');
   assert.equal(played,1);first.emit({type:'input_audio_buffer.speech_started'});
@@ -48,6 +48,7 @@ test('VAD backlog keeps unverified PCM local and recovers the detector without c
   session.pushPcm(new Int16Array(512).fill(900));assert.deepEqual(first.audio,[]);
   blocked.reject(new Error('late detector failure'));await settle();
   assert.equal(errors.length,1,'late rejection and subsequent PCM do not log the same failure twice');
+  assert.match(String(errors[0]),/late detector failure/);assert.equal(aborts,1);
   first.emit({type:'response.done',response:{id:'answer',status:'completed'}});await settle();
   assert.deepEqual(first.audio,[],'drain cannot release unverified or overflowed microphone audio');
   session.pushPcm(new Int16Array(512).fill(901));assert.deepEqual(first.audio,[]);assert.equal(detectors,2,'the next microphone frame replaces the failed detector');
@@ -79,6 +80,60 @@ test('a scheduling burst above 256 ms drains without losing sustained speech or 
     assert.equal(samples,45*512,'every queued sample reaches the same detector');
     assert.ok(decisions.length>=3&&decisions.every(value=>value===false),'physical VAD reports progress without making interruption decisions');
     assert.deepEqual(errors,[]);
+  }finally{vad.close();}
+});
+
+// Event-loop stalls can put more than 16384 samples into the tap at once.
+// Overflow must preserve the detector and mark the gap instead of fragmenting the next sentence.
+test('a burst above the pending limit drops the oldest samples, marks the hole on the turn that spans it, and keeps the detector',async()=>{
+  const blocked=Promise.withResolvers<VadEvent[]>(),errors:unknown[]=[],ended:CallSpeech[]=[],written:number[][]=[];
+  let samples=0,writes=0,closed=0,opened=0;
+  const vad=callVad(async()=>{opened++;return {write:async pcm=>{
+    samples+=pcm.length;writes++;written.push([...pcm]);
+    if(writes===1)return blocked.promise;
+    // The first batch after the stall starts speech; the next but one ends it. The sample axis is the detector's own.
+    return writes===2?[{at:samples,start:samples-pcm.length}]:writes===4?[{at:samples,end:samples}]:[];
+  },close:async()=>{closed++;}};},(_active,_barge,detail)=>{if(detail?.reason==='end')ended.push(detail);},error=>errors.push(error));
+  try{
+    await vad.ready;
+    const archived=(seq:number)=>Promise.resolve({event:{raw_ref:'l5:source',archive_revision:`rev:${seq}`},chunk:{seq}} as unknown as import('../src/personal-aios-formal-pcm.ts').PcmArchiveSnapshot);
+    vad.push(new Int16Array(512).fill(5),archived(0));await settle();assert.equal(writes,1,'the first write stalls like the event loop did');
+    // One scheduling burst: 3616 samples over the 16384 limit, the oldest of them filled with 111.
+    const burst=new Int16Array(20000).fill(222);burst.fill(111,0,3616);
+    vad.push(burst,archived(1));
+    assert.equal(vad.available(),true,'the detector stays open');
+    blocked.resolve([]);for(let i=0;i<40;i++)await settle();
+    assert.deepEqual(errors,[]);assert.equal(opened,1);assert.equal(closed,0);
+    assert.equal(samples,512+16384,'the newest 16384 samples of the burst were kept, no more');
+    assert.ok(written.slice(1).every(batch=>batch.every(value=>value===Math.fround(222/32768))),'the oldest samples were the ones dropped');
+    // Speech that starts right after the hole is not marked: the hole is outside it.
+    assert.equal(ended.length,1);
+    const refs=await Promise.allSettled(ended[0]!.references!);
+    assert.deepEqual(refs.map(ref=>ref.status),['fulfilled','fulfilled','fulfilled'],'one archived reference per consumed slice, none for the hole');
+  }finally{vad.close();}
+});
+test('an utterance that spans dropped samples carries an unavailable reference for the hole, so its turn says the audio is incomplete',async()=>{
+  const blocked=Promise.withResolvers<VadEvent[]>(),ended:CallSpeech[]=[],errors:unknown[]=[];
+  let samples=0,writes=0;
+  const vad=callVad(async()=>({write:async pcm=>{
+    samples+=pcm.length;writes++;
+    // Speech is already under way in the first, stalled write and ends two batches after the stall.
+    if(writes===1)return blocked.promise;
+    return writes===3?[{at:samples,end:samples}]:[];
+  },close:async()=>{}}),(_active,_barge,detail)=>{if(detail?.reason==='end')ended.push(detail);},error=>errors.push(error));
+  try{
+    await vad.ready;
+    const archived=(seq:number)=>Promise.resolve({event:{raw_ref:'l5:source',archive_revision:`rev:${seq}`},chunk:{seq}} as unknown as import('../src/personal-aios-formal-pcm.ts').PcmArchiveSnapshot);
+    vad.push(new Int16Array(512).fill(5),archived(0));await settle();
+    vad.push(new Int16Array(20000).fill(222),archived(1));
+    blocked.resolve([{at:512,start:0}]);for(let i=0;i<40;i++)await settle();
+    assert.deepEqual(errors,[]);assert.equal(ended.length,1);
+    const refs=await Promise.allSettled(ended[0]!.references!);
+    assert.deepEqual(refs.map(ref=>ref.status),['fulfilled','rejected','fulfilled','fulfilled']);
+    assert.match(String((refs[1] as PromiseRejectedResult).reason),/CALL_VAD_AUDIO_DROPPED/);
+    // The kept audio still maps exactly into its archived chunk: the 3616 dropped samples were the oldest of the burst.
+    const kept=refs.slice(2).map(ref=>(ref as PromiseFulfilledResult<{chunk:{seq:number};sample_from:number;sample_to:number}>).value);
+    assert.deepEqual(kept.map(ref=>[ref.chunk.seq,ref.sample_from,ref.sample_to]),[[1,3616,3616+2048],[1,3616+2048,3616+4096]]);
   }finally{vad.close();}
 });
 

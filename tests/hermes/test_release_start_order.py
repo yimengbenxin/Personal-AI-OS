@@ -50,7 +50,7 @@ def stack(services):
 
 
 @pytest.mark.parametrize('hermes_first', [False, True])
-def test_release_start_brings_up_the_authority_before_the_service_that_needs_it(monkeypatch, hermes_first):
+def test_release_start_brings_up_the_authority_before_the_service_that_needs_it(tmp_path, monkeypatch, hermes_first):
     services = compose_services(hermes_first)
     run, healthy, calls = stack(services)
     monkeypatch.setattr(release_checks.time, 'sleep', lambda seconds: None)
@@ -58,8 +58,11 @@ def test_release_start_brings_up_the_authority_before_the_service_that_needs_it(
                         lambda run, suffix, **kwargs: {'passed': healthy('gateway') and healthy('hermes')})
     host = SimpleNamespace(suffix='', stage='staging', config={'profiles': []},
                            definition=lambda target: {'services': services})
+    build = tmp_path / 'deploy/cloud/.build'
+    build.mkdir(parents=True)
+    (build / 'production.json').write_text('{}')  # historical config has no records-writer contract
     receipt = {}
-    release.start(host, Path('/releases/candidate'), run, receipt)
+    release.start(host, tmp_path, run, receipt)
     assert receipt['native_ready']['official_native_ready'] and receipt['core_postcheck']['passed']
     order = [next(name for name in ('gateway', 'hermes') if name in call)
              for call in calls if call[0] == 'up' and ({'gateway', 'hermes'} & set(call))]

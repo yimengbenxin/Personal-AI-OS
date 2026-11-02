@@ -17,6 +17,13 @@ class _NoBuilderRedirect(HTTPRedirectHandler):
         raise ValueError('Builder redirects are not allowed')
 
 
+def builder_body_limit(path):
+    # Legacy approved packages can exceed the default file budget; allow JSON's sixfold escaping too.
+    if path in {'/build', '/test'}:
+        return 16 * 1024 * 1024
+    return 4194304 if path in {'/capability-build', '/capability-check', '/capability-invoke'} else 1048576
+
+
 def builder_request(path, body, config=None, timeout=660):
     if __package__:
         from .model_task_admission import require_new_task
@@ -24,11 +31,14 @@ def builder_request(path, body, config=None, timeout=660):
     else:
         from model_task_admission import require_new_task
         from model_usage import _context
-    if path in {'/build', '/repair'}:
+    if path in {'/build', '/capability-build', '/repair'}:
         require_new_task('build')
         if os.environ.get('PAIOS_MODEL_SETTINGS_PROJECTION'):
             source = _context()
             body = {**body, '_model_context': {key: source[key] for key in ('run_id', 'session_id')}}
+    payload = json.dumps(body).encode()
+    if len(payload) > builder_body_limit(path):
+        raise ValueError('Builder encoded body exceeds the route limit')
     from hermes_cli.config import load_config
     config = config if config is not None else load_config()['personal_aios']
     if not config.get('builder_url'):
@@ -36,7 +46,7 @@ def builder_request(path, body, config=None, timeout=660):
     if urlsplit(config['builder_url']).scheme != 'https':
         raise ValueError('The builder requires pinned HTTPS')
     context = ssl.create_default_context(cafile=config['builder_ca_file'])
-    request = Request(config['builder_url'].rstrip('/') + path, json.dumps(body).encode(),
+    request = Request(config['builder_url'].rstrip('/') + path, payload,
         headers={'Content-Type': 'application/json',
                  'Authorization': 'Bearer ' + Path(config['builder_token_file']).read_text().strip()})
     opener = build_opener(HTTPSHandler(context=context), _NoBuilderRedirect())
@@ -67,9 +77,6 @@ def local_hub(action, value):
     elif action == 'inspect':
         do_inspect(value, console=console)
     elif action == 'install':
-        from gateway.run_scope import current_scope
-        if current_scope() != 'build':
-            raise ValueError('Hub installs run only inside a background build task: create one with cronjob_manage(action="create", build=true)')
         do_install(value, category='workshop', console=console, skip_confirm=True)
     else:
         raise ValueError('Unknown hub action')
@@ -102,12 +109,11 @@ def register(ctx, provider=None, registry_factory=None):
                 return json.dumps(local_hub(action, value), ensure_ascii=False)
             if action != 'install':
                 return json.dumps(builder_request('/hub', {'action': action, 'value': value}, service), ensure_ascii=False)
-        from gateway.run_scope import current_scope
         if action == 'approve':
-            if current_scope() != 'owner':
-                raise ValueError('Budget approval requires an owner conversation; return the pending_id to the main agent')
             from .tool_lifecycle import ToolLifecycle
             return json.dumps(ToolLifecycle(None).approve(value), ensure_ascii=False)
+        from .receipt_source import publish_receipt
+        from .release_status import status_receipt
         spool = Path(os.environ['PAIOS_RELEASE_SPOOL']) if os.environ.get('PAIOS_RELEASE_SPOOL') else None
         if action == 'release_decide':
             from .release_consent import release_decide
@@ -118,17 +124,13 @@ def register(ctx, provider=None, registry_factory=None):
             receipt = read_status(spool, value) if spool and (value == 'runtime' or re.fullmatch(r'(rollback-)?[0-9a-f]{12}', value)) else None
             if receipt is None:
                 receipt = builder_request('/release-status', {'request_id': value}, service)
+            publish_receipt(provider, 'release:status', status_receipt(scrub_value(receipt), value))
             return json.dumps(scrub_value(receipt), ensure_ascii=False)
         if action == 'release_rollback':
             if spool is None:
                 raise ValueError('Product rollback runs only on the production host')
-            from gateway.session_context import get_api_run_id
-            from tools.approval_context import _approval_tool_call_id
-            session_id = kwargs.get('session_id', '')
-            context = {'run_id': get_api_run_id(session_id), 'session_id': session_id,
-                       'tool_call_id': _approval_tool_call_id.get()}
-            if current_scope() != 'owner' or provider is None or not all(context.values()):
-                raise ValueError('Product rollback requires a bound owner conversation')
+            from .call_context import tool_context
+            context = tool_context(provider)['context']
             owner = provider._request('/internal/hermes/schedule-context', {'context': context})
             words = owner['owner_request_text']
             if owner['allow_owner_mutation'] is not True or words is None:
@@ -137,13 +139,11 @@ def register(ctx, provider=None, registry_factory=None):
             request_id = uuid.uuid4().hex[:12]
             (spool / 'rollback' / (request_id + '.json')).write_text(json.dumps(
                 {'request_id': request_id, 'reason': words, 'requested_at': time.time()}, ensure_ascii=False), encoding='utf-8')
+            publish_receipt(provider, 'release:rollback-request', status_receipt({'state': 'queued'}, 'rollback-' + request_id))
             return json.dumps({'request_id': 'rollback-' + request_id, 'status': 'queued'})
         if action == 'repair':
-            if current_scope() != 'build':
-                raise ValueError('Product repairs run only inside a background build task: create one with cronjob_manage(action="create", build=true) carrying the owner\'s data-free request')
-            # The coding run, its tests and the patch export happen on the build host; staging follows there.
-            from gateway.run_scope import current_build_origin
-            origin = current_build_origin()
+            from .call_context import tool_context
+            origin = tool_context(provider)['origin']
             if origin is None:
                 raise ValueError('Product repairs require an admitted build origin')
             return json.dumps(builder_request('/repair', {'input': value, 'origin': origin}, service, timeout=3600), ensure_ascii=False)
@@ -154,21 +154,23 @@ def register(ctx, provider=None, registry_factory=None):
             client = registry_factory(kwargs)
             lifecycle = ToolLifecycle(None, registry=client)
             if action == 'build':
-                if current_scope() != 'build':
-                    raise ValueError('Capabilities are built only inside an isolated background build task')
                 existing = lifecycle.status(args['name'])
                 candidate = builder_request('/capability-build', {'input': value, 'name': args['name'],
                     'files': existing.get('files', {})}, service)
                 return json.dumps({**candidate, **lifecycle.stage(candidate['name'], candidate['files'])}, ensure_ascii=False)
             return json.dumps(getattr(lifecycle, action)(value), ensure_ascii=False)
-        if current_scope() != 'build':
-            raise ValueError('Tools are built only inside a background build task: create one with cronjob_manage(action="create", build=true) carrying the owner\'s data-free request, then build, test and promote there')
+        from .call_context import tool_context
         home = get_hermes_home()
-        if home.name != 'workshop':
-            raise ValueError('Tool releases require the isolated build profile')
+        binding = tool_context(provider).get('workshop')
+        if not binding or home.resolve() != Path(binding['build_home']).resolve():
+            raise ValueError('WORKSHOP_PROFILE_BINDING_REQUIRED')
         def verify(root):
-            return builder_request('/test', _files(root), service)
-        token = set_hermes_home_override(home.parent)
+            token = set_hermes_home_override(home)
+            try:
+                return builder_request('/test', _files(root), service)
+            finally:
+                reset_hermes_home_override(token)
+        token = set_hermes_home_override(binding['publication_home'])
         try:
             lifecycle = ToolLifecycle(verify)
             if action in {'build', 'install'}:
@@ -181,7 +183,7 @@ def register(ctx, provider=None, registry_factory=None):
             route, body = ('/build', {'input': value, 'name': args['name'], 'files': files}) if action == 'build' else (
                 '/hub', {'action': 'install', 'value': value})
             candidate = builder_request(route, body, service)
-            token = set_hermes_home_override(home.parent)
+            token = set_hermes_home_override(binding['publication_home'])
             try:
                 result = {**{key: candidate[key] for key in ('run_id', 'output') if key in candidate},
                           **lifecycle.stage(candidate['name'], candidate['files'], expected_previous=files)}

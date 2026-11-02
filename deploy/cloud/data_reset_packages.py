@@ -1,4 +1,4 @@
-"""Retain enabled package selections, with registry-compatible fresh recovery pins."""
+"""Retain enabled package selections; the deleted registry history is replaced by one recovery pin per enabled version."""
 import hashlib
 import json
 import os
@@ -27,13 +27,6 @@ def pins(state):
             for version in state['versions']]
 
 
-def history_rows(owner, path):
-    history = json.loads(Path(path).read_bytes())
-    require(isinstance(history, list), 'RESET_PACKAGE_HISTORY_INVALID')
-    expected = next((pins(state) for key,state in selections(owner) if key == Path(path).stem), [])
-    return sum(row not in expected for row in history)
-
-
 def publish(owner, target, history):
     from data_reset_manifest import save
     save(target, history)
@@ -58,30 +51,3 @@ def verify(owner):
         if value:
             target = registry/(key+'.json')
             require(target.exists() and json.loads(target.read_bytes()) == value, 'RESET_PACKAGE_PINS_MISSING')
-
-
-def rollback_available(registry, key, release):
-    previous = release['before']
-    if previous is None:
-        return True
-    relative = Path('versions')/key/previous['name']/previous['digest']
-    # Producer-owned versions can be pruned after the cut; image built-ins are outside this tree.
-    return (Path(previous['root']).parts[-5:] != ('capability-registry', *relative.parts)
-            or (registry/relative).is_dir())
-
-
-def restore(owner, displace):
-    """Keep cut releases; pin only live selections without an available matching release."""
-    registry = Path(owner)/'central-storage/capability-registry'
-    for key,state in selections(owner):
-        target = registry/(key+'.json')
-        history = json.loads(target.read_bytes()) if target.exists() else []
-        require(isinstance(history, list), 'RESET_PACKAGE_HISTORY_INVALID')
-        missing = [pin for pin in pins(state) if not any(
-            row['name'] == pin['name'] and row['after']['digest'] == pin['after']['digest']
-            and not row['reverted'] and row['state'] != 'aborted'
-            and rollback_available(registry, key, row) for row in history)]
-        if missing:
-            # Preserve the exact cut inode for normal restore checks and interrupted retries.
-            displace(target, 'owner')
-            publish(owner, target, history+missing)

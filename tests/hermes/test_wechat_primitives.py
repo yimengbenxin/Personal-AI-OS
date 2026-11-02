@@ -86,6 +86,41 @@ def test_primitive_cli_contract(tmp_path, swift_module_cache, name, count, malfo
         assert "usage" not in result
 
 
+@pytest.fixture(scope="module")
+def wechat_in_background(tmp_path_factory, swift_module_cache):
+    """The AX primitives built against a stand-in WeChat that runs but is never frontmost (the probe itself)."""
+    folder = tmp_path_factory.mktemp("wechat-in-background")
+    support = (SCRIPTS / "Support.swift").read_text()
+    for real, stand_in in [
+        ('NSRunningApplication.runningApplications(withBundleIdentifier: "com.tencent.xinWeChat").first',
+         "Optional(NSRunningApplication.current)"),
+        ("try frontmostPID() == app.processIdentifier", "false"),
+    ]:
+        assert support.count(real) == 1
+        support = support.replace(real, stand_in)
+    (folder / "Support.swift").write_text(support)
+    binaries = {}
+    for name in ("ax-read", "ax-write"):
+        binaries[name] = folder / name
+        compiled = subprocess.run(
+            ["/usr/bin/swiftc", "-module-cache-path", str(swift_module_cache), str(folder / "Support.swift"),
+             str(SCRIPTS / "AX.swift"), str(SCRIPTS / f"{name}.swift"), "-o", str(binaries[name])],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert compiled.returncode == 0, compiled.stderr
+    return binaries
+
+
+def test_reading_wechat_ax_never_needs_the_front_but_writing_does(wechat_in_background):
+    # RQ-145: a read or check observes WeChat where it is, so it never has a reason to activate or click.
+    read = subprocess.run([str(wechat_in_background["ax-read"])], capture_output=True, text=True, timeout=10)
+    payload = json.loads(read.stdout)
+    assert "frontmost" not in read.stdout
+    assert payload["ok"] or "Accessibility permission required" in payload["error"]
+    write = invoke(wechat_in_background["ax-write"], ["search", "搜索", "fixture"], 1)
+    assert "WeChat is not frontmost; no input posted" in write["error"]
+
+
 def permission_node(text="", role="AXWindow", subrole="AXDialog", children=()):
     return dict(role=role, subrole=subrole, text=text, children=list(children))
 

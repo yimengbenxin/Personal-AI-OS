@@ -141,7 +141,7 @@ protected('livekit.yaml', json.dumps(config, indent=2) + '\n')
 # Empty optional files satisfy Compose binds without enabling a provider.
 # An empty bark-device leaves the offline push unprovisioned, as on the Mac.
 optional = ['tavily.key'] + ([] if args.staging else ['agentbay.key', 'agentbay.adbkey', 'agentbay.adbkey.pub', 'bark-device', 'vidu.key'])
-optional += ['deepseek.key', 'siliconflow.key', 'dashscope.key', 'amap.key', 'bark-key',
+optional += ['deepseek.key', 'siliconflow.key', 'opencode.key', 'dashscope.key', 'amap.key', 'bark-key',
              'cold-webdav.password', 'owner-mac-relay.json']
 for name in optional:
     missing(name, '')

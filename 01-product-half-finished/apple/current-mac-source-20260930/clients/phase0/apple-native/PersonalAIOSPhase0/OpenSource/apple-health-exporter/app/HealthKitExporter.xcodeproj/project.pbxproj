@@ -102,6 +102,7 @@
 		B10000000000000000000008 /* AssistantViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000008 /* AssistantViewModel.swift */; };
 		B10000000000000000000009 /* AssistantView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000009 /* AssistantView.swift */; };
 		E41800000000000000000003 /* AssistantVoiceEnrollmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E41800000000000000000004 /* AssistantVoiceEnrollmentTests.swift */; };
+		61579084062E4B7D8ED8E64A /* AssistantHealthObserverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 332BCE40261B4EF4B42932F5 /* AssistantHealthObserverTests.swift */; };
 		B1000000000000000000000A /* AssistantSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000A /* AssistantSessionTests.swift */; };
 		B1000000000000000000000B /* LiveKitSessionAdapterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000B /* LiveKitSessionAdapterTests.swift */; };
 		B1000000000000000000000C /* LocationServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000000C /* LocationServiceTests.swift */; };
@@ -249,6 +250,7 @@
 		AC2010000000000000000003 /* AssistantActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000003 /* AssistantActivityTests.swift */; };
 		AC2010000000000000000004 /* activity-update.fixtures.json in Resources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000004 /* activity-update.fixtures.json */; };
 		AC2010000000000000000005 /* activity-update.fixtures.json in Resources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000004 /* activity-update.fixtures.json */; };
+		A61000000000000000000001 /* WatchOnboardingUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A61000000000000000000002 /* WatchOnboardingUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -282,6 +284,7 @@
 		};
 		AC7100000000000000000021 /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy; containerPortal = A40000000000000000000001 /* Project object */; proxyType = 1; remoteGlobalIDString = AC7100000000000000000030; remoteInfo = YimiCallActivity; };
 		E7A000000000000000000041 /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy; containerPortal = A40000000000000000000001 /* Project object */; proxyType = 1; remoteGlobalIDString = E7A000000000000000000030; remoteInfo = YimiWatchWidgets; };
+		A61000000000000000000008 /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy; containerPortal = A40000000000000000000001 /* Project object */; proxyType = 1; remoteGlobalIDString = D50000000000000000000001; remoteInfo = PersonalAIOSWatch; };
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -372,6 +375,7 @@
 		B20000000000000000000008 /* AssistantViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantViewModel.swift; sourceTree = "<group>"; };
 		B20000000000000000000009 /* AssistantView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantView.swift; sourceTree = "<group>"; };
 		E41800000000000000000004 /* AssistantVoiceEnrollmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantVoiceEnrollmentTests.swift; sourceTree = "<group>"; };
+		332BCE40261B4EF4B42932F5 /* AssistantHealthObserverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantHealthObserverTests.swift; sourceTree = "<group>"; };
 		B2000000000000000000000A /* AssistantSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantSessionTests.swift; sourceTree = "<group>"; };
 		B2000000000000000000000B /* LiveKitSessionAdapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveKitSessionAdapterTests.swift; sourceTree = "<group>"; };
 		B2000000000000000000000C /* LocationServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationServiceTests.swift; sourceTree = "<group>"; };
@@ -510,6 +514,8 @@
 		AC2020000000000000000002 /* YimiActivityCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiActivityCard.swift; sourceTree = "<group>"; };
 		AC2020000000000000000003 /* AssistantActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantActivityTests.swift; sourceTree = "<group>"; };
 		AC2020000000000000000004 /* activity-update.fixtures.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Tests/Fixtures/activity-update.fixtures.json; sourceTree = SOURCE_ROOT; };
+		A61000000000000000000002 /* WatchOnboardingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchOnboardingUITests.swift; sourceTree = "<group>"; };
+		A61000000000000000000003 /* PersonalAIOSWatchUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PersonalAIOSWatchUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -563,6 +569,7 @@
 		};
 		AC7100000000000000000025 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		E7A000000000000000000023 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A61000000000000000000006 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -593,6 +600,7 @@
 				A70000000000000000000005 /* Products */,
 				C30000000000000000000001 /* Shared */,
 				C30000000000000000000003 /* WatchTests */,
+				A61000000000000000000004 /* WatchUITests */,
 				D30000000000000000000001 /* WatchApp */,
 				D30000000000000000000002 /* WatchShared */,
 				D30000000000000000000003 /* UITests */,
@@ -739,6 +747,7 @@
 				A2000000000000000000000B /* ContractTests.swift */,
 				A2000000000000000000000C /* PersistenceSyncTests.swift */,
 				A2000000000000000000000D /* RetryBackfillTests.swift */,
+				332BCE40261B4EF4B42932F5 /* AssistantHealthObserverTests.swift */,
 				B2000000000000000000000A /* AssistantSessionTests.swift */,
 				E41800000000000000000004 /* AssistantVoiceEnrollmentTests.swift */,
 				B2000000000000000000000B /* LiveKitSessionAdapterTests.swift */,
@@ -776,6 +785,7 @@
 				A20000000000000000000011 /* HealthKitExporterTests.xctest */,
 				D2000000000000000000001A /* PersonalAIOSWatch.app */,
 				D2000000000000000000001B /* PersonalAIOSWatchTests.xctest */,
+				A61000000000000000000003 /* PersonalAIOSWatchUITests.xctest */,
 				E7A00000000000000000000A /* YimiWatchWidgets.appex */,
 				D2000000000000000000001D /* HealthKitExporterUITests.xctest */,
 			);
@@ -886,6 +896,12 @@
 		};
 		AC7100000000000000000020 /* CallActivity */ = {isa = PBXGroup; children = (AC7100000000000000000012 /* CallActivityAttributes.swift */, AC7100000000000000000013 /* YimiCallActivity.swift */, AC7100000000000000000014 /* Info.plist */, ); path = CallActivity; sourceTree = "<group>"; };
 		E7A000000000000000000050 /* WatchWidget */ = {isa = PBXGroup; children = (E7A000000000000000000006 /* YimiWatchWidget.swift */, E7A000000000000000000007 /* YimiWatchWidgetViews.swift */, E7A000000000000000000008 /* Info.plist */, E7A000000000000000000009 /* YimiWatchWidgets.entitlements */, ); path = WatchWidget; sourceTree = "<group>"; };
+		A61000000000000000000004 /* WatchUITests */ = {
+			isa = PBXGroup;
+			children = (A61000000000000000000002 /* WatchOnboardingUITests.swift */, );
+			path = WatchUITests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -991,6 +1007,17 @@
 		};
 		AC7100000000000000000030 /* YimiCallActivity */ = {isa = PBXNativeTarget; buildConfigurationList = AC7100000000000000000031; buildPhases = (AC7100000000000000000024 /* Sources */, AC7100000000000000000025 /* Frameworks */, AC7100000000000000000026 /* Resources */, ); buildRules = (); dependencies = (); name = YimiCallActivity; productName = YimiCallActivity; productReference = AC7100000000000000000016 /* YimiCallActivity.appex */; productType = "com.apple.product-type.app-extension"; };
 		E7A000000000000000000030 /* YimiWatchWidgets */ = {isa = PBXNativeTarget; buildConfigurationList = E7A000000000000000000031; buildPhases = (E7A000000000000000000022 /* Sources */, E7A000000000000000000023 /* Frameworks */, E7A000000000000000000024 /* Resources */, ); buildRules = (); dependencies = (); name = YimiWatchWidgets; productName = YimiWatchWidgets; productReference = E7A00000000000000000000A /* YimiWatchWidgets.appex */; productType = "com.apple.product-type.app-extension"; };
+		A61000000000000000000010 /* PersonalAIOSWatchUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A61000000000000000000011;
+			buildPhases = (A61000000000000000000005 /* Sources */, A61000000000000000000006 /* Frameworks */, A61000000000000000000007 /* Resources */, );
+			buildRules = ();
+			dependencies = (A61000000000000000000009 /* PBXTargetDependency */, );
+			name = PersonalAIOSWatchUITests;
+			productName = PersonalAIOSWatchUITests;
+			productReference = A61000000000000000000003 /* PersonalAIOSWatchUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -1017,6 +1044,7 @@
 						CreatedOnToolsVersion = 26.6;
 						TestTargetID = D50000000000000000000001;
 					};
+					A61000000000000000000010 = {CreatedOnToolsVersion = 26.6; TestTargetID = D50000000000000000000001; };
 					D50000000000000000000003 = {
 						CreatedOnToolsVersion = 26.6;
 						TestTargetID = A50000000000000000000001;
@@ -1048,6 +1076,7 @@
 				A50000000000000000000002 /* HealthKitExporterTests */,
 				D50000000000000000000001 /* PersonalAIOSWatch */,
 				D50000000000000000000002 /* PersonalAIOSWatchTests */,
+				A61000000000000000000010 /* PersonalAIOSWatchUITests */,
 				D50000000000000000000003 /* HealthKitExporterUITests */,
 			);
 		};
@@ -1108,6 +1137,7 @@
 		};
 		AC7100000000000000000026 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AC7100000000000000000006 /* Assets.xcassets in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
 		E7A000000000000000000024 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (E7A00000000000000000001B /* Assets.xcassets in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A61000000000000000000007 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -1244,6 +1274,7 @@
 				A1000000000000000000000B /* ContractTests.swift in Sources */,
 				A1000000000000000000000C /* PersistenceSyncTests.swift in Sources */,
 				A1000000000000000000000D /* RetryBackfillTests.swift in Sources */,
+				61579084062E4B7D8ED8E64A /* AssistantHealthObserverTests.swift in Sources */,
 				B1000000000000000000000A /* AssistantSessionTests.swift in Sources */,
 				E41800000000000000000003 /* AssistantVoiceEnrollmentTests.swift in Sources */,
 				B1000000000000000000000B /* LiveKitSessionAdapterTests.swift in Sources */,
@@ -1335,6 +1366,7 @@
 		};
 		AC7100000000000000000024 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AC7100000000000000000003 /* CallActivityAttributes.swift in Sources */, AC7100000000000000000004 /* YimiCallActivity.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 		E7A000000000000000000022 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (E7A000000000000000000016 /* YimiWatchWidget.swift in Sources */, E7A000000000000000000017 /* YimiWatchWidgetViews.swift in Sources */, E7A000000000000000000018 /* WatchWidgetSnapshot.swift in Sources */, E7A000000000000000000019 /* WatchDeepLink.swift in Sources */, E7A00000000000000000001A /* YimiDesign.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		A61000000000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A61000000000000000000001 /* WatchOnboardingUITests.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1360,6 +1392,7 @@
 		};
 		AC7100000000000000000022 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = AC7100000000000000000030 /* YimiCallActivity */; targetProxy = AC7100000000000000000021 /* PBXContainerItemProxy */; };
 		E7A000000000000000000042 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = E7A000000000000000000030 /* YimiWatchWidgets */; targetProxy = E7A000000000000000000041 /* PBXContainerItemProxy */; };
+		A61000000000000000000009 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = D50000000000000000000001 /* PersonalAIOSWatch */; targetProxy = A61000000000000000000008 /* PBXContainerItemProxy */; };
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -1443,7 +1476,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0;
 				PRODUCT_MODULE_NAME = HealthKitExporter;
 				PRODUCT_NAME = PersonalAIOSPhase0;
@@ -1468,7 +1501,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0;
 				PRODUCT_MODULE_NAME = HealthKitExporter;
 				PRODUCT_NAME = PersonalAIOSPhase0;
@@ -1626,7 +1659,7 @@
 				INFOPLIST_FILE = CallActivity/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.callactivity;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1649,7 +1682,7 @@
 				INFOPLIST_FILE = CallActivity/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.callactivity;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1672,7 +1705,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WatchWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.watch.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -1694,13 +1727,41 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WatchWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.watch.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		A61000000000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.watch.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				TEST_TARGET_NAME = PersonalAIOSWatch;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		A61000000000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.watch.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				TEST_TARGET_NAME = PersonalAIOSWatch;
 				WATCHOS_DEPLOYMENT_TARGET = 10.0;
 			};
 			name = Release;
@@ -1764,6 +1825,7 @@
 		};
 		AC7100000000000000000031 /* Build configuration list for PBXNativeTarget "YimiCallActivity" */ = {isa = XCConfigurationList; buildConfigurations = (AC7100000000000000000032 /* Debug */, AC7100000000000000000033 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		E7A000000000000000000031 /* Build configuration list for PBXNativeTarget "YimiWatchWidgets" */ = {isa = XCConfigurationList; buildConfigurations = (E7A000000000000000000032 /* Debug */, E7A000000000000000000033 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A61000000000000000000011 /* Build configuration list for PBXNativeTarget "PersonalAIOSWatchUITests" */ = {isa = XCConfigurationList; buildConfigurations = (A61000000000000000000012 /* Debug */, A61000000000000000000013 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */

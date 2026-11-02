@@ -223,7 +223,7 @@ final class RetryBackfillTests: XCTestCase {
                       "latestRecordAt": "2026-07-21T11:30:00.000Z",
                       "activeRecordCount": 42,
                       "domains": {
-                        "recovery": {"state":"current","recordCount":10,"latestRecordAt":"2026-07-21T11:30:00.000Z"},
+                        "recovery": {"state":"future_state","future_field":true,"recordCount":10,"latestRecordAt":"2026-07-21T11:30:00.000Z"},
                         "sleep": {"state":"current","recordCount":8,"latestRecordAt":"2026-07-21T06:00:00.000Z"},
                         "activity": {"state":"current","recordCount":20,"latestRecordAt":"2026-07-21T10:00:00.000Z"},
                         "workouts": {"state":"current","recordCount":4,"latestRecordAt":"2026-07-21T09:00:00.000Z"}
@@ -244,6 +244,7 @@ final class RetryBackfillTests: XCTestCase {
         XCTAssertEqual(status.state, .current)
         XCTAssertEqual(status.activeRecordCount, 42)
         XCTAssertEqual(status.domains.workouts.recordCount, 4)
+        XCTAssertEqual(status.domains.recovery.state, .unknown)
     }
 
     func testDuplicateRequestsRetainIdempotencyKey() async {

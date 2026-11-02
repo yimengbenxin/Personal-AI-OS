@@ -71,8 +71,7 @@ export class MeetingRuntime {
     const glasses=(await this.host.connected(source.principal_id)).filter(source=>source.device_type==='glasses');
     check(glasses.length===1,'MEETING_GLASSES_REQUIRED',409);
     this.host.observations.evidence(source.principal_id,source.device_id);
-    const workspace=await this.session.select(source.principal_id,source.device_id,glasses[0]!.device_id,input);
-    await this.capture(workspace,true);
+    await this.session.select(source.principal_id,source.device_id,glasses[0]!.device_id,input);
   }
   async disconnected(source:RegisteredDevice,reason:string){
     this.host.observations.disconnected(source.principal_id,source.device_id);

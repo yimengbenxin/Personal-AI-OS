@@ -1,3 +1,5 @@
+import {ModelSettingsAuthority} from '../../../services/personal-aios-integration/src/model-settings.ts';
+import {resolveModelSettingsVideo} from '../../../services/personal-aios-integration/src/model-settings-video-runtime.ts';
 import { makeMacProductResourceFixture } from './mac-product-resource-fixture.ts';
 import { strict as assert } from 'node:assert';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,39 +62,79 @@ const PUBLIC_PATHS = Object.freeze([
 ]);
 const errorAsync = async (): Promise<never> => { throw new Error('OWNER_PORT_NOT_CALLED'); };
 
-test('production handoff keeps the designated Watch authority for pair read, register, replace and revoke',async t=>{
+test('production handoff keeps the designated Watch authority and captures a rotated session from its source',async t=>{
   const scratch=fileURLToPath(new URL('../../../../../.scratch/',import.meta.url));
   mkdirSync(scratch,{recursive:true});const root=mkdtempSync(join(scratch,'d5-watch-'));
   const resources=makeMacProductResourceFixture(root);t.after(()=>resources.cleanup());
   const identity=createProductionRealtimeIdentityPort({clock:{now:()=>new Date().toISOString() as never}});
   const userId='01952f00-0000-7000-8000-000000000501',deviceId='01952f00-0000-7000-8000-000000000502';
   const continuityId=identity.createContinuityId({userId,requestId:'watch-continuity'});
-  const session=identity.createSessionRef({continuityId,userId,requestId:'watch-session'}) as Record<string,unknown>;
-  const lease=identity.createDeviceLeaseRef({sessionRef:session as never,deviceId,requestId:'watch-primary'}) as Record<string,unknown>;
+  const session=identity.createSessionRef({continuityId,userId,requestId:'watch-session'}) as Record<string,any>;
+  const lease=identity.createDeviceLeaseRef({sessionRef:session as never,deviceId,requestId:'watch-primary'}) as Record<string,any>;
   const observedAt=new Date().toISOString(),expiresAt=new Date(Date.now()+3600000).toISOString();
   const policy={ref_type:'PolicyDecision',ref_id:userId};
-  const paired={device_id:deviceId,user_id:userId,device_class:'iphone',recipient_public_key:Buffer.alloc(32,7).toString('base64url'),
-    device_credential_ref:{ref_type:'DeviceCredential',ref_id:deviceId},media:['data'],paired_at:observedAt,
+  const paired:Record<string,any>={device_id:deviceId,user_id:userId,device_class:'iphone',status:'active',watch_binding:null,watch_token_sha256:null,
+    watch_token_expires_at:null,watch_token_revoked:false,recipient_public_key:Buffer.alloc(32,7).toString('base64url'),
+    device_credential_ref:{ref_type:'DeviceCredential',ref_id:deviceId},media:['audio','data'],paired_at:observedAt,
     governance:{purpose_scopes:['cycling_assistant'],consent_record_refs:[{ref_type:'ConsentRecord',ref_id:userId}],
       policy_decision_refs:[policy],purpose_token_refs:[{ref_type:'PurposeToken',ref_id:userId}],
-      capability_grant_refs:[{ref_type:'CapabilityGrant',ref_id:userId}]}};
+      capability_grant_refs:[{ref_type:'CapabilityGrant',ref_id:userId}]},principal_ref:userId};
   const primary={observed_at:observedAt,realtime_session_ref:session,session_object_version:'1',session_payload_sha256:session.canonical_payload_sha256,
     session_state:'active',continuity_state:'active',continuity_expires_at:expiresAt,active_device_lease_ref:lease,active_device_id:deviceId,
     session_user_id:userId,session_continuity_id:continuityId,session_continuity_ref:{},iphone_device_lease_ref:lease,
     iphone_lease_object_version:'1',iphone_lease_payload_sha256:lease.canonical_payload_sha256,iphone_session_ref:session,
     iphone_session_ref_id:session.ref_id,iphone_device_id:deviceId,iphone_state:'active',iphone_user_id:userId,
     iphone_continuity_id:continuityId,iphone_continuity_ref:{},iphone_expires_at:expiresAt,iphone_revocable:true,
-    capabilities:['data'],purpose:'cycling_assistant',iphone_lease_version:'1',iphone_fencing_token:'1',policy_decision_ref:policy,
+    capabilities:['audio','data'],purpose:'cycling_assistant',iphone_lease_version:'1',iphone_fencing_token:'1',policy_decision_ref:policy,
     capability_scope:{},purpose_scope:{},policy_binding:{}};
+  const rotatedContinuityId=identity.createContinuityId({userId,requestId:'watch-continuity-2'});
+  const rotatedSession=identity.createSessionRef({continuityId:rotatedContinuityId,userId,requestId:'watch-session-2'}) as Record<string,any>;
+  const rotatedLease=identity.createDeviceLeaseRef({sessionRef:rotatedSession as never,deviceId,requestId:'watch-primary-2'}) as Record<string,any>;
+  const rotatedPrimary={...primary,realtime_session_ref:rotatedSession,session_payload_sha256:rotatedSession.canonical_payload_sha256,
+    active_device_lease_ref:rotatedLease,session_continuity_id:rotatedContinuityId,iphone_device_lease_ref:rotatedLease,
+    iphone_lease_payload_sha256:rotatedLease.canonical_payload_sha256,iphone_session_ref:rotatedSession,
+    iphone_session_ref_id:rotatedSession.ref_id,iphone_continuity_id:rotatedContinuityId};
+  let activeSession=session,activeLease=lease,activePrimary=primary,credentialSessionReads=0;
   const bindings:Record<string,any>[]=[],leases=new Map<string,Record<string,any>>(),ledger=new Map<string,Record<string,any>>();
   const primaryCalls:unknown[]=[];
+  const leaseRecord=(sessionRef:Record<string,any>,leaseRef:Record<string,any>,continuity:string)=>({
+    lease_ref_id:leaseRef.ref_id,device_lease_ref:leaseRef,lease_object_version:leaseRef.object_version,
+    lease_payload_sha256:leaseRef.canonical_payload_sha256,realtime_session_ref:sessionRef,continuity_ref:{},
+    session_ref_id:sessionRef.ref_id,continuity_id:continuity,user_id:userId,device_id:deviceId,state:'active',
+    capabilities:['audio','data'],purpose:'cycling_assistant',issued_at:observedAt,expires_at:expiresAt,revocable:true,
+    lease_version:'1',fencing_token:'1',policy_decision_ref:policy});
+  leases.set(lease.ref_id,leaseRecord(session,lease,continuityId));
+  leases.set(rotatedLease.ref_id,leaseRecord(rotatedSession,rotatedLease,rotatedContinuityId));
+  const currentBindingRow=()=>{
+    const activeContinuity=activeSession.ref_id===session.ref_id?continuityId:rotatedContinuityId;
+    return {s_session_ref_id:activeSession.ref_id,s_realtime_session_ref:activeSession,s_session_object_version:activeSession.object_version,
+      s_session_payload_sha256:activeSession.canonical_payload_sha256,s_continuity_ref:{},s_user_id:userId,s_continuity_id:activeContinuity,
+      s_state:'active',s_continuity_state:'active',s_connection_epoch:'1',s_continuity_expires_at:expiresAt,
+      s_last_accepted_activity_at:observedAt,s_active_device_id:deviceId,s_active_device_lease_ref:activeLease,
+      s_binding:{state:'connected',realtimeSessionRef:activeSession,deviceLeaseRef:activeLease,
+        continuityId:activeContinuity,deviceId,connectionEpoch:'1'},s_revision:'1',s_updated_at:observedAt,
+      l_lease_ref_id:activeLease.ref_id,l_device_lease_ref:activeLease,l_lease_object_version:activeLease.object_version,
+      l_lease_payload_sha256:activeLease.canonical_payload_sha256,l_realtime_session_ref:activeSession,l_continuity_ref:{},
+      l_session_ref_id:activeSession.ref_id,l_continuity_id:activeContinuity,l_user_id:userId,l_device_id:deviceId,l_state:'active',
+      l_capabilities:['audio','data'],l_purpose:'cycling_assistant',l_issued_at:observedAt,l_expires_at:expiresAt,
+      l_revocable:true,l_lease_version:'1',l_fencing_token:'1',l_policy_decision_ref:policy};
+  };
   const query=async(sql:string,v:any[]=[])=>{
     let rows:Record<string,any>[]=[];
     if(sql.includes("FROM paired_devices WHERE status = 'active'"))rows=[paired];
+    else if(sql.includes('FROM paired_devices WHERE user_id=$1 AND device_id=$2'))rows=[{...paired,observed_at:observedAt}];
+    else if(sql.includes('FROM paired_devices WHERE watch_token_sha256=$1'))rows=[paired];
     else if(sql.includes('FROM paired_devices WHERE device_id = $1')){primaryCalls.push(v[0]);rows=[{device_id:deviceId}];}
     else if(/^(?:BEGIN|COMMIT|ROLLBACK|SET TRANSACTION|LISTEN |UNLISTEN )/u.test(sql))return {rows:[],rowCount:0};
-    else if(sql.startsWith('SELECT s.user_id, il.device_id'))rows=v[0]===session.ref_id&&v[1]===lease.ref_id?[{user_id:userId,device_id:deviceId,realtime_session_ref:session,device_lease_ref:lease,observed_at:observedAt}]:[];
-    else if(sql.includes('FROM realtime_sessions AS s'))rows=[primary];
+    else if(sql.startsWith('SELECT realtime_session_ref, active_device_lease_ref FROM realtime_sessions WHERE user_id=$1')){
+      credentialSessionReads++;
+      if(credentialSessionReads===2){activeSession=rotatedSession;activeLease=rotatedLease;activePrimary=rotatedPrimary;}
+      rows=[{realtime_session_ref:activeSession,active_device_lease_ref:activeLease}];
+    }else if(sql.startsWith('SELECT s.session_ref_id FROM realtime_sessions AS s'))rows=v[0]===activeSession.ref_id?[{session_ref_id:activeSession.ref_id}]:[];
+    else if(sql.includes('s_session_ref_id'))rows=[currentBindingRow()];
+    else if(sql.startsWith('SELECT s.user_id, il.device_id'))rows=v[0]===activeSession.ref_id&&v[1]===activeLease.ref_id?
+      [{user_id:userId,device_id:deviceId,realtime_session_ref:activeSession,device_lease_ref:activeLease,observed_at:observedAt}]:[];
+    else if(sql.includes('FROM realtime_sessions AS s'))rows=[activePrimary];
     else if(sql.startsWith('INSERT INTO idempotency_ledger')){
       const row={scope:v[0],idempotency_key:v[1],request_hash:v[2],status:'in_flight'};ledger.set(v[1],row);rows=[row];
     }else if(sql.startsWith('UPDATE idempotency_ledger')){
@@ -116,6 +158,11 @@ test('production handoff keeps the designated Watch authority for pair read, reg
     else if(/FROM device_leases (?:AS wl )?WHERE lease_ref_id/u.test(sql))rows=[leases.get(v[0])!];
     else if(sql.startsWith('UPDATE device_leases SET state = \'released\'')){
       Object.assign(leases.get(v[0])!,{state:'released',released_at:observedAt});return {rows:[],rowCount:1};
+    }else if(sql.startsWith('UPDATE paired_devices SET watch_binding=')){
+      paired.watch_binding=JSON.parse(v[1]);
+      if(v[2]===true)paired.watch_token_revoked=true;
+      else{paired.watch_token_sha256=null;paired.watch_token_expires_at=null;paired.watch_token_revoked=false;}
+      return {rows:[],rowCount:1};
     }else if(sql.startsWith('UPDATE apple_physical_canary_bindings')){
       const row=bindings.find(row=>row.binding_id===v[0])!;
       if(sql.includes('SET state ='))Object.assign(row,{state:'revoked',revoked_at:observedAt,receipt_jcs:v[1],canonical_payload_sha256:v[2]});
@@ -134,8 +181,8 @@ test('production handoff keeps the designated Watch authority for pair read, reg
   const control=await createRayneoPersistentPublicControl({...handoff.publicControl,persistentPublicPorts:{...handoff.publicControl.persistentPublicPorts!,
     edge:{authorize:async()=>undefined},bearer:{authorize:async()=>({principal:userId,deviceId})},
     participant:{connect:errorAsync,disconnect:async()=>undefined,snapshot:()=>({connected:false,transportState:'disconnected'}),close:async()=>undefined} as never}});
-  t.after(async()=>{await control.close();await handoff.launcherInput.owner.close();});
-  const readWire={operation:'watch_binding',realtime_session_ref:session,iphone_device_lease_ref:lease};
+  t.after(async()=>{await control.close();});
+  const readWire={operation:'watch_binding'};
   const route=async(wire:Record<string,unknown>,read=false,authenticated=true)=>{
     const bytes=Buffer.from(JSON.stringify(wire)),request=Readable.from([bytes]);
     Object.assign(request,{method:'POST',url:'/v1/realtime/watch-binding'+(read?'/read':''),socket:{remoteAddress:'127.0.0.1'},
@@ -147,20 +194,32 @@ test('production handoff keeps the designated Watch authority for pair read, reg
   assert.deepEqual(await route(readWire,true),{status:200,body:{operation:'watch_binding',pair_state:{pair_version:'0',status:'absent',requires_rebind:false},binding:null}});
   assert.equal((await route(readWire,true,false)).status,401);
   assert.equal((await route({...readWire,action:'register'},true)).status,422);
-  for(const changed of [
-    {realtime_session_ref:identity.createSessionRef({continuityId,userId,requestId:'stale-session'})},
-    {iphone_device_lease_ref:identity.createDeviceLeaseRef({sessionRef:session as never,deviceId,requestId:'wrong-lease'})},
-  ])assert.deepEqual(await route({...readWire,...changed},true),{status:403,body:{error:'APPLE_FORMAL_WATCH_AUTHORITY_MISMATCH'}});
+  for(const retired of [
+    {realtime_session_ref:session},
+    {iphone_device_lease_ref:lease},
+  ])assert.equal((await route({...readWire,...retired},true)).status,422);
+  let rotatedPairReceipt:Record<string,any>|undefined;
   for(const [index,action] of ['register','replace','revoke'].entries()){
-    const wire={operation:'watch_binding',action,request_id:'watch-'+action,idempotency_key:'watch-'+action,realtime_session_ref:session,
-      iphone_device_lease_ref:lease,expected_pair_version:String(index),...(action==='revoke'?{}:{installation_id:randomUUID(),ttl_seconds:600})};
+    const wire={operation:'watch_binding',action,request_id:'watch-'+action,idempotency_key:'watch-'+action,
+      expected_pair_version:String(index),...(action==='revoke'?{}:{installation_id:randomUUID()})};
     const result=await route(wire);assert.equal(result.status,200,JSON.stringify(result.body));const receipt=result.body.binding;
+    if(action==='replace')rotatedPairReceipt=receipt;
     assert.equal(receipt.pairVersion,String(index+1));assert.equal(receipt.status,action==='revoke'?'revoked':'active');
     assert.equal(receipt.iphone.deviceId,deviceId);assert.equal(receipt.principalRef,userId);
     assert.deepEqual(await route(readWire,true),{status:200,body:{operation:'watch_binding',
       pair_state:{pair_version:String(index+1),status:receipt.status,requires_rebind:action==='revoke'},binding:action==='revoke'?null:receipt}});
   }
-  assert.deepEqual(primaryCalls,Array(9).fill(deviceId));
+  assert.deepEqual(primaryCalls,Array(10).fill(deviceId));
+  assert.ok(rotatedPairReceipt);
+  const revokedReceipt=paired.watch_binding,token=Buffer.alloc(32,9).toString('base64url');
+  paired.watch_binding=rotatedPairReceipt;paired.watch_token_sha256=createHash('sha256').update(token).digest('hex');
+  paired.watch_token_expires_at=new Date(Date.now()+3600000).toISOString();paired.watch_token_revoked=false;credentialSessionReads=0;
+  const watch=handoff.publicControl.composition.watch;assert.ok(watch);
+  const context=await watch.authenticate(token);
+  assert.equal(credentialSessionReads,4,'entrypoint selection reads S1, then source issuance and capture read S2');
+  assert.equal(context.source.device_id,rotatedPairReceipt.watch.deviceId);
+  assert.equal(context.session,rotatedContinuityId,'the returned Watch context must come from its S2-issued source');
+  paired.watch_binding=revokedReceipt;paired.watch_token_revoked=true;
 });
 
 test('owner Mac relay configuration fails before paired-device listener allocation', async t => {
@@ -251,32 +310,34 @@ test('avatar requires a paired owner-protected canonical token and an HTTPS orig
   }finally{fixture.cleanup();}
 });
 
-test('enabled video requires the component contract and a protected key; absence explicitly disables it',()=>{
-  const fixture=makeMacProductResourceFixture(),path=`${fixture.root}/vidu-key`;
-  const video_call={provider:'vidu_component' as const,api_key_file:path,base_url:'https://video.invalid',avatar_id:'operator-asset',component_model:'configured-component-model',action_library_id:'operator-library'};
+function videoJournalFixture(path:string,authority:ModelSettingsAuthority){
+  return createViduLiveJournal(path,{retain:(id,revision)=>authority.retainVideoRoute(id,revision),release:id=>authority.releaseVideoRoute(id),
+    key:revision=>resolveModelSettingsVideo(authority,{avatar_id:'fixture',action_library_id:'fixture'},revision).apiKey});
+}
+
+function videoSettingsFixture(root:string){
+  const authority=ModelSettingsAuthority.open(join(root,'model-settings'),{environment_id:'fixture',master_key:Buffer.alloc(32,7)});
+  authority.bootstrap({providers:[{id:'video',display_name:'video',wire_protocol:'vidu_component',base_url:'https://renderer.invalid',credential_ref:'video-key'}],
+    roles:[{id:'video.generate',profile:'owner',provider_ref:'video',model_id:'configured-component-model',parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}]},
+    {'video-key':'offline-fixture-key'});
+  return authority;
+}
+
+test('enabled video resolves provider and key only from model settings; absence explicitly disables it',()=>{
+  const fixture=makeMacProductResourceFixture(),authority=videoSettingsFixture(fixture.root);
+  const video_call={avatar_id:'operator-asset',action_library_id:'operator-library'},configuration={...fixture.config,video_call};
   try{
-    writeFileSync(path,'offline-vidu-key\n',{mode:0o600});
-    const resources=createConfiguredProductResources({...fixture.config,video_call});
-    assert.equal(resources.viduApiKey,'offline-vidu-key');assert.deepEqual(resources.videoCall,video_call);
+    assert.throws(()=>createConfiguredProductResources(configuration),/MODEL_SETTINGS_VIDEO_AUTHORITY_REQUIRED/);
+    const cleanup=createConfiguredViduCleanup(configuration,authority)!,resources=createConfiguredProductResources(configuration,cleanup);
+    assert.deepEqual(resources.videoCall,video_call);assert.equal('viduApiKey' in resources,false);
+    const resolved=resolveModelSettingsVideo(authority,resources.videoCall!);
+    assert.equal(resolved.apiKey,'offline-fixture-key');assert.equal(resolved.configuration.component_model,'configured-component-model');
     assert.equal(createConfiguredProductResources(fixture.config).videoCall,undefined);
-    const mac={...JSON.parse(readFileSync(new URL('../../../../../deploy/mac-product/mac-product.json',import.meta.url),'utf8')).product_resources.video_call,api_key_file:path};
-    assert.deepEqual(createConfiguredProductResources({...fixture.config,video_call:mac}).videoCall,mac,'frozen Mac assets retain a valid component provider');
-    assert.equal(createConfiguredProductResources({...fixture.config,video_call,vidu_cleanup_key_file:path}).viduApiKey,'offline-vidu-key');
-    for(const provider of ['vidu_realtime','other'])
-      assert.throws(()=>createConfiguredProductResources({...fixture.config,video_call:{...video_call,provider} as never}),/PRODUCT_VIDEO_PROVIDER_UNSUPPORTED/);
-    for(const field of ['component_model','action_library_id','avatar_id','api_key_file','base_url'])
-      for(const value of [undefined,''])
-        assert.throws(()=>createConfiguredProductResources({...fixture.config,video_call:{...video_call,[field]:value} as never}),/PRODUCT_VIDEO_/);
-    // Retired realtime fields cannot suggest another speech, retrieval or WebSocket authority.
-    for(const field of ['model','voice','websocket_url','vad_type','retrieval_base_url'])
-      assert.throws(()=>createConfiguredProductResources({...fixture.config,video_call:{...video_call,[field]:'retired'} as never}),/PRODUCT_VIDEO_CALL_INVALID/);
-    assert.equal(resources.ownerProtection.isOwnerProtected(path),true);
-    chmodSync(path,0o644);assert.throws(()=>createConfiguredProductResources({...fixture.config,video_call}),/OWNER_ACL_INVALID/);chmodSync(path,0o600);
-    for(const invalid of [{base_url:'relative'},{base_url:'http://video.invalid'},{base_url:'https://video.invalid/private'},
-      {base_url:'https://user:pass@video.invalid'},{base_url:'https://VIDEO.invalid'},{idle_timeout_seconds:0},{max_call_seconds:0},{api_key_file:'relative.key'},{extra:true}])
-      assert.throws(()=>createConfiguredProductResources({...fixture.config,video_call:{...video_call,...invalid} as never}),/PRODUCT_VIDEO_/);
-    writeFileSync(path,'key\nwith-header-injection');assert.throws(()=>createConfiguredProductResources({...fixture.config,video_call}),/PRODUCT_VIDU_KEY_INVALID/);
-  }finally{fixture.cleanup();}
+    for(const field of ['avatar_id','action_library_id'])for(const value of [undefined,''])
+      assert.throws(()=>createConfiguredProductResources({...configuration,video_call:{...video_call,[field]:value} as never},cleanup),/PRODUCT_VIDEO_CALL_INVALID/);
+    for(const field of ['provider','base_url','component_model','api_key_file','model','voice','websocket_url','vad_type','retrieval_base_url'])
+      assert.throws(()=>createConfiguredProductResources({...configuration,video_call:{...video_call,[field]:'retired'} as never},cleanup),/PRODUCT_VIDEO_CALL_INVALID/);
+  }finally{authority.close();fixture.cleanup();}
 });
 
 test('passive provider readiness covers the frozen capability window and remains bounded', async () => {
@@ -341,11 +402,11 @@ function injectedInput(end: () => Promise<void>): object {
 
 for(const gate of ['native','provision'] as const)test(`retained Vidu cleanup precedes failed ${gate} with enabled and disabled video`,async t=>{
   const f=makeMacProductResourceFixture();t.after(f.cleanup);
-  const key=join(f.root,'vidu-key');writeFileSync(key,'offline-fixture-key',{mode:0o600});
-  const video_call={provider:'vidu_component' as const,api_key_file:key,avatar_id:'fixture',base_url:'https://renderer.invalid',component_model:'fixture',action_library_id:'fixture'};
+  const authority=videoSettingsFixture(f.root);t.after(()=>authority.close());
+  const video_call={avatar_id:'fixture',action_library_id:'fixture'};
   for(const video of [video_call,undefined]){
-    const product_resources={...f.config,vidu_cleanup_key_file:key,...(video?{video_call:video}:{})};
-    const cleanup=createConfiguredViduCleanup(product_resources)!;cleanup.viduJournal.remember('https://renderer.invalid','retained-id');
+    const product_resources={...f.config,...(video?{video_call:video}:{})};
+    const cleanup=createConfiguredViduCleanup(product_resources,authority)!;cleanup.viduJournal.remember('https://renderer.invalid','retained-id',1);
     let queries=0,releases=0,provisions=0;
     const reconcile=cleanup.viduJournal.reconcile;
     cleanup.viduJournal.reconcile=options=>reconcile({...options,connect:()=>({readyState:3}) as never,
@@ -362,26 +423,29 @@ for(const gate of ['native','provision'] as const)test(`retained Vidu cleanup pr
   }
 });
 
-test('disabled video retains cleanup key and rejects stranded nonempty ownership',async t=>{
+test('disabled video requires explicit legacy adoption and cleans through retained settings authority',async t=>{
   const f=makeMacProductResourceFixture();t.after(f.cleanup);const path=join(f.root,'pairing','vidu-live-sessions.json');
-  createViduLiveJournal(path).remember('https://renderer.invalid','retained-id');
-  assert.throws(()=>createConfiguredViduCleanup(f.config),/PRODUCT_VIDU_CLEANUP_KEY_REQUIRED/);
-  const key=join(f.root,'vidu-key');writeFileSync(key,'offline-fixture-key',{mode:0o600});
-  const configuration={...f.config,vidu_cleanup_key_file:key},cleanup=createConfiguredViduCleanup(configuration)!;
-  const resources=createConfiguredProductResources(configuration,cleanup);assert.equal(resources.viduJournal,cleanup.viduJournal);
-  assert.equal(resources.videoCall,undefined);assert.equal(resources.viduJournal?.size,1);assert.equal(resources.viduApiKey,'offline-fixture-key');
-  assert.equal(resources.ownerProtection.isOwnerProtected(key),true);
-  await resources.viduJournal!.reconcile({apiKey:resources.viduApiKey!,connect:()=>({readyState:3}) as never,
-    fetch:async()=>Response.json({live:{status:'ended',billed_seconds:1,credits_cost:0}})});
+  const authority=videoSettingsFixture(f.root);t.after(()=>authority.close());
+  const journal=createViduLiveJournal(path);journal.remember('https://renderer.invalid','retained-id');
+  assert.throws(()=>createConfiguredViduCleanup(f.config),/MODEL_SETTINGS_VIDEO_AUTHORITY_REQUIRED/);
+  assert.throws(()=>createConfiguredViduCleanup(f.config,authority),/VIDU_JOURNAL_MIGRATION_REQUIRED/);
+  const adoption=createViduLiveJournal(path,{retain:(id,revision)=>authority.retainVideoRoute(id,revision),release:id=>authority.releaseVideoRoute(id),
+    key:revision=>resolveModelSettingsVideo(authority,{avatar_id:'fixture',action_library_id:'fixture'},revision).apiKey});
+  adoption.adoptLegacy(1,'https://renderer.invalid');await adoption.stop();
+  const cleanup=createConfiguredViduCleanup(f.config,authority)!,resources=createConfiguredProductResources(f.config,cleanup);
+  assert.equal(resources.videoCall,undefined);assert.equal(resources.viduJournal?.size,1);assert.equal('viduApiKey' in resources,false);
+  await resources.viduJournal!.reconcile({connect:()=>({readyState:3}) as never,fetch:async(_url,init)=>{
+    assert.equal((init!.headers as Record<string,string>).Authorization,'Token offline-fixture-key');
+    return Response.json({live:{status:'ended',billed_seconds:1,credits_cost:0}});}});
   assert.equal(resources.viduJournal!.size,0);
 });
 
 
 test('startup terminal verification failure retains one retry owner while product runs',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
-  const f=makeMacProductResourceFixture();t.after(f.cleanup);const key=join(f.root,'vidu-key');writeFileSync(key,'offline-fixture-key',{mode:0o600});
-  const product_resources={...f.config,vidu_cleanup_key_file:key};const cleanup=createConfiguredViduCleanup(product_resources)!;
-  cleanup.viduJournal.remember('https://renderer.invalid','retained-id');let terminal=false,queries=0,releases=0,closed=0,owners=0;
+  const f=makeMacProductResourceFixture();t.after(f.cleanup);const authority=videoSettingsFixture(f.root);t.after(()=>authority.close());
+  const product_resources={...f.config};videoJournalFixture(join(f.root,'pairing','vidu-live-sessions.json'),authority).remember('https://renderer.invalid','retained-id',1);
+  const cleanup=createConfiguredViduCleanup(product_resources,authority)!;let terminal=false,queries=0,releases=0,closed=0,owners=0;
   const reconcile=cleanup.viduJournal.reconcile;
   cleanup.viduJournal.reconcile=options=>reconcile({...options,connect:()=>({readyState:3}) as never,
     fetch:async()=>{queries++;return Response.json({live:{status:terminal?'ended':'active',billed_seconds:1,credits_cost:0}});}});
@@ -401,16 +465,16 @@ test('startup terminal verification failure retains one retry owner while produc
 
 test('failed direct handoff stops only its internally owned retained cleanup timer',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});const f=makeMacProductResourceFixture();t.after(f.cleanup);
-  const key=join(f.root,'vidu-key');writeFileSync(key,'offline-fixture-key',{mode:0o600});
-  const product_resources={...f.config,vidu_cleanup_key_file:key};let queries=0;
+  const authority=videoSettingsFixture(f.root);t.after(()=>authority.close());
+  const product_resources={...f.config};let queries=0;
   // Invalid transport origin prevents socket creation; HTTP is fully fixture-owned.
-  createViduLiveJournal(join(f.root,'pairing','vidu-live-sessions.json')).remember('invalid-origin','retained-id');
+  videoJournalFixture(join(f.root,'pairing','vidu-live-sessions.json'),authority).remember('invalid-origin','retained-id',1);
   t.mock.method(globalThis,'fetch',async()=>{queries++;return Response.json({live:{status:'active',billed_seconds:1,credits_cost:0}});});
-  const failing=assert.rejects(createRayneoPersistentProductionHandoff({executionOwner:'hermes_text',product_resources,
+  const failing=assert.rejects(createRayneoPersistentProductionHandoff({executionOwner:'hermes_text',product_resources,central:{model_settings:{authority}},
     inputReadiness:{owner:'fixture',isReady:()=>false}} as never),/HERMES_INPUT_OWNER_NOT_READY/);
   for(let n=0;n<21;n++){await new Promise(setImmediate);if(n<20)t.mock.timers.tick(1000);}await failing;
   assert.equal(queries,21);t.mock.timers.tick(30000);await new Promise(setImmediate);assert.equal(queries,21);
-  const external=createConfiguredViduCleanup(product_resources)!;let stops=0;
+  const external=createConfiguredViduCleanup(product_resources,authority)!;let stops=0;
   t.mock.method(external.viduJournal,'stop',async()=>{stops++;});
   await assert.rejects(createRayneoPersistentProductionHandoff({executionOwner:'hermes_text',product_resources,viduCleanup:external,
     inputReadiness:{owner:'fixture',isReady:()=>false}} as never),/HERMES_INPUT_OWNER_NOT_READY/);
@@ -425,7 +489,7 @@ test('whole product shutdown retains provisioning lock after a stuck handle with
   t.after(async()=>{gate.resolve();await new Promise(setImmediate);await release();f.cleanup();});
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   let journalStops=0,releases=0,closes=0;
-  const cleanup={viduApiKey:'fixture-key',viduJournal:{reconcile:async()=>{},stop:async()=>{journalStops++;}}} as never;
+  const cleanup={viduJournal:{reconcile:async()=>{},stop:async()=>{journalStops++;}}} as never;
   const config={...Object.fromEntries(Object.entries(CENTRAL_PROVISION_CONFIGURATION_FIELDS).filter(([,required])=>required).map(([key])=>[key,1])),
     executionOwner:'hermes_text',shutdown_drain_ms:105000,product_resources:{gateway_port:18787},port:18091,hermes_base_url:'http://127.0.0.1:18191'} as never;
   const handle=await startConfiguredHermesProduct(config,{viduCleanup:()=>cleanup,

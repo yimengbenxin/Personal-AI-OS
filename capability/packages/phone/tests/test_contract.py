@@ -175,6 +175,23 @@ class Host(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(final["values"][0]["value"], "16.60")
             self.assertEqual((await host.phone_status("other", jid)).structuredContent.get("jobs"), [])
 
+    async def test_model_refusal_reaches_the_job_receipt_with_its_observed_cause(self):
+        refused = {"success": False, "steps": None, **host.executor._refusal(
+            "thorough", [("api.siliconflow.cn", 402)], "Error: Error code: 402 - fixture")}
+        with patch.object(host.executor, "_errand_task", AsyncMock(return_value=refused)):
+            started = (await host.phone_task("查三家店的价格", "read", principal_id="owner", app="千问",
+                                             tier="thorough")).structuredContent
+            jid = started["job"]["id"]
+            await host.executor._jobs[jid]["task"]
+            result = await host.phone_status("owner", jid)
+        body = result.structuredContent
+        Draft202012Validator(SCHEMA).validate(body)
+        self.assertEqual(result.content[0].text, "failed PHONE_MODEL_REFUSED")
+        self.assertEqual(body["status"]["reason_code"], "PHONE_MODEL_REFUSED")
+        self.assertEqual([(fact["key"], fact["provenance"]) for fact in body["content"]], [("模型服务", "observed")])
+        self.assertIn("thorough 档模型服务 api.siliconflow.cn 返回 HTTP 402", body["content"][0]["text"])
+        self.assertEqual(body["effects"], [])
+
     async def test_unknown_payment_blocks_every_mutation_before_driver(self):
         owner = {"principal_id": "owner", "app": "千问", "of_job": "job-0123456789ab", "intent_id": "pi-unknown"}
         with patch.object(host.payment, "unresolved", return_value=owner):

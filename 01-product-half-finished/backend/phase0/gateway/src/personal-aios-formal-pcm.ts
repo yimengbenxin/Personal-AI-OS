@@ -104,7 +104,7 @@ export function createFormalPcmIngress(options: {
     return Promise.all(work).finally(()=>{tapBytes-=pcm.byteLength;tapFrames--;});
   };
   let pausedReason:string|undefined,sourceDevice:string|undefined;
-  const transition=(state:string,reason:string)=>console.info(JSON.stringify({formal_pcm_source:state,reason,device_id:sourceDevice,source_generation:generation}));
+  const transition=(state:string,reason:string,track?:{track_id:string;connection_epoch:string})=>console.info(JSON.stringify({formal_pcm_source:state,reason,device_id:sourceDevice,source_generation:generation,...track}));
   const retainDetached=(error:unknown)=>{if(!(error instanceof DurableCaptureDetached))return false;
     error.ingress_keys.forEach(key=>retainedIngressKeys.add(key));transition('retained','durable_pending_source_closed');return true;};
   const cancelReader=(current:ActivePcm)=>{
@@ -233,7 +233,7 @@ export function createFormalPcmIngress(options: {
           if(error instanceof SourceMediaAdmissionError&&error.teardown==='requested'){options.onError(error);return;}
           if(ownsCurrent())reportArchive(error);else failCurrent(error);
         };
-        active = current;transition('reader_attached','microphone_subscribed');
+        active = current;transition('reader_attached','microphone_subscribed',{track_id:sourceId,connection_epoch:input.currentBinding.connectionEpoch});
         const baseEpoch = digest([instance,expected,input.currentBinding.connectionEpoch,sourceId,attachments++]);
         current.baseEpoch = baseEpoch; current.continuity = capture.binding.continuityId; current.durable = new Map(); current.unpublished=new Map();current.finished = new Map();current.groups=new Map();current.bound=new Set();current.principal=capture.trusted.principal_id;
         current.lane = {epoch:baseEpoch,eventId:spanEventId ?? pcmEventId(capture.binding.continuityId,baseEpoch),samples:0,seq:0};

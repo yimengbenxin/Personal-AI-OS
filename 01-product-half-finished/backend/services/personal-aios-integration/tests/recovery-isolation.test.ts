@@ -1,3 +1,4 @@
+import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -6,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
-import {RunAdmission,sourceClient} from './native-source-fixture.ts';
+import {RunAdmission,sourceClient,type NativeClient} from './native-source-fixture.ts';
 import {canonical,digest} from '../src/contracts.ts';
 import {CapabilityConfirmations} from '../src/capability/consent/confirmation.ts';
 import {VoiceConfirmations} from '../src/voiceprint/confirmation.ts';
@@ -29,20 +30,22 @@ async function fixture(t:test.TestContext){
     const record={principal_id:'owner',session_id:name,processed_event_id:d.processed_event_id,
       payload_sha256:digest({d,session_id:name,skill_sha256:digest('fixture')}),arrival_seq:1,state:'pending' as const,
       idempotency_key:`paios:${key}`,created_at_ms:Date.now(),deadline_ms:Date.now()+60000,policy_version:'isolation'};
-    await save('admissions',key,record);await save('admission-inputs',key,{d,skill:'fixture'});
+    const native_binding={...nativeExecutionBinding(d,name,key,'fixture',['desktop','terminal','file']),profile_home:'/fixture'};
+    await save('admissions',key,record);await save('admission-inputs',key,{native_binding,d,skill:'fixture'});
     await save('d-session-bindings',digest({principal_id:'owner',processed_event_id:d.processed_event_id}),{session_id:name});
-    return {key,d,record,skill:'fixture',bytes:0};
+    return {native_binding,key,d,record,skill:'fixture',bytes:0};
   };
   return {storage,save,seed,cleanup};
 }
 for(const failure of ['record-read','run-owner'] as const)test(`admission recovery isolates ${failure}, retries it and preserves other session bindings`,async t=>{
   const f=await fixture(t),first=await f.seed('first'),second=await f.seed('second');
   const existing={run_id:'existing',session_id:'first',conversation_session_id:'first',status:'running'};
-  if(failure==='run-owner')await f.save('run-bindings',first.key,{run_id:'existing',session_id:'first',run_order:1});
+  if(failure==='run-owner')await f.save('run-bindings',first.key,{run_id:'existing',session_id:'first',native_binding:first.native_binding,run_order:1});
   const runs=new Map<string,any>(),creates:string[]=[];let failing=true,owners=0;
-  const native=sourceClient({create:async(body,key)=>{assert.ok(!runs.has(key));creates.push(body.session_id);
+  const producer:NativeClient={create:async(body,key)=>{assert.ok(!runs.has(key));creates.push(body.session_id);
     const run={run_id:`new-${runs.size}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};runs.set(key,run);return run;},
-    status:async id=>id==='existing'?existing:[...runs.values()].find(run=>run.run_id===id),cancel:async()=>{throw Error('unused');}});
+    status:async id=>id==='existing'?existing:[...runs.values()].find(run=>run.run_id===id),cancel:async()=>{throw Error('unused');}};
+  const native=sourceClient(producer);
   const a=new RunAdmission(f.storage,native,{max_pending_events:2,max_pending_bytes:65536,max_event_age_ms:60000,
     native_idempotency_retention_ms:60000,poll_interval_ms:50,policy_version:'isolation'});
   f.cleanup.push(()=>a.close());
@@ -100,11 +103,12 @@ test('consent recovery keeps a failed notification, continues siblings, and neve
 
 for(const stop of [false,true])test(`terminal recovery waits for readiness and shutdown releases the wait: close=${stop}`,async t=>{
   const f=await fixture(t),entry=await f.seed('terminal');let observed=0,finalized=0;
-  await f.save('run-bindings',entry.key,{run_id:'completed-run',session_id:'terminal'});
+  await f.save('run-bindings',entry.key,{run_id:'completed-run',session_id:'terminal',native_binding:entry.native_binding});
   await f.save('run-terminals',entry.key,{status:'completed',run_id:'completed-run'});
-  const native=sourceClient({create:async()=>{throw Error('must not replay');},
+  const producer:NativeClient={create:async()=>{throw Error('must not replay');},
     status:async()=>{observed++;return {run_id:'completed-run',session_id:'terminal',status:'completed'};},
-    cancel:async()=>{throw Error('unused');}});
+    cancel:async()=>{throw Error('unused');}};
+  const native=sourceClient(producer);
   const a=new RunAdmission(f.storage,native,{max_pending_events:2,max_pending_bytes:65536,max_event_age_ms:60000,
     native_idempotency_retention_ms:60000,poll_interval_ms:50,policy_version:'readiness'});
   f.cleanup.push(()=>a.close());a.setNativeReady(false);

@@ -13,7 +13,7 @@ import {createPersonalAIOSServer} from '../../../services/personal-aios-integrat
 import {PosixStorage} from '../../../services/personal-aios-integration/src/storage.ts';
 import {ContractError,sha256} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {createPersonalAIOSAssembly} from '../../../services/personal-aios-integration/src/assembly.ts';
-import {sourceClient,type NativeRun} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
+import {sourceClient,nativeSubmission,type NativeRun} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import {fileURLToPath} from 'node:url';
 import {PersonalityZone} from '../../../services/personal-aios-integration/src/personality/zone.ts';
 
@@ -122,8 +122,9 @@ test('a question traverses Hermes native tools, owner Admission, self MCP and pe
   const root=fileURLToPath(new URL('../../../../..',import.meta.url)),source=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT??'/opt/hermes-agent';
   const home=join(directory,'hermes');await mkdir(home);
   const probe=await promisify(execFile)(process.env.PAIOS_HERMES_PYTHON??join(source,'.venv/bin/python'),
-    [join(root,'tests/hermes/self_mcp_probe.py'),`${base}/internal/self/mcp`,base,'run:self-owner','self-question'],
-    {env:{...process.env,HERMES_HOME:home,HERMES_SOURCE:source,PYTHONPATH:source,PYTHONDONTWRITEBYTECODE:'1',PAIOS_SELF_PROBE_TOKEN:token},timeout:45000,maxBuffer:1024*1024});
+    [join(root,'tests/hermes/self_mcp_probe.py'),`${base}/internal/self/mcp`,base,'run:self-owner','self-question',
+      nativeSubmission(native,'run:self-owner').input],
+    {env:{...process.env,HERMES_HOME:home,HERMES_SOURCE:source,PYTHONPATH:`${root}:${source}`,PYTHONDONTWRITEBYTECODE:'1',PAIOS_SELF_PROBE_TOKEN:token},timeout:45000,maxBuffer:1024*1024});
   const proof=JSON.parse(probe.stdout.trim().split('\n').at(-1)!);assert.ok(proof.api_toolset_includes_self);
   assert.equal(proof.query.calls,1);assert.equal(proof.query.speakers.phone.verdicts.owner,2);assert.equal(proof.query.speakers.phone.verdicts.uncertain,1);
   assert.match(proof.answer,/相似|similarity/);assert.match(proof.answer,/准确|accuracy/);assert.equal(proof.status.l4.complete,false);

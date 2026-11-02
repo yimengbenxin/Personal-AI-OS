@@ -21,16 +21,18 @@ const json=(bytes:Uint8Array)=>JSON.parse(Buffer.from(bytes).toString('utf8'));
 type Item={namespace:string;key:string;size:number};
 type Source={ref:string;principal:string;revision:string;kind:string;revisions?:string[]};
 type Receipt={schema:string;as_of:string;since:string;files:Item[];sources:Source[];excluded_history:{ref:string;received_at:string}[];excluded_history_count:number;uncommitted_proposals:number;revoked_refs:number;external_attachments:unknown[];closure_policy:string};
-/** PosixStorage's ordinary reads mkdir namespaces. This read-only facade never touches source metadata. */
+/** PosixStorage's ordinary reads mkdir namespaces. This read-only facade never touches source metadata.
+ *  Record-layout rows come from the copied index in scratch; their segments are read in place from the frozen source. */
 class FrozenStorage extends PosixStorage {
   readonly source:string;readonly scratch:string;
-  constructor(source:string,scratch:string,cold?:ColdConfig){super(scratch,{cold});this.source=resolve(source);this.scratch=scratch;}
+  constructor(source:string,scratch:string,cold?:ColdConfig){super(scratch,{cold,segment_root:source});this.source=resolve(source);this.scratch=scratch;}
   async *keys(namespace:string){
     const path=join(this.scratch,'snapshot-keys.sqlite'),index=new DatabaseSync(path);
     index.exec('PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-4096; PRAGMA temp_store=FILE; PRAGMA max_page_count=262144; CREATE TABLE IF NOT EXISTS keys(namespace TEXT,key TEXT,PRIMARY KEY(namespace,key))');
     const insert=index.prepare('INSERT OR IGNORE INTO keys VALUES(?,?)');
     try{
       for await(const key of this.hotKeys(namespace))insert.run(namespace,key);
+      for await(const key of super.hotKeys(namespace))insert.run(namespace,key);
       for(const [name,query] of [['cold.sqlite','SELECT key FROM locations WHERE namespace=?'],
         ['session-records.sqlite',namespace==='session-finals'?'SELECT id AS key FROM sessions':'SELECT key FROM refs WHERE namespace=?']]){
         try{await fs.access(join(this.scratch,name));}catch(error){if(absent(error))continue;throw error;}
@@ -61,7 +63,7 @@ class FrozenStorage extends PosixStorage {
         position+=read.bytesRead;yield buffer.subarray(0,read.bytesRead);}
     }finally{await handle.close();}
   }
-  override async readHot(namespace:string,key:string){
+  protected override async readHotFile(namespace:string,key:string){
     check(/^[a-z][a-z0-9-]{0,40}$/u.test(namespace)&&/^[a-f0-9]{64}$/u.test(key),'UNSAFE_SNAPSHOT_KEY');
     const directory=join(this.source,namespace),stat=await fs.lstat(directory);
     check(stat.isDirectory()&&!stat.isSymbolicLink(),'UNSAFE_SNAPSHOT_NAMESPACE');
@@ -105,7 +107,7 @@ async function validate(root:string,receipt:Receipt){
       if(source.kind==='quarantine'){await archive.readUnknownClock(source.ref,source.principal,source.revision);continue;}
       const record=await archive.readRecord(source.ref,source.principal,source.revision,{proof_only:true});
       if(record.kind==='stream')for(const chunk of record.manifest.chunks)await archive.streams.verifiedPcm(chunk);
-      else await archive.read(source.ref,source.principal,source.revision);
+      else await archive.readRecord(source.ref,source.principal,source.revision,{read_purpose:'system'});
     }
   }finally{await archive.close();await disk.close();await fs.rm(scratch,{recursive:true,force:true});}
   return receipt;

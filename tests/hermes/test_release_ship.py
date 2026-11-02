@@ -185,12 +185,25 @@ def test_owner_notice_stays_queued_until_the_gateway_returns_its_receipt(tmp_pat
     release.deliver_notices(prod.host)
     assert list((prod.host.state / 'notices').glob('*.json'))
     # The real adapter accepts only the gateway's delivered receipt for this exact id.
-    body = {'id': 'release-reverted:r1'}
+    body = {'id': 'release-reverted:r1', 'system_event': {'type': 'release_reverted'}}
     run = lambda args, **options: SimpleNamespace(stdout=json.dumps({'status': 'delivered', 'system_event_id': 'release-reverted:r1'}))
     assert REAL_NOTICE(run, '', body)['status'] == 'delivered'
     run = lambda args, **options: SimpleNamespace(stdout=json.dumps({'status': 'delivered'}))
     with pytest.raises(ValueError, match='NOTICE_NOT_ACCEPTED'):
         REAL_NOTICE(run, '', body)
+
+
+def test_plain_scheduled_delivery_ack_needs_no_system_event_id_but_event_ack_stays_bound():
+    plain = {'principal_id': 'owner', 'device_id': 'phone', 'id': 'reset-backup-failed:' + 'a' * 64,
+             'text': 'RQ-102 backup verification failed.', 'captured_at': '2026-10-29T12:00:00.000Z'}
+    run = lambda args, **options: SimpleNamespace(stdout=json.dumps({'status': 'delivered'}))
+    assert REAL_NOTICE(run, '', plain)['status'] == 'delivered'
+
+    event = {**plain, 'id': 'release-reverted:r2', 'system_event': {'type': 'release_reverted'}}
+    wrong = lambda args, **options: SimpleNamespace(stdout=json.dumps(
+        {'status': 'delivered', 'system_event_id': 'release-reverted:other'}))
+    with pytest.raises(ValueError, match='NOTICE_NOT_ACCEPTED'):
+        REAL_NOTICE(wrong, '', event)
 
 
 def test_gai_hui_qu_rolls_back_the_latest_switch_at_idle_once_and_refuses_otherwise(tmp_path, monkeypatch, repo):

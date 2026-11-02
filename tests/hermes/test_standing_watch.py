@@ -8,8 +8,63 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from native_tool_fixture import register_cron
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "integrations/hermes"))
+
+PUBLIC_IDS = {
+    "session_id": "native-session", "task_id": "native-task", "turn_id": "native-turn",
+    "tool_call_id": "watch-owner-call", "api_request_id": "native-attempt",
+}
+
+
+def _public_tool_execution():
+    from yimi_gateway import register
+
+    callbacks = {}
+    context = SimpleNamespace(get_config=lambda key: None,
+        register_hook=lambda *args, **kwargs: None,
+        register_middleware=lambda kind, callback: callbacks.update({kind: callback}))
+    register(context)
+    return callbacks["tool_execution"]
+
+
+def _provider(owner, notifications, context_calls):
+    def gateway_request(operation, body):
+        context_calls.append((operation, dict(body)))
+        assert operation == "tool-context"
+        assert body == PUBLIC_IDS
+        return {"context": {"run_id": "fixture-run", "session_id": "logical-session",
+                            "tool_call_id": body["tool_call_id"]}, "scope": "owner",
+                "grant_toolsets": [], "is_child": False}
+
+    def request(path, body):
+        if path.endswith("schedule-context"):
+            assert body["context"]["run_id"] == "fixture-run"
+            return owner
+        notifications.append(body)
+        return {"status": "delivered"}
+
+    return SimpleNamespace(_gateway_request=gateway_request, _request=request)
+
+
+def _capture_nested_query(monkeypatch, query):
+    import model_tools
+
+    calls = []
+
+    def dispatch(name, args, **kwargs):
+        from yimi_gateway import current_call
+        calls.append((name, dict(kwargs)))
+        assert current_call() == PUBLIC_IDS
+        return query(name, args, **kwargs)
+
+    monkeypatch.setattr(model_tools, "handle_function_call", dispatch)
+    return calls
+
+
+def _run_public_tool(execution, handler, args):
+    return execution(args, lambda current: handler(current), **PUBLIC_IDS)
 
 
 @pytest.fixture
@@ -32,7 +87,7 @@ def cron_tool(monkeypatch, tmp_path):
         register_platform_handler=lambda *a, **kw: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        cron.register(ctx, SimpleNamespace(_request=lambda path, body: owner))
+        register_cron(ctx, SimpleNamespace(_request=lambda path, body: owner))
         yield handlers["cronjob_manage"]
     finally:
         platform_registry.unregister("personal_aios")
@@ -74,6 +129,7 @@ def test_product_watch_result_matches_persisted_reasoning_job(cron_tool, monkeyp
 
 @pytest.mark.parametrize("script,deliver", [
     ("raw.py", "local"), ("personal-aios-task.py", "local"),
+    ("personal-aios-task.py", "personal_aios:fixture-owner"),
     ("raw.py", "personal_aios:fixture-owner"), ("personal-aios-task.py", "telegram:123"),
 ])
 def test_raw_no_agent_keeps_native_guidance(cron_tool, tmp_path, script, deliver):
@@ -86,7 +142,7 @@ def test_raw_no_agent_keeps_native_guidance(cron_tool, tmp_path, script, deliver
     assert "no_agent mode: stdout is delivered verbatim" in guidance
     assert "prompt/skills are ignored" in guidance
     assert "execution_mode" not in result["job"]
-    assert (":thread_id" in guidance) is deliver.startswith("telegram:")
+    assert (":thread_id" in guidance) is deliver.startswith(("telegram:", "personal_aios:"))
 
 
 def test_native_watch_dispatch_decodes_real_mcp_results(tmp_path):
@@ -104,7 +160,8 @@ def test_watch_does_not_deliver_or_overwrite_after_owner_change(monkeypatch, tmp
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from personal_aios.cron import target, TASK_SCRIPT
     from personal_aios.watch import definition, register
-    from tools import personal_aios_dispatch
+    context_calls, nested_calls = [], []
+    execution = _public_tool_execution()
 
     started, release = Event(), Event()
     owner = {"principal_id": "owner", "device_id": "phone", "scheduled_captured_at": "2026-10-17T21:00:00.000Z"}
@@ -118,18 +175,21 @@ def test_watch_does_not_deliver_or_overwrite_after_owner_change(monkeypatch, tmp
         assert release.wait(5), "fixture query was not released"
         return {"status": "arrived"}
 
-    monkeypatch.setattr(personal_aios_dispatch, "dispatch_nested_tool", query)
+    def nested_query(name, args, **kwargs):
+        nested_calls.append((name, dict(args)))
+        return query(name, args, **kwargs)
+    public_nested_calls = _capture_nested_query(monkeypatch, nested_query)
     token = set_hermes_home_override(tmp_path)
     try:
         job = create_job(prompt="Watch fixture", schedule="every 5m", deliver=target(owner), script=TASK_SCRIPT, no_agent=True)
         update_job(job["id"], {"standing_watch": state})
         owner["scheduled_job_id"] = job["id"]
-        provider = SimpleNamespace(_request=lambda path, body: owner if path.endswith("schedule-context") else
-                                   notifications.append(body) or {"status": "delivered"})
+        provider = _provider(owner, notifications, context_calls)
         ctx = SimpleNamespace(register_tool=lambda *args, **kwargs: handlers.append(args[3]) or True)
         register(ctx, provider)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(copy_context().run, handlers[0], {})
+            future = pool.submit(copy_context().run,
+                                 lambda: _run_public_tool(execution, handlers[0], {}))
             try:
                 assert started.wait(5), "watch query did not start"
                 if mutation == "pause":
@@ -143,6 +203,14 @@ def test_watch_does_not_deliver_or_overwrite_after_owner_change(monkeypatch, tmp
             result = json.loads(future.result(timeout=5))
         assert result == {"status": "silent", "reason": "watch_changed_during_query"}
         assert notifications == []
+        assert context_calls == [("tool-context", PUBLIC_IDS)]
+        assert nested_calls == [("fixture_query", {})]
+        assert len(public_nested_calls) == 1
+        name, call = public_nested_calls[0]
+        assert name == "fixture_query"
+        assert {key: call[key] for key in PUBLIC_IDS if key != "tool_call_id"} == {
+            key: value for key, value in PUBLIC_IDS.items() if key != "tool_call_id"}
+        assert call["tool_call_id"] != PUBLIC_IDS["tool_call_id"]
         current = get_job(job["id"])
         if mutation == "pause":
             assert not current["enabled"] and current["standing_watch"] == state
@@ -160,12 +228,15 @@ def test_first_target_observation_notifies_once_and_restart_keeps_receipt(monkey
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from personal_aios.cron import target, TASK_SCRIPT
     from personal_aios import watch
-    from tools import personal_aios_dispatch
+    context_calls = []
+    execution = _public_tool_execution()
 
     owner = {"principal_id": "owner", "device_id": "phone", "scheduled_captured_at": "2026-10-17T21:00:00.000Z"}
     notifications, handlers, queries = [], [], []
-    monkeypatch.setattr(personal_aios_dispatch, "dispatch_nested_tool", lambda *args, **kwargs:
-                        queries.append(args) or {"status": "arrived"})
+    def query(name, args, **kwargs):
+        queries.append((name, args))
+        return {"status": "arrived"}
+    public_nested_calls = _capture_nested_query(monkeypatch, query)
     token = set_hermes_home_override(tmp_path)
     try:
         job = create_job(prompt="Watch fixture", schedule="every 5m", deliver=target(owner), script=TASK_SCRIPT, no_agent=True)
@@ -174,16 +245,22 @@ def test_first_target_observation_notifies_once_and_restart_keeps_receipt(monkey
         assert state["last_status"] is None
         update_job(job["id"], {"standing_watch": state})
         owner["scheduled_job_id"] = job["id"]
-        provider = SimpleNamespace(_request=lambda path, body: owner if path.endswith("schedule-context") else
-                                   notifications.append(body) or {"status": "delivered"})
+        provider = _provider(owner, notifications, context_calls)
         ctx = SimpleNamespace(register_tool=lambda *args, **kwargs: handlers.append(args[3]) or True)
         watch.register(ctx, provider)
-        assert json.loads(handlers[-1]({}))["status"] == "delivered"
-        assert json.loads(handlers[-1]({}))["status"] == "silent"
+        assert json.loads(_run_public_tool(execution, handlers[-1], {}))["status"] == "delivered"
+        assert json.loads(_run_public_tool(execution, handlers[-1], {}))["status"] == "silent"
         importlib.reload(watch)
         watch.register(ctx, provider)
-        assert json.loads(handlers[-1]({}))["status"] == "silent"
+        assert json.loads(_run_public_tool(execution, handlers[-1], {}))["status"] == "silent"
         assert len(notifications) == 1 and len(queries) == 3
+        assert context_calls == [("tool-context", PUBLIC_IDS)] * 3
+        assert [name for name, _ in queries] == ["fixture_query"] * 3
+        assert len(public_nested_calls) == 3
+        nested_ids = [call for _, call in public_nested_calls]
+        assert len({call["tool_call_id"] for call in nested_ids}) == 3
+        assert all({key: call[key] for key in PUBLIC_IDS if key != "tool_call_id"} == {
+            key: value for key, value in PUBLIC_IDS.items() if key != "tool_call_id"} for call in nested_ids)
         saved = get_job(job["id"])["standing_watch"]
         assert saved["last_status"] == "arrived" and saved["delivered_sequence"] == 1
     finally:

@@ -4,8 +4,14 @@ import Foundation
 // Dates are RFC 3339 strings; absent optional projections mean there is no current item.
 enum WatchYimiError: Error, Equatable { case unsupportedKey(String), invalidValue, tooLarge }
 enum WatchYimiLink: String, Codable, Sendable { case ok, server_unreachable, watch_unregistered }
-enum WatchYimiLatestKind: String, Codable, Sendable { case message, ambient, call }
-enum WatchYimiErrandState: String, Codable, Sendable { case waiting, running, stopping }
+enum WatchYimiLatestKind: String, Codable, Sendable {
+    case message, ambient, call, unknown
+    init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown }
+}
+enum WatchYimiErrandState: String, Codable, Sendable {
+    case waiting, running, stopping, unknown
+    init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown }
+}
 
 private struct WireKey: CodingKey {
     let stringValue: String; var intValue: Int? { nil }
@@ -20,9 +26,9 @@ private func timestamp(_ text: String) -> Bool {
 }
 private struct Fields {
     let values: KeyedDecodingContainer<WireKey>
-    init(_ decoder: Decoder, _ keys: String...) throws {
+    init(_ decoder: Decoder, _ keys: String..., strict: Bool = true) throws {
         values = try decoder.container(keyedBy: WireKey.self)
-        for key in values.allKeys where !keys.contains(key.stringValue) { throw WatchYimiError.unsupportedKey(key.stringValue) }
+        if strict { for key in values.allKeys where !keys.contains(key.stringValue) { throw WatchYimiError.unsupportedKey(key.stringValue) } }
     }
     func get<T: Decodable>(_ key: String) throws -> T { try values.decode(T.self, forKey: WireKey(key)) }
     func optional<T: Decodable>(_ key: String) throws -> T? { try values.decodeIfPresent(T.self, forKey: WireKey(key)) }
@@ -33,7 +39,7 @@ struct WatchYimiLatest: Codable, Equatable, Sendable {
 }
 extension WatchYimiLatest {
     init(from decoder: Decoder) throws {
-        let f = try Fields(decoder, "card_id", "title", "lines", "created_at", "kind")
+        let f = try Fields(decoder, "card_id", "title", "lines", "created_at", "kind", strict: false)
         card_id = try f.get("card_id"); title = try f.get("title"); lines = try f.get("lines"); created_at = try f.get("created_at"); kind = try f.get("kind")
         guard !card_id.isEmpty, timestamp(created_at), lines.reduce(0, { $0 + $1.count }) <= 600 else { throw WatchYimiError.invalidValue }
     }
@@ -63,7 +69,7 @@ struct WatchYimiErrand: Codable, Equatable, Sendable {
 }
 extension WatchYimiErrand {
     init(from decoder: Decoder) throws {
-        let f = try Fields(decoder, "job_id", "title", "step", "max_steps", "state", "started_at")
+        let f = try Fields(decoder, "job_id", "title", "step", "max_steps", "state", "started_at", strict: false)
         job_id = try f.get("job_id"); title = try f.get("title"); step = try f.get("step"); max_steps = try f.get("max_steps"); state = try f.get("state"); started_at = try f.optional("started_at")
         guard !job_id.isEmpty, started_at.map(timestamp) ?? true, step >= 0, max_steps >= step else { throw WatchYimiError.invalidValue }
     }
@@ -73,7 +79,7 @@ struct WatchYimiCare: Codable, Equatable, Sendable {
 }
 extension WatchYimiCare {
     init(from decoder: Decoder) throws {
-        let f = try Fields(decoder, "care_id", "text"); care_id = try f.get("care_id"); text = try f.get("text")
+        let f = try Fields(decoder, "care_id", "text", strict: false); care_id = try f.get("care_id"); text = try f.get("text")
         guard !care_id.isEmpty else { throw WatchYimiError.invalidValue }
     }
 }
@@ -111,7 +117,7 @@ struct WatchYimiRideMetrics: Codable, Equatable, Sendable {
 extension WatchYimiRideMetrics {
     init(from decoder: Decoder) throws {
         let f = try Fields(decoder, "ride_id", "workout_id", "ended", "speed_kmh", "avg_kmh", "max_kmh",
-            "distance_m", "elapsed_s", "moving_s", "hr_bpm", "hr_avg", "hr_max", "kcal", "elev_gain_m", "hr_sample_at", "speed_sample_at")
+            "distance_m", "elapsed_s", "moving_s", "hr_bpm", "hr_avg", "hr_max", "kcal", "elev_gain_m", "hr_sample_at", "speed_sample_at", strict: false)
         ride_id = try f.get("ride_id"); workout_id = try f.optional("workout_id"); ended = try f.get("ended")
         speed_kmh = try f.optional("speed_kmh"); avg_kmh = try f.get("avg_kmh"); max_kmh = try f.get("max_kmh")
         distance_m = try f.get("distance_m"); elapsed_s = try f.get("elapsed_s"); moving_s = try f.get("moving_s"); hr_bpm = try f.optional("hr_bpm")
@@ -131,7 +137,7 @@ struct WatchYimiRide: Codable, Equatable, Sendable {
 }
 extension WatchYimiRide {
     init(from decoder: Decoder) throws {
-        let f = try Fields(decoder, "hr_zone", "text", "max_hr_bpm", "metrics", "feedback_at")
+        let f = try Fields(decoder, "hr_zone", "text", "max_hr_bpm", "metrics", "feedback_at", strict: false)
         hr_zone = try f.optional("hr_zone"); text = try f.optional("text"); max_hr_bpm = try f.optional("max_hr_bpm"); metrics = try f.optional("metrics")
         feedback_at = try f.optional("feedback_at")
         guard hr_zone.map({ (1...5).contains($0) }) ?? true, max_hr_bpm.map({ $0 > 0 }) ?? true,
@@ -175,9 +181,11 @@ struct WatchYimiState: Codable, Equatable, Sendable {
 }
 extension WatchYimiState {
     init(from decoder: Decoder) throws {
-        let f = try Fields(decoder, "version", "kind", "rev", "link", "scope", "latest", "question", "errands", "care", "payment_pending", "ride", "history_epoch")
+        let f = try Fields(decoder, "version", "kind", "rev", "link", "scope", "latest", "question", "errands", "care", "payment_pending", "ride", "history_epoch", strict: false)
         version = try f.get("version"); kind = try f.get("kind"); rev = try f.get("rev"); link = try f.get("link"); scope = try f.optional("scope")
-        latest = try f.optional("latest"); question = try f.optional("question"); errands = try f.get("errands")
+        let incoming: WatchYimiLatest? = try f.optional("latest")
+        latest = incoming?.kind == .unknown ? nil : incoming
+        question = try f.optional("question"); errands = try (f.get("errands") as [WatchYimiErrand]).filter { $0.state != .unknown }
         care = try f.optional("care"); payment_pending = try f.get("payment_pending"); ride = try f.optional("ride")
         history_epoch = try f.optional("history_epoch")
         if let history_epoch, history_epoch.range(of: "^[a-f0-9]{32}$", options: .regularExpression) == nil { throw WatchYimiError.invalidValue }

@@ -83,9 +83,9 @@ async function voiceFixture(t:test.TestContext,configured=true,formal=false,macP
   ...(formal?createFormalVoiceAuthority(f.storage):{}),
   onError:error=>errors.push(error)});
  const voice:VoiceResources={...resources,create:callbacks=>{opens++;return resources.create(callbacks);}};
- let nativePending=macPtt,ttsCalls=0;
- const native={create:async(body:any,key:string)=>{nativeBody=structuredClone(body);creates++;return {run_id:`run-${key}`,session_id:body.session_id,conversation_session_id:body.session_id,status:nativePending?'running':'completed'};},
-  status:async(id:string)=>({run_id:id,session_id:'session',conversation_session_id:'session',status:nativePending?'running':'completed',...(macPtt&&!nativePending?{output:'Mac 文字回复。'}:{})}),cancel:async(id:string)=>({run_id:id,session_id:'session',conversation_session_id:'session',status:'cancelled' as const})};
+ const nativeSessions=new Map<string,string>();let nativePending=macPtt,ttsCalls=0;
+ const native={create:async(body:any,key:string)=>{nativeBody=structuredClone(body);creates++;nativeSessions.set(`run-${key}`,body.session_id);return {run_id:`run-${key}`,session_id:body.session_id,conversation_session_id:body.session_id,status:nativePending?'running':'completed'};},
+  status:async(id:string)=>({run_id:id,session_id:nativeSessions.get(id)!,conversation_session_id:nativeSessions.get(id)!,status:nativePending?'running':'completed',...(macPtt&&!nativePending?{output:'Mac 文字回复。'}:{})}),cancel:async(id:string)=>({run_id:id,session_id:nativeSessions.get(id)!,conversation_session_id:nativeSessions.get(id)!,status:'cancelled' as const})};
  const admission=new RunAdmission(f.storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'controlled'});
  const source=ptt?{...trusted,device_id:ptt.device_type,device_type:ptt.device_type}:macPtt?{...trusted,device_id:'mac',device_type:'mac' as const}:trusted;
  const ownerOverride=new OwnerOverride({storage:f.storage,secret_root:f.storage.root,ttl_s:0});t.after(()=>ownerOverride.close());
@@ -105,7 +105,7 @@ async function voiceFixture(t:test.TestContext,configured=true,formal=false,macP
   socket.incoming({type:'conversation.item.input_audio_transcription.completed',item_id:'item:1',transcript:'不要开灯。只查询状态。'});
   for(let i=0;i<100&&(await records()).length===0;i++)await new Promise(r=>setTimeout(r,5));
   await new Promise(r=>setTimeout(r,10));return (await records()).find(r=>r.candidate.kind==='transcript')!;};
- return {...f,runtime,device,append,process,records,final,errors,nativeBody:()=>nativeBody,socket:()=>Socket.sockets[socketStart],opens:()=>opens,creates:()=>creates,ttsCalls:()=>ttsCalls,finishNative:()=>{nativePending=false;},state:(value:typeof state)=>{state=value;},badEpoch:()=>{badEpoch=true;},deny:()=>{denied=true;}};
+ return {...f,runtime,admission,device,append,process,records,final,errors,nativeBody:()=>nativeBody,socket:()=>Socket.sockets[socketStart],opens:()=>opens,creates:()=>creates,ttsCalls:()=>ttsCalls,finishNative:()=>{nativePending=false;},state:(value:typeof state)=>{state=value;},badEpoch:()=>{badEpoch=true;},deny:()=>{denied=true;}};
 }
 test('actual L5 PCM→pure Qwen module→persistent final candidate→original D→original Admission/native once',async t=>{
  const f=await voiceFixture(t);const a=await f.append();assert.equal(a.processing_admission?.status,'awaiting_window');assert.equal(f.opens(),0);
@@ -753,8 +753,9 @@ test(`formal ${device_type} PTT scores ${verdict} through the unified registry b
  assert.equal(observation.observation_kind,'sample_voice_identity');assert.equal(observation.model.native_metadata.identity_only,true);
  assert.equal(observation.model.native_metadata.asr_ms,0);assert.equal(observation.model.native_metadata.kws_ms,0);
  assert.equal(await f.archive.validateEvidence(d),true);
- await until(()=>f.creates()===1);const native=f.nativeBody() as {input:string;run_scope?:string};
- assert.equal(native.run_scope,verdict==='owner'?undefined:'owner_uncertain');
+ await until(()=>f.creates()===1);const native=f.nativeBody() as {input:string};
+ const binding=await f.admission.getNativeBinding(d.principal_id,'session',d.processed_event_id);
+ assert.equal(binding!.scope,verdict==='owner'?'owner':'owner_uncertain');
  const fact=JSON.parse(native.input).voice_confirmation;
  if(verdict==='uncertain'){
   await until(()=>updates.some(pending=>pending.length===1));const pending=updates.flat().find(p=>p.processed_event_id===d.processed_event_id)!;
@@ -817,7 +818,7 @@ for(const device_type of ['phone','mac'] as const)test(`owner override actual ${
  assert.equal(principalAttribution(accepted),'owner_override');assert.equal(runScope(accepted),'owner');assert.equal(result.events[0]!.voice_confirmation,undefined);
  assert.deepEqual(accepted.speakers,original.speakers);assert.equal(accepted.user_identity,original.user_identity);
  assert.equal(await f.archive.validateEvidence(accepted),true);await until(()=>f.creates()===1);
- const native=f.nativeBody() as {input:string;run_scope?:string};assert.equal(native.run_scope,undefined);assert.equal(JSON.parse(native.input).voice_confirmation,undefined);
+ const native=f.nativeBody() as {input:string};assert.equal((await f.admission.getNativeBinding(accepted.principal_id,'session',accepted.processed_event_id))!.scope,'owner');assert.equal(JSON.parse(native.input).voice_confirmation,undefined);
 });
 
 test('owner deletion fences a late real voice candidate and legacy candidate reads',async t=>{

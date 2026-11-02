@@ -1,0 +1,12 @@
+{
+  "description": "Production-shaped orphaned activity card fixture. A delegate polls a phone job started by another run in the same session, then completes before the job settles. The job times out in its own run. Reconciliation after status expiry returns HERMES_HTTP_404. Fixture ids, times and revisions express this ordering.",
+  "events": [
+    {"event":"subagent.start","subagent_id":"delegate","child_session_id":"delegate-session","goal":"检查手机任务","timestamp":1792921675.085},
+    {"event":"subagent.complete","subagent_id":"delegate","child_session_id":"delegate-session","status":"completed","timestamp":1792921750.980},
+    {"event":"subagent.start","subagent_id":"selfcheck","child_session_id":"selfcheck-session","goal":"检查失败任务","timestamp":1792921766.260},
+    {"event":"subagent.complete","subagent_id":"selfcheck","child_session_id":"selfcheck-session","status":"failed","timestamp":1792921792.450},
+    {"event":"run.completed","timestamp":1792921801.153}
+  ],
+  "polled_revision": 109,
+  "job_revision": 183
+}

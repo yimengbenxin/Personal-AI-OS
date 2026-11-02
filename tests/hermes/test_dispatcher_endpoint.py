@@ -16,14 +16,43 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
     token = set_hermes_home_override(tmp_path)
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_MODEL', 'dispatcher-fixture')
-    (tmp_path / 'config.yaml').write_text('tools:\n  tool_search:\n    enabled: off\nmodel:\n  context_length: 131072\nagent:\n  max_tool_calls: 15\n  tool_call_milestone_interval: 2\npersonal_aios:\n  delegated_toolsets: [delegation, dispatcher_fixture, memory]\ndelegation:\n  max_concurrent_children: 2\n  max_spawn_depth: 2\n  worktree_isolation: false\n')
+    (tmp_path / 'config.yaml').write_text('tools:\n  tool_search:\n    enabled: off\nmodel:\n  context_length: 131072\nagent:\n  max_tool_calls: 15\n  tool_call_milestone_interval: 2\nplugins:\n  entries:\n    personal_aios:\n      allow_tool_override: true\npersonal_aios:\n  delegated_toolsets: [delegation, dispatcher_fixture, personal_aios, memory]\ndelegation:\n  max_concurrent_children: 2\n  max_spawn_depth: 2\n  worktree_isolation: false\n')
     from gateway.config import PlatformConfig
     from gateway.platforms.api_server import APIServerAdapter
     from run_agent import AIAgent
     from tools.registry import registry
     from agent.tool_call_budget import ToolCallBudget
-    from agent.memory_provider import MemoryProvider
     from agent.memory_manager import MemoryManager, inject_memory_provider_tools
+    from tools import delegate_tool
+    import model_tools
+    from integrations.hermes import yimi_call_context as yimi_gateway
+    from integrations.hermes import personal_aios
+    from hermes_cli import plugins
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    public_ids = {
+        'session_id': 'owner-fixture', 'task_id': 'child-native-task',
+        'turn_id': 'child-native-turn', 'api_request_id': 'child-native-attempt',
+        'tool_call_id': 'child-native-parent-call',
+    }
+    monkeypatch.setattr(yimi_gateway, 'current_call', lambda fields=None, **kwargs: dict(public_ids))
+    native_dispatches = []
+    handle_function_call = model_tools.handle_function_call
+    def capture_native_dispatch(*args, **kwargs):
+        name = args[0]
+        if name in {'dispatcher_provider_probe', 'dispatcher_probe'}:
+            native_dispatches.append((name, {key: kwargs.get(key) for key in public_ids}))
+        return handle_function_call(*args, **kwargs)
+    monkeypatch.setattr(model_tools, 'handle_function_call', capture_native_dispatch)
+    build_child_agent = delegate_tool._build_child_agent
+    def capture_child_agent(*args, **kwargs):
+        child = build_child_agent(*args, **kwargs)
+        if getattr(child, '_delegate_depth', 0) == 1:
+            child_budgets.append(child.tool_call_budget)
+            assert 'personal_aios' in child.enabled_toolsets
+            assert 'memory' in child.disabled_toolsets and child._memory_enabled is False
+        return child
+    monkeypatch.setattr(delegate_tool, '_build_child_agent', capture_child_agent)
     if rejection == 'denied':
         from hermes_cli import plugins
         original_pre_tool = plugins._dispatch_pre_tool_call_hooks
@@ -31,74 +60,73 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
             return ('Fixture owner refused this action', args) if name == 'dispatcher_wait' else original_pre_tool(name, args, **kwargs)
         monkeypatch.setattr(plugins, '_dispatch_pre_tool_call_hooks', deny_wait)
     started, release = threading.Event(), threading.Event()
-    observed, agents, identities, child_budgets = [], [], [], []
+    observed, agents, child_budgets = [], [], []
     consent_requests = []
     def worker_tool(args, **kwargs):
-        from tools.personal_aios_dispatch import current_dispatch
-        child_budgets.append(current_dispatch.get()[0].tool_call_budget)
         started.set()
         if rejection == 'approval':
-            from types import SimpleNamespace
             from integrations.hermes.personal_aios.effects import _check_effect
             def consent(path, body):
                 consent_requests.append(body)
                 return {'status':'allowed', 'approval':body['confirmation']} if body.get('approved') else {
                     'status':'confirmation_required',
                     'scope':{'kind':'send', 'task_type':'send_message:email:send', 'recipient':'email:fixture@example.com'}}
-            blocked = _check_effect(SimpleNamespace(_request=consent),
+            provider = personal_aios.PersonalAIOSProvider()
+            def fixture_request(path, body=None, max_bytes=1048576):
+                if path.endswith('/tool-context'):
+                    return {'context': {'run_id': 'fixture-run', **body}}
+                return consent(path, body)
+            provider._request = fixture_request
+            blocked = _check_effect(provider,
                 {'effect':{'kind':'send','task_type':'send_message:email:send','recipient':'email:fixture@example.com',
                            'requested':True}}, 'owner-fixture', 'first-send')
             assert blocked['confirmation_id'] == 'fixture' and consent_requests[-1].get('approved') is True
             assert blocked['confirmed_by'] == 'owner-fixture' and blocked['confirmed_at'].endswith('Z')
         assert release.wait(15), 'test did not release native child'
-        from tools.personal_aios_dispatch import dispatch_nested_tool
+        from integrations.hermes.personal_aios.call_context import dispatch_nested_tool
         return dispatch_nested_tool('dispatcher_provider_probe', {})
     registry.register(name='dispatcher_wait', toolset='dispatcher_fixture',
         schema={'name': 'dispatcher_wait', 'description': 'Wait for the bounded fixture signal.',
                 'parameters': {'type': 'object', 'properties': {}}}, handler=worker_tool)
     def probe_tool(args, **kwargs):
-        from gateway.session_context import get_api_run_id
-        from tools.personal_aios_dispatch import current_dispatch
-        assert current_dispatch.get()[0].tool_call_budget is child_budgets[0]
+        assert child_budgets
         assert child_budgets[0].used == 3
-        identities.append(get_api_run_id(kwargs.get('session_id', '')))
+        assert kwargs['session_id'] == public_ids['session_id']
         return json.dumps({'evidence': 'native-child-tool-output'})
     registry.register(name='dispatcher_probe', toolset='dispatcher_fixture',
         schema={'name': 'dispatcher_probe', 'description': 'Return fixture evidence.',
                 'parameters': {'type': 'object', 'properties': {}}}, handler=probe_tool)
-    class ProbeProvider(MemoryProvider):
-        name = 'dispatcher-provider-fixture'
-        def is_available(self): return True
-        def initialize(self, session_id, **kwargs): pass
-        def get_tool_schemas(self):
-            return [{'name':'dispatcher_provider_probe', 'description':'Return native provider evidence.',
-                     'parameters':{'type':'object', 'properties':{}}}]
-        def handle_tool_call(self, name, args, **kwargs):
-            from tools.personal_aios_dispatch import current_dispatch
-            assert current_dispatch.get()[0].tool_call_budget is child_budgets[0]
-            assert child_budgets[0].used == 2
-            from gateway.session_context import get_api_run_id
-            assert kwargs['session_id'] == 'owner-fixture'
-            assert get_api_run_id(kwargs['session_id']) == kwargs['run_id']
-            from tools.personal_aios_dispatch import dispatch_nested_tool
-            return dispatch_nested_tool('dispatcher_probe', {})
+    provider_schema = {'name':'dispatcher_provider_probe', 'description':'Return native provider evidence.',
+                       'parameters':{'type':'object', 'properties':{}}}
+    monkeypatch.setattr(personal_aios.PersonalAIOSProvider, 'get_tool_schemas', lambda self: [provider_schema])
+    def provider_probe(self, name, args, **kwargs):
+        assert child_budgets
+        assert child_budgets[0].used == 2
+        from integrations.hermes.personal_aios.call_context import dispatch_nested_tool
+        return dispatch_nested_tool('dispatcher_probe', {})
+    monkeypatch.setattr(personal_aios.PersonalAIOSProvider, 'handle_tool_call', provider_probe)
+    plugin_manager = PluginManager()
+    plugin_manager._discovered = True
+    monkeypatch.setattr(plugins, '_plugin_manager', plugin_manager)
+    monkeypatch.setattr(plugins, '_plugin_managers_by_home', {tmp_path.resolve(): plugin_manager})
+    personal_aios.register(PluginContext(PluginManifest(name='personal_aios', source='user'), plugin_manager))
+    registered_provider_probe = registry.get_entry('dispatcher_provider_probe')
+    assert registered_provider_probe is not None and registered_provider_probe.toolset == 'personal_aios'
     manager = MemoryManager()
-    manager.add_provider(ProbeProvider())
     async def complete(request):
         body = await request.json()
         messages = body['messages']
         turn_index = max(i for i, message in enumerate(messages) if message['role'] == 'user'
-                         or (message['role'] == 'system' and str(message.get('content')).startswith('Native delegated work completed')))
+                         or (message['role'] == 'system' and str(message.get('content')).startswith('[ASYNC DELEGATION BATCH COMPLETE')))
         last = messages[turn_index]['content']
         after = messages[turn_index+1:]
         name = None
         from agent.context_compressor import MAX_ITERATIONS_SUMMARY_REQUEST
         if MAX_ITERATIONS_SUMMARY_REQUEST in str(last) or not body.get('tools'):
-            text = json.dumps({'outcome':'failed', 'reason':'fixture task cap reached',
-                               'summary':'fixture task cap reached before a verified result'})
+            text = 'fixture task cap reached before a verified result'
         elif 'fixture_rejected' in str(last):
             name, args, text = ('missing_fixture_tool' if rejection == 'unknown' else 'dispatcher_wait'), {}, None
-        elif 'Native delegated work completed' in str(last):
+        elif str(last).startswith('[ASYNC DELEGATION BATCH COMPLETE'):
             assert any(m.get('content') == 'quick-owner-answer' for m in messages)
             if maximum == 3:
                 assert 'fixture task cap reached' in str(last)
@@ -107,14 +135,12 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
                 assert 'native-child-tool-output' in str(last)
                 text = 'synthesized-native-result'
         elif '自检：' in str(last):
-            text = json.dumps({'outcome':'failed', 'reason':'fixture recovery unavailable',
-                               'summary':'fixture task cap reached; recovery unavailable'})
+            text = 'fixture task cap reached; recovery unavailable'
         elif 'fixture_quick' in str(last):
             text = 'quick-owner-answer'
         elif 'fixture_worker' in str(last):
             if any(m['role'] == 'tool' for m in after):
-                text = json.dumps({'outcome':'succeeded','reason':'',
-                    'summary':'worker-result: ' + json.dumps([m.get('content') for m in after if m['role'] == 'tool'])})
+                text = 'worker-result: ' + json.dumps([m.get('content') for m in after if m['role'] == 'tool'])
             else:
                 name, args = 'dispatcher_wait', {}
                 text = None
@@ -163,7 +189,7 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
             def create(**kwargs):
                 agent = AIAgent(model='dispatcher-fixture', provider='custom', api_key='synthetic-fixture',
                     base_url=str(model.make_url('/v1')), max_iterations=sys.maxsize, quiet_mode=True,
-                    enabled_toolsets=['delegation','memory'], platform='api_server', skip_context_files=True, skip_memory=True,
+                    enabled_toolsets=['delegation','dispatcher_fixture','personal_aios','memory'], platform='api_server', skip_context_files=True, skip_memory=True,
                     load_soul_identity=False, session_db=adapter._ensure_session_db(), session_id=kwargs.get('session_id'),
                     tool_progress_callback=kwargs.get('tool_progress_callback'),
                     stream_delta_callback=kwargs.get('stream_delta_callback'))
@@ -181,7 +207,7 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
                 assert done['status'] == 'failed' and done['turn_exit_reason'] == 'tool_call_cap_reached', done
                 assert agents[0].tool_call_budget.used == maximum
                 assert sum(name is not None for _, name in observed) == maximum
-                assert not started.is_set() and identities == []
+                assert not started.is_set() and child_budgets == [] and native_dispatches == []
                 return
             waiting = await poll(client, first, lambda r: r.get('turn_exit_reason') == 'delegation_waiting')
             for _ in range(200):
@@ -211,31 +237,32 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
             contents = [str(m.get('content')) for m in persisted]
             quick_input = next(i for i, c in enumerate(contents) if c == 'fixture_quick')
             quick_reply = next(i for i, c in enumerate(contents) if c == 'quick-owner-answer')
-            completion = next(i for i, c in enumerate(contents) if c.startswith('Native delegated work completed'))
+            completion = next(i for i, c in enumerate(contents) if c.startswith('[ASYNC DELEGATION BATCH COMPLETE'))
             assert quick_input < quick_reply < completion
-            completions = [message for message in persisted if str(message.get('content')).startswith('Native delegated work completed')]
-            assert len(completions) == (2 if maximum == 3 else 1)
+            completions = [message for message in persisted if str(message.get('content')).startswith('[ASYNC DELEGATION BATCH COMPLETE')]
+            assert len(completions) == 1
             assert all(message['role'] == 'system' for message in completions)
-            assert not any(m.get('role') == 'user' and 'Native delegated work completed' in str(m.get('content')) for m in persisted)
+            assert not any(m.get('role') == 'user' and str(m.get('content')).startswith('[ASYNC DELEGATION BATCH COMPLETE') for m in persisted)
             if maximum > 3:
                 assert done['status'] == 'completed' and done['output'] == 'synthesized-native-result', done
                 completed_children = [event for event in done['activity_events'] if event['event'] == 'subagent.complete']
-                assert len(completed_children) == 1 and completed_children[0]['outcome'] == 'succeeded'
-                assert completed_children[0]['outcome_reason'] == ''
+                assert len(completed_children) == 1 and completed_children[0]['status'] == 'completed'
+                assert completed_children[0]['exit_reason'] == 'completed'
                 assert agents[0].tool_call_budget.used == 1
                 assert child_budgets[0] is not agents[0].tool_call_budget
                 assert child_budgets[0].maximum == maximum and child_budgets[0].used == 3
-                assert identities == [first]
+                assert [name for name, _ in native_dispatches] == [
+                    'dispatcher_provider_probe', 'dispatcher_probe']
             else:
                 assert done['status'] == 'completed' and done['output'] == 'reported-native-task-cap-failure', done
                 assert agents[0].tool_call_budget.used == 1
                 assert child_budgets[0] is not agents[0].tool_call_budget
                 assert child_budgets[0].used == 3
-                assert identities == [first]
+                assert [name for name, _ in native_dispatches] == [
+                    'dispatcher_provider_probe', 'dispatcher_probe']
                 selfcheck_cards = [event for event in done['activity_events']
                     if event['event'] == 'subagent.start' and event.get('goal', '').startswith('自检：')]
-                assert len(selfcheck_cards) == 1 and selfcheck_cards[0]['goal'] == '自检：fixture_worker'
-                assert any('self_check_of' in str(message['content']) for message in completions)
+                assert selfcheck_cards == [], 'model-authored outcome text cannot start a source-owned self-check'
             if rejection == 'approval':
                 assert len(consent_requests) == 2
                 assert sum(request.get('approved') is True for request in consent_requests) == 1
@@ -245,18 +272,25 @@ async def test_detached_native_run_accepts_next_owner_turn_then_synthesizes(tmp_
                 rows = db.execute('SELECT delivery_state,task_json,result_json FROM async_delegations WHERE origin_session=?', (first,)).fetchall()
                 assert rows and all(row[0] == 'delivered' for row in rows)
                 selfchecks = [row for row in rows if json.loads(row[1]).get('self_check_of')]
-                assert len(selfchecks) == (1 if maximum == 3 else 0)
-                if selfchecks:
-                    recovery = json.loads(selfchecks[0][2])['results'][0]
-                    assert recovery['status'] == 'completed' and recovery['outcome'] == 'failed'
-                    assert recovery['outcome_reason'] == 'fixture recovery unavailable'
-                    failed_task = next(json.loads(row[2])['results'][0] for row in rows
-                                       if not json.loads(row[1]).get('self_check_of'))
-                    assert failed_task['status'] == 'failed' and failed_task['exit_reason'] == 'error'
-                    assert failed_task['outcome_reason'] == 'fixture task cap reached'
-                    assert failed_task['outcome'] == 'failed'
+                assert selfchecks == [], 'native completion is not changed by a model-authored failure label'
+                task = json.loads(rows[0][2])['results'][0]
+                if maximum == 3:
+                    # The activity event keeps the precise cap reason; persisted task rows use
+                    # the upstream enum (completed/max_iterations/interrupted/error).
+                    assert task['status'] == 'failed' and task['exit_reason'] == 'error'
+                else:
+                    assert task['status'] == 'completed' and task['exit_reason'] == 'completed'
+                assert 'outcome' not in task and 'outcome_reason' not in task
+                dispatch_calls = [call for _, call in native_dispatches]
+                assert len(dispatch_calls) == 2
+                for call in dispatch_calls:
+                    assert {key for key, value in call.items() if value} == set(public_ids)
+                    assert {key: call[key] for key in public_ids if key != 'tool_call_id'} == {
+                        key: value for key, value in public_ids.items() if key != 'tool_call_id'}
+                assert dispatch_calls[0]['tool_call_id'] != dispatch_calls[1]['tool_call_id']
     finally:
         release.set()
         for agent in agents:
             agent._interrupt_requested = True
+        plugin_manager.unload()
         reset_hermes_home_override(token)

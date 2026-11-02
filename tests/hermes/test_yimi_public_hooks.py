@@ -27,11 +27,12 @@ def test_public_tool_ids_are_forwarded_without_identity_from_model_arguments():
 
 
 def test_registration_uses_own_settings_and_only_public_lifecycle_payloads(monkeypatch):
-    calls, hooks = [], {}
+    calls, hooks, middleware = [], {}, {}
     monkeypatch.setattr(plugin.Gateway, 'rpc', lambda self, operation, body=None: calls.append((operation, body)))
     config = {'internal_base_url': 'http://127.0.0.1:1234', 'capability_tools': [TOOL]}
     plugin.register(SimpleNamespace(get_config=lambda key, default=None: config.get(key, default),
-        register_hook=lambda name, callback: hooks.update({name: callback})))
+        register_hook=lambda name, callback: hooks.update({name: callback}),
+        register_middleware=lambda kind, callback: middleware.update({kind: callback})))
     for name in ['pre_llm_call', 'pre_api_request', 'subagent_start', 'subagent_stop',
                  'on_session_start', 'on_session_end', 'on_session_reset', 'on_session_delete', 'on_session_finalize']:
         assert name in hooks
@@ -42,6 +43,42 @@ def test_registration_uses_own_settings_and_only_public_lifecycle_payloads(monke
         'parent_session_id': 'native-session', 'parent_turn_id': 'native-turn',
         'child_session_id': 'child-session', 'child_subagent_id': 'child-id',
         'child_status': 'failed', 'duration_ms': 12}})]
+    assert set(middleware) == {'llm_request', 'tool_request', 'tool_execution'}
+    assert all(callable(callback) for callback in middleware.values())
+
+
+def test_documented_middleware_uses_request_wrappers_and_next_call(monkeypatch):
+    middleware = {}
+    context = SimpleNamespace(get_config=lambda key: {
+        'internal_base_url': 'http://127.0.0.1:1234', 'capability_tools': [TOOL]
+    }.get(key), register_hook=lambda *args: None,
+        register_middleware=lambda kind, callback: middleware.update({kind: callback}))
+    plugin.register(context)
+    gateway_model = middleware['llm_request'].__self__
+    rpc_calls = []
+
+    def rpc(operation, body=None):
+        rpc_calls.append((operation, body))
+        if operation == 'model':
+            return {'tools': body['tools'], 'report': {'model_view': 'admitted facts', 'deferred_count': 0}}
+        return None
+
+    monkeypatch.setattr(gateway_model, 'rpc', rpc)
+    request = {'messages': [{'role': 'user', 'content': 'fixture'}], 'tools': [{'name': TOOL}]}
+    result = middleware['llm_request'](request, api_mode='chat_completions', **IDS)
+    assert set(result) == {'request'}
+    rewritten = result['request']
+    assert rewritten['messages'][-1] == {'role': 'system', 'content':
+        'Platform receipt facts (model summaries are claims):\n' + json.dumps({
+            'model_view': 'admitted facts', 'deferred_count': 0}, ensure_ascii=False)}
+    assert rpc_calls == [('model', {**IDS, 'api_mode': 'chat_completions', 'tools': request['tools']})]
+
+    args = {'target': 'child'}
+    assert middleware['tool_request'](args, **IDS) == {'args': args}
+    seen = []
+    value = object()
+    assert middleware['tool_execution'](args, lambda current: seen.append(current) or value, **IDS) is value
+    assert seen == [args]
 
 
 @pytest.mark.parametrize('result', [

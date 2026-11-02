@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "immutable_directories": {
+    "1": "revisions",
+    "2": "revisions-v2"
+  }
+}

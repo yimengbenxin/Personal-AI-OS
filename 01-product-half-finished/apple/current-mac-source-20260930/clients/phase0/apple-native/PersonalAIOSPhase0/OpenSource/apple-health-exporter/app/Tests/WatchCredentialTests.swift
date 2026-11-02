@@ -6,13 +6,12 @@ final class WatchCredentialTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_792_108_800)
     private let watch = "ee0ebf3d-1813-4c98-9f67-0c026ee72989"
     private let installation = "10d8903c-25b7-4e76-a0f0-e3be17542029"
-    private func binding(expiry: Date) -> RealtimeFormalWatchBinding {
-        let ref = RealtimeCanonicalReference(refType: "DeviceLease", refID: "lease", objectVersion: "1", canonicalPayloadSha256: String(repeating: "a", count: 64))
-        return RealtimeFormalWatchBinding(bindingId: "binding", kind: "formal_watch", status: "active", pairVersion: "4",
-            installationId: installation, userId: "owner", issuedAt: stamp(now), expiresAt: stamp(expiry),
-            canonicalPayloadSha256: String(repeating: "b", count: 64), realtimeSessionRef: ref,
-            iphone: .init(deviceId: "phone", clientInstanceId: "phone-installation", deviceLeaseRef: ref),
-            watch: .init(deviceId: watch, clientInstanceId: installation, deviceLeaseRef: ref))
+    private func binding() -> RealtimeFormalWatchBinding {
+        RealtimeFormalWatchBinding(bindingId: "binding", kind: "t02.apple.watch-binding.v2", status: "active", pairVersion: "4",
+            installationId: installation, userId: "owner", issuedAt: stamp(now),
+            canonicalPayloadSha256: String(repeating: "b", count: 64),
+            iphone: .init(deviceId: "phone", clientInstanceId: "phone-installation"),
+            watch: .init(deviceId: watch, clientInstanceId: installation))
     }
     private func stamp(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
     private func data(_ body: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: body) }
@@ -25,38 +24,41 @@ final class WatchCredentialTests: XCTestCase {
         let requestID = UUID().uuidString.lowercased()
         for action in [WatchCredentialAction.issue, .refresh, .revoke] {
             let value = try JSONSerialization.jsonObject(with: WatchCredentialWire.request(action: action,
-                binding: binding(expiry: now.addingTimeInterval(600)), requestID: requestID)) as? [String: String]
+                binding: binding(), requestID: requestID)) as? [String: String]
             XCTAssertEqual(value, ["action": action.rawValue, "watch_device_id": watch, "installation_id": installation,
                 "expected_pair_version": "4", "request_id": requestID])
         }
     }
 
-    func testCredentialExpiryCannotOutliveCanonicalBindingOrSevenDays() throws {
-        let bound = binding(expiry: now.addingTimeInterval(600))
-        let valid = try WatchCredentialWire.response(data(reply(expiry: now.addingTimeInterval(600))), action: .issue,
+    func testCredentialExpiryIsIndependentOfBindingAndLimitedToSevenDays() throws {
+        let bound = binding()
+        let valid = try WatchCredentialWire.response(data(reply(expiry: now.addingTimeInterval(604800))), action: .issue,
             binding: bound, server: "https://example.com", now: now)
         XCTAssertEqual(valid?.token, "watch-only-secret")
         XCTAssertEqual(valid?.scope, WatchBindingScope(watch_device_id: watch, pair_version: "4"))
-        for expiry in [now, now.addingTimeInterval(601)] {
+        for expiry in [now, now.addingTimeInterval(604801)] {
             XCTAssertThrowsError(try WatchCredentialWire.response(data(reply(expiry: expiry)), action: .refresh,
                 binding: bound, server: "https://example.com", now: now))
         }
         XCTAssertThrowsError(try WatchCredentialWire.response(data(reply(expiry: now.addingTimeInterval(604801))), action: .issue,
-            binding: binding(expiry: now.addingTimeInterval(900000)), server: "https://example.com", now: now))
+            binding: binding(), server: "https://example.com", now: now))
     }
 
-    func testRejectsForeignScopeUnknownKeysAndWrongActionOutcome() throws {
+    func testRejectsForeignScopeAndWrongActionOutcomeButSkipsUnknownKeys() throws {
+        var extra = reply(expiry: now.addingTimeInterval(100)); extra["field_from_a_newer_server"] = 1
+        XCTAssertNotNil(try WatchCredentialWire.response(data(extra), action: .refresh,
+            binding: binding(), server: "https://example.com", now: now))
         for (key, value) in [("watch_device_id", UUID().uuidString), ("installation_id", UUID().uuidString),
-                             ("pair_version", "5"), ("principal", "forbidden")] {
+                             ("pair_version", "5")] {
             var body = reply(expiry: now.addingTimeInterval(100)); body[key] = value
             XCTAssertThrowsError(try WatchCredentialWire.response(data(body), action: .refresh,
-                binding: binding(expiry: now.addingTimeInterval(600)), server: "https://example.com", now: now))
+                binding: binding(), server: "https://example.com", now: now))
         }
         let revoked: [String: Any] = ["status": "revoked", "watch_device_id": watch, "installation_id": installation, "pair_version": "4"]
         XCTAssertNil(try WatchCredentialWire.response(data(revoked), action: .revoke,
-            binding: binding(expiry: now.addingTimeInterval(600)), server: "https://example.com", now: now))
+            binding: binding(), server: "https://example.com", now: now))
         XCTAssertThrowsError(try WatchCredentialWire.response(data(revoked), action: .issue,
-            binding: binding(expiry: now.addingTimeInterval(600)), server: "https://example.com", now: now))
+            binding: binding(), server: "https://example.com", now: now))
         XCTAssertEqual(try WatchCredentialWire.failure(data(["status": "failed", "reason": "pair_version_conflict"])), .rejected("pair_version_conflict"))
     }
 

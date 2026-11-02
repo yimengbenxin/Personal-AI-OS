@@ -46,7 +46,7 @@ test('notification admission reuses raw IDs across batches, carries no action gr
   const input=await created.promise,d=JSON.parse(input.input as string);
   assert.equal(d.origin,'device_observation');assert.equal(d.intent_class,'observation');
   assert.equal(d.content.app_event.kind,'wechat_notification_preview');assert.equal(d.content.app_event.body,preview.body);
-  assert.deepEqual(input.grant_toolsets,['desktop']);assert.equal(Object.hasOwn(input,'memory_write'),false);assert.equal(input.turn_budget,'background');
+  assert.deepEqual((await admission.getNativeBinding('owner',input.session_id as string,d.processed_event_id))?.grant_toolsets,['desktop']);assert.equal(Object.hasOwn(input,'memory_write'),false);assert.equal(input.turn_budget,'background');
   await runtime.wechatPreviews('owner','mac',{...batch,batch_id:'batch-2',previews:[{...preview,id:preview.id.toLowerCase()}]});assert.equal(creates,1);
   await output.open({principal_id:'owner',run_id:'fixture-run',session_id:input.session_id as string,tool_call_id:'fixture-open',d,
     target:{device_id:'mac',device_type:'mac',route_version:'fixture',output_modes:['text']}},{reply_mode:'text'});

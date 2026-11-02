@@ -911,3 +911,76 @@ test('voice settlement and cancellation retain slots when ACKs reach journal cap
   assert.equal((await restarted.readFinalized(ctx)).result.reply_phase,'interrupted');
   assert.deepEqual((await restarted.readFinalized(ctx)).voice_chunks,[]);
 });
+
+for(const isolated of [false,true])test(`native transcript proof preserves logical delivery identity (${isolated?'guest':'owner'})`,async t=>{
+  const {out,ctx}=await fixture(t);
+  const requested=isolated?'paios-guest-synthetic-transcript':ctx.session_id;
+  const trusted={...ctx,native_session_id:requested};
+  const {decodeNativeRun,NATIVE_RUN_SHAPE_SHA256}=await import('../src/hermes-client.ts');
+  const {sha256}=await import('../src/contracts.ts');
+  const actual=isolated?'compressed-guest-transcript':requested;
+  const run=decodeNativeRun({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',
+    run_id:ctx.run_id,session_id:actual,conversation_session_id:requested,status:'completed',output:native.output,
+    native_final_response:{schema:'hermes.final-response.v1',run_id:ctx.run_id,session_id:actual,turn_id:'native-turn',
+      message_id:8,sha256:sha256(native.output),phase:'final_buffer',after_tool_call_id:ctx.tool_call_id,
+      after_tool_name:'paios_open_reply',last_tool_message_id:7,previous_message_id:7,previous_message_role:'tool'}},'/fixture',ctx.run_id,requested);
+  await out.open(trusted,{reply_mode:'text'});
+  const result=await out.seal(trusted,run),chunks=await out.chunks(trusted,run);
+  assert.equal(result.result_status,'completed');assert.equal(result.session_id,ctx.session_id);
+  assert.equal(result.native_final_response?.session_id,actual);
+  assert.ok(chunks.length>0);assert.ok(chunks.every(chunk=>chunk.message_ref===`native-message:${actual}:8`));
+  assert.equal((await out.readFinalized(trusted)).result.session_id,ctx.session_id);
+});
+
+test('a model-declared reply sealed after the platform package transport of paios_open_reply is delivered (N16 cron/voice delegations)',async t=>{
+  const {out,ctx,storage}=await fixture(t);
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  out.setCapabilityGateway(new CapabilityGateway(storage,async()=>{throw new Error('no consent in this test');}));
+  const {decodeNativeRun,NATIVE_RUN_SHAPE_SHA256}=await import('../src/hermes-client.ts');
+  const {sha256}=await import('../src/contracts.ts');
+  const session='cron:'+'b'.repeat(64),trusted={...ctx,session_id:session,native_session_id:session};
+  const run=decodeNativeRun({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',
+    run_id:ctx.run_id,session_id:session,conversation_session_id:session,status:'completed',output:native.output,
+    native_final_response:{schema:'hermes.final-response.v1',run_id:ctx.run_id,session_id:session,turn_id:session,
+      message_id:8,sha256:sha256(native.output),phase:'final_buffer',after_tool_call_id:ctx.tool_call_id,
+      after_tool_name:'mcp__platform_ts__paios_open_reply',last_tool_message_id:7,previous_message_id:7,previous_message_role:'tool'}},'/fixture',ctx.run_id,session);
+  await out.open(trusted,{reply_mode:'text'});
+  const result=await out.seal(trusted,run);
+  assert.equal(result.reply_phase,'sealed');assert.equal(result.reply_text,native.output);
+  assert.ok(!result.warnings?.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
+  const other=await fixture(t);other.out.setCapabilityGateway(new CapabilityGateway(other.storage,async()=>{throw new Error('unused');}));
+  await other.out.open(trusted,{reply_mode:'text'});
+  const foreign=decodeNativeRun({...run,native_final_response:{...run.native_final_response!,after_tool_name:'mcp__platform_ts__paios_health_query'}} as never,'/fixture',ctx.run_id,session);
+  const renamed=await other.out.seal(trusted,foreign);
+  assert.equal(renamed.reply_text,native.output,'L04: a tool name the proof does not recognise is a warning, never a dropped reply');
+  assert.ok(renamed.warnings.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
+});
+
+test('the tool call that opened the reply is its carrier, not a fact the capability report appends (N16 self-check shape)',async t=>{
+  const {out,ctx,storage}=await fixture(t);
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const gateway=new CapabilityGateway(storage,async()=>{throw new Error('no consent in this test');});out.setCapabilityGateway(gateway);
+  const {mapResult:delivery}=await import('../../../../../capability/packages/ts-delivery/server/index.ts');
+  const {decodeNativeRun,NATIVE_RUN_SHAPE_SHA256}=await import('../src/hermes-client.ts');
+  const {sha256}=await import('../src/contracts.ts');
+  const session='cron:'+'d'.repeat(64),trusted={...ctx,session_id:session,native_session_id:session},reply='收到。';
+  const opened=await out.open(trusted,{reply_mode:'text'});assert.equal(opened.status,'opened');
+  const policy=(name:string)=>({...gateway.resolve(name)!.tool});
+  const record=(name:string,tool_call_id:string,result:unknown)=>({id:`record-${tool_call_id}`,task_id:'task',tool_call_id,call_id:tool_call_id,
+    tool:gateway.resolve(name)!.identity,invocation:'invocation',fingerprint:'fingerprint',
+    receipt:delivery({name:gateway.resolve(name)!.tool.name,args:{reply_mode:'text'},policy:policy(name),result,now:'2026-10-31T09:30:40.000Z'})});
+  // The open receipt exactly as the platform_ts host maps the OUT result; a terminal question still waiting on the owner is a real fact.
+  const records=[record('mcp__platform_ts__paios_open_reply',ctx.tool_call_id,{status:opened.status,error_code:opened.error_code}),
+    record('mcp__platform_ts__paios_terminal_question','question-call',{card_id:'card-one'})];
+  t.mock.method(gateway.ledger,'current',async()=>structuredClone(records));
+  t.mock.method(gateway.ledger,'novel',async(_principal:string,facts:unknown[])=>facts);
+  const run=decodeNativeRun({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',
+    run_id:ctx.run_id,session_id:session,conversation_session_id:session,status:'completed',output:reply,
+    native_final_response:{schema:'hermes.final-response.v1',run_id:ctx.run_id,session_id:session,turn_id:session,
+      message_id:8,sha256:sha256(reply),phase:'final_buffer',after_tool_call_id:ctx.tool_call_id,
+      after_tool_name:'mcp__platform_ts__paios_open_reply',last_tool_message_id:7,previous_message_id:7,previous_message_role:'tool'}},'/fixture',ctx.run_id,session);
+  const text=(await out.chunks(trusted,run)).map(chunk=>chunk.text).join('');
+  assert.ok(text.includes(reply),text);
+  assert.ok(!/paios_open_reply|platform:open_reply|error_code/u.test(text),`the opening call leaked into the report: ${text}`);
+  assert.ok(text.length>reply.length,'the waiting terminal question is still reported');
+});

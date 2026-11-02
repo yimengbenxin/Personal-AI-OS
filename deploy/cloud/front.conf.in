@@ -17,6 +17,19 @@ map $paios_body_global $paios_body_source {
     "" "";
     default $binary_remote_addr;
 }
+# Anonymous requests need a cumulative admission budget in addition to connection slots.
+# Empty map keys leave all other product routes outside these native rate zones.
+map $request_uri $paios_mac_pairing_source {
+    default "";
+    "/v1/devices/mac/pairing/request" $binary_remote_addr;
+}
+map $request_uri $paios_mac_pairing_global {
+    default "";
+    "/v1/devices/mac/pairing/request" mac_pairing;
+}
+limit_req_zone $paios_mac_pairing_source zone=paios_mac_pairing_source:32k rate=6r/m;
+limit_req_zone $paios_mac_pairing_global zone=paios_mac_pairing_global:32k rate=60r/m;
+
 limit_conn_zone $paios_body_global zone=paios_body_global:32k;
 limit_conn_zone $paios_body_source zone=paios_body_source:32k;
 limit_conn_zone front zone=paios_requests_global:32k;
@@ -141,6 +154,9 @@ server {
     limit_conn paios_requests_global 64;
     limit_conn paios_requests_source 32;
     limit_conn_status 429;
+    limit_req zone=paios_mac_pairing_source burst=5 nodelay;
+    limit_req zone=paios_mac_pairing_global burst=15 nodelay;
+    limit_req_status 429;
     error_page 429 = @paios_body_busy;
 
     # Closed business-proxy header projection. Suppressing all inbound headers

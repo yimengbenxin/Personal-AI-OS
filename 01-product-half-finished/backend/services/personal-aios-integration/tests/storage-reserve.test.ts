@@ -43,10 +43,12 @@ test('monitor reports each exhausted resource once per hour and resumes after re
   stat.bavail=99;stat.ffree=9;
   assert.equal(await storage.monitorReserve(),false);
   assert.equal(await storage.monitorReserve(),false);
-  assert.deepEqual(alerts,['L5_DISK_RESERVE_EMERGENCY','L5_INODE_RESERVE_EMERGENCY']);
+  assert.equal(alerts.filter(a=>a.startsWith('L5_STORAGE_BUDGET_RED')).length,1);
+  assert.deepEqual(alerts.filter(a=>!a.startsWith('L5_STORAGE_BUDGET_')),['L5_DISK_RESERVE_EMERGENCY','L5_INODE_RESERVE_EMERGENCY']);
   now+=60*60*1000;
   assert.equal(await storage.monitorReserve(),false);
-  assert.deepEqual(alerts,['L5_DISK_RESERVE_EMERGENCY','L5_INODE_RESERVE_EMERGENCY',
+  assert.equal(alerts.filter(a=>a.startsWith('L5_STORAGE_BUDGET_RED')).length,2);
+  assert.deepEqual(alerts.filter(a=>!a.startsWith('L5_STORAGE_BUDGET_')),['L5_DISK_RESERVE_EMERGENCY','L5_INODE_RESERVE_EMERGENCY',
     'L5_DISK_RESERVE_EMERGENCY','L5_INODE_RESERVE_EMERGENCY']);
   stat.bavail=100;stat.ffree=10;
   assert.equal(await storage.monitorReserve(),true);await storage.reserve(0);
@@ -61,7 +63,7 @@ test('failed reclamation preserves originals and rejects the write with ENOSPC',
   await assert.rejects(storage.publish('objects',sha256('new'),Buffer.from('new')),
     error=>(error as NodeJS.ErrnoException).code==='ENOSPC');
   assert.equal(calls,1);
-  assert.deepEqual(await fs.readdir(join(root,'objects')),[sha256(original)]);
+  assert.deepEqual(await storage.listHot('objects'),[sha256(original)]);
   assert.deepEqual(await storage.read('objects',sha256(original)),original);
   assert.deepEqual(alerts,['L5_DISK_RESERVE_EMERGENCY','L5_INODE_RESERVE_EMERGENCY']);
 });

@@ -23,7 +23,8 @@ test('first confirmation is mandatory even when owner requested; one grant survi
 test('scope prompt includes target, operation list, expiry and protected baselines',async t=>{
   const f=await scopeFixture(t),result=await decideConsent(f.gates,f.call);assert.equal(result.action,'approve');
   if(result.action!=='approve')return;
-  for(const value of ['deck:demo','document.text.update',f.call.scope!.request!.expires_at,'会话结束','发送','删除','付款'])assert.ok(result.message.includes(value));
+  for(const value of ['deck:demo','编辑文档文字',f.call.scope!.request!.expires_at,'会话结束','发送','删除','付款'])assert.ok(result.message.includes(value));
+  assert.ok(!result.message.includes('document.text.update'));
 });
 
 test('scope panel projection preserves frozen range and previews without exposing admission or tool arguments',async t=>{

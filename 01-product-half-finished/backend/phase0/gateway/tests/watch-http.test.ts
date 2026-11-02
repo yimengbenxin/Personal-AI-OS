@@ -6,19 +6,20 @@ import {readFileSync} from 'node:fs';
 import {handleWatchHttp,isWatchHttpRoute,type WatchHttpOwner} from '../src/watch-http.ts';
 import {isRealtimePublicControlRoute} from '../src/realtime-public-control-controller.ts';
 import {ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
+import {AppleWatchCredentialError} from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
 
 const turn=randomUUID(),token='a'.repeat(43);
 const metadata={'X-Watch-Turn-ID':turn,'X-Watch-Codec':'aac_lc','X-Watch-Sample-Rate-Hz':'16000',
   'X-Watch-Channels':'1','X-Watch-Duration-Ms':'1000','Content-Type':'audio/mp4',Authorization:`Bearer ${token}`};
 const context={source:{device_id:randomUUID(),principal_id:randomUUID()} as never,session:'owner-session',pairVersion:'2'};
-async function fixture(run:(base:string,owner:WatchHttpOwner)=>Promise<void>,overrides:Partial<WatchHttpOwner>={}){
+async function fixture(run:(base:string,owner:WatchHttpOwner)=>Promise<void>,overrides:Partial<WatchHttpOwner>={},verifyErrors=(errors:unknown[])=>assert.deepEqual(errors,[])){
   const owner:WatchHttpOwner={credential:async()=>({status:'revoked',watch_device_id:randomUUID(),installation_id:randomUUID(),pair_version:'2'}),
     authenticate:async value=>{assert.equal(value,token);return context;},
     utterance:async()=>({status:'heard',turn_id:turn,heard:'first'}),turn:async()=>({status:'working',turn_id:turn}),...overrides};
   const errors:unknown[]=[];
   const server=createServer((request,response)=>{void handleWatchHttp(request,response,owner,async()=>{},error=>{errors.push(error);});});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
-  try{await run(`http://127.0.0.1:${(server.address() as {port:number}).port}`,owner);assert.deepEqual(errors,[]);}
+  try{await run(`http://127.0.0.1:${(server.address() as {port:number}).port}`,owner);verifyErrors(errors);}
   finally{server.closeAllConnections();await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
 }
 const post=(base:string,headers=metadata,body:Uint8Array=new Uint8Array([1,2,3]))=>fetch(base+'/v1/watch/utterances',{method:'POST',headers,body});
@@ -48,6 +49,21 @@ test('missing, malformed and authority-rejected credentials use frozen failures'
     const reply=await post(base,headers as typeof metadata);assert.equal(reply.status,status);assert.deepEqual(await reply.json(),{status:'failed',reason});
   }
 },{authenticate:async()=>{throw Object.assign(new Error('credential_revoked'),{reason:'credential_revoked'});}}));
+test('a registered Watch gets service_unavailable without an active iPhone session, then resumes on the new session',async()=>{
+  const pairing={status:'active'},session:{value:string|undefined}={value:undefined};
+  await fixture(async base=>{
+    const paused=await post(base);assert.equal(paused.status,503);assert.deepEqual(await paused.json(),{status:'failed',reason:'service_unavailable'});
+    assert.equal(pairing.status,'active','missing phone session must not revoke the durable Watch pairing');
+    session.value='continuity-after-session-rotation';
+    const resumed=await post(base);assert.equal(resumed.status,200);assert.deepEqual(await resumed.json(),{status:'heard',turn_id:turn,heard:'resumed'});
+  },{authenticate:async()=>{
+    assert.equal(pairing.status,'active');
+    if(session.value===undefined)throw new AppleWatchCredentialError('service_unavailable',503);
+    return {...context,session:session.value};
+  },utterance:async(value)=>{assert.equal(value.session,'continuity-after-session-rotation');return {status:'heard',turn_id:turn,heard:'resumed'};}},errors=>{
+    assert.equal(errors.length,1);assert.equal((errors[0] as AppleWatchCredentialError).reason,'service_unavailable');
+  });
+});
 test('actual chunked byte count is bounded even without content-length',async()=>fixture(async base=>{
   const reply=await new Promise<{status:number;body:unknown}>((resolve,reject)=>{
     const req=httpRequest(base+'/v1/watch/utterances',{method:'POST',headers:metadata},res=>{

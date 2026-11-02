@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import GRDB
 import LiveKit
+import VoiceWake
 import XCTest
 @testable import HealthKitExporter
 
@@ -1406,6 +1407,8 @@ private struct Harness {
         transport: (any AssistantRealtimeTransporting)? = nil,
         dataPublishFailures: Int = 0,
         watchDeliveryStatuses: [AssistantWatchControlDeliveryStatus] = [],
+        healthObservers: AssistantHealthObservers? = nil,
+        moveSensors: MoveSessionSensors? = nil,
         contactsSync: AssistantContactsSync = AssistantContactsSync(),
         ownerDataPairing: @escaping @Sendable () throws -> RealtimeDevicePairing? = { nil },
         localWakeCapture: (start: @Sendable () throws -> Void, stop: @Sendable () throws -> Void) = ({}, {}),
@@ -1450,7 +1453,7 @@ private struct Harness {
             locationService: location,
             receipts: AppleReceiptStore(),
             watchControl: watchControl,
-            contactsSync: contactsSync, ownerDataPairing: ownerDataPairing, localWakeCapture: localWakeCapture,
+            moveSensors: moveSensors, healthObservers: healthObservers, contactsSync: contactsSync, ownerDataPairing: ownerDataPairing, localWakeCapture: localWakeCapture,
             realtimeEventCapacity: realtimeEventCapacity,
             voiceSendConfirmationWait: voiceSendWait,
             voiceTurnSleep: voiceTurnSleep,
@@ -2826,6 +2829,26 @@ extension AssistantSessionTests {
         }
     }
 
+    func testLiveCyclingUsesOneOwnerReadForEachMetric() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("move-metric-owner-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let pairing = TestPairing(), at = Date()
+        var ride = MoveSession()
+        _ = ride.startRide(by: "voice", at: at)
+        try database.saveMoveCheckpoint(data: ride.checkpoint(), identity: "owner-pairing")
+        let harness = await Harness.make(localDatabase: database, ownerIdentity: { pairing.snapshot() })
+        await harness.coordinator.handleCyclingMetric(WatchCyclingMetricEnvelope(sequence: 1, observedAt: at, workoutID: "phone-workout",
+            heartRateBPM: 120, activeEnergyKcal: nil, distanceM: nil, elapsedS: 0, cadenceSPM: nil, cyclingSpeedMPS: nil,
+            workoutState: .started, workoutOrigin: .phone))
+        await harness.coordinator.handleCyclingMetric(WatchCyclingMetricEnvelope(sequence: 2, observedAt: at.addingTimeInterval(1), workoutID: "phone-workout",
+            heartRateBPM: 125, activeEnergyKcal: nil, distanceM: nil, elapsedS: 1, cadenceSPM: nil, cyclingSpeedMPS: nil,
+            workoutOrigin: .phone))
+        let retained = await harness.coordinator.retainsSession(for: "app_background")
+        XCTAssertTrue(retained)
+        XCTAssertEqual(pairing.reads, 2, "Each live metric should check the owner only once")
+    }
+
     func testCorruptCheckpointCannotAdoptPreviousOwnersRideOnRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("move-owner-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2897,15 +2920,20 @@ extension AssistantSessionTests {
         XCTAssertTrue(try database.pendingMoveEvents(identity: "other-owner").isEmpty)
         _ = await first.coordinator.stop()
 
-        let second = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        let sensors = await MainActor.run { MoveSessionSensors() }
+        let second = await Harness.make(canPublishData: true, moveSensors: sensors, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
         await second.bootstrap.setCentralBinding(binding)
         let replayed = expectation(description: "cold-start replay without a sensor tick")
         replayed.assertForOverFulfill = false
         await second.realtime.observeMovePublishes(autoAck: false) { data in
             XCTAssertEqual(data, original.bytes); replayed.fulfill()
         }
-        try await second.coordinator.start(AssistantStartIntent(userInitiated: true))
+        await second.coordinator.handleNetworkPath(.init(status: .satisfied, isExpensive: false, isConstrained: false, usesWiFi: true, usesCellular: false))
         await fulfillment(of: [replayed], timeout: 5)
+        try await eventually("cold phone-only ride restarts real sensor ticks") {
+            await self.sent(second).contains { $0["ride"] != nil && $0["seq"] != nil }
+        }
+        await sensors.stop()
         XCTAssertEqual(try database.pendingMoveEvents(identity: "owner").map(\.id), pending.map(\.id))
         let acknowledged = expectation(description: "business ACK removes only the matching owner event")
         acknowledged.assertForOverFulfill = false
@@ -5663,9 +5691,11 @@ extension AssistantSessionTests {
 private final class TestPairing: @unchecked Sendable {
     private let lock = NSLock()
     private var identity = "owner-pairing"
+    private var readCount = 0
+    var reads: Int { lock.lock(); defer { lock.unlock() }; return readCount }
     func change(_ identity: String) { lock.lock(); defer { lock.unlock() }; self.identity = identity }
     func snapshot() -> (identity: String, deviceID: String)? {
-        lock.lock(); defer { lock.unlock() }; return (identity, "phone-voice")
+        lock.lock(); defer { lock.unlock() }; readCount += 1; return (identity, "phone-voice")
     }
 }
 
@@ -6128,11 +6158,17 @@ extension AssistantSessionTests {
 
 extension AssistantSessionTests {
     func testExt13UnpairStopsLocalWakeBeforeRTCAndDoesNotRestoreIt() async throws {
+        let startup = AssistantModelSettingsWire.State(environment_id: "fixture", desired: 1, groups: [:],
+            client_models: .init(semantics: .committed_startup_snapshot, revision: 1, roles: [
+                .init(role: "client.apple.wakeword", model_id: try WakeWordDetector.installedModelID(), enabled: true)
+            ]), integrity: nil)
         for reason in ["desktop_unpaired", "pairing_changed", "user_stop", "desktop_reconnect"] {
             let capture = Ext13CaptureLog()
             let harness = await Harness.make(localWakeCapture: ({ capture.append("capture-start") }, { capture.append("capture-stop") }))
             await harness.realtime.setStopObserver { capture.append("rtc-stop") }
+            await harness.bootstrap.setCentralBinding(Self.centralBinding)
             try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+            await harness.coordinator.applyWakeModel(startup, binding: Self.centralBinding)
             try await harness.coordinator.setWakeEnabled(true)
             // Finish native detector initialization before this short test can exit the process.
             try await eventually("local detector initialized", seconds: 60) {
@@ -6195,4 +6231,33 @@ private actor Ext13ContactsSource: AssistantContactsReading {
         .init(contacts: [.init(id: "contact", name: "Test", phones: [], relations: [])], limited: false)
     }
     func verifyAccess(limited: Bool) async throws { await gate.markEntered(); await gate.waitForRelease() }
+}
+
+// Exercise the real coordinator registration completion, without pairing, authorization or network calls.
+extension AssistantSessionTests {
+    func testHealthObserverOldIdentityCompletionCannotStopReplacement() async {
+        await assertHealthObserverReplacement(identities: ["owner-b"])
+    }
+    func testHealthObserverSameIdentityABACannotReviveOldRegistration() async {
+        await assertHealthObserverReplacement(identities: ["owner-b", "owner-a"])
+    }
+    private func assertHealthObserverReplacement(identities: [String]) async {
+        let gate = ObserverDeliveryGate(), handles = ObserverHandles()
+        let observers = AssistantHealthObservers(metrics: [.heartRate, .stepCount],
+            execute: { handles.execute($0) }, stop: { handles.stop($0) },
+            enableDelivery: { _, _ in await gate.pauseFirst() })
+        let contacts = AssistantContactsSync(source: Ext13ContactsSource(gate: StopGate()))
+        let harness = await Harness.make(healthObservers: observers, contactsSync: contacts)
+        let old = Task { await harness.coordinator.prepareHealthObservers(identity: "owner-a") }
+        await fulfillment(of: [gate.entered], timeout: 3)
+        for identity in identities { await harness.coordinator.prepareHealthObservers(identity: identity) }
+        XCTAssertEqual(handles.activeCount, 2)
+        await gate.resume()
+        await old.value
+        XCTAssertEqual(handles.executedCount, 1 + 2 * identities.count,
+            "The retired coordinator registration must not install more queries")
+        XCTAssertEqual(handles.activeCount, 2,
+            "Late completion must preserve the current coordinator registration")
+        _ = observers.beginRegistration() // Retire fake handles after the assertion.
+    }
 }

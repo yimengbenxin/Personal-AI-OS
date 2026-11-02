@@ -83,18 +83,11 @@ def restore(settings, snapshot, replace, lock=None, inventory=None):
         stack.tools(['python3', '/opt/paios/deploy/cloud/staging_snapshot_data.py', 'verify'], work)
         if raw:
             stack.l5(work, 'verify')
-        skill_root = '/work/data/hermes-home/skills'
         if inventory is not None:
             shutil.copyfile(inventory, work / 'inventory.tar.gz')
             (work / 'current-inventory').mkdir()
             stack.tools(['python3', '/opt/paios/deploy/cloud/release_inventory.py', 'install',
                          '/work/inventory.tar.gz', '/work/current-inventory'], work)
-            skill_root = '/work/current-inventory/skills'
-        stack.tools(['-c', "from pathlib import Path; from tools.skill_product import check_local_collisions; "
-                     "root=Path('/opt/paios/integrations/hermes/personal_aios'); "
-                     f"check_local_collisions(Path({skill_root!r}), [root/'errands', root/'shared-skills'])"],
-                    work, image=stack.definition['services']['hermes-staging']['image'],
-                    entrypoint='/opt/hermes/.venv/bin/python')
         existing = []
         for name in TARGETS:
             result = subprocess.run(['docker', 'volume', 'inspect', stack.volume(name)], capture_output=True)

@@ -461,6 +461,11 @@ final class AssistantCentralTextTests: XCTestCase {
         XCTAssertEqual(decoded.map(\.title), ["点一杯香柠养乐多"])
         XCTAssertEqual(decoded.first?.step, 3)
         XCTAssertEqual(decoded.first?.startedAt, Date(timeIntervalSince1970: 1_791_453_600))
+        var future = errand; future["job_id"] = "job-abcdef123456"; future["state"] = "future_state"; future["extra"] = true
+        var newer = body; newer["errands"] = [future, errand]
+        var consumer = try ownerVoiceConsumer()
+        try consumer.accept(AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: newer)))
+        XCTAssertEqual(consumer.errands.map(\.id), ["job-0123456789ab"])
         var bad = body; bad["errands"] = [errand.merging(["job_id": "../x"]) { $1 }]
         XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: bad)))
         let stop = try XCTUnwrap(JSONSerialization.jsonObject(with: AssistantCentralTextWire.errandCancel(jobID: "job-0123456789ab")) as? [String: Any])
@@ -956,14 +961,45 @@ final class AssistantCentralTextTests: XCTestCase {
         }
     }
 
-    func testClosedWireRejectsInterimToolJSONUnknownFieldsAndInputBudget() throws {
+    func testWireSkipsUnknownFieldsAndOperationsButKeepsRequiredFieldsAndInputBudget() throws {
         let fixture = try CentralTextTestFixture()
         for key in ["accepted", "result_header", "ack_receipt"] {
             var packet = try XCTUnwrap(fixture.values[key] as? [String: Any])
-            packet["tool_json"] = ["saved": true]
-            XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: packet)))
+            packet["field_from_a_newer_server"] = ["saved": true]
+            XCTAssertNoThrow(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: packet)))
         }
+        var chunk = try XCTUnwrap((fixture.values["text_chunks"] as? [[String: Any]])?.first)
+        chunk["field_from_a_newer_server"] = 1
+        chunk["proposals"] = ["future": true]; chunk["outcome"] = "future"
+        let shown = try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: chunk))
+        XCTAssertEqual(try shown.fields.value("operation", as: String.self), "text_chunk")
+        let relayed = { (value: [String: Any]) in
+            SystemLiveKitRoomOperator.centralPacket(try! JSONSerialization.data(withJSONObject: value), binding: fixture.binding,
+                sender: fixture.binding.expectedGatewayIdentity, encrypted: true, current: true)
+        }
+        XCTAssertNotNil(relayed(chunk))
+        var memory = try XCTUnwrap(fixture.values["accepted"] as? [String: Any])
+        memory["operation"] = "memory_proposals"; memory["control_id"] = "control-1"; memory["proposals"] = []
+        XCTAssertNoThrow(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: memory)))
+        memory["proposals"] = [["binding_status": "supported"]]
+        XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: memory)))
+        chunk["operation"] = "operation_from_a_newer_server"
+        XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: chunk)))
+        XCTAssertNil(relayed(chunk), "an unknown operation is dropped for that packet only")
+        XCTAssertNotNil(relayed(try XCTUnwrap(fixture.values["accepted"] as? [String: Any])), "the stream carries on")
+        chunk["operation"] = "text_chunk"; chunk.removeValue(forKey: "session_id")
+        XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: chunk)))
         var header = try XCTUnwrap(fixture.values["result_header"] as? [String: Any])
+        var plans = try XCTUnwrap(header["output_plan"] as? [[String: Any]])
+        plans[0]["output_modes"] = ["text", "future_mode"]; header["output_plan"] = plans
+        header["voice_transport"] = "future_transport"
+        let futureHeader = try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: header))
+        var futureConsumer = try fixture.consumer(header: futureHeader)
+        try futureConsumer.accept(fixture.chunks()[0])
+        XCTAssertNotNil(futureConsumer.presentation)
+        plans[0]["device_type"] = "future_device"; header["output_plan"] = plans
+        XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: header)))
+        header = try XCTUnwrap(fixture.values["result_header"] as? [String: Any])
         header["reply_phase"] = "interim"
         XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: header)))
         XCTAssertThrowsError(try AssistantCentralTextWire.submit(eventID: "event", capturedAt: "bad", text: "text"))
@@ -1242,7 +1278,7 @@ extension AssistantCentralTextTests {
         call.lines[2] = .init(callID: "one", turn: 0, role: "assistant", text: "第一句完整回复", interrupted: false)
         timeline.accept(call, at: date.addingTimeInterval(5))
         XCTAssertEqual(timeline.items.count, 6)
-        XCTAssertEqual(timeline.chatItems.map(\.id), ["call-one"], "manual call turns appear only inside their card")
+        XCTAssertEqual(YimiChatRow.build(timeline.chatItems).map(\.id), ["call-one"], "manual call turns appear only inside their section")
         XCTAssertEqual(timeline.callLines("one"), timeline.items.filter { $0.kind != .call })
         XCTAssertEqual(timeline.callLines("one").first?.date, date)
         XCTAssertEqual(timeline.callLines("one")[1].text, "第一句完整回复")
@@ -1254,7 +1290,7 @@ extension AssistantCentralTextTests {
         var restored = YimiConversationTimeline(items: try JSONDecoder().decode([YimiItem].self, from: JSONEncoder().encode(timeline.items)))
         restored.accept(call, at: date.addingTimeInterval(15))
         XCTAssertEqual(restored.items.filter { $0.kind == .call }.map(\.id), ["call-one"])
-        XCTAssertEqual(restored.chatItems.map(\.id), ["call-one"])
+        XCTAssertEqual(YimiChatRow.build(restored.chatItems).map(\.id), ["call-one"])
         XCTAssertEqual(restored.items.first?.endedAt, date.addingTimeInterval(10))
     }
 
@@ -1329,7 +1365,7 @@ extension AssistantCentralTextTests {
         XCTAssertTrue(timeline.items.allSatisfy { $0.lines.isEmpty })
         XCTAssertEqual(timeline.callLines("one").map(\.text), ["问题", "回答"])
         XCTAssertEqual(timeline.callLines("one").map(\.date), [date, date])
-        XCTAssertEqual(timeline.chatItems.map(\.id), ["call-one"])
+        XCTAssertEqual(YimiChatRow.build(timeline.chatItems).map(\.id), ["call-one"])
     }
 
     func testConversationClassifiesHistorySavedBeforeSourceMarkers() throws {
@@ -1345,8 +1381,8 @@ extension AssistantCentralTextTests {
         let data = try JSONEncoder().encode(saved)
         let migrated = YimiConversationTimeline(items: try JSONDecoder().decode([YimiItem].self, from: data))
         let reloaded = YimiConversationTimeline(items: try JSONDecoder().decode([YimiItem].self, from: JSONEncoder().encode(migrated.items)))
-        XCTAssertEqual(reloaded.chatItems.map(\.text), ["旧随身语音", "", "旧唤醒", "旧回复", "旧关怀", "文字回复"])
-        XCTAssertEqual(reloaded.chatItems.map(\.recordKind), [.ambient, .call, .ambient, .ambient, .ambient, .message])
+        XCTAssertEqual(reloaded.chatItems.map(\.text), ["旧随身语音", "", "已展开的通话", "旧唤醒", "旧回复", "旧关怀", "文字回复"])
+        XCTAssertEqual(reloaded.chatItems.map(\.recordKind), [.ambient, .call, .call, .ambient, .ambient, .ambient, .message])
         XCTAssertEqual(reloaded.chatItems[1].endedAt?.timeIntervalSince(date), 60)
         XCTAssertEqual(reloaded.callLines("one").map(\.text), ["已展开的通话"])
     }

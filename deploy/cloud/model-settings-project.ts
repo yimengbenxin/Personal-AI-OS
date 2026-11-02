@@ -16,8 +16,11 @@ function main(){
     if(!values[key])throw Error('MODEL_SETTINGS_CLI_ARGUMENT_REQUIRED');
   if(values.group!=='brain'&&values.group!=='build')throw Error('MODEL_SETTINGS_CLI_GROUP_INVALID');
   if(values.bootstrap&&!values.import)throw Error('MODEL_SETTINGS_CLI_IMPORT_REQUIRED');
-  const authority=ModelSettingsAuthority.open(values.directory!,{environment_id:values.environment!,master_key_file:values.master!});
+  // Binding the projection directory makes even an old database's first open check its actual projections.
+  const authority=ModelSettingsAuthority.open(values.directory!,{environment_id:values.environment!,master_key_file:values.master!,projection_dir:values.output!});
   try{
+    // Quarantine never stops a start: neutralized objects are reported, never a reason to refuse.
+    const integrity=authority.read().integrity?.objects??[];
     if(values.import){
       const keys=values['keys-stdin']?JSON.parse(readFileSync(0,'utf8')) as Record<string,string>:{};
       if(!values.bootstrap||authority.read().desired===0)authority.bootstrap(loadModelSettingsImport(values.import),keys);
@@ -31,11 +34,12 @@ function main(){
     }
     const projection=writeModelSettingsProjection(authority,values.output!,values.profile!,revision,values.group,values.publish===true);
     console.log(JSON.stringify({environment_id:projection.environment_id,profile:projection.profile,revision:projection.revision,
-      group:projection.group,configured:projection.configured,published:values.publish===true}));
+      group:projection.group,configured:projection.configured,published:values.publish===true,...(integrity.length?{integrity}:{})}));
   }finally{authority.close();}
 }
 try{main();}catch(error){
-  const message=error instanceof Error?error.message:'';
-  console.error(/^(?:MODEL|USAGE)_[A-Z_]+$/u.test(message)?message:'MODEL_SETTINGS_PROJECT_FAILED');
+  const message=error instanceof Error?error.message:'',objects=(error as {objects?:unknown[]}).objects;
+  const code=/^(?:MODEL|USAGE)_[A-Z_]+$/u.test(message)?message:'MODEL_SETTINGS_PROJECT_FAILED';
+  console.error(objects?JSON.stringify({error:code,objects}):code);
   process.exitCode=1;
 }

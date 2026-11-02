@@ -22,8 +22,8 @@ const raw=(payload=new Uint8Array(200)):RawEvent=>({schema_version:EVENT_SCHEMA,
   captured_at:at,source:{channel:'livekit'},media_type:'livekit_tracks',mime:'audio/pcm',representation:'received_decoded_sample',payload});
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'e1',seq,modality:'audio',format:'pcm_s16le:1000:1',
   source_range:{kind:'interval',timebase_id:'audio_pts',stream_epoch:'e1',start_ms:seq*100,end_ms:(seq+1)*100}});
-async function fixture(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-unified-read-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));const storage=new PosixStorage(root);
+async function fixture(t:test.TestContext,layout?:'files'){const root=await fs.mkdtemp(join(tmpdir(),'paios-unified-read-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));const storage=new PosixStorage(root,layout?{layout}:{});
   return {root,storage,original:new RawArchive(storage,4096,()=>at,budget),stream:new StreamArchive(storage,budget)};}
 async function processMedia(f:Awaited<ReturnType<typeof fixture>>,event:Awaited<ReturnType<StreamArchive['append']>>,end=100){
   const aligned=await alignSegment(event.event,(await materialized(f.storage,event)),{kind:'interval',timebase_id:'capture',start_ms:0,end_ms:end},'speech_candidate',
@@ -178,7 +178,8 @@ test('runtime L5 tool exposes and forwards bounded chunk selection with original
   const current=await read({});assert.equal(current.content,'question');assert.equal(current.selected_bytes,8);
   await assert.rejects(read({track_ids:['mic']}),/ORIGINAL_SELECTION_UNSUPPORTED/);
   await assert.rejects(read({source_range:requested}),/ORIGINAL_SELECTION_UNSUPPORTED/);
-  await assert.rejects(read({unknown:'value'}),/UNKNOWN_TOOL_ARGUMENT/);
+  // L10: an argument a read-only tool does not list is dropped, not a refused call.
+  assert.equal((await read({unknown:'value'})).content,'question');
 });
 test('public archive reads snapshot selectors and budget before storage awaits',async t=>{
   const f=await fixture(t);
@@ -214,7 +215,7 @@ test('public archive reads snapshot selectors and budget before storage awaits',
 });
 test('real object corruption and false PCM duration deny both record read and D evidence',async t=>{
   const f=await fixture(t),first=await f.stream.append(raw(),trusted,at,chunk(0)),d=await processMedia(f,first);
-  await fs.writeFile(join(f.root,'objects',(await materialized(f.storage,first)).chunks[0]!.object_hash),new Uint8Array(200).fill(8));
+  await f.storage.replace('objects',(await materialized(f.storage,first)).chunks[0]!.object_hash,new Uint8Array(200).fill(8));
   await assert.rejects(f.original.readRecord(first.event.raw_ref,'owner',first.event.archive_revision),/STREAM_OBJECT_INTEGRITY/);
   assert.equal(await f.original.validateEvidence(d),false);
   const second=await f.stream.append({...raw(new Uint8Array(2)),event_id:'bad-pcm'},trusted,at,chunk(0));
@@ -226,9 +227,8 @@ test('forged manifest extent is rejected even under its supplied digest; missing
   // Build an isolated historical v1 fixture. Its old digest/extent gate remains independently tested.
   const {journal:_journal,...snapshot}=await materialized(f.storage,first);
   const forged={...snapshot,schema:'paios.stream.v1',extents:[]};
-  await fs.rm(join(f.root,'stream-revisions'),{recursive:true,force:true});
-  await fs.mkdir(join(f.root,'stream-revisions'));
-  await fs.writeFile(join(f.root,'stream-revisions',digest([first.event.raw_ref,1])),canonical(forged));
+  await f.storage.removeOriginals((await f.storage.listHot('stream-revisions')).map(key=>({namespace:'stream-revisions',key})));
+  await f.storage.publish('stream-revisions',digest([first.event.raw_ref,1]),Buffer.from(canonical(forged)));
   await assert.rejects(f.original.readRecord(first.event.raw_ref,'owner',digest(forged)),/STREAM_EXTENT_INTEGRITY/);
 });
 test('fresh independent process locates actual head and reads pinned earlier bytes from same source authority',async t=>{
@@ -267,6 +267,7 @@ test('versioned snapshot restores its coherent cut while live tiering and owner 
   const archive=new RawArchive(storage,4096,()=>at,budget),file=(name:string)=>({...raw(Buffer.from(name)),event_id:name,media_type:'file' as const,mime:'application/octet-stream',representation:'uploaded_original' as const});
   const deleted=await archive.archive(file('deleted-before-cut'),trusted);await archive.delete(deleted.raw_ref,'owner');
   const pcm=Buffer.from([1,0,2,0]),saved=await archive.archive(raw(pcm),trusted),template=Buffer.from('local-template'),templateKey=sha256(template);
+  const kept=await archive.archive(file('retained-after-cut'),trusted);
   await storage.publish('voiceprints',templateKey,template);await archive.moveCold(2,Date.now()+3*86400000);
   assert.ok(!(await storage.cold!.locations()).some(r=>r.namespace==='voiceprints'),'templates never enter the raw cold tier');
   const reads=dav.state.reads;dav.state.unavailable=true;const receipt=await archive.snapshot();
@@ -280,16 +281,17 @@ test('versioned snapshot restores its coherent cut while live tiering and owner 
   for(const pack of receipt.dependency_packs)assert.ok((await fs.stat(join(dav.directory,`${pack.key}.l5pack`))).size,'completed backup pins survive live delete');
   const restoredStorage=new PosixStorage(restoredRoot,{cold:dav.config});stores.push(restoredStorage);
   const restored=new RawArchive(restoredStorage,4096,()=>at,budget);
-  dav.state.corrupt=true;await assert.rejects(restored.restoreSnapshot(),/COLD_COPY_INTEGRITY/);dav.state.corrupt=false;
-  assert.equal((await restored.restoreSnapshot()).packs,receipt.dependency_packs.length);
-  dav.state.corrupt=true;await assert.rejects(restored.restoreSnapshot(),/COLD_COPY_INTEGRITY/);dav.state.corrupt=false;
-  assert.deepEqual(await restored.read(saved.raw_ref,'owner',saved.archive_revision),pcm,'referenced raw audio survives the privacy exclusion and historical restore');
+  dav.state.corrupt=true;await assert.rejects(restored.restoreSnapshot(archive),/COLD_COPY_INTEGRITY/);dav.state.corrupt=false;
+  assert.equal((await restored.restoreSnapshot(archive)).packs,receipt.dependency_packs.length);
+  dav.state.corrupt=true;await assert.rejects(restored.restoreSnapshot(archive),/COLD_COPY_INTEGRITY/);dav.state.corrupt=false;
+  await assert.rejects(restored.read(saved.raw_ref,'owner',saved.archive_revision),/RAW_DELETED/,'a historical restore retains post-cut owner deletion');
+  assert.deepEqual(await restored.read(kept.raw_ref,'owner',kept.archive_revision),Buffer.from('retained-after-cut'));
   await assert.rejects(restored.read(deleted.raw_ref,'owner',deleted.archive_revision),/RAW_DELETED/);
   assert.deepEqual(await restoredStorage.listHot('objects'),[],'restoration preserves cold locations rather than materializing history');
   // A later cut must verify the same cold pack again, not inherit this restore attempt's marker.
   const again=await restored.snapshot(),againRoot=join(root,'again');await fs.cp(again.root,againRoot,{recursive:true});
   await restored.releaseSnapshot(again.snapshot_id,true);const nextStorage=new PosixStorage(againRoot,{cold:dav.config});stores.push(nextStorage);
-  const next=new RawArchive(nextStorage,4096,()=>at,budget),before=dav.state.reads;await next.restoreSnapshot();assert.ok(dav.state.reads>before);
+  const next=new RawArchive(nextStorage,4096,()=>at,budget),before=dav.state.reads;await next.restoreSnapshot(restored);assert.ok(dav.state.reads>before);
   await archive.close();await restored.close();await next.close();
 });
 
@@ -310,10 +312,10 @@ test('online snapshot preserves existing turn labels and excludes post-cut audio
   const restoredOwner=join(owner,'restored'),restoredRoot=join(restoredOwner,'central-storage');
   await fs.cp(receipt.consumer_root!,restoredOwner,{recursive:true});await fs.cp(receipt.root,restoredRoot,{recursive:true});
   const restoredStorage=new PosixStorage(restoredRoot),restored=new RawArchive(restoredStorage,4096,()=>at,budget);
-  try{await restored.restoreSnapshot();assert.deepEqual(Buffer.from((await restored.readExactChunk(before,chunk(0),200)).bytes),Buffer.alloc(200,1));
+  try{await restored.restoreSnapshot(archive);assert.deepEqual(Buffer.from((await restored.readExactChunk(before,chunk(0),200)).bytes),Buffer.alloc(200,1));
     await assert.rejects(restored.locate(after.raw_ref,'owner'),/RAW_REF_NOT_FOUND/);
     await fs.copyFile(join(labels,(await fs.readdir(labels)).find(file=>file!==files[0])!),join(restoredOwner,'state','call-turns','late.json'));
-    await assert.rejects(restored.restoreSnapshot(),/ARCHIVE_REVISION_CONFLICT|RAW_REF_NOT_FOUND/,'restore independently rejects a dangling real consumer reference');
+    await assert.rejects(restored.restoreSnapshot(archive),/ARCHIVE_REVISION_CONFLICT|RAW_REF_NOT_FOUND/,'restore independently rejects a dangling real consumer reference');
   }finally{await restored.close();await restoredStorage.close();await archive.releaseSnapshot(receipt.snapshot_id);}
 });
 
@@ -349,7 +351,7 @@ test('interrupted deletion persists queued hashes before cleanup and authorizes 
 });
 
 test('durable PCM batch groups ingress I/O and publishes exact individual source chunks',async t=>{
-  const f=await fixture(t),publish=f.storage.publishIngressBatch.bind(f.storage);let admissions=0;
+  const f=await fixture(t,'files'),publish=f.storage.publishIngressBatch.bind(f.storage);let admissions=0;
   t.after(()=>f.original.close());
   await f.storage.prepareCapture();
   const actualRoot=await fs.realpath(f.root);

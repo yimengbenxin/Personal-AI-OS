@@ -1,3 +1,4 @@
+import {modelDestinationTransport} from '../src/model-settings-destination.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {probeModelConnection} from '../src/model-settings-probe.ts';
@@ -24,7 +25,7 @@ for(const ending of ['finite','unterminated','cancel-rejects','cancel-pending'] 
         if(ending==='cancel-pending')return new Promise<void>(()=>{});
       }
     });
-    t.mock.method(globalThis,'fetch',async(_url:unknown,options?:RequestInit)=>{
+    t.mock.method(modelDestinationTransport,'request',async(_url:unknown,options?:RequestInit)=>{
       calls++;assert.equal(String(_url),'https://127.0.0.1/v1/chat/completions');
       assert.ok(options?.signal);requestSignal=options.signal;
       requestSignal.addEventListener('abort',()=>events.push(body.locked?'abort-locked':'abort'),{once:true});
@@ -48,7 +49,7 @@ for(const status of [200,401]){
       start(controller){controller.enqueue(new TextEncoder().encode(JSON.stringify(payload)));controller.close();},
       cancel(){cancelled++;}
     });
-    t.mock.method(globalThis,'fetch',async(_url:unknown,options?:RequestInit)=>{
+    t.mock.method(modelDestinationTransport,'request',async(_url:unknown,options?:RequestInit)=>{
       assert.ok(options?.signal);requestSignal=options.signal;return new Response(body,{status});
     });
     const result=await probeModelConnection(input);

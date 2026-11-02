@@ -197,7 +197,12 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
             "output_topic": AssistantCentralTextWire.outputTopic, "max_packet_bytes": 12288, "call_rejoin_window_s": 1]
         let mapping = try adapter.mapBootstrap(JSONSerialization.data(withJSONObject: response))
         XCTAssertEqual(mapping.centralTransportBinding?.callRejoinWindowS, 1)
-        var metadata = response["central_text_transport"] as! [String: Any]; metadata["call_rejoin_window_s"] = 0
+        var metadata = response["central_text_transport"] as! [String: Any]
+        metadata["voice_transport"] = "future_transport"; metadata["future_field"] = true
+        response["central_text_transport"] = metadata
+        let future = try adapter.mapBootstrap(JSONSerialization.data(withJSONObject: response))
+        XCTAssertNotNil(future.centralTransportBinding); XCTAssertNil(future.centralTransportBinding?.voiceTransport)
+        metadata["call_rejoin_window_s"] = 0
         response["central_text_transport"] = metadata
         XCTAssertThrowsError(try adapter.mapBootstrap(JSONSerialization.data(withJSONObject: response)))
     }
@@ -1177,12 +1182,14 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
         XCTAssertEqual(binding.expectedGatewayIdentity, "controlled-gateway")
         for (key, value) in [("execution_owner", "legacy" as Any), ("schema", "other" as Any),
             ("input_topic", "wrong" as Any), ("output_topic", "wrong" as Any), ("expected_gateway_identity", "" as Any),
-            ("max_packet_bytes", true as Any), ("max_packet_bytes", 12_289 as Any), ("extra", "forged" as Any)] {
+            ("max_packet_bytes", true as Any), ("max_packet_bytes", 12_289 as Any)] {
             var invalid = metadata
             invalid[key] = value
             object["central_text_transport"] = invalid
             XCTAssertThrowsError(try adapter.mapBootstrap(JSONSerialization.data(withJSONObject: object)), key)
         }
+        object["central_text_transport"] = metadata.merging(["added_by_a_newer_server": "x"]) { $1 }
+        XCTAssertNoThrow(try adapter.mapBootstrap(JSONSerialization.data(withJSONObject: object)))
         let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")])
         let fresh = try await provider.centralTransportBinding()
         XCTAssertNil(fresh, "No persisted receipt/header may invent gateway identity before fresh bootstrap")
@@ -1878,8 +1885,10 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
                      "expires_at": ISO8601DateFormatter().string(from: now.addingTimeInterval(300))]
         let data = try JSONSerialization.data(withJSONObject: valid)
         XCTAssertEqual(try RealtimeGlassesEnrollment.decode(data, origin: origin, now: now).qrData, data)
+        var extra = valid; extra["extra"] = "field"
+        XCTAssertNoThrow(try RealtimeGlassesEnrollment.decode(JSONSerialization.data(withJSONObject: extra), origin: origin, now: now))
         for (key, value) in [("schema", "unknown"), ("origin", "https://other.example"),
-                             ("token", "short"), ("extra", "field"),
+                             ("token", "short"),
                              ("expires_at", ISO8601DateFormatter().string(from: now)),
                              ("expires_at", "invalid-date")] {
             var object = valid; object[key] = value
@@ -2644,8 +2653,13 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
     func testDevicePairingDecodeRejectsMalformedPairings() throws {
         XCTAssertNoThrow(try RealtimeDevicePairing.decode(pairingData()))
         XCTAssertNoThrow(try RealtimeDevicePairing.decode(pairingData { $0["origin"] = "https://api.example:9443" }))
+        // A newer server or build may add keys; the pairing keeps working and the stored copy drops them.
+        let extended = try RealtimeDevicePairing.decode(pairingData {
+            var governance = $0["governance"] as! [String: Any]; governance["extra"] = []
+            $0["governance"] = governance; $0["unexpected"] = true
+        })
+        XCTAssertEqual(extended, try RealtimeDevicePairing.decode(pairingData()))
         let mutations: [(inout [String: Any]) -> Void] = [
-            { $0["unexpected"] = true },
             { $0["schema"] = "paios.realtime-production-enrollment-bundle.v1" },
             { $0["origin"] = "http://api.example:9443" },
             { $0["origin"] = "https://api.example:9443/rtc" },
@@ -2656,9 +2670,10 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
             { $0["media"] = ["audio"] },
             { $0["media"] = ["audio", "data", "screen"] },
             { $0["media"] = ["data", "data"] },
-            { var governance = $0["governance"] as! [String: Any]; governance["extra"] = []; $0["governance"] = governance },
             { var governance = $0["governance"] as! [String: Any]; governance["consent_record_refs"] = ["not-a-uuid"]; $0["governance"] = governance },
-            { $0.removeValue(forKey: "paired_at") }
+            { $0.removeValue(forKey: "paired_at") },
+            { $0.removeValue(forKey: "token") },
+            { var governance = $0["governance"] as! [String: Any]; governance.removeValue(forKey: "purpose_token_refs"); $0["governance"] = governance }
         ]
         for mutate in mutations {
             XCTAssertThrowsError(try RealtimeDevicePairing.decode(pairingData(mutate))) { error in
@@ -2693,7 +2708,7 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
 
     func testInvalidPairingIsRejectedKeptAndProviderStaysNotReady() throws {
         let store = RealtimeTestPairingStore()
-        let (root, input) = try pairingInput(pairingData { $0["unexpected"] = true }, permissions: 0o600)
+        let (root, input) = try pairingInput(pairingData { $0["token"] = "short" }, permissions: 0o600)
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
 
@@ -3096,12 +3111,18 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
     }
 
     func testFreshWatchRegistrationReadsZeroAndReconnectRestoresFormalOrigin() async throws {
-        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")])
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
         RealtimeURLProtocolSpy.handler = { [self] request in
             if request.url?.path == "/v1/realtime/bootstrap" {
                 return response(for: request, body: fixture("bootstrap-response.valid.json"))
             }
             if request.url?.path == "/v1/realtime/watch-binding/read" {
+                let bytes = try XCTUnwrap(RealtimeURLProtocolSpy.observations.last?.body)
+                let read = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: String])
+                XCTAssertEqual(read, ["operation": "watch_binding"])
                 let registered = RealtimeURLProtocolSpy.observations.contains { $0.path == "/v1/realtime/watch-binding" }
                 let envelope: [String: Any] = ["operation": "watch_binding",
                     "pair_state": ["pair_version": registered ? "1" : "0", "status": registered ? "active" : "absent", "requires_rebind": false],
@@ -3110,6 +3131,7 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
             }
             let body = try XCTUnwrap(RealtimeURLProtocolSpy.observations.last?.body)
             let mutation = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            XCTAssertEqual(Set(mutation.keys), ["operation", "action", "request_id", "idempotency_key", "expected_pair_version", "installation_id"])
             XCTAssertEqual(mutation["action"] as? String, "register")
             XCTAssertEqual(mutation["expected_pair_version"] as? String, "0")
             let receipt = try formalWatchReceipt { raw in
@@ -3137,7 +3159,10 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
     }
 
     func testWatchPairReadRejectsLateResponseAfterNewBootstrap() async throws {
-        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")])
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
         let gate = RealtimeDelayedResponseGate()
         defer { gate.release() }
         RealtimeURLProtocolSpy.handler = { [self] request in
@@ -3154,18 +3179,15 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
         catch { XCTAssertEqual(error as? RealtimePublicControlAdapterError, .staleBinding) }
     }
 
-    func testWatchPairReadRejectsInventedZeroStateAndForeignSession() async throws {
-        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")])
+    func testWatchPairReadRejectsInventedZeroState() async throws {
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
         RealtimeURLProtocolSpy.handler = { [self] request in response(for: request, body: fixture("bootstrap-response.valid.json")) }
         _ = try await provider.bootstrap(for: AssistantStartIntent(userInitiated: true))
-        let foreign = try formalWatchReceipt { raw in
-            var session = raw["realtimeSessionRef"] as! [String: Any]
-            session["ref_id"] = "018f0000-0000-7000-8000-000000000099"
-            raw["realtimeSessionRef"] = session
-        }
         for envelope: [String: Any] in [
-            ["operation": "watch_binding", "pair_state": ["pair_version": "3", "status": "absent", "requires_rebind": false], "binding": NSNull()],
-            ["operation": "watch_binding", "pair_state": ["pair_version": "1", "status": "active", "requires_rebind": false], "binding": foreign]
+            ["operation": "watch_binding", "pair_state": ["pair_version": "3", "status": "absent", "requires_rebind": false], "binding": NSNull()]
         ] {
             RealtimeURLProtocolSpy.handler = { [self] request in response(for: request, body: try JSONSerialization.data(withJSONObject: envelope)) }
             do { _ = try await provider.readFormalWatchPairState(); XCTFail("untrusted pair state must be rejected") }
@@ -3173,8 +3195,95 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
         }
     }
 
-    func testRevocationReadsCurrentVersionAndAcceptsExpiredPriorSessionReceipt() async throws {
-        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")])
+    func testWatchPairReadRejectsForeignPairedUserOrDevice() async throws {
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
+        let foreignReceipts = try [
+            formalWatchReceipt { $0["userId"] = "01a22222-0000-7000-8000-000000000011" },
+            formalWatchReceipt {
+                var iphone = $0["iphone"] as! [String: Any]
+                iphone["deviceId"] = "01a22222-0000-7000-8000-000000000012"
+                $0["iphone"] = iphone
+            }
+        ]
+        RealtimeURLProtocolSpy.handler = { [self] request in
+            if request.url?.path == "/v1/realtime/bootstrap" {
+                return response(for: request, body: fixture("bootstrap-response.valid.json"))
+            }
+            XCTFail("only bootstrap should run before the foreign receipt cases")
+            throw URLError(.badServerResponse)
+        }
+        _ = try await provider.bootstrap(for: AssistantStartIntent(userInitiated: true))
+        for receipt in foreignReceipts {
+            RealtimeURLProtocolSpy.handler = { [self] request in
+                if request.url?.path == "/v1/realtime/bootstrap" {
+                    return response(for: request, body: fixture("bootstrap-response.valid.json"))
+                }
+                return response(for: request, body: try JSONSerialization.data(withJSONObject: ["operation": "watch_binding",
+                    "pair_state": ["pair_version": "1", "status": "active", "requires_rebind": false], "binding": receipt]))
+            }
+            do { _ = try await provider.readFormalWatchPairState(); XCTFail("foreign pairing must not install a watch binding") }
+            catch { XCTAssertEqual(error as? WatchCredentialError, .staleAuthority) }
+        }
+        XCTAssertEqual(RealtimeURLProtocolSpy.observations.filter { $0.path.hasSuffix("/watch-binding/read") }.count, 2)
+    }
+
+    func testWatchPairReadRejectsPairingChangeWhileRequestIsInFlight() async throws {
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let replacement = try pairingData {
+            $0["user_id"] = "01a22222-0000-7000-8000-000000000011"
+            $0["device_id"] = "01a22222-0000-7000-8000-000000000012"
+            $0["token"] = "replacement-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
+        RealtimeURLProtocolSpy.handler = { [self] request in
+            if request.url?.path == "/v1/realtime/bootstrap" {
+                return response(for: request, body: fixture("bootstrap-response.valid.json"))
+            }
+            try store.replacePairingData(replacement)
+            return response(for: request, body: Data(#"{"operation":"watch_binding","pair_state":{"pair_version":"0","status":"absent","requires_rebind":false},"binding":null}"#.utf8))
+        }
+        _ = try await provider.bootstrap(for: AssistantStartIntent(userInitiated: true))
+        do { _ = try await provider.readFormalWatchPairState(); XCTFail("pair replacement must invalidate the pending read") }
+        catch { XCTAssertEqual(error as? RealtimePublicControlAdapterError, .staleBinding) }
+        XCTAssertEqual(try store.loadPairingData(), replacement)
+    }
+
+    func testWatchPairMutationRejectsPairingChangeWhileRequestIsInFlight() async throws {
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let replacement = try pairingData {
+            $0["user_id"] = "01a22222-0000-7000-8000-000000000011"
+            $0["device_id"] = "01a22222-0000-7000-8000-000000000012"
+            $0["token"] = "replacement-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
+        RealtimeURLProtocolSpy.handler = { [self] request in
+            if request.url?.path == "/v1/realtime/bootstrap" {
+                return response(for: request, body: fixture("bootstrap-response.valid.json"))
+            }
+            try store.replacePairingData(replacement)
+            return response(for: request, body: Data(#"{"operation":"watch_binding","binding":{}}"#.utf8))
+        }
+        _ = try await provider.bootstrap(for: AssistantStartIntent(userInitiated: true))
+        do {
+            _ = try await provider.mutateFormalWatch(action: "register", observedInstallationID: "dddddddd-dddd-4ddd-bddd-dddddddddddd",
+                expectedPairVersion: "1", requestID: "pair-change-register", idempotencyKey: "pair-change-register")
+            XCTFail("pair replacement must invalidate the pending mutation")
+        } catch { XCTAssertEqual(error as? RealtimePublicControlAdapterError, .staleBinding) }
+        XCTAssertEqual(try store.loadPairingData(), replacement)
+    }
+
+    func testRevocationReadsCurrentVersionAndAcceptsPairingReceipt() async throws {
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let provider = makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")],
+            credentials: PairedRealtimeCredentialStore(store: store))
         RealtimeURLProtocolSpy.handler = { [self] request in
             if request.url?.path == "/v1/realtime/bootstrap" { return response(for: request, body: fixture("bootstrap-response.valid.json")) }
             if request.url?.path.hasSuffix("/read") == true {
@@ -3185,9 +3294,7 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
             XCTAssertEqual(mutation["action"] as? String, "revoke")
             let receipt = try formalWatchReceipt { raw in
                 raw["requestId"] = mutation["request_id"]; raw["idempotencyKey"] = mutation["idempotency_key"]
-                raw["pairVersion"] = "40"; raw["status"] = "revoked"; raw["expiresAt"] = "2026-01-02T00:00:00.000Z"
-                var session = raw["realtimeSessionRef"] as! [String: Any]
-                session["ref_id"] = "018f0000-0000-7000-8000-000000000099"; raw["realtimeSessionRef"] = session
+                raw["pairVersion"] = "40"; raw["status"] = "revoked"
             }
             return response(for: request, body: try JSONSerialization.data(withJSONObject: ["operation": "watch_binding", "binding": receipt]))
         }
@@ -3199,42 +3306,34 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
     }
 
     private func formalWatchReceipt(_ mutate: (inout [String: Any]) -> Void = { _ in }) throws -> [String: Any] {
-        let bootstrap = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture("bootstrap-response.valid.json")) as? [String: Any])
         let id: (Int) -> String = { "018f0000-0000-7000-8000-0000000000" + String(format: "%02d", $0) }
-        var raw: [String: Any] = ["bindingId": id(10), "kind": "t02.apple.watch-binding.v1", "status": "active", "pairVersion": "1",
-            "installationId": "dddddddd-dddd-4ddd-bddd-dddddddddddd", "userId": id(11), "issuedAt": "2026-01-01T00:00:00.000Z",
-            "expiresAt": "2027-01-01T00:00:00.000Z", "objectVersion": "1", "requestId": "first-registration", "idempotencyKey": "first-registration",
-            "requestFingerprintSha256": String(repeating: "a", count: 64), "principalRef": "distinct-principal", "realtimeSessionRef": bootstrap["realtime_session_ref"]!,
-            "iphone": ["deviceId": id(12), "clientInstanceId": id(13), "deviceLeaseRef": bootstrap["device_lease_ref"]!],
-            "watch": ["deviceId": id(14), "clientInstanceId": id(16), "deviceLeaseRef": ["ref_type": "DeviceLease", "ref_id": id(15),
-                "object_version": "1", "canonical_payload_sha256": String(repeating: "e", count: 64)]]]
+        let pairing = try RealtimeDevicePairing.decode(pairingData())
+        var raw: [String: Any] = ["bindingId": id(10), "kind": "t02.apple.watch-binding.v2", "status": "active", "pairVersion": "1",
+            "installationId": "dddddddd-dddd-4ddd-bddd-dddddddddddd", "userId": pairing.userID, "issuedAt": "2026-01-01T00:00:00.000Z",
+            "objectVersion": "1", "requestId": "first-registration", "idempotencyKey": "first-registration",
+            "requestFingerprintSha256": String(repeating: "a", count: 64), "principalRef": "distinct-principal",
+            "iphone": ["deviceId": pairing.deviceID, "clientInstanceId": id(13)],
+            "watch": ["deviceId": id(14), "clientInstanceId": id(16)]]
         mutate(&raw)
         let canonical = try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys, .withoutEscapingSlashes])
-        raw["canonicalPayloadSha256"] = e2eeSHA256Hex(Data("paios.t02.apple-watch-binding.receipt.v1\n".utf8) + canonical)
+        raw["canonicalPayloadSha256"] = e2eeSHA256Hex(Data("paios.t02.apple-watch-binding.receipt.v2\n".utf8) + canonical)
         return raw
     }
 
     func testFormalWatchReceiptValidationPreservesUUIDv7SourceAndRejectsCanaryRevocationAndDrift() throws {
         let id: (Int) -> String = { "018f0000-0000-7000-8000-0000000000" + String(format: "%02d", $0) }
-        let reference: (String, String, String) -> [String: Any] = { type, refID, digit in
-            ["ref_type": type, "ref_id": refID, "object_version": "1", "canonical_payload_sha256": String(repeating: digit, count: 64)] }
-        let session = reference("RealtimeSession", id(2), "b"), lease = reference("DeviceLease", id(3), "c")
-        let binding = try JSONDecoder().decode(RealtimeEnrollmentBinding.self, from: JSONSerialization.data(withJSONObject: [
-            "realtime_session_ref": session, "device_lease_ref": lease, "continuity_id": id(4), "connection_epoch": "1"]))
-        let watchLease = reference("DeviceLease", id(15), "e")
-        var formal: [String: Any] = ["bindingId": id(10), "expiresAt": "2027-01-01T00:00:00.000Z", "idempotencyKey": "formal-register-1", "issuedAt": "2026-01-01T00:00:00.000Z", "kind": "t02.apple.watch-binding.v1", "objectVersion": "1", "realtimeSessionRef": session, "requestFingerprintSha256": String(repeating: "a", count: 64), "requestId": "formal-register-1", "pairVersion": "1", "installationId": "11111111-1111-4111-8111-111111111111", "userId": id(11), "principalRef": "distinct-principal", "status": "active", "iphone": ["deviceId": id(12), "clientInstanceId": id(13), "deviceLeaseRef": lease], "watch": ["deviceId": id(14), "clientInstanceId": id(16), "deviceLeaseRef": watchLease]]
-        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        var formal: [String: Any] = ["bindingId": id(10), "idempotencyKey": "formal-register-1", "issuedAt": "2026-01-01T00:00:00.000Z", "kind": "t02.apple.watch-binding.v2", "objectVersion": "1", "requestFingerprintSha256": String(repeating: "a", count: 64), "requestId": "formal-register-1", "pairVersion": "1", "installationId": "11111111-1111-4111-8111-111111111111", "userId": id(11), "principalRef": "distinct-principal", "status": "active", "iphone": ["deviceId": id(12), "clientInstanceId": id(13)], "watch": ["deviceId": id(14), "clientInstanceId": id(16)]]
         func validated(_ value: [String: Any]) throws -> RealtimeFormalWatchBinding {
             var receipt = value
             receipt.removeValue(forKey: "canonicalPayloadSha256")
             let canonical = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys, .withoutEscapingSlashes])
-            receipt["canonicalPayloadSha256"] = e2eeSHA256Hex(Data("paios.t02.apple-watch-binding.receipt.v1\n".utf8) + canonical)
+            receipt["canonicalPayloadSha256"] = e2eeSHA256Hex(Data("paios.t02.apple-watch-binding.receipt.v2\n".utf8) + canonical)
             let decoded = try JSONDecoder().decode(RealtimeFormalWatchBinding.self, from: JSONSerialization.data(withJSONObject: receipt))
-            try RealtimeControlValidation.validateFormalWatch(decoded, raw: receipt, binding: binding, now: now)
+            try RealtimeControlValidation.validateFormalWatch(decoded, raw: receipt)
             return decoded
         }
         XCTAssertEqual(try validated(formal).origin?.deviceID, id(14))
-        formal["watch"] = ["deviceId": id(17), "clientInstanceId": id(18), "deviceLeaseRef": watchLease]
+        formal["watch"] = ["deviceId": id(17), "clientInstanceId": id(18)]
         formal["pairVersion"] = "2"
         XCTAssertEqual(try validated(formal).origin?.deviceID, id(17))
         formal["status"] = "revoked"
@@ -3242,9 +3341,9 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
         formal["status"] = "active"
         formal["kind"] = "t02.apple.physical-canary-binding.v1"
         XCTAssertThrowsError(try validated(formal))
-        formal["kind"] = "t02.apple.watch-binding.v1"
-        formal["realtimeSessionRef"] = watchLease
-        XCTAssertThrowsError(try validated(formal))
+        formal["kind"] = "t02.apple.watch-binding.v2"
+        formal["expiresAt"] = "2027-01-01T00:00:00.000Z"
+        XCTAssertEqual(try validated(formal).origin?.deviceID, id(17), "a newer server may add receipt fields")
     }
 
     private static let pairedDeviceID = "01a11111-0000-7000-8000-000000000002"
@@ -4400,4 +4499,35 @@ private final class RealtimeWatchPreparationSpy: @unchecked Sendable {
     private var scopes: [WatchCredentialAuthority?] = []
     var values: [WatchCredentialAuthority?] { lock.lock(); defer { lock.unlock() }; return scopes }
     func append(_ scope: WatchCredentialAuthority?) { lock.lock(); defer { lock.unlock() }; scopes.append(scope) }
+}
+
+extension RealtimePublicControlAdapterTests {
+    func testClientWakeSnapshotUsesExistingPairingCASAndOfflineRebindLifecycle() throws {
+        let store = RealtimeTestPairingStore()
+        try store.replacePairingData(pairingData())
+        let pairing = try RealtimeDevicePairing.decode(try XCTUnwrap(store.loadPairingData()))
+        func state(_ enabled: Bool, includeRole: Bool = true) throws -> AssistantModelSettingsWire.State {
+            let roles: [[String: Any]] = includeRole ? [["role": "client.apple.wakeword", "model_id": "fixture-bundle", "enabled": enabled]] : []
+            return try JSONDecoder().decode(AssistantModelSettingsWire.State.self, from: JSONSerialization.data(withJSONObject: [
+                "environment_id": "fixture", "desired": 7, "groups": [:],
+                "client_models": ["semantics": "committed_startup_snapshot", "revision": 7, "roles": roles]]))
+        }
+        XCTAssertNil(try store.loadClientWakeSnapshot())
+        try store.saveClientWakeSnapshot(state(true), deviceID: pairing.deviceID)
+        let restarted = RealtimeTestPairingStore()
+        try restarted.replacePairingData(try XCTUnwrap(store.loadPairingData()))
+        XCTAssertEqual(try restarted.loadClientWakeSnapshot()?.modelID, "fixture-bundle")
+        XCTAssertEqual(try restarted.loadClientWakeSnapshot()?.environmentID, "fixture")
+        try store.saveClientWakeSnapshot(state(false), deviceID: pairing.deviceID)
+        XCTAssertFalse(try XCTUnwrap(store.loadClientWakeSnapshot()).enabled)
+        try store.saveClientWakeSnapshot(state(true, includeRole: false), deviceID: pairing.deviceID)
+        XCTAssertFalse(try XCTUnwrap(store.loadClientWakeSnapshot()).enabled)
+        XCTAssertNil(try store.loadClientWakeSnapshot()?.modelID)
+        try store.replacePairingData(pairingData { $0["device_id"] = "01a11111-0000-7000-8000-000000000099" })
+        XCTAssertNil(try store.loadClientWakeSnapshot())
+        XCTAssertThrowsError(try store.saveClientWakeSnapshot(state(true), deviceID: pairing.deviceID))
+        try store.replacePairingData(pairingData { $0["user_id"] = "01a11111-0000-7000-8000-000000000098" })
+        XCTAssertThrowsError(try store.saveClientWakeSnapshot(state(true), deviceID: pairing.deviceID,
+            ownerIdentity: CentralOwnerDataIdentity.pairing(pairing)))
+    }
 }

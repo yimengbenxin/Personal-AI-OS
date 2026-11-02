@@ -24,7 +24,7 @@ function fixture(t:test.TestContext,durable=false){
   t.after(()=>{persisted?.close();store.close();rmSync(home,{recursive:true,force:true});});
   const user=pair(),macKey=pair();store.db.prepare('INSERT INTO device_keys VALUES(?,?,?,?,?,NULL)').run('phone','user','owner',user.public_x963_b64,1000);
   let revision=0,fail=false,sequence=0;const drafts=new Map<string,Record<string,unknown>>(),cache=new Map<string,{id:string;fingerprint:string;device:string}>();
-  const fakeAuthority={read:()=>({environment_id:'fixture',desired:revision,groups:{},providers:[],roles:[],credentials:{}}),
+  const fakeAuthority={notices:()=>[],read:()=>({environment_id:'fixture',desired:revision,groups:{},providers:[],roles:[],credentials:{}}),
     readRevision:(revision:number)=>({revision,snapshot:{providers:[],roles:[]},versions:{}}),
     draft:(_s:RegisteredDevice,request:Record<string,unknown>)=>{const draft={draft_id:`draft-${++sequence}`,principal_id:'owner',expected_revision:revision,
       expires_at_ms:100000,action:request.action??'commit',payload:structuredClone(request),change_sha256:createHash('sha256').update(canonical(request)).digest('hex')};drafts.set(draft.draft_id,draft);return draft;},

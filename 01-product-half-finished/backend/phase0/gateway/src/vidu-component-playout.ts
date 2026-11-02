@@ -19,7 +19,7 @@ export const LEAD_MS=100;
 const FRAME_SAMPLES=480;
 type Tail={pcm:Int16Array;credit:CallPcmReservation};
 /** Renderer transport only; the call owns input, turns, PCM admission and route changes. */
-export function createViduComponentPlayout(options:{id:string;configuration:VideoCallConfiguration;apiKey:string;budget:CallPcmBudget;
+export function createViduComponentPlayout(options:{id:string;configuration:VideoCallConfiguration;apiKey:string;modelRevision?:number;budget:CallPcmBudget;
   onMedia(media:NonNullable<CallStateExtra['media']>):Promise<void>;onEnded(reason:CallReason):void;onError(error:unknown):void;onReset?():void;onRetired?(pcm:Int16Array):void;journal?:ViduLiveJournal;
   fetch?:typeof fetch;connect?:(url:string,headers:{Authorization:string})=>ViduSocket}):CallPlayout&{action(action:unknown):{sent:boolean};takeUnplayed():Tail[]} {
   const config=options.configuration,http=options.fetch??fetch,headers={Authorization:`Token ${options.apiKey}`},conn_id=randomUUID();
@@ -82,7 +82,7 @@ export function createViduComponentPlayout(options:{id:string;configuration:Vide
         signal:controller.signal,body:JSON.stringify({model:config.component_model,avatar_id:config.avatar_id,managed_rtc:{provider:'artc'},action:{enabled:true,library_id:config.action_library_id}})});
       check(response.ok,'VIDU_COMPONENT_CREATE_FAILED',502);
       const created=await response.json() as {live:{id:string};managed_rtc:CallStateExtra['media']};
-      check(typeof created.live?.id==='string'&&created.live.id.length>0,'VIDU_COMPONENT_CREATE_INVALID',502);live_id=created.live.id;options.journal?.remember(config.base_url,live_id);stage('created');acquired.resolve();
+      check(typeof created.live?.id==='string'&&created.live.id.length>0,'VIDU_COMPONENT_CREATE_INVALID',502);live_id=created.live.id;options.journal?.remember(config.base_url,live_id,options.modelRevision);stage('created');acquired.resolve();
       if(closed||failed){try{await cleanup();}catch(error){options.onError(error);}throw new ContractError('VOICE_CALL_SUPERSEDED',409);}return created;})().finally(()=>acquired.resolve());
       const created=await Promise.race([boundedViduOperation(acquisition,10000,'VIDU_COMPONENT_CREATE_TIMEOUT'),cancelled.promise]);
       const url=new URL(config.base_url);url.protocol='wss:';url.pathname=`/live/v1/external-lives/${encodeURIComponent(created.live.id)}/stream`;url.searchParams.set('conn_id',conn_id);

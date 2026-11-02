@@ -135,7 +135,7 @@ export async function replayCall(selection:ReplaySelection,ports:{archive:Pick<R
   } finally {await vad.close();abort.abort();}
 }
 export async function main(argv:string[]) {
-  setPriority(0,Math.max(getPriority(),10));
+  if(getPriority()<10)setPriority(0,10);
   const listing=argv.includes('--list'),inventory=argv.includes('--registry'),preserve=argv.includes('--preserve-call');
   check(!(listing&&inventory),'REPLAY_ARGUMENTS_INVALID');
   argv=argv.filter(a=>!['--list','--registry','--preserve-call'].includes(a));

@@ -72,4 +72,59 @@ class AnsweredControlTest {
         assertEquals("one refused stop, never repeated", 1, gateway.stops.size)
         assertEquals(1, gateway.starts.size)
     }
+    private fun recoverableStop(status: Int, code: String, invalidTerminal: Boolean = false) {
+        val disk = PreferenceDisk(); Enrollment(disk.preferences, PlainTestCipher).seed(pairing)
+        connect(disk, Gateway())
+        val binding = canonicalJson(journal(disk)!!.getJSONObject("bootstrap"))
+        val requests = mutableListOf<String>()
+        var refused = true
+        fun client(store: PreferenceDisk) = GatewayClient(Enrollment(store.preferences, PlainTestCipher),
+            openConnection = { url -> FakeControl(url) { control ->
+                val request = JSONObject(control.bytes.toString())
+                assertTrue(control.url.path.endsWith("/stop"))
+                requests += canonicalJson(request)
+                if (!refused) 200 to stopped(request).toString()
+                else if (invalidTerminal) 200 to stopped(request).put("request_id", "another-request").toString()
+                else status to JSONObject().put("error", code).toString()
+            } })
+        assertThrows(Exception::class.java) { runBlocking { client(disk.restart()).stop() } }
+        val retained = journal(disk)
+        assertNotNull("recoverable stop must retain its journal", retained)
+        assertEquals(binding, canonicalJson(retained!!.getJSONObject("bootstrap")))
+        assertEquals(requests.single(), canonicalJson(retained.getJSONObject("pending").getJSONObject("body")))
+        refused = false
+        runBlocking { client(disk.restart()).stop() }
+        assertEquals("recovery uses exactly the canonical request including original key/hash/binding", requests[0], requests[1])
+        assertEquals("no fresh stop after recovered terminal", 2, requests.size)
+        assertNull("validated committed success retires the pending and binding", journal(disk))
+    }
+
+    @Test fun unsavedStopReceiptRecoversUnderTheSameKeyAfterRestart() =
+        recoverableStop(503, "PUBLIC_OPERATION_RECEIPT_UNSAVED")
+
+    @Test fun failedStopEffectRecoversUnderItsEffectAuthorityAfterRestart() =
+        recoverableStop(503, "T11B_ADAPTER_IDEMPOTENCY_IN_FLIGHT")
+
+    @Test fun liveStopReceiptRecoversUnderTheSameKeyAfterRestart() =
+        recoverableStop(409, "PUBLIC_OPERATION_RECEIPT_IN_FLIGHT")
+
+    @Test fun indeterminateStopEffectRetainsItsCanonicalRequestAfterRestart() =
+        recoverableStop(503, "T11B_ADAPTER_IDEMPOTENCY_INDETERMINATE")
+
+    @Test fun mismatchedStopTerminalKeepsTheOriginalBindingForRecovery() =
+        recoverableStop(200, "", invalidTerminal = true)
+
+    @Test fun revokedPairingSurfacesAuthenticationLossWithoutAnotherRequest() {
+        val disk = PreferenceDisk(); Enrollment(disk.preferences, PlainTestCipher).seed(pairing)
+        connect(disk, Gateway())
+        var requests = 0
+        val client = GatewayClient(Enrollment(disk.restart().preferences, PlainTestCipher),
+            openConnection = { url -> FakeControl(url) {
+                requests++
+                403 to "{\"error\":\"PAIRED_DEVICE_REVOKED\"}"
+            } })
+        assertThrows(PairingAuthenticationLost::class.java) { runBlocking { client.stop() } }
+        assertEquals("authentication loss must not start fallback or replay", 1, requests)
+    }
+
 }

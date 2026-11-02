@@ -25,10 +25,10 @@ description: 主人要求在设备上办事时，先查带日期的能力库存�
 在能完成结果、保护资料和遵守授权的前提下比较时间、精度与成本。优先级是可调整的选择依据，不要求逐个尝试失败才换路。
 
 1. 已有技能和应用自己的接口：读取实际 `sdef`、URL scheme、CLI 帮助、Shortcuts 或已连接 MCP 的合同。只用已确认的接口；应用存在不等于支持脚本。
-2. 已有应用 helper：核对本机版本、接口和当前权限，优先复用已经验证的短动作；微信用 wechat 的缓存 helper。没有验证过的候选先核对，不另写截图或点击程序。
+2. 已有应用 helper：核对本机版本、接口和当前权限，优先复用已经验证的短动作；微信用 personal_aios:wechat 的缓存 helper。没有验证过的候选先核对，不另写截图或点击程序。
 3. 已配置的本地 AI：处理主人要求的其他任务时，库存确认可用后，可通过 `codex exec`、`opencode run`、`claude -p` 交代目标、允许读写的路径和验收结果；参数以本机版本帮助为准。不得命令这些 agent 代做微信步骤，也不得用它们测试或证明依米自己的能力。它们在本机运行不代表推理或数据留在本机，先核对提供方和资料边界。不能把工坊中“不调用 Codex/OpenCode”的 builder 合同改成本地代理执行。
-4. GUI：接口和 helper 不适合时，读 `owner-mac-computer-use`，使用依米自己的原生 `computer_use`。微信也可沿自己的 helper 截图、`owner_mac.fetch` 和 `vision_analyze` 路径；观察、截图和操作均不交给 Codex、OpenCode、Claude Code 或其他 agent。driver 必须实际安装在目标 Mac 并已获权限；安装和配置不证明 Computer Use 已可用。
-5. 没有适合的现成能力，才按 `engineering-handbook` 查 hub/registry 并构建或适配，验证后保存复用方法。
+4. GUI：接口和 helper 不适合时，读 `personal_aios:owner-mac-computer-use`，使用依米自己的原生 `computer_use`。微信也可沿自己的 helper 截图、`owner_mac.fetch` 和 `vision_analyze` 路径；观察、截图和操作均不交给 Codex、OpenCode、Claude Code 或其他 agent。driver 必须实际安装在目标 Mac 并已获权限；安装和配置不证明 Computer Use 已可用。
+5. 没有适合的现成能力，才按 `personal_aios:engineering-handbook` 查 hub/registry 并构建或适配，验证后保存复用方法。
 
 本地 AI 的文字自报不证明完成。核对实际工具记录、文件内容、应用状态或可见结果，再把证据交回主代理，沿共享结果事实回报主人。Codex 如使用主人账号的额度，执行前说明会占用额度，结果中如实报告已知用量；没有用量收据就说明无法核实，不编数、不换账号或改模型配置。
 
@@ -38,7 +38,7 @@ description: 主人要求在设备上办事时，先查带日期的能力库存�
 
 - 纸杯建模：库存有 Mac Rhino 8 时，先核对尺寸、模型和导出格式，优先用它的脚本能力。官方确认 Rhino **8.11 起**有 `/Applications/Rhino 8.app/Contents/Resources/bin/rhinocode`；连接运行实例需要先在 Rhino 执行 `StartScriptServer`。核对实际安装路径、版本和帮助，再选 `list`／`script <脚本绝对路径>`；修改启动设置另需授权。较早版本可核对 `ScriptEditor` 或其他已验证入口，不能套用 Windows 的 `Rhino.exe /runscript`。见 [RhinoCode 官方 CLI](https://developer.rhino3d.com/guides/scripting/advanced-cli/) 和 [Rhino 8 脚本能力](https://www.rhino3d.com/en/features/developer/scripting/)。
 - WPS 文档或表格：先读已有 Office 修改方法，判断现有文件库、WPS 自身接口或本地 AI 哪个能准确保留原内容和格式；需要 WPS GUI 时再操作，验证保存后的文档或工作簿。
-- 微信：先读 `wechat`，由依米用自己的模型与 Mac 缓存 helper 操作；AX 内容不足时，用自己的截图 helper、`owner_mac.fetch` 和 `vision_analyze` 观察后继续。不得命令 Codex、OpenCode、Claude Code 或其他 agent 代做微信步骤，不得转派云手机；发送仍经过同一门禁。
+- 微信：先读 `personal_aios:wechat`，由依米用自己的模型与 Mac 缓存 helper 操作；AX 内容不足时，用自己的截图 helper、`owner_mac.fetch` 和 `vision_analyze` 观察后继续。不得命令 Codex、OpenCode、Claude Code 或其他 agent 代做微信步骤，不得转派云手机；发送仍经过同一门禁。
 - 钉钉／飞书：库存确认有公司 AI、账号已登录且本次资料允许交给它时，可在该入口处理公司资料，再将真实结果转述主人；不能把资料带到隔离联网工坊，也不能把“已提交”说成“已处理”。向同事发消息仍是对外发送。
 - 播电视剧：库存确认腾讯视频（QQLive）可用时比较其真实入口与浏览器播放，选择最快可行路径；核对目标剧集和实际播放状态。遇到付费、订阅或会员购买就停止付款步骤。
 

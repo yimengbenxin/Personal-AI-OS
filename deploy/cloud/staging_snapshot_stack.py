@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import fcntl
 from pathlib import Path
 import subprocess
+import time
 from string import Template
 from uuid import uuid4
 from types import SimpleNamespace
@@ -16,14 +17,34 @@ TOOLS = Path(__file__).resolve().parent
 WRITERS = ('gateway', 'hermes', 'workshop', 'workshop-link')
 
 
-def call_idle(run, gateway='gateway'):
-    """Ask the gateway's live-call authority; an owned (opening or live) call refuses the operation."""
-    script = """import json,os,pathlib,urllib.request
+# A gateway that does not answer in time is not a busy one: the probe says so and exits 75, which the caller may ask again.
+IDLE_PROBE = """import json,os,pathlib,socket,sys,urllib.error,urllib.request
 key=pathlib.Path('/run/secrets/hermes-internal.key').read_text().strip()
 request=urllib.request.Request('http://127.0.0.1:'+os.environ['PAIOS_INTEGRATION_PORT']+'/internal/resources',headers={'Authorization':'Bearer '+key})
-with urllib.request.urlopen(request,timeout=5) as response: print(json.dumps(json.load(response)))
+try:
+    with urllib.request.urlopen(request,timeout=5) as response: print(json.dumps(json.load(response)))
+except (socket.timeout,urllib.error.URLError):
+    print(json.dumps({'probe':'timeout'}));sys.exit(75)
 """
-    result = run(['exec', '-T', gateway, 'python3', '-c', script], capture_output=True, text=True)
+PROBE_TIMEOUT = 75
+PROBE_RETRIES, PROBE_PAUSE_S = 4, 10
+
+
+def call_idle(run, gateway='gateway', sleep=time.sleep):
+    """Ask the gateway's live-call authority; an owned (opening or live) call refuses the operation. The gateway can freeze for
+    seconds at a time, so a probe that times out is asked again (at most four more times, ten seconds apart) before the gateway
+    is called unresponsive; a BUSY answer is the authority speaking and returns at once."""
+    for attempt in range(PROBE_RETRIES + 1):
+        try:
+            result = run(['exec', '-T', gateway, 'python3', '-c', IDLE_PROBE], capture_output=True, text=True)
+            break
+        except subprocess.CalledProcessError as error:
+            if error.returncode != PROBE_TIMEOUT:
+                raise
+            if attempt == PROBE_RETRIES:
+                raise ValueError('GATEWAY_UNRESPONSIVE: the gateway did not answer the live-call probe after %d tries; no snapshot/transfer started'
+                                 % (PROBE_RETRIES + 1)) from error
+            sleep(PROBE_PAUSE_S)
     resource = json.loads(result.stdout)
     if resource.get('schema') != 'paios.gateway.resources.v1' or not isinstance(resource.get('terminals'), list):
         raise ValueError('Gateway live-call authority is unavailable')

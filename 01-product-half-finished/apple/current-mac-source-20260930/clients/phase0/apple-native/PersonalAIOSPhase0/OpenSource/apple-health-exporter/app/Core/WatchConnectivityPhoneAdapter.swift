@@ -35,11 +35,17 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
     private let handlerLock = NSLock()
     private var appearanceReceiptHandler: @Sendable (Data) async -> Void = { _ in }
     private var actionHandler: ActionHandler
-    private var workoutSnapshotHandler: @Sendable (WatchCyclingWorkoutSnapshot) async -> Void = { _ in }
+    private var workoutSnapshotHandler: @Sendable (WatchCyclingWorkoutSnapshot) async -> Bool = { _ in false }
     private var activationHandler: @Sendable () async -> Void = {}
     private var reachabilityHandler: @Sendable () async -> Void = {}
     private let contextLock = NSLock()
     private var context: [String: Any]
+    private var snapshotGeneration: UInt64 = 0
+    private var confirmedWorkoutSnapshot: WatchCyclingWorkoutSnapshot?
+    private var recoveryWorkoutSnapshot: WatchCyclingWorkoutSnapshot?
+    private var lastWorkoutSnapshot: WatchCyclingWorkoutSnapshot?
+    private var pendingWorkoutSnapshot: WatchCyclingWorkoutSnapshot?
+    private var snapshotTimer: Task<Void, Never>?
 #if os(iOS)
     private let identity: WatchIdentityHandler
 #endif
@@ -65,22 +71,102 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
         (sender as? WCSession)?.delegate = self
 #endif
     }
-    func setWorkoutSnapshotHandler(_ handler: @escaping @Sendable (WatchCyclingWorkoutSnapshot) async -> Void) {
+    func setWorkoutSnapshotHandler(_ handler: @escaping @Sendable (WatchCyclingWorkoutSnapshot) async -> Bool) {
         handlerLock.withLock { workoutSnapshotHandler = handler }
     }
-    private func receiveWorkoutSnapshot(_ context: [String: Any], resolved: Bool = false) {
+    private func receiveWorkoutSnapshot(_ context: [String: Any], resolved: Bool = false, generation: UInt64? = nil) {
         guard let stateData = contextLock.withLock({ self.context["yimi_state"] as? Data }),
               let state = try? WatchYimiState.decodeStrict(stateData), let scope = state.scope else { return }
         if !resolved {
+            let incoming = (context[WatchCyclingWorkoutSnapshot.contextKey] as? Data)
+                .flatMap { try? WatchCyclingWorkoutSnapshot.decodeStrict($0) }
+            let confirmed = handlerLock.withLock { confirmedWorkoutSnapshot }
+            if let incoming, let confirmed, incoming.scope == scope, confirmed.scope == scope,
+               incoming.metric.workoutID == confirmed.metric.workoutID,
+               incoming.metric.workoutState == .started, confirmed.metric.workoutState == .started { return }
+            let generation = handlerLock.withLock { () -> UInt64 in
+                if let incoming {
+                    if recoveryWorkoutSnapshot?.scope != incoming.scope
+                        || recoveryWorkoutSnapshot?.metric.workoutID != incoming.metric.workoutID
+                        || recoveryWorkoutSnapshot?.metric.workoutState != incoming.metric.workoutState {
+                        confirmedWorkoutSnapshot = nil; snapshotGeneration &+= 1
+                    }
+                    recoveryWorkoutSnapshot = incoming
+                }
+                return snapshotGeneration
+            }
             ride.recoverWorkout(context: context, scope: scope) { [weak self] data in
-                self?.receiveWorkoutSnapshot([WatchCyclingWorkoutSnapshot.contextKey: data], resolved: true)
+                self?.receiveWorkoutSnapshot([WatchCyclingWorkoutSnapshot.contextKey: data], resolved: true, generation: generation)
             }
             return
         }
         guard let bytes = context[WatchCyclingWorkoutSnapshot.contextKey] as? Data,
               let snapshot = try? WatchCyclingWorkoutSnapshot.decodeStrict(bytes), snapshot.scope == scope else { return }
-        let handler = handlerLock.withLock { workoutSnapshotHandler }
-        deliveries.enqueue { await handler(snapshot) }
+        handlerLock.withLock {
+            guard generation == snapshotGeneration else { return }
+            recoveryWorkoutSnapshot = snapshot
+            if let last = lastWorkoutSnapshot, last.scope == snapshot.scope {
+                guard snapshot.metric.sequence > last.metric.sequence
+                    || (snapshot.metric.sequence == last.metric.sequence && confirmedWorkoutSnapshot == nil) else { return }
+                if last.metric.workoutID == snapshot.metric.workoutID,
+                   last.metric.workoutState == .started, snapshot.metric.workoutState == .started {
+                    lastWorkoutSnapshot = snapshot
+                    pendingWorkoutSnapshot = snapshot
+                    if snapshotTimer == nil {
+                        snapshotTimer = Task { [weak self] in
+                            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                            self?.flushWorkoutSnapshot()
+                        }
+                    }
+                    return
+                }
+            }
+            flushWorkoutSnapshotLocked()
+            lastWorkoutSnapshot = snapshot
+            enqueueWorkoutSnapshotLocked(snapshot)
+        }
+    }
+    private func enqueueWorkoutSnapshotLocked(_ snapshot: WatchCyclingWorkoutSnapshot) {
+        let handler = workoutSnapshotHandler, generation = snapshotGeneration
+        deliveries.enqueue { [weak self] in
+            guard await handler(snapshot) else { return }
+            self?.handlerLock.withLock {
+                guard let self, self.snapshotGeneration == generation else { return }
+                self.confirmedWorkoutSnapshot = snapshot
+            }
+        }
+    }
+    private func resetWorkoutSnapshotDelivery() {
+        handlerLock.withLock {
+            snapshotTimer?.cancel(); snapshotTimer = nil
+            pendingWorkoutSnapshot = nil; lastWorkoutSnapshot = nil; confirmedWorkoutSnapshot = nil
+            recoveryWorkoutSnapshot = nil
+            snapshotGeneration &+= 1
+        }
+    }
+    private func flushWorkoutSnapshot() {
+        handlerLock.withLock {
+            guard !Task.isCancelled else { return }
+            flushWorkoutSnapshotLocked()
+        }
+    }
+    private func flushWorkoutSnapshotLocked() {
+        snapshotTimer?.cancel(); snapshotTimer = nil
+        guard let snapshot = pendingWorkoutSnapshot else { return }
+        pendingWorkoutSnapshot = nil
+        enqueueWorkoutSnapshotLocked(snapshot)
+    }
+    private func flushBeforeWorkoutLifecycle(_ data: Data?) {
+        guard let data, let metric = try? WatchCyclingMetricEnvelope.decodeStrict(data),
+              metric.workoutState == .started || metric.workoutState == .ended else { return }
+        handlerLock.withLock { flushWorkoutSnapshotLocked() }
+        deliveries.enqueue { [weak self] in
+            self?.handlerLock.withLock {
+                self?.confirmedWorkoutSnapshot = nil
+                self?.recoveryWorkoutSnapshot = nil
+                self?.snapshotGeneration &+= 1
+            }
+        }
     }
     func setActionHandler(_ handler: @escaping ActionHandler) { handlerLock.withLock { actionHandler = handler } }
     func setActivationHandler(_ handler: @escaping @Sendable () async -> Void) { handlerLock.withLock { activationHandler = handler } }
@@ -114,9 +200,14 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
         await ride.sendCyclingControl(command)
     }
     func publishYimiState(_ data: Data?, credential: Data?) throws {
+        let previousScope = contextLock.withLock {
+            (context["yimi_state"] as? Data).flatMap { try? WatchYimiState.decodeStrict($0) }?.scope
+        }
         try publishContext(["yimi_state": data, "watch_credential": credential], liveKey: "yimi_state")
-        // Binding publication can be the first authorized point after cold activation.
-        receiveWorkoutSnapshot(sender.receivedApplicationContext)
+        let nextScope = data.flatMap { try? WatchYimiState.decodeStrict($0) }?.scope
+        if nextScope != previousScope { resetWorkoutSnapshotDelivery() }
+        // Only a newly authorized binding recovers here. Ordinary state publication must not query the Watch.
+        if nextScope != nil, nextScope != previousScope { receiveWorkoutSnapshot(sender.receivedApplicationContext) }
     }
 #if os(iOS)
     func requestInstallationIdentity(nonce: String, rebind: Bool = false) async -> WatchInstallationIdentityReply? {
@@ -133,12 +224,14 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
         identity.activated(isActivated, error: error)
 #endif
         if isActivated, error == nil {
+            resetWorkoutSnapshotDelivery()
             receiveApplicationContext(sender.receivedApplicationContext)
             let handler = handlerLock.withLock { activationHandler }
             deliveries.enqueue { await handler() }
         }
     }
     func pairingChanged() {
+        resetWorkoutSnapshotDelivery()
 #if os(iOS)
         identity.pairingChanged()
 #endif
@@ -153,6 +246,7 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
 #endif
         if !sender.isReachable { deliveries.enqueue { [unreachableHandler] in await unreachableHandler() } }
         else {
+            resetWorkoutSnapshotDelivery()
             receiveWorkoutSnapshot(sender.receivedApplicationContext)
             let handler = handlerLock.withLock { reachabilityHandler }
             deliveries.enqueue { await handler() }
@@ -161,6 +255,7 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
     func receiveMessage(_ message: [String: Any], replyHandler: (([String: Any]) -> Void)? = nil) {
         receiveAppearanceReceipt(message)
         let data = message["payload"] as? Data
+        flushBeforeWorkoutLifecycle(data)
         deliveries.enqueue { [self] in
             if await ride.processMetricIfPresent(data) { replyHandler?([:]); return }
             let reply = await process(data)
@@ -175,16 +270,21 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
         if identity.receiveContext(applicationContext) { return }
 #endif
         let data = applicationContext["payload"] as? Data
+        flushBeforeWorkoutLifecycle(data)
         deliveries.enqueue { [ride] in _ = await ride.processMetricIfPresent(data) }
     }
     func receiveUserInfo(_ userInfo: [String: Any]) {
         guard let data = userInfo["payload"] as? Data else { return }
         if WatchRideHandler.declaresCyclingMetricKind(data) {
+            flushBeforeWorkoutLifecycle(data)
             deliveries.enqueue { [ride] in _ = await ride.processMetricIfPresent(data) }; return
         }
         if let hint = try? WatchLocalTransferHint.decodeStrict(data) { Task { [transferHintHandler] in await transferHintHandler(hint) } }
     }
-    func waitForPendingDeliveries() async { await deliveries.waitUntilIdle() }
+    func waitForPendingDeliveries() async {
+        await handlerLock.withLock { snapshotTimer }?.value
+        await deliveries.waitUntilIdle()
+    }
     private func process(_ data: Data?) async -> [String: Any] {
         guard let data, let request = try? WatchLocalEnvelope.decodeStrict(data), request.kind == .request,
               let action = request.action else { return message(.malformedAcknowledgement) }

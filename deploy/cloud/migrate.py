@@ -2,7 +2,7 @@
 """Explicit snapshot/restore; never stops producers or replaces existing volumes."""
 import argparse
 import glob
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 import posixpath
@@ -907,12 +907,44 @@ def verify_snapshot_closure(path, snapshot):
                             raise ValueError('complete backup has an unresolved legacy original')
 
 
+@contextmanager
+def current_archive_deletions(image, root, bundle):
+    """The deletion owner verifies and freezes its original seal before any target exists."""
+    command = ['docker', 'run', '--rm', '--interactive', '--network', 'none', '--read-only',
+               '--user', '10000:10000', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+               '--mount', f'type=bind,src={root},dst=/current-deletions,readonly',
+               '--mount', f'type=bind,src={bundle / "manifest.json"},dst=/manifest.json,readonly',
+               image, 'node', '/opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/archive-deletion-authority.ts',
+               '/current-deletions', '/manifest.json', '--hold']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as guard:
+        try:
+            if guard.stdout.readline().strip() != 'CURRENT_OWNER_DELETIONS_FROZEN':
+                raise ValueError('current owner deletion authority could not be proven')
+            yield
+            if guard.poll() is not None:
+                raise ValueError('current owner deletion authority freeze was lost')
+        finally:
+            guard.stdin.close()
+            guard.stdin = None
+            _, error = guard.communicate(timeout=30)
+        if guard.returncode:
+            raise ValueError('current owner deletion authority verification failed: ' + error)
+
+
 def restore(args):
+    with ExitStack() as authorities:
+        result = restore_with_authorities(args, authorities)
+    print(result)
+
+
+def restore_with_authorities(args, authorities):
     bundle = Path(args.bundle).resolve()
     manifest = json.loads((bundle / "manifest.json").read_text())
     projection = load_projections(getattr(args, 'model_settings_projection', None),
                                  getattr(args, 'model_settings_build_projection', None),
                                  getattr(args, 'model_settings_environment', None), args.secrets_dir) if args.staging else None
+    if manifest.get('format') != 4:
+        raise ValueError('unbound historical archive cannot prove the current owner deletion authority; restore refused')
     dependencies = manifest.get('raw_archive_snapshot', {}).get('dependency_packs', [])
     if dependencies and not getattr(args, 'archive_network', None):
         raise ValueError('remote-versioned restore requires --archive-network to reach configured cold authority')
@@ -929,6 +961,13 @@ def restore(args):
         raise ValueError('restore requires frozen or coherent online checkpoints; staging also accepts staging snapshots')
     if not args.staging and manifest.get('excluded_owner_paths') not in (None, [], ONLINE_PRIVATE_PATHS):
         raise ValueError('excluded owner data is staging-only; production restore requires a complete snapshot')
+    if manifest['format'] == 4:
+        deletion_root = getattr(args, 'deletions_from', None)
+        if not deletion_root or not Path(deletion_root).is_dir():
+            raise ValueError('archive restore requires --deletions-from with the current owner deletion authority')
+        deletion_root = Path(deletion_root).resolve()
+        if deletion_root == bundle or deletion_root.is_relative_to(bundle):
+            raise ValueError('current owner deletion authority must be independent of the historical bundle')
     owner_volumes = manifest.get('owner_volumes', [])
     if owner_volumes != [name for name in OWNER_VOLUMES if name in owner_volumes]:
         raise ValueError('invalid snapshot owner volume contract')
@@ -950,6 +989,8 @@ def restore(args):
                 raise ValueError('Staging requires separate local model-settings volumes')
     volumes = [name + suffix for name in ("postgres", "hermes-home", "owner-data", *owner_volumes)] + ["models"]
     gateway = definition['services']['gateway' + suffix]
+    if manifest['format'] == 4:
+        authorities.enter_context(current_archive_deletions(gateway['image'], deletion_root, bundle))
     errands = next((m['source'] for m in gateway['volumes']
                    if m['target'] == gateway.get('environment', {}).get('PAIOS_DATA_ROOT', '') + '/state/errands'), None)
     if errands:
@@ -1031,7 +1072,8 @@ def restore(args):
             data_root = gateway['environment']['PAIOS_DATA_ROOT']
             command = ['docker', 'run', '--rm', '--network', args.archive_network if dependencies else 'none', '--read-only', '--user', '10000:10000',
                 '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
-                '-v', f"{names['owner-data' + suffix]}:{data_root}", '-v', f'{config}:/etc/paios/cloud.json:ro']
+                '-v', f"{names['owner-data' + suffix]}:{data_root}", '-v', f'{config}:/etc/paios/cloud.json:ro',
+                '--mount', f'type=bind,src={deletion_root},dst=/current-deletions,readonly']
             scoped_password = secrets / 'cold-webdav.password'
             if scoped_password.exists():
                 command += ['-v', str(scoped_password) + ':' + gateway['environment']['PAIOS_SECRET_ROOT'] + '/cold-webdav.password:ro']
@@ -1039,7 +1081,7 @@ def restore(args):
                 command += ['-e', f'{key}={value}']
             command += [gateway['image'], 'node',
                 '/opt/paios/01-product-half-finished/backend/services/personal-aios-integration/tools/turn-eval.ts',
-                '--restore-archive', '/etc/paios/cloud.json']
+                '--restore-archive', '/etc/paios/cloud.json', '--deletions-from', '/current-deletions']
             run(command)
         run(compose + ["up", "-d", "--wait", pg_service])
         # PG18 initializes /var/lib/postgresql/18/docker; never copy the Mac pgdata tree.
@@ -1056,7 +1098,7 @@ def restore(args):
             'COMPOSE_PROJECT_NAME and a new --secrets-dir matching newly rendered Compose secret mounts. '
             'Do not reuse or delete this partial target until replacement recovery is accepted.'
         ) from error
-    print(f"restored fresh volumes; {pg_service} only is running; gateway/Hermes remain stopped")
+    return f"restored fresh volumes; {pg_service} only is running; gateway/Hermes remain stopped"
 
 
 def main():
@@ -1100,6 +1142,7 @@ def main():
     target.add_argument("--env-file", required=True)
     target.add_argument("--secrets-dir", required=True)
     target.add_argument("--archive-network", help="existing private Docker network reaching the configured cold archive; required for remote-versioned dependencies")
+    target.add_argument('--deletions-from', help='separately retained current storage root with the authoritative owner-deletions log; required for online archive restore')
     target.add_argument("--staging", action="store_true", help="restore isolated staging volumes; never starts production")
     target.add_argument('--model-settings-environment', type=staging_environment, metavar='staging-NAME')
     target.add_argument('--model-settings-projection', help='target authority projection inside --secrets-dir')

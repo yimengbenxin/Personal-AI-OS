@@ -13,25 +13,23 @@ ROOT = Path(__file__).parents[2]
 PRODUCT = ROOT / 'integrations/hermes/personal_aios'
 
 
+from test_skill_registry_proposal import setup_profile
+
+
 @pytest.fixture
-def profile(tmp_path, monkeypatch):
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    home = tmp_path / 'home'
-    (home / 'plugins').mkdir(parents=True)
-    (home / 'plugins/personal_aios').symlink_to(PRODUCT, target_is_directory=True)
-    (home / 'config.yaml').write_text(yaml.safe_dump({'skills': {
-        'external_dirs': [str(PRODUCT / 'errands'), str(PRODUCT / 'shared-skills')],
-        'inline_shell': False, 'create_dir': ''}}))
-    token = set_hermes_home_override(home)
-    try:
-        yield home
-    finally:
-        reset_hermes_home_override(token)
+def profile(setup_profile, monkeypatch):
+    home, _, read, dispatch = setup_profile(['errands', 'shared-skills'])
+    monkeypatch.setitem(globals(), '_read', read)
+    monkeypatch.setitem(globals(), '_dispatch', dispatch)
+    return home
 
 
-def manage(action, name='cloud-phone', **kwargs):
-    from tools.skill_manager_tool import skill_manage
-    return json.loads(skill_manage(action, name, **kwargs))
+def read_skill(name, **kwargs):
+    return json.dumps(_read(name, **kwargs), ensure_ascii=False)
+
+
+def manage(action, name='personal_aios:cloud-phone', **kwargs):
+    return _dispatch(action=action, name=name, **kwargs)
 
 
 def test_model_facing_persona_and_skills_do_not_expose_internal_turn_exit_reason():
@@ -54,24 +52,24 @@ def test_phone_closeout_rules_reach_native_skill_readers(profile):
     from tools.skills_tool import skill_view
     from tools.delegate_tool_progress import _build_child_system_prompt
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
-    cloud = json.loads(skill_view('cloud-phone'))['content']
+    cloud = json.loads(read_skill('personal_aios:cloud-phone'))['content']
     child = _build_child_system_prompt('核对手机跑腿', context=cloud)
     for text in (main, child):
         assert '已开始，job_id=X；结果将以 errand_result 返回' in text
         assert '没有证据，不推断结果或首次确认仍待处理' in text
         assert 'phone_status' in text and '最近 600 秒' in text
     assert 'errand_result 和 approval decision 是权威记录' in main
-    assert 'confirmation_receipts' in main
+    assert '平台回执中的账户决定' in main
     assert '只报告记录支持的事实' in main
     assert 'tool_trace' in main and '不包含工具结果原文' in main
-    assert 'context' in main and '先读取 cloud-phone' in main
+    assert 'context' in main and '先读取 personal_aios:cloud-phone' in main
 
 
 
 def test_office_edit_method_reaches_native_skill_readers(profile):
     from tools.skills_tool import skill_view
-    batch = json.loads(skill_view('code-batch-operation'))['content']
-    desktop = json.loads(skill_view('desktop-assistant'))['content']
+    batch = json.loads(read_skill('personal_aios:code-batch-operation'))['content']
+    desktop = json.loads(read_skill('personal_aios:desktop-assistant'))['content']
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
     for phrase in ('### 修改已有 Office 文件', 'load_workbook(原文件)', '不手拼 zip', '`styles.xml`、theme、`workbook.xml`',
                    'Calibri 11、family 2、主题色 1、scheme minor', '不静默丢失', '只比较原 Sheet 的 XML 不够',
@@ -81,31 +79,30 @@ def test_office_edit_method_reaches_native_skill_readers(profile):
     assert 'zipfile' not in main and '保留原 Sheet 的 XML' not in main
 
 @pytest.mark.parametrize('product', ['cloud-phone', 'code-batch-operation'])
-def test_create_and_hub_cannot_take_product_name_or_frontmatter_alias(profile, product):
+def test_create_and_hub_same_bare_name_preserve_namespaced_image(profile, product):
     from tools.skills_hub_install import install_from_quarantine, quarantine_bundle
     from tools.skills_hub_models import SkillBundle
     from tools.skills_guard import scan_skill
-    from tools.skills_tool import skill_view
-    original = (Path(json.loads(skill_view(product))['skill_dir']) / 'SKILL.md').read_text()
-    for name, content in [(product, original), ('another-name', original)]:
-        for category in (None, 'errands', 'workshop'):
-            result = manage('create', name, content=content, category=category)
-            assert not result['success'] and 'self-release' in result['error'], result
-        bundle = SkillBundle(name, {'SKILL.md': content}, 'official', 'fixture/' + name, 'builtin')
-        quarantine = quarantine_bundle(bundle)
-        with pytest.raises(ValueError, match='self-release'):
-            install_from_quarantine(quarantine, name, 'errands', bundle, scan_skill(quarantine))
-        assert quarantine.exists()  # Refusal precedes moving or deleting any target.
-    from agent.skill_utils import iter_skill_index_files
-    assert not list(iter_skill_index_files(profile / 'skills', 'SKILL.md'))
+    original = (Path(json.loads(read_skill('personal_aios:' + product))['skill_dir']) / 'SKILL.md').read_text()
+    result = manage('create', product, content=original, category='errands')
+    assert result['success'], result
+    local = profile / 'skills/errands' / product / 'SKILL.md'
+    assert local.read_text() == original
+    bundle = SkillBundle(product, {'SKILL.md': original}, 'official', 'fixture/' + product, 'builtin')
+    quarantine = quarantine_bundle(bundle)
+    installed = install_from_quarantine(quarantine, product, 'local', bundle, scan_skill(quarantine))
+    assert (installed / 'SKILL.md').read_text() == original
+    assert local.read_text() == original
+    image = Path(json.loads(read_skill('personal_aios:' + product))['skill_dir']) / 'SKILL.md'
+    assert image.is_relative_to(PRODUCT) and image.read_text() == original
 
 
 def test_wechat_linked_index_resolves_all_bundled_mac_sources(profile):
     from tools.skills_tool import skill_view
-    skill = json.loads(skill_view('wechat'))
+    skill = json.loads(read_skill('personal_aios:wechat'))
     index_path = 'references/scripts.md'
     assert index_path in skill['linked_files']['references']
-    index = json.loads(skill_view('wechat', file_path=index_path))
+    index = json.loads(read_skill('personal_aios:wechat', file_path=index_path))
     assert index['success'], index
     targets = {posixpath.normpath('references/' + target)
                for target in re.findall(r'\]\(([^)]+)\)', index['content'])}
@@ -113,9 +110,21 @@ def test_wechat_linked_index_resolves_all_bundled_mac_sources(profile):
     assert targets == {str(path.relative_to(root)) for path in (root / 'scripts').glob('*.swift')} | {
         'scripts/install.py', 'references/cache-key.txt', 'references/wechat-bridge-mac-LICENSE'}
     for target in targets:
-        loaded = json.loads(skill_view('wechat', file_path=target))
+        loaded = json.loads(read_skill('personal_aios:wechat', file_path=target))
         assert loaded['success'], loaded
         assert loaded['content'] == (root / target).read_text()
+
+
+def test_wechat_primitive_index_describes_the_current_file_send_contract():
+    index = (PRODUCT / 'errands/wechat/references/scripts.md').read_text()
+    rows = {row.split('|')[1].strip(): row for row in index.splitlines() if row.startswith('| [')}
+    send, attachment = rows['[ax-send.swift](../scripts/ax-send.swift)'], rows['[Attachment.swift](../scripts/Attachment.swift)']
+    # Round 3 blocked attachments and copied before approval; neither is the current contract.
+    assert '投递前阻止' not in send and '批准前创建' not in attachment
+    for phrase in ('原文件名', 'N15'):
+        assert phrase in send
+    for phrase in ('批准后', 'preparation_id', 'wechat_release_settled_attachment', 'confirmation_ids'):
+        assert phrase in attachment
 
 
 @pytest.mark.parametrize('origin', ['user', 'background_review'])
@@ -129,11 +138,11 @@ def test_product_improvements_are_applicable_release_patches(profile, tmp_path, 
     new = old + '\n\n只有 phone_status stage=ready 才算恢复完成，installing 返回 busy。'
     token = set_current_write_origin(origin)
     try:
-        assert json.loads(skill_view('cloud-phone'))['success']  # Review reads the exact product source.
+        assert json.loads(read_skill('personal_aios:cloud-phone'))['success']  # Review reads the exact product source.
         if action == 'edit':
-            result = manage(action, 'errands/cloud-phone', content=original.replace(old, new))
+            result = manage(action, 'personal_aios:cloud-phone', content=original.replace(old, new))
         elif action == 'patch':
-            result = manage(action, 'errands/cloud-phone', old_string=old, new_string=new)
+            result = manage(action, 'personal_aios:cloud-phone', old_string=old, new_string=new)
         else:
             result = manage('patch', operations=[
                 {'action': 'patch', 'old_string': old, 'new_string': new},
@@ -156,23 +165,28 @@ def test_product_improvements_are_applicable_release_patches(profile, tmp_path, 
     assert ('installing 仍返回 busy' in target.read_text()) == (action == 'batch')
 
 
-def test_all_product_skills_load_with_local_collisions_and_third_party_stays_ambiguous(profile):
-    from tools.skills_tool import skill_view, find_all_skills
+def test_all_product_skills_are_qualified_and_local_tier_keeps_native_precedence(profile):
     from tools.skill_manager_tool import _find_skill
-    from tools.skill_product import product_dirs
-    products = [p for root in product_dirs() for p in root.rglob('SKILL.md')]
+    from tools.skills_tool import skills_list
+    products = [*PRODUCT.glob('errands/*/SKILL.md'), *PRODUCT.glob('shared-skills/*/SKILL.md')]
     for path in products:
-        local = profile / 'skills/errands' / path.parent.name / 'SKILL.md'
+        declared = yaml.safe_load(path.read_text().split('---', 2)[1])['name']
+        local = profile / 'skills/errands' / declared / 'SKILL.md'
         local.parent.mkdir(parents=True, exist_ok=True)
-        local.write_text(path.read_text().replace('description:', 'description: Local shadow ', 1) + '\nLocal shadow must not load.\n')
-        result = json.loads(skill_view(path.parent.name))
-        assert result['success'] and (Path(result['skill_dir']) / 'SKILL.md') == path, result
-        assert _find_skill('errands/' + path.parent.name)['path'] == path.parent
+        local.write_text(path.read_text().replace('description:', 'description: Local shadow ', 1) + '\nLocal shadow must remain local.\n')
+        result = json.loads(read_skill('personal_aios:' + declared))
+        assert result['success'] and Path(result['skill_dir']) == path.parent, result
         assert 'Local shadow' not in result['content']
-    listed = {s['name']: s for s in find_all_skills()}
+        bare = json.loads(read_skill(declared))
+        assert bare['success'] and Path(bare['skill_dir']) == local.parent, bare
+        assert _find_skill('errands/' + declared)['path'] == local.parent
+    listing = json.loads(skills_list())
+    assert listing['success'], listing
+    listed = {s['name']: s for s in listing['skills']}
     for path in products:
-        name = yaml.safe_load(path.read_text().split('---')[1])['name']
-        assert 'Local shadow' not in listed[name]['description'], listed[name]
+        declared = yaml.safe_load(path.read_text().split('---', 2)[1])['name']
+        assert 'Local shadow' not in listed['personal_aios:' + declared]['description']
+        assert 'Local shadow' in listed[declared]['description']
     shadow = profile / 'skills/errands/cloud-phone/SKILL.md'
     saved = shadow.read_bytes()
     result = manage('patch', old_string='# 云手机', new_string='# 云手机\nProduct improvement.')
@@ -186,12 +200,12 @@ def test_all_product_skills_load_with_local_collisions_and_third_party_stays_amb
     config = yaml.safe_load((profile / 'config.yaml').read_text())
     config['skills']['external_dirs'].append(str(external))
     (profile / 'config.yaml').write_text(yaml.safe_dump(config))
-    # New profile identity reloads native config without touching the real user's config.
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     token = set_hermes_home_override(profile)
     try:
-        result = json.loads(skill_view('third-party'))
-        assert not result['success'] and 'Ambiguous skill name' in result['error'], result
+        result = json.loads(read_skill('third-party'))
+        assert result['success'] and Path(result['skill_dir']) == profile / 'skills/third-party', result
+        assert result['content'].endswith('local')
     finally:
         reset_hermes_home_override(token)
 
@@ -202,10 +216,11 @@ def test_ordinary_learning_is_immediate_and_profile_bound(profile, tmp_path):
     content = '---\nname: new-method\ndescription: Use a new method.\n---\nFirst draft.\n'
     assert manage('create', 'new-method', content=content)['success']
     assert manage('patch', 'new-method', old_string='First draft.', new_string='Improved.')['success']
-    assert 'Improved.' in json.loads(skill_view('new-method'))['content']
+    assert 'Improved.' in json.loads(read_skill('new-method'))['content']
     renamed = manage('patch', 'new-method', old_string='name: new-method', new_string='name: cloud-phone')
-    assert not renamed['success'] and 'self-release' in renamed['error']
-    assert 'name: new-method' in (profile / 'skills/new-method/SKILL.md').read_text()
+    assert renamed['success'], renamed
+    assert 'name: cloud-phone' in (profile / 'skills/new-method/SKILL.md').read_text()
+    assert Path(json.loads(read_skill('personal_aios:cloud-phone'))['skill_dir']).is_relative_to(PRODUCT)
     other = tmp_path / 'other'
     other.mkdir()
     (other / 'config.yaml').write_text('skills: {external_dirs: []}\n')
@@ -214,14 +229,14 @@ def test_ordinary_learning_is_immediate_and_profile_bound(profile, tmp_path):
         assert manage('create', 'cloud-phone', content=content.replace('new-method', 'cloud-phone'))['success']
     finally:
         reset_hermes_home_override(token)
-    assert (Path(json.loads(skill_view('cloud-phone'))['skill_dir']) / 'SKILL.md').is_relative_to(PRODUCT)
+    assert (Path(json.loads(read_skill('personal_aios:cloud-phone'))['skill_dir']) / 'SKILL.md').is_relative_to(PRODUCT)
 
 
 def test_product_batch_rejects_clobber_and_invalid_shape_without_a_partial_proposal(profile):
     original = (PRODUCT / 'errands/cloud-phone/SKILL.md').read_text()
     result = manage('patch', operations=[
-        {'action': 'patch', 'name': 'cloud-phone', 'old_string': '# 云手机', 'new_string': '# 云手机\nImprovement A.'},
-        {'action': 'patch', 'name': 'errands/cloud-phone', 'content': original + '\nImprovement B.\n'}])
+        {'action': 'patch', 'name': 'personal_aios:cloud-phone', 'old_string': '# 云手机', 'new_string': '# 云手机\nImprovement A.'},
+        {'action': 'patch', 'name': 'personal_aios:cloud-phone', 'content': original + '\nImprovement B.\n'}])
     assert not result['success'] and 'silently discard' in result['error'], result
     result = manage('patch', operations={'action': 'patch'}, old_string='# 云手机', new_string='# changed')
     assert not result['success'] and 'non-empty array' in result['error'], result

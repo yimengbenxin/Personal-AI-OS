@@ -3,9 +3,9 @@ import {realpath} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {createRequire} from 'node:module';
 import {check,digest,ContractError} from '../src/contracts.ts';
-import {channelVerifiedLine,registryOwnerSets,type RegistryDoc,type VoiceprintPolicy} from '../src/voiceprint/registry.ts';
+import {channelVerifiedLine,type RegistryDoc,type VoiceprintPolicy,type SpeakerModel} from '../src/voiceprint/registry.ts';
 import type {VoiceprintChannel} from '../src/voiceprint/contracts.ts';
-import {openOfflineModel,type OfflineModelManifest,type OfflineEmbedder} from './voiceprint-offline-models.ts';
+import {openOfflineModel,selectRegistryModel,type OfflineModelManifest,type OfflineEmbedder} from './voiceprint-offline-models.ts';
 
 interface Window {
   id:string;channel:VoiceprintChannel;role:'reference'|'window';label:'owner'|'guest'|'rejected'|'echo';
@@ -22,7 +22,7 @@ function unit(v:Float32Array){const norm=Math.hypot(...v);check(v.length>0&&v.ev
 const dot=(a:Float32Array,b:Float32Array)=>{check(a.length===b.length,'OFFLINE_EMBEDDING_INVALID');return a.reduce((n,v,i)=>n+v*b[i]!,0);};
 function centroid(vectors:Float32Array[]){return unit(Float32Array.from(vectors[0]!,(_,i)=>vectors.reduce((n,v)=>n+v[i]!,0)));}
 export async function compareSpeakerModels(manifest:ComparisonManifest,ports:{base:string;directory:string;models:OfflineModelManifest;
-  registry:RegistryDoc;policy:VoiceprintPolicy;open?:typeof openOfflineModel}) {
+  registry:RegistryDoc;policy:VoiceprintPolicy;model?:SpeakerModel;open?:typeof openOfflineModel}) {
   check(manifest?.schema==='voiceprint-model-comparison/v1'&&['human_recorded','synthetic'].includes(manifest.evidence)&&
     Array.isArray(manifest.samples)&&manifest.samples.length>0,'OFFLINE_WINDOWS_INVALID');
   const samples=manifest.samples,ids=new Map(samples.map(s=>[s.id,s]));
@@ -61,7 +61,7 @@ export async function compareSpeakerModels(manifest:ComparisonManifest,ports:{ba
     fingerprints.set(hash,s.role);pcm.set(s.id,window);
   }
   const current=ports.models.models.find(m=>m.role==='current')!;
-  check(registryOwnerSets(ports.registry).some(s=>s.model.sha256===current.sha256),'OFFLINE_CURRENT_MODEL_MISMATCH');
+  const thresholdModel=selectRegistryModel(ports.registry,ports.model,current.sha256)!;
   const results=[];
   for(const spec of ports.models.models){
     check(spec.runtime!=='synthetic'||manifest.evidence==='synthetic','OFFLINE_SYNTHETIC_ONLY');
@@ -70,7 +70,10 @@ export async function compareSpeakerModels(manifest:ComparisonManifest,ports:{ba
       const started=performance.now();
       if(spec.runtime!=='synthetic')engine=await (ports.open??openOfflineModel)(spec,ports.directory);
       const load_ms=performance.now()-started;
-      const embed=async(s:Window)=>unit(spec.runtime==='synthetic'?Float32Array.from(s.synthetic?.[spec.id]??[]):await engine!.embed(pcm.get(s.id)!));
+      const embed=async(s:Window)=>{
+        const vector=unit(spec.runtime==='synthetic'?Float32Array.from(s.synthetic?.[spec.id]??[]):await engine!.embed(pcm.get(s.id)!));
+        check(spec.role!=='current'||vector.length===thresholdModel.dim,'OFFLINE_CURRENT_MODEL_MISMATCH');return vector;
+      };
       const centroids=new Map<string,Float32Array>();
       for(const channel of new Set(references.map(s=>s.channel))){
         const vectors=[];for(const s of references.filter(s=>s.channel===channel))vectors.push(await embed(s));
@@ -81,7 +84,7 @@ export async function compareSpeakerModels(manifest:ComparisonManifest,ports:{ba
         try{score=dot(await embed(s),centroids.get(s.channel)!);}catch(e){const code=failure(e);errors[code]=(errors[code]??0)+1;}
         rows.push({channel:s.channel,label:s.label,score,ms:performance.now()-at});}
       const report=Object.fromEntries([...centroids.keys()].sort().map(channel=>{
-        const selected=rows.filter(r=>r.channel===channel),line=channelVerifiedLine(ports.registry,channel as VoiceprintChannel,ports.policy);
+        const selected=rows.filter(r=>r.channel===channel),line=channelVerifiedLine(ports.registry,channel as VoiceprintChannel,thresholdModel,ports.policy.thresholds.owner_verified);
         const counts=(threshold:number)=>{
           const owner=selected.filter(r=>r.label==='owner'),other=selected.filter(r=>r.label!=='owner');
           return {owner_windows:owner.length,non_owner_windows:other.length,
@@ -101,7 +104,7 @@ export async function compareSpeakerModels(manifest:ComparisonManifest,ports:{ba
     }catch(e){results.push({id:spec.id,role:spec.role,sha256:spec.sha256,status:'failed',load_ms:null,errors:{[failure(e)]:1},channels:{} as Record<string,never>});}
     finally{await engine?.close();}
   }
-  return {schema:'voiceprint-model-comparison-result/v1',evidence:manifest.evidence,num_threads:1,models:results,
+  return {schema:'voiceprint-model-comparison-result/v1',evidence:manifest.evidence,num_threads:1,models:results,threshold_model:thresholdModel,
     performance_claim:manifest.evidence==='synthetic'?'none_synthetic_contract_only':'held_out_labelled_windows_only',
     scoring:'raw_cosine_same_channel_reference_mean',thresholds:'same_numeric_operating_points_not_candidate_calibration',
     timing_scope:'embedding_and_cosine_batch_1_excludes_file_io_model_load_and_reference_build',

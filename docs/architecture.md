@@ -43,7 +43,9 @@ The diagram shows the main path and who owns what; not every request touches eve
 | `workshop`, `workshop-link` | The isolated workshop: its own Docker network, a read-only root filesystem, memory and process limits, reachable only through `workshop-link`. |
 | `owner-mac-relay`, `owner-mac-visitor` | The Mac dials in over a WebSocket through `front`; Hermes reaches the paired Mac over SSH through this relay. |
 | `cold-webdav` | OpenList WebDAV cold storage, defined in `compose.archive.yaml`. |
-| `release-watchdog` | Switches back to the previous release when a new one stays unhealthy or keeps restarting. |
+| `release-watchdog` | Switches back to a compatible previous release when a new one stays unhealthy or keeps restarting; see the 0.1.6 upgrade exception below. |
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 ## Find the owning module
 

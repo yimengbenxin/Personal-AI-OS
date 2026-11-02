@@ -1,29 +1,30 @@
 """Native hook consent transport; no real account, device, server or approval."""
-import importlib.util
 import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-SOURCE = Path(__file__).resolve().parents[2] / 'hermes/personal_aios/effects.py'
-SPEC = importlib.util.spec_from_file_location('effect_consent_test', SOURCE)
-effects = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(effects)
+from integrations.hermes import yimi_call_context
+from integrations.hermes.personal_aios import effects
 
 
 class EffectConsent(unittest.TestCase):
     def setUp(self):
         self.wait = Mock(return_value={'resolved': True, 'choice': 'once'})
         self.modules = patch.dict(sys.modules, {
-            'gateway.session_context': SimpleNamespace(get_api_run_id=lambda _: 'bound-run'),
-            'tools.approval_context': SimpleNamespace(get_current_session_key=lambda: 'bound-run',
-                _approval_tool_call_id=SimpleNamespace(get=lambda: 'bound-call')),
+            'tools.approval_context': SimpleNamespace(get_current_session_key=lambda: 'bound-run'),
             'tools.approval': SimpleNamespace(_gateway_notify_cb=lambda _: lambda _: None),
             'tools.approval_gateway_wait': SimpleNamespace(_await_gateway_decision=self.wait)})
         self.modules.start()
         self.addCleanup(self.modules.stop)
-        self.provider = SimpleNamespace(_request=Mock())
+        public_ids = {'session_id': 'session-owner', 'task_id': 'task-owner',
+                      'turn_id': 'turn-owner', 'tool_call_id': 'tool-owner',
+                      'api_request_id': 'request-owner'}
+        current_call = patch.object(yimi_call_context, 'current_call', return_value=public_ids)
+        current_call.start()
+        self.addCleanup(current_call.stop)
+        self.provider = SimpleNamespace(_gateway_request=Mock(return_value={'context': {'run_id': 'bound-run'}}),
+                                        _request=Mock())
         self.effect = {'kind': 'send', 'recipient': 'contact:li', 'task_type': 'wechat_message', 'requested': True}
 
     def invoke(self, args):

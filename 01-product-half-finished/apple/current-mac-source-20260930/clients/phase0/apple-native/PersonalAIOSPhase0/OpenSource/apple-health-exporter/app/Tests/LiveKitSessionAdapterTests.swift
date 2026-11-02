@@ -771,7 +771,7 @@ final class LiveKitSessionAdapterTests: XCTestCase {
 
     func testResultLegacyFinalAliasStillDecodes() throws {
         let data = Data(
-            #"{"stream_id":"prompt-1","sequence":1,"text":"126","final":true}"#
+            #"{"stream_id":"prompt-1","sequence":1,"text":"126","final":true,"future_field":1}"#
                 .utf8
         )
         let envelope = try XCTUnwrap(
@@ -779,6 +779,8 @@ final class LiveKitSessionAdapterTests: XCTestCase {
         )
         XCTAssertTrue(envelope.isFinal)
         XCTAssertNil(envelope.errorCode)
+        let privateFuture = Data(#"{"stream_id":"prompt-1","sequence":1,"text":"126","final":true,"private":"payment","future_field":1}"#.utf8)
+        XCTAssertNil(AssistantResultEnvelope.decode(privateFuture))
     }
 
     func testDataPublishFailsClosedWithoutEitherDataGrant() async throws {
@@ -934,9 +936,6 @@ final class LiveKitSessionAdapterTests: XCTestCase {
             "session_id": "other", "operation": "ready"])
         XCTAssertNil(SystemLiveKitRoomOperator.centralPacket(wrongReady, binding: fixture.binding,
             sender: fixture.binding.expectedGatewayIdentity, requiredOperation: "ready", encrypted: true, current: true))
-        XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject:
-            ["schema_version": AssistantCentralTextWire.schema, "session_id": fixture.binding.sessionID,
-             "operation": "ready", "extra": true])))
         let packet = try fixture.bytes("accepted")
         XCTAssertNil(SystemLiveKitRoomOperator.centralPacket(packet, binding: fixture.binding,
             sender: fixture.binding.expectedGatewayIdentity, requiredOperation: "ready", encrypted: true, current: true))

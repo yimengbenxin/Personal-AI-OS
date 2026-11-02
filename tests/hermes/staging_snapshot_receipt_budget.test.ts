@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test,{describe} from 'node:test';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -7,13 +7,14 @@ import {DatabaseSync} from 'node:sqlite';
 import {gzipSync} from 'node:zlib';
 import {exportL5,verifyL5} from '../../deploy/cloud/staging_snapshot_l5.ts';
 import {PosixStorage} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
-import {RawArchive} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/archive.ts';
+import {RawArchive,FOLD_UNREAD_MS} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/archive.ts';
 import {EVENT_SCHEMA,canonical,digest} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
 
 const now='2026-10-17T00:00:00.000Z';
+for(const layout of ['files','records'] as const)describe(`staging snapshot: ${layout}`,()=>{
 async function foldedHistory(t:test.TestContext,count:number,attachments=0){
   const root=await fs.mkdtemp(join(tmpdir(),'snapshot-budget-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const source=join(root,'source'),dest=join(root,'dest'),storage=new PosixStorage(source),archive=new RawArchive(storage,65536);
+  const source=join(root,'source'),dest=join(root,'dest'),storage=new PosixStorage(source,{layout}),archive=new RawArchive(storage,65536);
   const raw={schema_version:EVENT_SCHEMA,event_id:'seed',device_id:'glasses',device_type:'glasses' as const,captured_at:now,
     source:{channel:'livekit'},media_type:'audio' as const,mime:'audio/pcm',representation:'received_decoded_sample' as const,payload:Buffer.alloc(200)};
   const trusted={principal_id:'owner',device_id:'glasses',device_type:'glasses' as const,consent_ref:'fixture',channel:'livekit' as const,submission:'observation' as const};
@@ -51,7 +52,7 @@ test('shared-audio folded finals and sources respect the real 20000-item receipt
   assert.deepEqual(await fs.readdir(f.dest),[]);
   // A retry uses the same frozen input and gets the same capacity error, never a dirty-target error.
   await assert.rejects(exportL5(f.source,f.dest,now),/L5_RECEIPT_BUDGET_EXCEEDED/);
-  assert.equal((await fs.readFile(join(f.source,'objects',f.object_hash))).length,200);
+  const reader=new PosixStorage(f.source,{read_only:true});try{assert.equal((await reader.read('objects',f.object_hash)).length,200);}finally{await reader.close();}
 });
 
 test('repeated external attachment entries consume the shared receipt budget before target writes',async t=>{
@@ -78,4 +79,6 @@ test('a populated destination is rejected without removing shared data',async t=
   await fs.mkdir(f.dest);await fs.writeFile(join(f.dest,'shared'),'keep');
   await assert.rejects(exportL5(f.source,f.dest,now),/L5_DESTINATION_NOT_EMPTY/);
   assert.equal(await fs.readFile(join(f.dest,'shared'),'utf8'),'keep');
+});
+
 });

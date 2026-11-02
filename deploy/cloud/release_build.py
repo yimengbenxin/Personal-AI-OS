@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 import release_source
@@ -65,9 +66,115 @@ def image_id(ref):
     return subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', ref], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def guarded(command, cwd, env, log, guard_bytes):
+def check_space(paths):
+    """One observation per current device; aliases use the highest declared floor."""
+    devices = {}
+    for path, floor in paths:
+        path = Path(path).resolve()
+        while not path.exists():
+            path = path.parent
+        device = path.stat().st_dev
+        if device not in devices or floor > devices[device][1]:
+            devices[device] = (path, floor)
+    free = []
+    for device, (path, floor) in devices.items():
+        available = shutil.disk_usage(path).free
+        if available < floor:
+            print(f'DISK_GUARD device={device} path={path} free={available} floor={floor}', flush=True)
+            raise RuntimeError('DISK_GUARD')
+        free.append(available)
+    return min(free)
+
+
+def ensure_builder(builder, env=None):
+    env = os.environ if env is None else env
+    if subprocess.run(['docker', 'buildx', 'inspect', builder], capture_output=True, env=env, cwd=Path(__file__).parent).returncode:
+        command = ['docker', 'buildx', 'create', '--name', builder, '--driver', 'docker-container',
+                   '--driver-opt', 'network=host']
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'):
+            if env.get(key):
+                command += ['--driver-opt', 'env.' + key + '=' + env[key]]
+        subprocess.run(command, check=True, capture_output=True, env=env, cwd=Path(__file__).parent)
+
+
+def build_write_paths(builder, env, cwd):
+    """Resolve the selected local Engine, running containerd and builder storage, without defaults guesses."""
+    import argparse
+    import tomllib
+    def output(command):
+        return subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True,
+                              text=True, timeout=30).stdout
+    info = json.loads(output(['docker', 'info', '--format', '{{json .}}']))
+    temporary = output([sys.executable, '-c', 'import tempfile; print(tempfile.gettempdir())']).strip()
+    client = Path(env.get('DOCKER_CONFIG', str(Path(env['HOME']) / '.docker')))
+    paths = [temporary, info['DockerRootDir'], client, env.get('BUILDX_CONFIG', str(client / 'buildx')), Path(cwd) / '.build',
+             env.get('PAIOS_HERMES_NATIVE_ROOT', '/srv/paios/hermes-native')]
+    paths += [env[key] for key in ('BUILDX_CPU_PROFILE', 'BUILDX_MEM_PROFILE',
+                                   'PAIOS_BUILD_RECEIPT') if env.get(key)]
+    address = info['Containerd']['Address']
+    matched = False
+    for pid in output(['pgrep', '-x', 'containerd']).split():
+        argv = (Path('/proc') / pid / 'cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
+        config = tomllib.loads(output([*argv, 'config', 'dump']))
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument('--root')
+        parser.add_argument('--state')
+        parser.add_argument('--address', '-a')
+        flags, _ = parser.parse_known_args(argv[1:])
+        endpoint = flags.address if flags.address is not None else config['grpc']['address']
+        if endpoint == address:
+            paths += [flags.root if flags.root is not None else config['root'],
+                      flags.state if flags.state is not None else config['state']]
+            if config.get('temp'):
+                paths.append(config['temp'])
+            matched = True
+    if not matched:
+        raise ValueError('BUILD_LOCAL_CONTAINERD_REQUIRED')
+    if builder is not None:
+        rows = [json.loads(line) for line in output(['docker', 'buildx', 'ls', '--format', '{{json .}}']).splitlines()]
+        selected = next(row for row in rows if row['Name'] == builder)
+        if selected['Driver'] != 'docker-container':
+            raise ValueError('BUILD_LOCAL_CONTAINER_BUILDER_REQUIRED')
+        for node in selected['Nodes']:
+            if not node['Endpoint'].startswith('unix://'):
+                raise ValueError('BUILD_LOCAL_CONTAINER_BUILDER_REQUIRED')
+            node_engine = output(['docker', '--host', node['Endpoint'], 'info', '--format', '{{.ID}}']).strip()
+            if node_engine != info['ID']:
+                raise ValueError('BUILD_BUILDER_ENGINE_MISMATCH')
+            name = 'buildx_buildkit_' + node['Name']
+            ids = output(['docker', 'container', 'ls', '-aq', '--filter', 'name=^/' + name + '$']).split()
+            if ids:
+                containers = json.loads(output(['docker', 'container', 'inspect', *ids]))
+                paths += [mount['Source'] for container in containers for mount in container['Mounts'] if mount['RW']]
+            else:
+                volumes = output(['docker', 'volume', 'ls', '-q', '--filter', 'name=^' + name + '_state$']).split()
+                if volumes:
+                    for volume in json.loads(output(['docker', 'volume', 'inspect', *volumes])):
+                        paths.append(volume['Mountpoint'])
+                        options = volume.get('Options') or {}
+                        if options.get('type') == 'none' and 'bind' in options.get('o', '').split(','):
+                            paths.append(options['device'])
+                # A new default state volume is created under Engine's already-watched data root.
+    return [Path(path) if Path(path).is_absolute() else Path(cwd) / path for path in paths]
+
+
+def guard_build(command, cwd, env, log, guard_bytes, builder=None, *, write_paths=()):
+    """The official build admission used by release, the standalone entry and the kit."""
+    cloud = Path(__file__).parent
+    builder = builder or env.get('PAIOS_BUILD_BUILDER', 'paios-build')
+    additional = [(path, max(guard_bytes, floor)) for path, floor in write_paths]
+    def paths(selected):
+        return [(path, guard_bytes) for path in build_write_paths(selected, env, cloud)] + additional
+    check_space([(cwd, guard_bytes), (log.parent, guard_bytes), *paths(None)])
+    ensure_builder(builder, env=env)
+    env = {**env, 'PAIOS_BUILD_DISK_GUARDED': '1'}
+    return guarded(command, cwd, env, log, guard_bytes, write_paths=paths(builder))
+
+
+def guarded(command, cwd, env, log, guard_bytes, *, write_paths=()):
     """Run one build step; stop it if free disk falls under the guard. Returns the minimum free bytes seen."""
-    minimum = shutil.disk_usage('/').free
+    paths = [(cwd, guard_bytes), (log.parent, guard_bytes), *write_paths]
+    minimum = check_space(paths)
     with log.open('w') as stream:
         # Build inputs keep the modes the images have always had, whatever the operator's umask.
         process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
@@ -79,10 +186,9 @@ def guarded(command, cwd, env, log, guard_bytes):
                 pass  # The owned group already exited.
         try:
             while process.poll() is None:
-                minimum = min(minimum, shutil.disk_usage('/').free)
-                if minimum < guard_bytes:
-                    raise RuntimeError('DISK_GUARD')
+                minimum = min(minimum, check_space(paths))
                 time.sleep(.5)
+            minimum = min(minimum, check_space(paths))
             if process.returncode:
                 raise RuntimeError('BUILD_STEP_FAILED: ' + log.name)
         except BaseException:
@@ -108,24 +214,25 @@ def build(config, release):
     release = Path(release)
     state = release / '.release'
     source = release_source.verify(config['repo'], release)
-    if shutil.disk_usage('/').free < config.get('build_min_free_bytes', 12_000_000_000):
+    if shutil.disk_usage(release).free < config.get('build_min_free_bytes', 12_000_000_000):
         raise RuntimeError('BUILD_DISK_PRECHECK')
     tag = 'r-' + source['commit'][:8]
     tags = {role: f'paios-{role}:{tag}' for role in ROLES}
     env = clean_env({**config['build_public_env'], 'DOCKER_BUILDKIT': '1', 'BUILDKIT_PROGRESS': 'plain',
                      'PAIOS_BUILD_MAINLAND_MIRRORS': str(config.get('build_mirrors', '0')),
                      'PAIOS_HERMES_NATIVE_ROOT': config['native_root'],
+                     'PAIOS_BUILD_RECEIPT': str(state / 'image-build.json'),
+                     **({'PAIOS_BUILD_BUILDER': config['build_builder']} if config.get('build_builder') else {}),
+                     **({'PAIOS_BUILD_PARENTS': config['build_parents']} if config.get('build_parents') else {}),
                      **({'HERMES_SOURCE': config['hermes_source']} if config.get('hermes_source') else {}),
-                     **{f'PAIOS_{role.upper()}_IMAGE': tags[role] for role in ROLES if role != 'watchdog'}})
+                     **{f'PAIOS_{role.upper()}_IMAGE': tags[role] for role in ROLES}})
     cloud = release / 'deploy/cloud'
     result = {'schema': 'paios.release-build.v1', 'commit': source['commit'], 'started_at': now(), 'tags': tags}
     guard = config.get('disk_guard_bytes', 4_000_000_000)
-    result['minimum_free_bytes'] = min(
-        guarded(['./build.sh'], cloud, env, state / 'build-sh.log', guard),
-        guarded(['docker', 'build', '-f', 'Dockerfile.watchdog', '-t', tags['watchdog'], '../..'], cloud, env, state / 'build-watchdog.log', guard))
+    result['minimum_free_bytes'] = guard_build(['./build.sh'], cloud, env, state / 'build-sh.log', guard)
     result['native_source'] = os.path.realpath(cloud / '.build/hermes')
     result['images'] = {role: {'tag': tags[role], 'id': image_id(tags[role])} for role in ROLES}
-    result['hermes_base'] = image_id('paios-hermes-base:locked')
+    result['image_build'] = json.loads((state / 'image-build.json').read_text())
     result['finished_at'] = now()
     write(state / 'build.json', result)
     return result
@@ -247,3 +354,15 @@ def accept(release, staging_receipt):
                 'raw_media_verified': staging_receipt.get('window_hours') == 48, 'accepted_at': now()}
     write(state / 'accepted.json', accepted)
     return accepted
+
+
+if __name__ == '__main__':
+    # build.sh has already parsed its arguments and loaded any explicit single-host environment.
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('script')
+    parser.add_argument('--builder', required=True)
+    arguments, rest = parser.parse_known_args()
+    guard_build(['sh', arguments.script, '--builder', arguments.builder, *rest], Path.cwd(),
+                os.environ.copy(), Path('build-guard.log'),
+                int(os.environ.get('PAIOS_BUILD_GUARD_BYTES', '4000000000')), arguments.builder)

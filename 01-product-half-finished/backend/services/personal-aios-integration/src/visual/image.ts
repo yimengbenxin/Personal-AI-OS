@@ -7,9 +7,9 @@ export interface PreparedVisualImage {thumbnail:Buffer;signature:Buffer;faces:Fa
 export const VISUAL_IMAGE_BYTES=3*1024*1024;
 const defaultPython=process.env.PAIOS_VISION_PYTHON??'python3';
 /** One decoded frame produces its warm image, scene signature and optional CPU faces. */
-export async function prepareVisualImage(bytes:Buffer,python=defaultPython,signal?:AbortSignal,models?:{detector_model:string;recognizer_model:string}):Promise<PreparedVisualImage> {
+export async function prepareVisualImage(bytes:Buffer,python=defaultPython,signal?:AbortSignal,models?:{detector_model:string;recognizer_model:string},verify=false):Promise<PreparedVisualImage> {
   check(bytes.byteLength>0&&bytes.byteLength<=VISUAL_IMAGE_BYTES,'VISUAL_IMAGE_TOO_LARGE',413);
-  const child=spawn(python,[fileURLToPath(new URL('./image.py',import.meta.url)),'prepare',...(models?[models.detector_model,models.recognizer_model]:[])],
+  const child=spawn(python,[fileURLToPath(new URL('./image.py',import.meta.url)),verify?'verify':'prepare',...(models?[models.detector_model,models.recognizer_model]:[])],
     {signal:AbortSignal.any([...(signal?[signal]:[]),AbortSignal.timeout(30000)])});
   const output:Buffer[]=[],errors:Buffer[]=[];let size=0,errorSize=0;
   child.stdout.on('data',chunk=>{size+=chunk.length;if(size>1024*1024)child.kill();else output.push(chunk);});
@@ -31,5 +31,6 @@ export async function prepareVisualImage(bytes:Buffer,python=defaultPython,signa
 export class CpuFaceEngine implements FaceEngine {
   private readonly models:{detector_model:string;recognizer_model:string};
   constructor(models:{detector_model:string;recognizer_model:string}) {this.models=models;}
+  async ready(){await prepareVisualImage(Buffer.from([0]),defaultPython,undefined,this.models,true);}
   prepare(bytes:Buffer,signal?:AbortSignal){return prepareVisualImage(bytes,defaultPython,signal,this.models);}
 }

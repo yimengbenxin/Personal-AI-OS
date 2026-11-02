@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
-import {ContractError,check,canonical,digest,id,runScope,ownerActionGrant,type OwnerOriginResolver,type FileAttachment,EVENT_SCHEMA,type AgentResult,type ProcessedEvent,type RawEvent} from './contracts.ts';
+import {ContractError,check,canonical,digest,id,runScope,ownerActionGrant,validateProcessed,type OwnerOriginResolver,type FileAttachment,EVENT_SCHEMA,type AgentResult,type ProcessedEvent,type RawEvent} from './contracts.ts';
 import {openOwnerDatabase,inTransaction,resetOwnerDatabase,resetRowCounts} from './owner-db.ts';
 import {join} from 'node:path';
 import type {RegisteredDevice} from './source-authority.ts';
@@ -24,6 +24,8 @@ const SECRET_SHAPE = /(sk-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]+-----|[A-Fa-f0-9]
 export interface NativeHistoryReader {
   sessions(limit: number, signal?: AbortSignal): Promise<{id: string}[]>;
   messages(session: string, limit: number, signal?: AbortSignal): Promise<{role: string; content?: unknown; timestamp?: unknown; tool_calls?: unknown; tool_name?: unknown}[]>;
+  /** The transcript calls a tool by its transport name; the package catalog names the tool. */
+  toolName(transport: string): string | undefined;
 }
 export interface TimelineContextSources {
   native?: NativeHistoryReader;
@@ -44,7 +46,7 @@ function lines(message: Message, principal: string): TimelineLine[] {
   if (message.role === 'assistant') return Array.isArray(message.tool_calls) && message.tool_calls.length ? [] : [{at, who: '依米', text: message.content}];
   if (message.role !== 'user') return [];
   let d: ProcessedEvent;
-  try {d = JSON.parse(message.content) as ProcessedEvent; if (d?.principal_id !== principal) return [];}
+  try {d = JSON.parse(message.content) as ProcessedEvent; if (d?.principal_id !== principal) return []; validateProcessed(d);}
   catch {return [];}
   const content = (d.content ?? {}) as Record<string, unknown>;
   const transcript = content.transcript as {text?: unknown} | string | undefined;
@@ -67,7 +69,7 @@ export async function history(sources: TimelineContextSources, principal: string
     let messages:Message[];
     try {messages=await sources.native!.messages(id,40,sources.signal);}
     catch(error){if(id===current&&error instanceof ContractError&&error.code==='HERMES_HTTP_404')messages=[];else throw error;}
-    const jobs: string[] = [], found = delivered(messages, principal, jobs).flatMap(message => lines(message, principal));
+    const jobs: string[] = [], found = delivered(messages, principal, jobs, sources.native!.toolName).flatMap(message => lines(message, principal));
     ready?.(found, id, jobs); return found;
   };
   const pages = await Promise.all([owner.then(p => p === principal && !sources.signal?.aborted ? read(current) : []), (async () => {
@@ -83,9 +85,9 @@ export async function history(sources: TimelineContextSources, principal: string
 }
 type Message = Awaited<ReturnType<NativeHistoryReader['messages']>>[number];
 /** The reply_mode a paios_open_reply call in this message declared (null when unreadable), undefined without one. */
-const replyMode = (message: Message) => {
+const replyMode = (message: Message, toolName: NativeHistoryReader['toolName']) => {
   const open = Array.isArray(message.tool_calls) ? (message.tool_calls as {function?: {name?: unknown; arguments?: unknown}}[])
-    .find(call => call?.function?.name === 'paios_open_reply') : undefined;
+    .find(call => typeof call?.function?.name === 'string' && toolName(call.function.name) === 'paios_open_reply') : undefined;
   if (open) try {return (JSON.parse(String(open.function!.arguments)) as {reply_mode?: unknown}).reply_mode;} catch {return null;}
   return undefined;
 };
@@ -98,23 +100,23 @@ const frontUnanswered = (message: Message) => {
 /** One session's messages in order, without the final texts of runs that declared no reply (paios_open_reply none:
  *  written by the main agent but never said to the owner), and without call turns nobody answered: the live front said
  *  nothing and the main agent declared no reply, so the words were not said to 依米 (a TV, someone nearby). */
-function delivered(messages: Message[], principal: string, jobs: string[]): Message[] {
+function delivered(messages: Message[], principal: string, jobs: string[], toolName: NativeHistoryReader['toolName']): Message[] {
   const sorted = [...messages].sort((a, b) => Number(a.timestamp) - Number(b.timestamp)), unheard = new Set<Message>();
   let turn: Message | undefined;
   for (const message of sorted) {
     if (message.role === 'user') {turn = frontUnanswered(message) ? message : undefined; continue;}
-    const mode = turn ? replyMode(message) : undefined;
+    const mode = turn ? replyMode(message, toolName) : undefined;
     if (mode !== undefined) {if (mode === 'none') unheard.add(turn!); turn = undefined;}
   }
   let silent = false, owner = false;
   return sorted.filter(message => {
     if (message.role === 'user') {
       silent = false;
-      try {const d = JSON.parse(String(message.content)) as ProcessedEvent; owner = d.principal_id === principal && runScope(d) === 'owner';}
+      try {const d = JSON.parse(String(message.content)) as ProcessedEvent; validateProcessed(d); owner = d.principal_id === principal && runScope(d) === 'owner';}
       catch {owner = false;}
       if (unheard.has(message)) return false;
     }
-    const mode = replyMode(message);
+    const mode = replyMode(message, toolName);
     if (mode !== undefined) silent = mode === 'none';
     // The phone spool is global: only a native phone_task start in this owner's turn establishes job ownership.
     if(owner && message.role==='tool' && ['phone_task','mcp__phone__phone_task'].includes(String(message.tool_name)))try {
@@ -156,23 +158,44 @@ export async function buildTimelineContext(sources: TimelineContextSources, prin
 
 type TerminalClass='iphone'|'glasses'|'mac'|'watch';
 export type TimelineAttachment=Pick<FileAttachment,'name'|'kind'|'size'>;
-export interface TimelineItem {seq:number;item_id:string;kind:'owner'|'yimi'|'notice';via:'text'|'ptt'|'ambient'|'errand'|'proactive'|'queue';text:string;at:string;source_class?:TerminalClass;attachments?:TimelineAttachment[]}
+/** The call an item belongs to. A line carries its turn and who said it; the call's end carries its duration
+ *  (closed minus opened, both gateway clock), so the end item's `at` minus `duration_ms` is when the call opened. */
+export interface TimelineCall {id:string;turn?:number;role?:'user'|'assistant'|'main_agent';duration_ms?:number}
+export interface TimelineItem {seq:number;item_id:string;kind:'owner'|'yimi'|'notice';via:'text'|'ptt'|'ambient'|'call'|'errand'|'proactive'|'queue';text:string;at:string;source_class?:TerminalClass;attachments?:TimelineAttachment[];call?:TimelineCall}
 export interface TimelineRemoval {seq:number;removed_seqs:number[]}
 export interface TimelinePage {items:TimelineItem[];head_seq:number;has_more:boolean;removals?:TimelineRemoval[];reset?:boolean}
 export interface TimelineOptions {directory:string;enabled?:boolean;fanout_classes?:readonly TerminalClass[];retention_days?:number;max_items?:number;sync_page_max?:number;
   queue?:{max_pending?:number;default_ttl_min?:number;max_ttl_min?:number;terminal_ttl_ms?:number;max_terminal?:number;max_terminal_bytes?:number};now?:()=>number;replay_window_ms?:number}
 type Item=Omit<TimelineItem,'seq'|'at'>&{principal_id:string;at_ms:number;source_at_ms?:number;source_device_id?:string;session_id?:string;processed_event_id?:string};
-interface Row {seq:number;item_id:string;kind:TimelineItem['kind'];via:TimelineItem['via'];text:string;at_ms:number;source_class:TerminalClass|null;attachments:string|null}
+interface Row {seq:number;item_id:string;kind:TimelineItem['kind'];via:TimelineItem['via'];text:string;at_ms:number;source_class:TerminalClass|null;attachments:string|null;
+  call_id:string|null;call_turn:number|null;call_role:TimelineCall['role']|null;call_duration_ms:number|null}
+/** A call turn D's app event (`voice_turn`), as the gateway's call mirror writes it. */
+type CallTurnEvent={user:string;assistant:string;phase?:string;call_id?:string;turn?:number;handoff_event_id?:string;retry_of_processed_event_id?:string;
+  call_mode?:string;call_intent?:string};
+/** How the owner talked: a call he placed (any device) or took on the phone is a call; a voice session that opened itself
+ *  (the wake word, 随身模式) is ambient. The gateway records the call's mode and intent on every turn it mirrors. */
+const callVia=(turn:CallTurnEvent):TimelineItem['via']=>turn.call_mode==='ambient'&&turn.call_intent==='automatic'?'ambient':'call';
+/** A line of its call, keyed by the call's own id and turn order (a turn without call identity has no call to join). */
+const callLine=(turn:CallTurnEvent,role:NonNullable<TimelineCall['role']>):{call?:TimelineCall}=>
+  typeof turn.call_id==='string'&&Number.isSafeInteger(turn.turn)?{call:{id:turn.call_id,turn:turn.turn!,role}}:{};
 interface QueueRow {queue_id:string;principal_id:string;task:string;task_digest:string|null;terminal_at_ms:number|null;origin_processed_event_id:string|null;created_at_ms:number;expires_at_ms:number;state:'pending'|'admitted'|'expired'|'cancelled';admitted_device_id:string|null}
 type QueueItem=Omit<QueueRow,'task_digest'|'terminal_at_ms'>;
 const queueWire=(row:QueueRow,task=row.task):QueueItem=>{const {task_digest,terminal_at_ms,...item}=row;return {...item,task};};
 type Submit=(raw:RawEvent,source:RegisteredDevice,session:string)=>Promise<unknown>;
-const DDL=`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS items(
+const SCHEMA='paios.timeline-store.v3';
+// A call line has a turn and a role; a call's end has its duration; neither exists without the call id.
+const ITEMS=(name:string)=>`CREATE TABLE IF NOT EXISTS ${name}(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,principal_id TEXT NOT NULL,item_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind IN ('owner','yimi','notice')),via TEXT NOT NULL CHECK(via IN ('text','ptt','ambient','errand','proactive','queue')),
+  kind TEXT NOT NULL CHECK(kind IN ('owner','yimi','notice')),via TEXT NOT NULL CHECK(via IN ('text','ptt','ambient','call','errand','proactive','queue')),
   text TEXT NOT NULL,at_ms INTEGER NOT NULL,source_class TEXT CHECK(source_class IS NULL OR source_class IN ('iphone','glasses','mac','watch')),
-  source_device_id TEXT,session_id TEXT,processed_event_id TEXT,attachments TEXT,UNIQUE(principal_id,item_id)) STRICT;
+  source_device_id TEXT,session_id TEXT,processed_event_id TEXT,attachments TEXT,
+  call_id TEXT,call_turn INTEGER CHECK(call_turn IS NULL OR call_turn>=0),call_role TEXT CHECK(call_role IS NULL OR call_role IN ('user','assistant','main_agent')),
+  call_duration_ms INTEGER CHECK(call_duration_ms IS NULL OR call_duration_ms>=0),
+  CHECK((call_turn IS NULL)=(call_role IS NULL) AND (call_id IS NULL AND call_turn IS NULL AND call_duration_ms IS NULL OR
+    call_id IS NOT NULL AND (call_turn IS NULL)<>(call_duration_ms IS NULL))),
+  UNIQUE(principal_id,item_id)) STRICT;`;
+const DDL=`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
+${ITEMS('items')}
 CREATE INDEX IF NOT EXISTS items_principal_seq ON items(principal_id,seq);
 CREATE TABLE IF NOT EXISTS desktop_queue(
   queue_id TEXT PRIMARY KEY,principal_id TEXT NOT NULL,task TEXT NOT NULL CHECK(length(task) BETWEEN 1 AND 500),origin_processed_event_id TEXT,
@@ -185,12 +208,13 @@ CREATE INDEX IF NOT EXISTS removals_principal_seq ON removals(principal_id,seq);
 INSERT OR IGNORE INTO meta SELECT 'sequence',CAST(MAX(COALESCE((SELECT MAX(seq) FROM items),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='items'),0)) AS TEXT);
 INSERT INTO seen SELECT principal_id,item_id,processed_event_id,at_ms,at_ms FROM items WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='replay-upgrade') ON CONFLICT DO NOTHING;`;
 const deviceClass=(device:{device_type:string}):TerminalClass=>device.device_type==='phone'?'iphone':device.device_type as TerminalClass;
-const wire=(row:Row):TimelineItem=>({seq:row.seq,item_id:row.item_id,kind:row.kind,via:row.via,text:row.text,at:new Date(row.at_ms).toISOString(),...(row.source_class?{source_class:row.source_class}:{}),...(row.attachments?{attachments:JSON.parse(row.attachments)}:{})});
+const wire=(row:Row):TimelineItem=>({seq:row.seq,item_id:row.item_id,kind:row.kind,via:row.via,text:row.text,at:new Date(row.at_ms).toISOString(),...(row.source_class?{source_class:row.source_class}:{}),...(row.attachments?{attachments:JSON.parse(row.attachments)}:{}),
+  ...(row.call_id===null?{}:{call:{id:row.call_id,...(row.call_turn===null?{duration_ms:row.call_duration_ms!}:{turn:row.call_turn,role:row.call_role!})}})});
 
 /** The owner's final conversation and bounded deferred work. Admission and output keep their existing authorities. */
 export class Timeline {
   static resetConversation(directory:string,cutoff:number,apply=false) {
-    return resetOwnerDatabase(join(directory,'timeline.sqlite'),['paios.timeline-store.v1','paios.timeline-store.v2'],apply,db=>{
+    return resetOwnerDatabase(join(directory,'timeline.sqlite'),['paios.timeline-store.v1','paios.timeline-store.v2',SCHEMA],apply,db=>{
       const rows=db.prepare('SELECT i.*,s.source_at_ms,s.recorded_at_ms FROM items i LEFT JOIN seen s ON s.principal_id=i.principal_id AND s.item_id=i.item_id').all();
       const selected=(r:Record<string,unknown>)=>Number(r.at_ms)<cutoff&&Number(r.source_at_ms??r.at_ms)<cutoff&&Number(r.recorded_at_ms??r.at_ms)<cutoff&& !['errand','queue'].includes(String(r.via));
       const result=resetRowCounts('formal-timeline',rows,selected);
@@ -221,10 +245,16 @@ export class Timeline {
     check(typeof this.options.enabled==='boolean'&&Array.isArray(this.options.fanout_classes)&&this.options.fanout_classes.every(value=>['iphone','glasses','mac','watch'].includes(value)), 'TIMELINE_CONFIGURATION_INVALID');
     for(const value of [this.options.retention_days,this.options.max_items,this.options.sync_page_max,this.options.replay_window_ms,...Object.values(this.queueOptions)])check(Number.isSafeInteger(value)&&value>0,'TIMELINE_CONFIGURATION_INVALID');
     check(this.options.sync_page_max<=100&&this.queueOptions.max_pending<=8&&this.queueOptions.default_ttl_min<=this.queueOptions.max_ttl_min&&this.queueOptions.max_ttl_min<=1440&&this.queueOptions.terminal_ttl_ms<=2147483647,'TIMELINE_CONFIGURATION_INVALID');
-    this.db=openOwnerDatabase(options.directory,'timeline.sqlite',DDL,'paios.timeline-store.v2','TIMELINE_STORE',undefined,['paios.timeline-store.v1']);
+    this.db=openOwnerDatabase(options.directory,'timeline.sqlite',DDL,SCHEMA,'TIMELINE_STORE',undefined,['paios.timeline-store.v1','paios.timeline-store.v2']);
     this.db.exec('PRAGMA secure_delete=ON');
     if(!(this.db.prepare('PRAGMA table_info(items)').all() as {name:string}[]).some(column=>column.name==='attachments'))
       inTransaction(this.db,()=>this.db.exec('ALTER TABLE items ADD COLUMN attachments TEXT'));
+    // v3 adds call lines and ends. A STRICT table's CHECK cannot widen in place: rebuild it once, keeping every seq.
+    if(!(this.db.prepare('PRAGMA table_info(items)').all() as {name:string}[]).some(column=>column.name==='call_id'))
+      inTransaction(this.db,()=>this.db.exec(`${ITEMS('items_v3')}
+INSERT INTO items_v3(seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments)
+  SELECT seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments FROM items;
+DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_principal_seq ON items(principal_id,seq);`));
     if(!(this.db.prepare('PRAGMA table_info(desktop_queue)').all() as {name:string}[]).some(column=>column.name==='task_digest'))
       inTransaction(this.db,()=>this.db.exec('ALTER TABLE desktop_queue ADD COLUMN task_digest TEXT;ALTER TABLE desktop_queue ADD COLUMN terminal_at_ms INTEGER;UPDATE desktop_queue SET terminal_at_ms=created_at_ms WHERE state<>\'pending\''));
     if(!this.db.prepare("SELECT 1 FROM meta WHERE key='replay-upgrade'").get())this.db.prepare("INSERT INTO meta VALUES('replay-upgrade',?)").run(this.db.prepare('SELECT 1 FROM items LIMIT 1').get()?String(this.now()):'0');
@@ -260,8 +290,9 @@ export class Timeline {
     if(sourceAt<Math.max(this.number('replay-upgrade'),this.number(`replay:${item.principal_id}`)))return;
     this.db.prepare('INSERT INTO seen VALUES(?,?,?,?,?)').run(item.principal_id,item.item_id,item.processed_event_id??null,sourceAt,this.now());
     const seq=this.next(item.principal_id);
-    const row=this.db.prepare('INSERT INTO items(seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
-      .get(seq,item.principal_id,item.item_id,item.kind,item.via,item.text,item.at_ms,item.source_class??null,item.source_device_id??null,item.session_id??null,item.processed_event_id??null,item.attachments?canonical(item.attachments):null) as unknown as Row;
+    const row=this.db.prepare('INSERT INTO items(seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments,call_id,call_turn,call_role,call_duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
+      .get(seq,item.principal_id,item.item_id,item.kind,item.via,item.text,item.at_ms,item.source_class??null,item.source_device_id??null,item.session_id??null,item.processed_event_id??null,item.attachments?canonical(item.attachments):null,
+        item.call?.id??null,item.call?.turn??null,item.call?.role??null,item.call?.duration_ms??null) as unknown as Row;
     return wire(row);
   }
   append(item:Item):TimelineItem|undefined {
@@ -386,6 +417,16 @@ export class Timeline {
         source_device_id:d.device_id,session_id:session,processed_event_id:d.processed_event_id});
       return;
     }
+    if(app?.kind==='call_closed'){
+      // The end of a call the conversation shows (a guest-only or 随身 session has no call lines, so no end).
+      const closed=d.content.app_event as {call_id:string;opened_at:string;closed_at:string};
+      if(!this.db.prepare("SELECT 1 FROM items WHERE principal_id=? AND call_id=? AND via='call'").get(d.principal_id,closed.call_id))return;
+      const at=Date.parse(closed.closed_at);
+      this.append({principal_id:d.principal_id,item_id:`call-end:${digest([d.device_id,closed.call_id])}`,kind:'notice',via:'call',text:'通话结束',
+        at_ms:at,source_at_ms:Date.parse(d.received_at),source_class:deviceClass(d),source_device_id:d.device_id,session_id:session,
+        processed_event_id:d.processed_event_id,call:{id:closed.call_id,duration_ms:at-Date.parse(closed.opened_at)}});
+      return;
+    }
     let confirmedWatch=false;
     if(d.device_type==='watch'&&d.source.channel==='watch_https'&&['voice_frontend','voice_frontend_local_voiceprint'].includes(d.processing.path_id)){
       const transcript=d.content.transcript as {text:string;candidate_ref:string;request_evidence_ref:string};
@@ -401,20 +442,22 @@ export class Timeline {
     if(app?.kind==='voice_confirmation')d=JSON.parse(Buffer.from(await this.storage.read('processed-events',digest({principal_id:d.principal_id,processed_event_id:(app as {confirms_processed_event_id?:string}).confirms_processed_event_id}))).toString()) as ProcessedEvent;
     const common={principal_id:d.principal_id,source_class:deviceClass(d),source_device_id:d.device_id,session_id:session,processed_event_id:confirmed.processed_event_id,source_at_ms:Date.parse(confirmed.received_at),at_ms:Date.parse(d.captured_at),kind:'owner' as const};
     if(app?.kind==='voice_turn'){
-      const turn=d.content.app_event as {user:string;assistant:string;phase?:string;call_id:string;turn:number;handoff_event_id?:string};
+      const turn=d.content.app_event as CallTurnEvent,via=callVia(turn),said=callLine(turn,'user');
+      // A retry runs the same turn again: its words are already lines of the call (the retry's own answer still is, below).
+      if(turn.retry_of_processed_event_id!==undefined)return;
       if(turn.phase===undefined){
-        if(turn.user?.trim())this.append({...common,item_id:`me-${d.event_id}`,via:'text',text:turn.user});
+        if(turn.user?.trim())this.append({...common,item_id:`me-${d.event_id}`,via,text:turn.user,...said});
       }else{
         const finalKey=`me-call-final:${digest([d.device_id,turn.call_id,turn.turn])}`;
         if(turn.phase==='complete'){
           const early=this.db.prepare('SELECT seq,principal_id,at_ms FROM items WHERE principal_id=? AND item_id=?')
             .all(d.principal_id,`me-${turn.handoff_event_id}`) as {seq:number;principal_id:string;at_ms:number}[];
           this.removeRows(early);
-          if(turn.user?.trim())this.append({...common,at_ms:early[0]?.at_ms??common.at_ms,item_id:finalKey,via:'text',text:turn.user});
+          if(turn.user?.trim())this.append({...common,at_ms:early[0]?.at_ms??common.at_ms,item_id:finalKey,via,text:turn.user,...said});
         }else if(turn.user?.trim()&&!this.db.prepare('SELECT 1 FROM seen WHERE principal_id=? AND item_id=?').get(d.principal_id,finalKey))
-          this.append({...common,item_id:`me-${d.event_id}`,via:'text',text:turn.user});
+          this.append({...common,item_id:`me-${d.event_id}`,via,text:turn.user,...said});
       }
-      if(turn.assistant?.trim())this.append({...common,item_id:`call-${d.processed_event_id}`,kind:'yimi',via:'text',text:turn.assistant});
+      if(turn.assistant?.trim())this.append({...common,item_id:`call-${d.processed_event_id}`,kind:'yimi',via,text:turn.assistant,...callLine(turn,'assistant')});
     }else if(app?.kind==='scheduled_task'||app?.kind==='desktop_queue_task'){
       const task=d.content.app_event as {task?:string;prompt?:string};
       this.append({...common,item_id:`task-${d.processed_event_id}`,via:'queue',text:task.task??task.prompt!});
@@ -431,17 +474,25 @@ export class Timeline {
   }
   /** She said it when the reply is sealed, whether or not a screen ACKed it; delivery stays per-device output state.
    *  Every projection that hands sealed text to a client passes here first. One interrupted at that moment hands out no text.
-   *  A call turn's reply is spoken by the call (its mirror is `call-`). */
+   *  A call turn's sealed answer is a line of that call, whether the live call read it out or it arrived as text later. */
   reply(ctx:OutputContext,result:AgentResult):void {
     const d=ctx.d,kind=(d.content.app_event as {kind?:string}|undefined)?.kind;
     const watchFinal=d.device_type==='watch'&&d.source.channel==='watch_https'&&['voice_frontend','voice_frontend_local_voiceprint'].includes(d.processing.path_id)&&
       result.reply_phase==='sealed'&&result.result_status==='completed'&&ctx.target.device_type==='phone'&&ctx.target.device_id===d.source.relay_device_id&&
       !!this.db.prepare("SELECT 1 FROM seen WHERE principal_id=? AND processed_event_id=? AND item_id LIKE 'me-voice-%'").get(d.principal_id,d.processed_event_id);
-    if((!watchFinal&&runScope(d)!=='owner')||kind==='voice_turn'||kind==='proactive_care'||result.reply_mode==='none'||result.reply_phase!=='sealed'||!result.reply_text.trim()||!result.output_plan.length)return;
-    const via:TimelineItem['via']=d.content.wake_request!==undefined?'ambient':['voice_frontend','voice_frontend_local_voiceprint'].includes(d.processing.path_id)?'ptt':
+    if((!watchFinal&&runScope(d)!=='owner')||kind==='proactive_care'||result.reply_mode==='none'||result.reply_phase!=='sealed'||!result.reply_text.trim()||!result.output_plan.length)return;
+    const turn=kind==='voice_turn'?d.content.app_event as CallTurnEvent:undefined;
+    const via:TimelineItem['via']=turn?callVia(turn):d.content.wake_request!==undefined?'ambient':['voice_frontend','voice_frontend_local_voiceprint'].includes(d.processing.path_id)?'ptt':
       kind==='errand_result'||kind==='desktop_queue_task'?'errand':kind==='wechat_notification_preview'||kind==='scheduled_task'||kind==='place_transition'?'proactive':'text';
     this.append({principal_id:d.principal_id,item_id:`${kind==='wechat_notification_preview'?'wechat-reply':'her'}-${d.processed_event_id}`,kind:'yimi',via,text:result.reply_text,at_ms:this.now(),source_at_ms:Date.parse(d.received_at),
-      source_class:deviceClass(d),source_device_id:d.device_id,session_id:ctx.session_id,processed_event_id:d.processed_event_id});
+      source_class:deviceClass(d),source_device_id:d.device_id,session_id:ctx.session_id,processed_event_id:d.processed_event_id,...(turn?callLine(turn,'main_agent'):{})});
+  }
+  /** A reply that stayed undeliverable until the replay window ended: the owner's timeline says it never arrived. */
+  undelivered(d:ProcessedEvent,session:string):void {
+    if(runScope(d)!=='owner')return;
+    const at=this.now();
+    this.append({principal_id:d.principal_id,item_id:`undelivered-${d.processed_event_id}`,kind:'notice',via:'text',text:'有一条回复没能送达，已超过保留期限。',
+      at_ms:at,source_at_ms:at,source_device_id:d.device_id,session_id:session,processed_event_id:d.processed_event_id});
   }
   outreach(principal:string,device:string,processed:string,text:string,sourceAt:number):void {
     this.append({principal_id:principal,item_id:`her-${processed}`,kind:'yimi',via:'proactive',text,at_ms:this.now(),source_at_ms:sourceAt,source_device_id:device,processed_event_id:processed});

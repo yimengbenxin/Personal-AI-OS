@@ -30,19 +30,30 @@ async function verifyFinal(storage:StoragePort,final:FinalSession,checkpoint:()=
 }
 
 /** Session end is an acquisition fact. Detection/analysis outcomes are retained, never inferred successful. */
-export async function finalizeSession(storage:StoragePort,streams:StreamArchive,rawRef:string,endedBy:string,fold=true,options:{checkpoint?:()=>Promise<void>;idle_before?:number}={}):Promise<FinalSession|null> {
+export async function finalizeSession(storage:StoragePort,streams:StreamArchive,rawRef:string,endedBy:string,fold=true,options:{checkpoint?:()=>Promise<void>;idle_before?:number;unread_before?:number}={}):Promise<FinalSession|null> {
   const checkpoint=options.checkpoint??(async()=>{});
   check(storage.publishFinal&&storage.readFinal&&storage.removeOriginals&&storage.publishObjectStream&&storage.readObjectRange,'SESSION_FINAL_STORAGE_REQUIRED',503);
   check(/^l5:[a-f0-9]{64}$/u.test(rawRef)&&endedBy.length>0,'SESSION_FINAL_IDENTITY');
   const fenced=<T>(work:()=>Promise<T>)=>storage.withOriginalWrite?storage.withOriginalWrite(work):work();
   // Journal verification is outside the capture fence, including source-end publication.
   const prepared=await storage.readFinal(rawRef)?null:await streams.head(rawRef,fold?{checkpoint}:{});
+  let verifiedEndRevision:string|null=null;
+  if(fold&&prepared){
+    let existing:{pending?:unknown[];revision?:string|null}|undefined;
+    try{existing=JSON.parse(Buffer.from(await storage.read('session-ends',rawRef.slice(3))).toString());}
+    catch(error){if(!missing(error))throw error;}
+    if(existing?.pending?.length&&existing.revision){
+      await streams.readRecord(rawRef,prepared.event.principal_id,existing.revision,{proof_only:true});
+      verifiedEndRevision=existing.revision;
+    }
+  }
   const sealed=await fenced(async()=>{
     await requireRawAvailable(storage,rawRef);
     const ingress=await pendingIngress(storage,rawRef);
     const final=await storage.readFinal!(rawRef);
     if(final&&!fold)return null;
     if(!final){
+      if(options.unread_before!==undefined&&(await storage.lastSessionRead?.(rawRef)??0)>options.unread_before)return null;
       const {pending}=ingress;
       const head=prepared;if(!head&&!pending.length)return null;
       if(head)try{await storage.read('stream-revisions',digest([rawRef,head.revision+1]));return 'advanced' as const;}catch(error){if(!missing(error))throw error;}
@@ -59,7 +70,7 @@ export async function finalizeSession(storage:StoragePort,streams:StreamArchive,
       if(pending.length){check(pending.every(p=>end.pending?.some(e=>e.ingress_key===p.ingress_key)),'SESSION_PENDING_INGRESS_CONFLICT',409);return null;}
       check(head,'SESSION_STREAM_REQUIRED',404);
       if(end.pending?.length){
-        if(end.revision)await streams.readRecord(rawRef,head.event.principal_id,end.revision,{proof_only:true});
+        if(end.revision&&end.revision!==verifiedEndRevision)return 'advanced' as const;
         check(end.pending.every(p=>head.chunks.some(c=>c.fingerprint===p.fingerprint)),'SESSION_PENDING_INGRESS_MISSING',500);
       }
       return {head,end,final:null};
@@ -137,9 +148,12 @@ export async function finalizeSession(storage:StoragePort,streams:StreamArchive,
     await checkpoint();
     final=await fenced(async()=>{
       await requireRawAvailable(storage,rawRef);
+      // Normal reads use this same fence. A completed read during discovery or packing cancels publication.
+      if(options.unread_before!==undefined&&(await storage.lastSessionRead?.(rawRef)??0)>options.unread_before)return null;
       const committed=await storage.publishFinal!(candidate);
       check(canonical(committed)===canonical(candidate),'SESSION_FINAL_CONFLICT',409);return committed;
     });
+    if(!final)return null;
   }
   // The SQLite commit is the visibility boundary. Every old key now resolves without its individual file.
   // Re-verify the replacement on resume before unlinking even the first original.
@@ -154,7 +168,8 @@ export async function finalizeSession(storage:StoragePort,streams:StreamArchive,
       const ingress=await pendingIngress(storage,rawRef),batch=[];
       for(const record of removals.slice(offset,offset+64))if(record.namespace!=='objects'||
         !ingress.objects.has(record.key)&&!await storage.hasLiveSessionOwner?.(record))batch.push(record);
-      await storage.removeOriginals!(batch);
+      // The committed fold holds these bytes now; erasure is for owner deletion only.
+      await storage.removeOriginals!(batch,{erase:false});
     });
   }
   return fenced(async()=>{await requireRawAvailable(storage,rawRef);await storage.completeFinal?.(rawRef);return committed;});

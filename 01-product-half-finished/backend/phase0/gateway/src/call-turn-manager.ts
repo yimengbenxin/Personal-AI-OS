@@ -275,7 +275,7 @@ export function createCallTurnManager(options:{config:Pick<CallTurnConfiguration
     playedCharacters(count:number){characters=Math.max(characters,count);if(current?.active)resume(current);},
     firstAudio(){audible=true;clearThinking();},
     replyEnded(){reply=false;audible=false;characters=0;waiting=undefined;clearThinking();flush();},
-    transportChanged(){connected=false;transportEpoch++;replyGeneration++;clearStream();const retry=!audible?waiting:undefined;
+    transportChanged(replayWaiting=true){connected=false;transportEpoch++;replyGeneration++;clearStream();const retry=replayWaiting&&!audible?waiting:undefined;
       if(retry){retry.committed=false;queue.unshift(retry);}reply=false;audible=false;waiting=undefined;characters=0;stopThinking();return !!retry;},
     transportReady(){connected=true;flush();},
     identityChanged(){scopeGeneration++;transportEpoch++;replyGeneration++;clearStream();connected=false;reply=false;audible=false;characters=0;

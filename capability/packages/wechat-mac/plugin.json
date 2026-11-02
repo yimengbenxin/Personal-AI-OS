@@ -49,7 +49,8 @@
           "check_with": "wechat_read_recent",
           "context_inject": [
             "context",
-            "idempotency_key"
+            "idempotency_key",
+            "preparation_id"
           ],
           "send_consent": {
             "recipient": "wechat",
@@ -70,6 +71,43 @@
             "recipient": "wechat",
             "kind": "message.text"
           }
+        },
+        "wechat_release_attachment": {
+          "effect": "delete",
+          "target": "$.confirmation_ids",
+          "task_type": "wechat_attachment_release",
+          "prepared_resource_release": {
+            "reference": "confirmation_ids",
+            "original_tool": "wechat_send_file",
+            "outcomes": {
+              "read_complete": "微信已完成读取",
+              "discarded": "已安全丢弃，微信不会再读取"
+            }
+          },
+          "retry": "allowed",
+          "check_with": "wechat_release_attachment",
+          "context_inject": [
+            "context",
+            "idempotency_key"
+          ]
+        },
+        "wechat_release_settled_attachment": {
+          "effect": "workspace",
+          "target": "$.confirmation_id",
+          "task_type": "wechat_attachment_release",
+          "prepared_resource_release": {
+            "reference": "confirmation_id",
+            "original_tool": "wechat_send_file",
+            "outcomes": {
+              "settled_in_chat": "微信已在原聊天显示该文件且不在上传中"
+            }
+          },
+          "retry": "allowed",
+          "check_with": "wechat_release_settled_attachment",
+          "context_inject": [
+            "context",
+            "idempotency_key"
+          ]
         },
         "wechat_read_recent": {
           "effect": "observe",
@@ -98,7 +136,8 @@
         "source_commit": "decaff83c56b5e188b229a11e79b32106eeccf43",
         "workshop_run": null,
         "adapter_modules": [
-          "server/server.py"
+          "server/server.py",
+          "server/copies.py"
         ]
       }
     }

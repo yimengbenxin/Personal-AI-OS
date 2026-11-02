@@ -24,7 +24,7 @@ To get there, the assistant first has to be a complete, independent system that 
 | Safety through isolation, rollback and first-time confirmation, not refusal | Reads only check scope; external effects are confirmed the first time; every payment is confirmed | Gates and rollback (sections 5, 10, 12) |
 | Runs unchanged in the cloud | No mechanism specific to one personal computer on the product path | Container deployment (section 11) |
 
-What follows is based on the public 0.1.5 code. End-to-end capabilities marked "in progress" have not finished going live: code that is wired up is not the same as accepted in production.
+What follows is based on the public 0.1.6 code. End-to-end capabilities marked "in progress" have not finished going live: code that is wired up is not the same as accepted in production.
 
 ## 2 Overall structure
 
@@ -44,17 +44,17 @@ Hermes is pinned to upstream v0.22.5, commit `bf0203a` (`integrations/hermes/per
 
 | Attachment | What it does | Location |
 |---|---|---|
-| Thin plugin `yimi-gateway` | Registers three tool hooks, `pre_tool_call`, `transform_tool_result` and `post_tool_call`, plus nine lifecycle hooks; hands decisions to the platform and turns results into receipts; 133 lines | `integrations/hermes/yimi_gateway/` |
+| Thin plugin `yimi-gateway` | Registers three tool hooks, `pre_tool_call`, `transform_tool_result` and `post_tool_call`, plus nine lifecycle hooks and three middleware; hands decisions to the platform and turns results into receipts | `integrations/hermes/yimi_gateway/` |
 | Memory provider `personal_aios` | An upstream `MemoryProvider`; brings the platform-generated core profile into context every turn; native memory writes are off | `integrations/hermes/personal_aios/__init__.py` |
 | Package loading | At deploy time, validates each package's `plugin.json` and, from configuration and switches, generates Hermes's MCP server configuration and skill directories | `capability/packages/load.py`, `deploy/cloud/hermes-init.py` |
 
-During the transition there is also a residual patch marked temporary (`TEMPORARY`), `native-context.patch`. It still contains product logic such as run scopes and the main-agent division of labour; the goal is to remove it entirely (in progress). In addition, `personal_aios` still keeps some tool and middleware registrations.
+During the transition there is also a residual patch marked temporary (`TEMPORARY`), `native-context.patch`. The goal is to remove it entirely (in progress); conversation scope is owned by the platform capability gateway and thin-plugin middleware. In addition, `personal_aios` still keeps some tool and middleware registrations.
 
 ### 2.2 The main agent only talks; subagents do the work
 
 The main agent converses, judges, reads the memory the conversation needs and states goals. Anything that requires action, even a single tool, goes to a native asynchronous subagent.
 
-This division is implemented by the residual patch, not the thin plugin: in the patch, `CONVERSATION_TOOLS` and `restrict_agent` leave a root agent configured with a delegation toolset only a whitelist of conversation tools, and execution tools are invisible to it. The whole delegation tree of one run shares one tool-call budget (120 in the production configuration); at most 3 subagents run at once, and spawning goes at most 2 levels deep.
+The platform capability gateway decides this division in `scope.ts` and `gateway.ts`. The thin plugin's `llm_request` middleware filters the tool catalogue before model requests, and tool calls pass through the gate again. Conversation scope retains only allowed conversation tools; execution tools are invisible to it. The whole delegation tree of one run shares one tool-call budget (120 in the production configuration); at most 3 subagents run at once, and spawning goes at most 2 levels deep.
 
 ## 3 Platform services: the single authority
 
@@ -216,7 +216,9 @@ L5 processing and storage run on budgets: small archive batches, disk admission 
 - `workshop` lives in its own Docker network: read-only root filesystem, 256 MiB memory, 0.5 CPU, at most 128 processes; its management entry goes through `workshop-link`, and its egress is further constrained by the workshop policy.
 - Deployment secrets are mounted read-only under `/run/secrets/`, never in source or images; model-provider keys are stored encrypted by the model-settings authority, and package manifests contain only secret names.
 - The single-host entry starts 7 services by default: gateway, hermes, front, postgres, livekit, workshop, workshop-link.
-- Each host marks the current and previous versions with two pointers, `current` and `previous`, and the cleanup command keeps only those two. When `release-watchdog` finds a new version persistently unhealthy or restarting repeatedly, it switches back to the previous version.
+- Each host marks the current and previous versions with two pointers, `current` and `previous`, and cleanup preserves those two by default; it can retire the previous release when explicitly requested. For compatible releases, when `release-watchdog` finds a new version persistently unhealthy or restarting repeatedly, it switches back to the previous version.
+
+0.1.6 upgrade exception: the release contract declares the timeline store upgrade from v1 or v2 to v3 forward-only, with coordinated iPhone, Mac and Watch updates and a pre-upgrade timeline backup required. The older release cannot read v3; rolling back version pointers alone cannot restore the old store. Restoring the older release requires the pre-upgrade backup. `release.py` backs up the pre-upgrade v1/v2 timeline SQLite store after stopping writers and blocks a return to an incompatible older release once the store has upgraded to v3.
 
 **Model roles.** Main conversation, background subagents, vision, the voice front end, read-aloud, and the fast and slow tiers of the phone executor are each configured separately. In the example configuration, the brain and subagents use DeepSeek, vision uses GLM hosted on SiliconFlow, and the phone executor uses DeepSeek plus GLM. The user can change the provider and model of the everyday roles in iPhone or Mac settings. A change is saved as a draft first; after biometric confirmation on the device it takes effect when the current task ends (Face ID on iPhone, Touch ID on an authorized Mac). Yimi can only read and draft, not change it directly. Once a local catalog is configured, settings can switch speech recognition, voice activity detection, voiceprint, wake-word and embedding models after a device-signed approval, and show the selected and effective versions, the previous version, progress and errors. The deployer must configure `local_catalog_file` and supply model files, absolute paths and trusted digests; this entry point does not download models. Changing a speech model requires a service restart; changing the voiceprint model also requires re-enrollment and calibration for each capture channel in use. Embedding models need their own runtime environment and take effect only after derived indexes are rebuilt. Face models are listed, but switching them goes through the face-enrollment flow.
 

@@ -28,10 +28,10 @@ const VIDU_RETRIEVAL=/^\/v1\/vidu\/retrieval\/(memory|knowledge)$/;
 const REALTIME_FILES = Object.freeze([
   'realtime-place-upload-request.v1.schema.json',
   'realtime-place-upload-response.v1.schema.json',
-  'realtime-watch-binding-request.v1.schema.json',
-  'realtime-watch-binding-response.v1.schema.json',
-  'realtime-watch-binding-read-request.v1.schema.json',
-  'realtime-watch-binding-read-response.v1.schema.json',
+  'realtime-watch-binding-request.v2.schema.json',
+  'realtime-watch-binding-response.v2.schema.json',
+  'realtime-watch-binding-read-request.v2.schema.json',
+  'realtime-watch-binding-read-response.v2.schema.json',
   'realtime-bootstrap-request.v1.schema.json',
   'realtime-bootstrap-response.v1.schema.json',
   'realtime-bootstrap-read-response.v1.schema.json',
@@ -47,8 +47,8 @@ const REALTIME_FILES = Object.freeze([
 ] as const);
 const ROUTES = Object.freeze({
   '/v1/place/upload': {operation:'place_upload',requestSchema:'realtime-place-upload-request.v1.schema.json',responseSchema:'realtime-place-upload-response.v1.schema.json'},
-  '/v1/realtime/watch-binding': { operation: 'watch_binding', requestSchema: 'realtime-watch-binding-request.v1.schema.json', responseSchema: 'realtime-watch-binding-response.v1.schema.json' },
-  '/v1/realtime/watch-binding/read': { operation: 'watch_binding', requestSchema: 'realtime-watch-binding-read-request.v1.schema.json', responseSchema: 'realtime-watch-binding-read-response.v1.schema.json' },
+  '/v1/realtime/watch-binding': { operation: 'watch_binding', requestSchema: 'realtime-watch-binding-request.v2.schema.json', responseSchema: 'realtime-watch-binding-response.v2.schema.json' },
+  '/v1/realtime/watch-binding/read': { operation: 'watch_binding', requestSchema: 'realtime-watch-binding-read-request.v2.schema.json', responseSchema: 'realtime-watch-binding-read-response.v2.schema.json' },
   '/v1/realtime/bootstrap': {
     operation: 'bootstrap',
     requestSchema: 'realtime-bootstrap-request.v1.schema.json',

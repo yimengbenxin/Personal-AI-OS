@@ -12,6 +12,8 @@ spec = importlib.util.spec_from_file_location("yimi_gateway_test", ROOT / "integ
 plugin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)
 TOOL = "mcp__mijia__control_device"
+IDS = dict(session_id="native-session", task_id="native-task", turn_id="native-turn",
+           api_request_id="native-request", tool_call_id="native-call")
 
 
 @pytest.fixture
@@ -24,7 +26,7 @@ def test_decide_and_catalog_errors_block_and_receipt_errors_never_return_raw(gat
     def unavailable(*args):
         raise error
     monkeypatch.setattr(gateway, "rpc", unavailable)
-    assert gateway.pre(TOOL, {})["action"] == "block"
+    assert gateway.pre(TOOL, {}, **IDS)["action"] == "block"
     view = gateway.transform(TOOL, {}, result="raw secret-shaped result")
     assert "raw secret-shaped result" not in view
     receipt = json.loads(view.split("\n", 1)[1])
@@ -39,7 +41,7 @@ def test_decide_rpc_failure_is_caught_after_successful_catalog(gateway, monkeypa
             return {"tools": [TOOL]}
         raise TimeoutError()
     monkeypatch.setattr(gateway, "rpc", request)
-    assert gateway.pre(TOOL, {})["action"] == "block"
+    assert gateway.pre(TOOL, {}, **IDS)["action"] == "block"
     assert "gateway_unavailable" in gateway.transform(TOOL, {}, result="raw")
 
 
@@ -49,7 +51,7 @@ def test_decide_rpc_failure_is_caught_after_successful_catalog(gateway, monkeypa
     ({"action": "approve", "rule_key": "scope"}, "block")])
 def test_a_complete_approve_decision_reaches_the_native_approval_gate(gateway, monkeypatch, decision, expected):
     monkeypatch.setattr(gateway, "rpc", lambda operation, body=None: {"tools": [TOOL]} if operation == "catalog" else decision)
-    result = gateway.pre(TOOL, {"device": "客厅灯", "owner_requested": False})
+    result = gateway.pre(TOOL, {"device": "客厅灯", "owner_requested": False}, **IDS)
     assert result["action"] == expected
     assert result == decision if expected == "approve" else result["message"] == "能力判定服务暂时不可用，本次未执行。"
 
@@ -62,18 +64,51 @@ def test_malformed_receipt_response_cannot_fail_open(gateway, monkeypatch, view)
 
 def test_nonpackage_and_disabled_family_pass_through(gateway, monkeypatch):
     operations = []
-    def catalog(operation, body=None):
-        operations.append(operation)
-        assert operation == "catalog"
-        return {"tools": [TOOL]}
-    monkeypatch.setattr(gateway, "rpc", catalog)
-    assert gateway.pre("read_file", {}) is None
-    assert gateway.transform("read_file", {}, result="original") is None
-    gateway.post("read_file", {})
-    assert operations == ["catalog", "catalog", "catalog"]
-    monkeypatch.setattr(gateway, "rpc", lambda *args: {"tools": []})
-    assert gateway.pre(TOOL, {}) is None
-    assert gateway.transform(TOOL, {}, result="original") is None
+    def authority(operation, body=None):
+        operations.append((operation, body))
+        if operation == 'decide':
+            assert body['tool_name'] in {'read_file', TOOL}
+            assert {key: body[key] for key in IDS} == IDS
+            return {'action': 'allow'}
+        assert operation == 'catalog'
+        return {'tools': []}
+    monkeypatch.setattr(gateway, 'rpc', authority)
+    assert gateway.pre('read_file', {}, **IDS) is None
+    assert gateway.transform('read_file', {}, result='original', **IDS) is None
+    gateway.post('read_file', {}, **IDS)
+    assert gateway.pre(TOOL, {}, **IDS) is None
+    assert gateway.transform(TOOL, {}, result='original', **IDS) is None
+    assert [operation for operation, _ in operations] == ['decide', 'catalog', 'decide']
+
+
+def test_slow_judgement_is_awaited(tmp_path):
+    # Same-host calls have no seconds budget: a judgement and model context that take 5 s are still used.
+    import threading, time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    class Slow(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            time.sleep(5)
+            data = json.dumps({'action': 'allow'} if self.path.endswith('/decide') else
+                              {'tools': body['tools'], 'report': {'model_view': '', 'deferred_count': 0}}).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    (tmp_path / 'key').write_text('fixture-key')
+    gateway = plugin.Gateway({'internal_base_url': f'http://127.0.0.1:{server.server_port}',
+                              'internal_key_file': str(tmp_path / 'key'), 'capability_tools': [TOOL]})
+    request = {'messages': [], 'tools': [{'name': TOOL}]}
+    try:
+        assert gateway.pre(TOOL, {}, **IDS) is None
+        assert gateway.model(request, api_mode='chat_completions', **IDS) == {'request': request}
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_envelopes_match_the_fixed_gateway_schemas(gateway):
@@ -157,7 +192,8 @@ async def test_replay_parent_terminal_drops_late_progress_but_native_stop_hook_s
 def test_installed_plugin_receives_native_stop_hook():
     hooks = {}
     plugin.register(SimpleNamespace(get_config=lambda key, default=None: default,
-        register_hook=lambda name, callback: hooks.update({name: callback})))
+        register_hook=lambda name, callback: hooks.update({name: callback}),
+        register_middleware=lambda kind, callback: None))
     assert hooks['subagent_stop'].func.__self__.__class__ is plugin.Gateway
 
 

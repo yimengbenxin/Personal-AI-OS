@@ -575,3 +575,24 @@ test('interrupted person merge and deletion reconcile their persisted link rows 
   }
   await current.close();
 });
+
+test('face model spaces retain legacy evidence, fence inference, and never cross-match',async t=>{
+  const {registry,storage,open}=await setup(t),face=new Float32Array(128);face[0]=1;
+  await registry.faceRecognition(true);
+  const generation=(await registry.beginFaceFrame())!;
+  const old=(await registry.commitFaceFrame({frame_id:'old-face',at:AT},[face],generation))[0]!;
+  const key=digest('paios.voiceprint.registry.v1');
+  const before=JSON.parse((await storage.read('voiceprints',key)).toString());
+  const vector=before.face_people[0].face_samples[0].embedding;
+  await registry.selectFaceModelSpace('b'.repeat(64),'a'.repeat(64));
+  assert.deepEqual(await registry.commitFaceFrame({frame_id:'stale',at:AT},[face],generation),[]);
+  const current=(await registry.commitFaceFrame({frame_id:'new-face',at:AT},[face],(await registry.beginFaceFrame())!))[0]!;
+  assert.notEqual(current.cluster_id,old.cluster_id,'identical vectors from different model spaces must not match');
+  const after=JSON.parse((await storage.read('voiceprints',key)).toString());
+  assert.equal(after.face_people[0].face_samples[0].embedding,vector);
+  assert.equal(after.face_people[0].face_samples[0].model_space,'a'.repeat(64));
+  assert.equal(after.face_people[1].face_samples[0].model_space,'b'.repeat(64));
+  const reopened=open();await reopened.selectFaceModelSpace('a'.repeat(64));
+  const retained=(await reopened.commitFaceFrame({frame_id:'old-space-again',at:AT},[face],(await reopened.beginFaceFrame())!))[0]!;
+  assert.equal(retained.cluster_id,old.cluster_id,'selecting the old model reuses its retained evidence');
+});

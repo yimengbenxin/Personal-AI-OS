@@ -3,8 +3,8 @@
 
 Each host owns exactly one pair of pointers, `<root>/current` and `<root>/previous`, naming release directories under
 `<root>/releases`. A release directory is the commit's own tree plus `.release/` (its stage env and receipts). Every
-host-side consumer follows `current`: Compose, the snapshot units and settings and the watchdog. A switch moves the
-pointers atomically with the services; a rollback swaps them back.
+host-side consumer follows `current`: Compose, the snapshot units and settings and the watchdog. A persistent intent
+binds the pointer pair and service startup; an interrupted switch completes forward or stops with a typed reason.
 
 依米's own repairs ship automatically: the build host turns her patch into a staging-accepted candidate on
 production's current commit and packages it (`requests`); production pulls, verifies and loads it and switches at
@@ -15,6 +15,7 @@ All mutating commands hold the stack's shared `release.lock` (the watchdog's loc
 held exits 75 (BUSY); the agent request runner queues behind it.
 """
 import argparse
+import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 # Build hosts share the receipt contract without loading the native provider package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'integrations/hermes/personal_aios'))
@@ -40,11 +42,16 @@ import release_parity
 import release_source
 import release_transfer
 import release_migrations
+import release_model_settings
 import release_compose
 import release_data_reset
+from release_storage import SNAPSHOT_AUTHORITY
 from release_compose import stop_writers
 from release_watchdog import compose_files, release_files
-from watchdog_platform import atomic_json, install_front, point, restore_front, retire_newer_transport
+from watchdog_platform import (FRONT_MOUNTS, FRONT_SCHEMA, atomic_json, commit_front, front_record, front_sources,
+                               guard_front_attempt, install_front, point, restore_front, retire_newer_transport)
+from watchdog_platform import copy_front, front_records, nginx, rebind_front_records
+from watchdog_platform import PointerTransitionError, finish_pair, move_pair, pointer_intent, pointer_pair
 
 BUSY = 75
 
@@ -91,7 +98,7 @@ class Host:
         return self.state / 'release.lock'
 
     @contextmanager
-    def locked(self, wait=False):
+    def locked(self, wait=False, *, pointer_recovery=False):
         path = self.lock_path()
         with path.open('a') as lock:
             try:
@@ -99,6 +106,8 @@ class Host:
             except BlockingIOError:
                 print(json.dumps({'event': 'release_busy', 'lock': str(path)}))
                 raise SystemExit(BUSY)
+            if not pointer_recovery and pointer_intent(self.root):
+                raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
             yield lock
 
     def event(self, kind, **fields):
@@ -107,17 +116,16 @@ class Host:
             stream.write(line + '\n')
         print(line, flush=True)
 
-    def flip(self, release):
+    def flip(self, release, *, context=None, generation=None):
         """current -> release, previous -> what current was; returns the old pair for unflip."""
-        old = self.release('current'), (self.root / 'previous').resolve() if (self.root / 'previous').exists() else None
-        point(self.root, 'current', release)
-        point(self.root, 'previous', old[0])
-        return old
+        pending = pointer_intent(self.root)
+        old = pending['before'] if pending else pointer_pair(self.root)
+        if pending or old[0] != str(Path(release).resolve()):
+            move_pair(self.root, [release, old[0]], context=context or {'operation': 'pointers'}, generation=generation)
+        return tuple(Path(path) if path else None for path in old)
 
     def unflip(self, old):
-        point(self.root, 'current', old[0])
-        if old[1] is not None:
-            point(self.root, 'previous', old[1])
+        move_pair(self.root, old, context={'operation': 'stage_restore'})
 
     def refresh_base(self):
         """The agent's repair base is production's current commit, as production last published it."""
@@ -134,7 +142,7 @@ class Host:
         """The last switch or rollback on this host (release.py and the watchdog share events.jsonl)."""
         path = self.lock_path().parent / 'events.jsonl'
         rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-        return next((row for row in reversed(rows) if row['event'] in ('switch_passed', 'rollback_passed', 'rollback_started')), None)
+        return next((row for row in reversed(rows) if row['event'] in ('switch_passed', 'switch_kept', 'rollback_passed', 'rollback_started')), None)
 
 
 def read_env(path):
@@ -153,6 +161,15 @@ def env_value(lines, key):
 
 def render(host, release):
     """Render the selected release's config with its own env, as every deployment and rollback requires."""
+    guard_front_attempt(release)
+    _, sources = live_front(host)
+    build = release / 'deploy/cloud/.build'
+    # An old release may still own the front container's mounts. Rendering it would bypass review and preimage capture.
+    outputs = ('front.conf', 'front-staging.conf', 'paios_roaming_guard.js', 'paios_roaming_guard-staging.js')
+    if any(str((build / name).resolve()) in sources.values()
+           or ((build / name).exists() and any((build / name).samefile(source) for source in sources.values()))
+           for name in outputs):
+        raise ValueError('FRONT_RENDER_LIVE_BIND: use rollback for the release which owns the live front mounts')
     env = release_build.clean_env()
     for line in read_env(release_files(release)['env_file']):
         if '=' in line and not line.lstrip().startswith('#'):
@@ -164,8 +181,48 @@ def render(host, release):
 
 # ---------------------------------------------------------------- service lifecycle (shared by switch/rollback)
 
+def activate_records(host, release, run, receipt):
+    """Persist the writer choice after reader-first health, then reload the same binary."""
+    path = release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')
+    config = json.loads(path.read_text())
+    # Historical releases without the layout contract keep their own lifecycle.
+    if 'storage_layout' not in config or config['storage_layout'] == 'records':
+        return
+    if config['session_folding'] is not False:
+        raise ValueError('RECORDS_ACTIVATION_REQUIRES_FOLDING_OFF')
+    transition = receipt['storage_activation'] = {'from': 'files', 'to': 'records'}
+    transition['drain'] = release_checks.drain(run, host.suffix)
+    if not transition['drain']['passed']:
+        raise RuntimeError('RECORDS_ACTIVATION_DRAIN_FAILED')
+    run(['stop', '-t', '120', 'gateway' + host.suffix], capture_output=True)
+    # The kit consumes this candidate-owned function before switch; recheck after the healthy first boot.
+    authority = (release / SNAPSHOT_AUTHORITY).read_text()
+    code = (release / 'deploy/cloud/release_storage.py').read_text() + "\nprint(json.dumps(hot_snapshot_budget(" \
+        "json.loads(Path('/etc/paios/cloud.json').read_text()), " + repr(authority) + ")))\n"
+    result = run(['run', '--rm', '--no-deps', '-T', '--pull', 'never', 'gateway' + host.suffix,
+                  'python3', '-c', code], capture_output=True, text=True)
+    transition['snapshot_budget'] = json.loads(result.stdout)
+    if not transition['snapshot_budget']['passed']:
+        raise RuntimeError('RECORDS_SNAPSHOT_CAPACITY_REQUIRED')
+    env = Path(release_files(release)['env_file'])
+    write_env(env, read_env(env), {'PAIOS_STORAGE_LAYOUT': 'records'})
+    config['storage_layout'] = 'records'
+    atomic_json(path, config, mode=0o644)
+    run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', '--force-recreate',
+         'gateway' + host.suffix], capture_output=True)
+    transition.update(release_checks.wait_health(run, host.suffix))
+    transition['native_ready'] = release_checks.native_ready(run, host.suffix)
+    transition['core_postcheck'] = release_checks.postcheck(run, host.suffix, core_only=True)
+    if not transition['native_ready']['official_native_ready'] or not transition['core_postcheck']['passed']:
+        raise RuntimeError('RECORDS_ACTIVATION_POSTCHECK_FAILED')
+
+
 def start(host, release, run, receipt, before_services=None):
     release_data_reset.guard_start(host)
+    config_path = release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')
+    config = json.loads(config_path.read_text())
+    if 'storage_layout' in config and config.get('session_folding') is not False:
+        raise ValueError('N16_FOLDING_GATE_NOT_PASSED')
     s, up = host.suffix, ['up', '-d', '--no-deps', '--no-build', '--pull', 'never']
     run(up + ['--wait', 'postgres' + s], capture_output=True)
     # The candidate's ledgered migrator is the schema authority; its result is recorded, not re-derived here.
@@ -193,6 +250,7 @@ def start(host, release, run, receipt, before_services=None):
     receipt['core_postcheck'] = release_checks.postcheck(run, s, core_only=True)
     if not receipt['core_postcheck']['passed']:
         raise RuntimeError('CORE_POSTCHECK_FAILED')
+    activate_records(host, release, run, receipt)
     relay = [name for name in ('owner-mac-relay', 'owner-mac-visitor') if host.stage == 'production' and name in services]
     if relay:
         run(up + relay, capture_output=True)
@@ -201,26 +259,46 @@ def start(host, release, run, receipt, before_services=None):
         run(up + ['frpc'], capture_output=True)
 
 
-def front(host, release, reviewed_sha):
-    """The live front keeps its container and namespace; only a reviewed config change is written into its mounts."""
+def live_front(host):
     name = 'front' + host.suffix
-    container = subprocess.run(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + host.config['project'],
-                                '--filter', 'label=com.docker.compose.service=' + name], check=True, capture_output=True, text=True).stdout.strip()
-    mounts = {m['Destination']: m['Source'] for m in json.loads(subprocess.run(['docker', 'inspect', container], check=True,
-                                                                               capture_output=True, text=True).stdout)[0]['Mounts']}
-    rendered = release / 'deploy/cloud/.build' / ('front-staging.conf' if host.suffix else 'front.conf')
-    guard = release / 'deploy/cloud/.build' / ('paios_roaming_guard-staging.js' if host.suffix else 'paios_roaming_guard.js')
-    live_config, live_guard = Path(mounts['/etc/nginx/conf.d/default.conf']), Path(mounts['/etc/paios-roaming/paios_roaming_guard.js'])
-    if live_config.read_bytes() == rendered.read_bytes() and live_guard.read_bytes() == guard.read_bytes():
-        return {'changed': False}
-    digest = hashlib.sha256(rendered.read_bytes() + b'\0' + guard.read_bytes()).hexdigest()
-    if reviewed_sha != digest:
+    containers = subprocess.run(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + host.config['project'],
+                                 '--filter', 'label=com.docker.compose.service=' + name], check=True,
+                                capture_output=True, text=True).stdout.split()
+    if len(containers) != 1:
+        raise ValueError('FRONT_CONTAINER_REQUIRED')
+    inspection = json.loads(subprocess.run(['docker', 'inspect', containers[0]], check=True,
+                                           capture_output=True, text=True).stdout)[0]
+    return inspection['Id'], front_sources(inspection)
+
+
+def front_files(host, directory):
+    """The stage's two live front files in one directory, keyed by their container destinations."""
+    names = ('front-staging.conf', 'paios_roaming_guard-staging.js') if host.suffix else ('front.conf', 'paios_roaming_guard.js')
+    return {key: str(Path(directory) / name) for key, name in zip(FRONT_MOUNTS, names)}
+
+
+def front(host, release, reviewed_sha, attempt=None):
+    """Publish one durable intent and exact preimage before changing either file in the live front mounts."""
+    guard_front_attempt(release)
+    container, sources = live_front(host)
+    rendered, guard = map(Path, front_files(host, release / 'deploy/cloud/.build').values())
+    live_config, live_guard = (Path(sources[key]) for key in FRONT_MOUNTS)
+    before, candidate = (live_config.read_bytes(), live_guard.read_bytes()), (rendered.read_bytes(), guard.read_bytes())
+    changed = before != candidate
+    digest = hashlib.sha256(candidate[0] + b'\0' + candidate[1]).hexdigest()
+    if changed and reviewed_sha != digest:
         raise ValueError('FRONT_REVIEW_REQUIRED: the rendered front differs from the live one; review it and pass --front-sha ' + digest)
-    state = release / '.release'
-    shutil.copyfile(live_config, state / 'front-before.conf')
-    shutil.copyfile(live_guard, state / 'front-before.js')
-    install_front(container, live_config, live_guard, rendered.read_bytes(), guard.read_bytes())
-    return {'changed': True, 'sha256': digest, 'container': container}
+    record = {'schema': FRONT_SCHEMA, 'attempt': attempt or uuid.uuid4().hex, 'candidate_release': str(release.resolve(strict=True)),
+              'container': container, 'mount_sources': sources, 'sha256': digest, 'reviewed_sha256': reviewed_sha,
+              'preimage': {key: base64.b64encode(value).decode('ascii') for key, value in zip(FRONT_MOUNTS, before)},
+              'changed': changed, 'state': 'intent' if changed else 'unchanged'}
+    path = release / '.release/front.json'
+    atomic_json(path, record)
+    if changed:
+        install_front(container, live_config, live_guard, *candidate)
+        record['state'] = 'installed'
+        atomic_json(path, record)
+    return {key: record[key] for key in ('changed', 'sha256', 'container', 'attempt', 'state')}
 
 
 def watchdog_record(host, lock, mode, release_id, candidate, previous):
@@ -296,12 +374,16 @@ def cmd_suites(host, args):
 def stage(host, release, snapshot, lock):
     """Run the existing snapshot restore + regression with the candidate as current; a failure keeps the old current."""
     import staging_snapshot_restore
+    pending = pointer_intent(host.root)
+    if pending and (pending['context']['operation'] != 'stage' or pending['after'][0] != str(release)):
+        raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
     settings = json.loads(Path(host.config['snapshot_settings']).read_text())
     images = {role: image['id'] for role, image in json.loads((release / '.release/build.json').read_text())['images'].items()}
     candidate_env(host, release, images)
-    old = host.flip(release)
-    host.event('staging_started', release=str(release))
+    old = None
     try:
+        old = host.flip(release, context={'operation': 'stage'})
+        host.event('staging_started', release=str(release))
         with Path(settings['lock']).open('a') as snapshot_lock:
             fcntl.flock(snapshot_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             snapshot = Path(snapshot) if snapshot else release_build.newest_snapshot(settings)
@@ -310,8 +392,13 @@ def stage(host, release, snapshot, lock):
         receipt = json.loads((Path(settings['evidence']) / (snapshot.stem + '.json')).read_text())
         atomic_json(release / '.release/snapshot.json', {**receipt, 'release_parity': True})
         accepted = release_build.accept(release, receipt)
-    except BaseException:
-        host.unflip(old)
+        if pending := pointer_intent(host.root):
+            finish_pair(host.root, pending['generation'])
+    except BaseException as error:
+        if old is not None and not isinstance(error, PointerTransitionError):
+            if pending := pointer_intent(host.root):
+                finish_pair(host.root, pending['generation'])
+            host.unflip(old)
         host.event('staging_failed', release=str(release))
         raise
     host.event('staging_accepted', release=str(release), commit=accepted['commit'])
@@ -319,88 +406,179 @@ def stage(host, release, snapshot, lock):
 
 
 def cmd_stage(host, args):
-    with host.locked() as lock:
+    with host.locked(pointer_recovery=True) as lock:
         accepted = stage(host, host.release(args.release), args.snapshot, lock)
     print(json.dumps(accepted))
 
 
-def switch(host, release, lock, front_sha=None, copy_secrets=False, data_reset_id=None, data_reset_preview=None):
-    if data_reset_id is not None and data_reset_id != 'RQ-102-N15':
-        raise ValueError('RESET_ID_REQUIRED')
+OWNER_HOLD_SCHEMA = 'paios.owner-no-auto-rollback.v1'
+OWNER_HOLD_MAX_AGE = 24 * 3600
+
+
+def owner_hold(path, commit):
+    """The owner's explicit order to keep this one candidate even if it fails: a reviewed file, never a default.
+
+    Self-ship never passes one, so 依米 cannot skip her own rollback. The file names the exact candidate commit and
+    the time of the owner's words; only their digest enters the receipt."""
+    raw = Path(path).read_bytes()
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'commit', 'owner_words', 'authorized_at'}
+            or value['schema'] != OWNER_HOLD_SCHEMA):
+        raise ValueError('OWNER_HOLD_AUTHORIZATION_INVALID')
+    if value['commit'] != commit:
+        raise ValueError('OWNER_HOLD_COMMIT_MISMATCH')
+    words = value['owner_words']
+    if not isinstance(words, str) or not words.strip() or len(words) > 4000:
+        raise ValueError('OWNER_HOLD_AUTHORIZATION_INVALID')
+    try:
+        at = datetime.fromisoformat(value['authorized_at'])
+    except (TypeError, ValueError):
+        raise ValueError('OWNER_HOLD_AUTHORIZATION_INVALID') from None
+    if at.tzinfo is None:
+        raise ValueError('OWNER_HOLD_AUTHORIZATION_INVALID')
+    age = (now() - at).total_seconds()
+    if not -300 <= age <= OWNER_HOLD_MAX_AGE:
+        raise ValueError('OWNER_HOLD_AUTHORIZATION_STALE')
+    return {'schema': OWNER_HOLD_SCHEMA, 'commit': commit, 'authorized_at': value['authorized_at'],
+            'owner_words_sha256': hashlib.sha256(words.encode()).hexdigest(),
+            'authorization_sha256': hashlib.sha256(raw).hexdigest()}
+
+
+def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_authorization=None):
+    # An unfinished history deletion owns the stopped stack; no switch may drain, render or start around it.
+    release_data_reset.guard_start(host)
     accepted = json.loads((release / '.release/accepted.json').read_text())
+    pending = pointer_intent(host.root)
+    if pending:
+        context = pending['context']
+        if context['operation'] != 'switch' or pending['after'][0] != str(release):
+            raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
+        receipt = context['receipt']
+        if receipt['commit'] != accepted['commit']:
+            raise PointerTransitionError('RELEASE_POINTER_PAIR_CONFLICT')
+        host.flip(release, context=context, generation=pending['generation'])
+        try:
+            finish_switch(host, release, lock, accepted, receipt)
+        except Exception as error:
+            raise PointerTransitionError('RELEASE_POINTER_SERVICES_UNRESOLVED') from error
+        return record_switch(host, release, accepted, receipt)
+    # Validated before anything changes: a refused authorization leaves services, pointers and front untouched.
+    hold = owner_hold(owner_authorization, accepted['commit']) if owner_authorization else None
     for role in host.config.get('image_roles', ('gateway', 'hermes', 'workshop', 'watchdog')):
         if release_build.image_id(accepted['images'][role]) != accepted['images'][role]:
             raise ValueError('CANDIDATE_IMAGE_NOT_LOADED: ' + role)
     current = host.release('current')
-    release_id = release.name + '-' + now().strftime('%Y%m%dT%H%M%SZ')
+    if current == release:
+        raise PointerTransitionError('RELEASE_ALREADY_CURRENT')
+    release_id = release.name + '-' + now().strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:12]
     receipt = {'schema': 'paios.release-switch.v1', 'release_id': release_id, 'candidate': str(release),
                'previous': str(current), 'commit': accepted['commit'], 'started_at': now().isoformat()}
+    if hold:
+        receipt['owner_no_auto_rollback'] = hold
+    timeline = release_migrations.timeline_transition(host, current, release)
+    if timeline and timeline['no_auto_rollback']:
+        receipt['timeline_forward_only'] = timeline
     old_run = host.runner(current)
     receipt['drain'] = release_checks.drain(old_run, host.suffix)
     if not receipt['drain']['passed']:
         raise RuntimeError('DRAIN_FAILED: ' + json.dumps(receipt['drain']))
     candidate_env(host, release, accepted['images'], copy_secrets)
     render(host, release)
+    model_migration = release_model_settings.prepare(host, current, release, receipt)
     stopped = flipped = False
-    reset_stopped = None
+    retired_watchdog = None
     try:
-        receipt['front'] = front(host, release, front_sha)
-        release_build.write(release / '.release/front.json', receipt['front'])
-        receipt['watchdog'] = watchdog_record(host, lock, 'prepare', release_id, release, current)
+        if hold or timeline and (timeline['upgrade'] or timeline['no_auto_rollback']):
+            retired_watchdog = release_compose.retire_watchdog(host, old_run)
+        receipt['front'] = front(host, release, front_sha, release_id)
+        # Owner hold and an incompatible previous writer both prohibit automatic rollback.
+        receipt['watchdog'] = ('disabled_by_owner_hold' if hold else 'disabled_by_forward_only'
+                               if receipt.get('timeline_forward_only') else watchdog_record(
+                                   host, lock, 'prepare', release_id, release, current))
         # Everything a rollback needs exists before any release container changes: the previous release dir, its env,
         # its rendered config and its still-loaded images. The dump is for human recovery; an image switch never
         # undoes a migration.
-        if data_reset_id:
-            receipt['postgres_before'] = 'quarantined_RQ102_clear_tables_after_migrations'
-        else:
-            pg = host.definition(current)['services']['postgres' + host.suffix]
-            with (release / '.release/postgres-before.dump').open('wb') as dump:
-                old_run(['exec', '-T', 'postgres' + host.suffix, 'pg_dump', '-p', pg['command'][pg['command'].index('-p') + 1],
-                         '-U', pg['environment']['POSTGRES_USER'], '-d', pg['environment']['POSTGRES_DB'], '-Fc', '--no-owner', '--no-acl'],
-                        stdout=dump)
+        pg = host.definition(current)['services']['postgres' + host.suffix]
+        with (release / '.release/postgres-before.dump').open('wb') as dump:
+            old_run(['exec', '-T', 'postgres' + host.suffix, 'pg_dump', '-p', pg['command'][pg['command'].index('-p') + 1],
+                     '-U', pg['environment']['POSTGRES_USER'], '-d', pg['environment']['POSTGRES_DB'], '-Fc', '--no-owner', '--no-acl'],
+                    stdout=dump)
+        if model_migration:
+            model_migration.verify_before_stop()
         stopped = True
-        if data_reset_id:
-            reset_stopped = stop_writers(host, old_run, stop_watchdog=True)
-        else:
-            stop_writers(host, old_run)
-        host.flip(release)
+        stop_writers(host, old_run)
+        release_migrations.backup_timeline(host, current, release, timeline, receipt)
+        if model_migration:
+            model_migration()
+        host.flip(release, context={'operation': 'switch', 'receipt': receipt}, generation=release_id)
         flipped = True
         host.event('switch_started', release_id=release_id, candidate=str(release), previous=str(current))
-        run = host.runner(release)
-        if data_reset_id:
-            start(host, release, run, receipt, before_services=lambda: release_data_reset.hook(
-                host, release, run, receipt, preview=data_reset_preview))
-        else:
-            start(host, release, run, receipt)
-        receipt['postcheck'] = release_checks.postcheck(run, host.suffix, expected=expected_images(accepted, host.suffix),
-                                                        edge_forward='edge-forward' in host.config['profiles'])
-        if not receipt['postcheck']['passed']:
-            raise RuntimeError('POSTCHECK_FAILED')
-        if watchdog_record(host, lock, 'arm', release_id, release, current):
-            run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'release-watchdog' + host.suffix], capture_output=True)
-            receipt['watchdog'] = 'armed'
+        finish_switch(host, release, lock, accepted, receipt)
     except BaseException as error:
         receipt['failure'] = type(error).__name__ + ': ' + str(error)[:500]
         host.event('switch_failed', release_id=release_id, reason=type(error).__name__)
         try:
-            if receipt.get('data_reset', {}).get('state') == 'quarantined':
-                stop_writers(host, host.runner(release))
-                release_data_reset.restore_switch(host, release, host.runner(release), receipt)
-            if flipped:
-                rollback(host, release_id, receipt.setdefault('immediate_rollback', {}))
+            if isinstance(error, PointerTransitionError):
+                receipt['pointer_recovery_required'] = str(error)
+            elif flipped and (hold or receipt.get('timeline_forward_only')):
+                # A held or irreversible switch retains the candidate for forward repair.
+                # Its installed front is now the live front, so it is committed rather than left as an open attempt.
+                receipt['immediate_rollback'] = {'skipped': 'OWNER_NO_AUTO_ROLLBACK' if hold else 'TIMELINE_FORWARD_ONLY'}
+                if commit_front(release, release_id):
+                    receipt['front']['state'] = 'committed'
+                finish_pair(host.root, release_id)
+                host.event('switch_kept', release_id=release_id, commit=accepted['commit'], candidate=str(release))
+            elif flipped:
+                finish_pair(host.root, release_id)
+                rollback(host, release_id, receipt.setdefault('immediate_rollback', {}), release_id)
             else:
-                receipt['front_restored'] = restore_front(release)
-                if stopped:
+                record = front_record(release)
+                receipt['front_restored'] = (restore_front(release, release_id)
+                                             if record and record.get('attempt') == release_id else False)
+                restart_safe = not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup'))
+                if timeline and timeline['source_upgrades']:
+                    release_compose.retire_watchdog(host, old_run)
+                if stopped and restart_safe:
                     start(host, current, old_run, receipt.setdefault('restart', {}))
-            if reset_stopped:
-                resumed = host.release('current')
-                release_data_reset.resume_watchdog(host, resumed, host.runner(resumed), reset_stopped)
+                if retired_watchdog is not None and restart_safe and not (timeline and timeline['source_upgrades']):
+                    release_compose.restore_watchdog(host, old_run, retired_watchdog)
         finally:
             release_build.write(release / f'.release/switch-{release_id}.json', receipt)
         raise
+    return record_switch(host, release, accepted, receipt)
+
+
+def finish_switch(host, release, lock, accepted, receipt):
+    """The same immutable candidate startup and gates serve the first attempt and forward recovery."""
+    release_id = receipt['release_id']
+    run = host.runner(release)
+    start(host, release, run, receipt)
+    receipt['postcheck'] = release_checks.postcheck(run, host.suffix, expected=expected_images(accepted, host.suffix),
+                                                   edge_forward='edge-forward' in host.config['profiles'])
+    if not receipt['postcheck']['passed']:
+        raise RuntimeError('POSTCHECK_FAILED')
+    if not receipt.get('owner_no_auto_rollback') and not receipt.get('timeline_forward_only') and watchdog_record(
+            host, lock, 'arm', release_id, release, Path(receipt['previous'])):
+        run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'release-watchdog' + host.suffix], capture_output=True)
+        receipt['watchdog'] = 'armed'
+    if commit_front(release, release_id):
+        receipt['front']['state'] = 'committed'
+    finish_pair(host.root, release_id)
+
+
+def record_switch(host, release, accepted, receipt):
+    release_id = receipt['release_id']
     receipt['finished_at'] = now().isoformat()
-    if data_reset_id and not host.config.get('timing'):
-        release_data_reset.resume_watchdog(host, release, run, reset_stopped)
+    # Quarantined historical model-settings objects never block the switch; the owner gets the safe diff.
+    quarantined = (receipt.get('model_settings_migration') or {}).get('integrity')
+    if quarantined:
+        notice(host, 'model-settings-quarantine', release_id, release_model_settings.quarantine_text(quarantined),
+               objects=quarantined)
+    # A re-upgrade replaces what he saved in N16 with what N15 ran, or leaves it out; he is told, never silently.
+    readopted = (receipt.get('model_settings_migration') or {}).get('differences')
+    if readopted:
+        notice(host, 'model-settings-migration-differences', release_id, release_model_settings.readopt_text(readopted),
+               differences=readopted)
     release_build.write(release / f'.release/switch-{release_id}.json', receipt)
     host.event('switch_passed', release_id=release_id, commit=accepted['commit'], candidate=str(release))
     return receipt
@@ -412,50 +590,71 @@ def expected_images(accepted, suffix):
             'workshop' + suffix: images['workshop'], 'workshop-link' + suffix: images['workshop']}
 
 
-def rollback(host, reason, receipt=None):
-    """Swap current and previous, then start the previous release with its own env, config and images."""
+def rollback(host, reason, receipt=None, front_attempt=None, model_differences_ok=None):
+    """Swap current and previous, then start the previous release with its own env, config and images.
+
+    Model differences never block an automatic or emergency rollback; they are recorded and sent to the owner.
+    A manual non-emergency rollback first shows them and needs the owner's OK (their digest)."""
+    if pointer_intent(host.root):
+        raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
     failed, target = host.release('current'), host.release('previous')
+    front_record(failed, front_attempt)
     receipt = {} if receipt is None else receipt
     receipt.update({'from': str(failed), 'to': str(target)})
-    reset_cut = release_data_reset.rollback_cut(host,failed)
-    reset_stopped = stop_writers(host,host.runner(failed),stop_watchdog=True) if reset_cut else stop_writers(host,host.runner(failed))
-    if reset_cut:
-        release_data_reset.hook(host,failed,host.runner(failed),receipt,'rollback',reset_cut)
     release_data_reset.guard_start(host)
+    timeline = release_migrations.timeline_transition(host, failed, target)
+    differences = release_model_settings.check_rollback(host, failed, target, receipt)
+    if differences and reason == 'manual' and model_differences_ok != release_model_settings.differences_digest(differences):
+        raise RuntimeError('MODEL_SETTINGS_ROLLBACK_OWNER_OK_REQUIRED: ' + json.dumps(
+            {'differences': differences, 'digest': release_model_settings.differences_digest(differences)}, ensure_ascii=False))
+    retired_watchdog = release_compose.retire_watchdog(host, host.runner(failed)) if timeline and timeline['upgrade'] else None
     # The newer image understands its L3 facts. Project before moving pointers or starting any older writer.
     try:
+        stop_writers(host, host.runner(failed))
+        release_migrations.backup_timeline(host, failed, target, timeline, receipt)
         release_migrations.project_rollback(host, failed, target, receipt)
     except BaseException:
-        release_build.write(failed / '.release/rollback-failed.json', receipt)
+        try:
+            if timeline and timeline['source_upgrades']:
+                release_compose.retire_watchdog(host, host.runner(failed))
+            if not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup')):
+                start(host, failed, host.runner(failed), receipt.setdefault('restart', {}))
+                if retired_watchdog is not None and not (timeline and timeline['source_upgrades']):
+                    release_compose.restore_watchdog(host, host.runner(failed), retired_watchdog)
+        finally:
+            release_build.write(failed / '.release/rollback-failed.json', receipt)
         raise
-    point(host.root, 'current', target)
-    point(host.root, 'previous', failed)
-    restored_front = restore_front(failed)
+    restored_front = restore_front(failed, front_attempt) if front_attempt is not None else restore_front(failed)
+    move_pair(host.root, [target, failed], context={'operation': 'rollback', 'reason': reason})
     # The previous release keeps the config it was rendered with; re-rendering could rewrite a live front mount.
     receipt['front_restored'] = restored_front
     receipt['transport_retired'] = retire_newer_transport(host.runner(target), target, failed, ['hermes' + host.suffix])
     start(host, target, host.runner(target), receipt)
-    if reset_cut:
-        release_data_reset.resume_watchdog(host,target,host.runner(target),reset_stopped)
     host.event('rollback_passed', reason=reason, **{k: receipt[k] for k in ('from', 'to')})
     release_build.write(failed / '.release/rollback.json', receipt)
+    if differences:
+        notice(host, 'rollback-model-differences', failed.name, release_model_settings.owner_text(differences),
+               differences=differences)
     return receipt
 
 
 def cmd_switch(host, args):
-    if getattr(args,'data_reset',None) and not getattr(args,'operator_apply_rq102',False):
-        raise ValueError('RESET_OPERATOR_FLAG_REQUIRED')
-    with host.locked() as lock:
+    # Both flags or neither: the hold is explicit at the command line and authorized by a reviewed owner file.
+    if bool(getattr(args, 'no_auto_rollback', False)) != bool(getattr(args, 'owner_authorization', None)):
+        raise ValueError('OWNER_HOLD_REQUIRES_NO_AUTO_ROLLBACK_AND_OWNER_AUTHORIZATION')
+    with host.locked(pointer_recovery=True) as lock:
         release = host.release(args.release)
         if args.accepted:
             shutil.copyfile(args.accepted, release / '.release/accepted.json')
-        receipt = switch(host, release, lock, args.front_sha, args.copy_secrets, getattr(args, 'data_reset', None))
+        receipt = switch(host, release, lock, args.front_sha, args.copy_secrets,
+                         owner_authorization=getattr(args, 'owner_authorization', None))
     print(json.dumps({k: receipt[k] for k in ('release_id', 'commit', 'watchdog')}))
 
 
 def cmd_rollback(host, args):
     with host.locked():
-        print(json.dumps(rollback(host, 'manual')))
+        print(json.dumps(rollback(host, 'manual_emergency' if getattr(args, 'emergency', False) else 'manual',
+                                  model_differences_ok=getattr(args, 'model_differences_ok', None))))
 
 
 def candidate(host, request):
@@ -548,7 +747,10 @@ def _candidate(host, request):
             step = 'staging'
             if not (state / 'accepted.json').exists() and host.release('current') == release:
                 # A stopped restore already flipped staging; retry from its retained previous pointer.
-                point(host.root, 'current', host.release('previous'))
+                pointers = pointer_intent(host.root, include_done=True)
+                if pointers is None or pointers['after'][0] != str(release):
+                    raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
+                host.unflip(pointers['before'])
             accepted = json.loads((state / 'accepted.json').read_text()) if (state / 'accepted.json').exists() else (
                 stage(host, release, None, lock))
             result['steps']['staging'] = 'passed'
@@ -680,14 +882,15 @@ def import_request_notices(host):
         set_status(host, request_id, **fields)
 
 
-def notice(host, kind, release_id, text, **event):
-    """Queue one system message for the owner's timeline (the gateway's existing system-notice path)."""
+def notice(host, kind, release_id, text, *, fixed=False, captured_at=None, **event):
+    """Queue an owner notice through the existing scheduled-delivery contracts."""
     body = {**host.config['owner'], 'id': f'{kind}:{release_id}', 'text': text,
-            'captured_at': now().strftime('%Y-%m-%dT%H:%M:%S.000Z'),
-            'system_event': {'type': kind.replace('-', '_'), 'release_id': release_id, **event}}
-    path = host.lock_path().parent / 'notices' / (kind + '-' + release_id + '.json')
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    release_build.write(path, body)
+            'captured_at': captured_at or now().strftime('%Y-%m-%dT%H:%M:%S.000Z')}
+    if not fixed:
+        body['system_event'] = {'type': kind.replace('-', '_'), 'release_id': release_id, **event}
+    directory = host.lock_path().parent / 'notices'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    release_notice.queue(directory, body)
 
 
 def deliver_notices(host):
@@ -718,7 +921,7 @@ def rollback_requests(host):
         return None
     names = ['rollback-' + path.stem for path in pending]
     latest, current = host.latest(), host.release('current')
-    if not latest or latest['event'] != 'switch_passed' or latest.get('candidate') != str(current):
+    if not latest or latest['event'] not in ('switch_passed', 'switch_kept') or latest.get('candidate') != str(current):
         for name, path in zip(names, pending):
             set_status(host, name, state='refused', reason='NOT_THE_LATEST_SWITCH: the running release is already a rollback target or was never switched in')
             path.unlink()
@@ -884,7 +1087,6 @@ def cmd_ship(host, args):
     """Production timer/path unit: 「改回去」 requests and notices first (they never wait on the build host), then
     publish production's state, pull new packages and switch at most one verified candidate at an idle moment."""
     with host.locked():
-        release_data_reset.expire(host)
         rollback_requests(host)
         deliver_notices(host)
         before = host.commit(host.release('current'))
@@ -940,13 +1142,68 @@ def cmd_parity(host, args):
     return 0 if args.command == 'sync' or value['equal'] else 1
 
 
+# Host files that can name a release directory: systemd units and drop-ins, plus the host's release/snapshot settings.
+REFERENCE_ROOTS = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/etc/paios')
+UNIT_SUFFIXES = {'.service', '.socket', '.timer', '.path', '.mount', '.automount', '.swap', '.target', '.slice', '.scope'}
+
+
+def containers_inspected():
+    """Every container, running or stopped: a stopped one still needs its mount sources and image to start."""
+    containers = subprocess.run(['docker', 'ps', '-aq'], check=True, capture_output=True, text=True).stdout.split()
+    return json.loads(subprocess.run(['docker', 'inspect', *containers], check=True, capture_output=True,
+                                     text=True).stdout) if containers else []
+
+
+def release_references(host, inspected):
+    """Why a release directory is still in use besides the pointers: a container mount or a file which systemd
+    loads (unit, drop-in) or which names host settings. Inactive backups such as `x.conf.pre-n10` are not loaded."""
+    references = {}
+    def hold(release, reason):
+        references.setdefault(release, []).append(reason)
+    releases = {p.resolve() for p in host.releases.iterdir() if p.is_dir()}
+    def owner(path):
+        path = Path(path).resolve()
+        return next((r for r in (path, *path.parents) if r in releases), None)
+    for container in inspected:
+        for mount in container['Mounts']:
+            if mount.get('Type', 'bind') == 'bind' and (release := owner(mount['Source'])):
+                hold(release, f"mount:{container['Name'].lstrip('/')}:{mount['Destination']}")
+    patterns = [(release, re.compile(re.escape(str(alias)) + r'(?![\w.-])'))
+                for release in releases for alias in {release, host.releases / release.name}]
+    for root in map(Path, host.config.get('reference_roots', REFERENCE_ROOTS)):
+        for path in sorted(root.rglob('*')) if root.is_dir() else []:
+            if not path.is_file() or not (path.suffix in UNIT_SUFFIXES or path.suffix == '.json'
+                                          or (path.suffix == '.conf' and path.parent.name.endswith('.d'))):
+                continue
+            for number, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
+                for release, pattern in patterns:
+                    if pattern.search(line):
+                        hold(release, f'file:{path}:{number}')
+    return {release: sorted(set(reasons)) for release, reasons in references.items()}
+
+
 def cmd_prune(host, args):
-    """Keep the active releases, live mounts and configured native build input under one release lock."""
+    """Keep current and previous; keep any other release only while something still uses it, and say what.
+
+    --release NAME limits removal to those release directories (and the images only they use). --retire-previous
+    retires the previous release too: an owner decision that no rollback is wanted (the kit gates and records it).
+    Its pointer is dropped first, through the pointer authority, so nothing can roll back to a removed release; an
+    armed watchdog whose rollback target is that release refuses it. The next switch sets previous as usual."""
+    only, retiring = set(getattr(args, 'release', None) or ()), getattr(args, 'retire_previous', False)
     with host.locked():
-        keep = {host.release('current'), *([host.release('previous')] if (host.root / 'previous').exists() else [])}
-        running = subprocess.run(['docker', 'ps', '-q'], check=True, capture_output=True, text=True).stdout.split()
-        inspected = json.loads(subprocess.run(['docker', 'inspect', *running], check=True, capture_output=True, text=True).stdout) if running else []
-        mounted = {Path(m['Source']) for c in inspected for m in c['Mounts']}
+        current = host.release('current')
+        kept = {current: ['current']}
+        previous = host.release('previous') if (host.root / 'previous').exists() else None
+        if retiring:
+            if previous is None or previous == current:
+                raise ValueError('RELEASE_PREVIOUS_REQUIRED')
+            contract = host.lock_path().parent / 'release.json'
+            if contract.exists() and json.loads(contract.read_text()).get('previous_release') == str(previous):
+                raise ValueError('RELEASE_WATCHDOG_ARMED_ON_PREVIOUS')
+            only = only and only | {previous.name, 'previous'}
+        elif previous is not None:
+            kept.setdefault(previous, []).append('previous')
+        inspected = containers_inspected()
         in_use = {c['Image'] for c in inspected}
         def images(release):
             build, accepted = release / '.release/build.json', release / '.release/accepted.json'
@@ -957,27 +1214,196 @@ def cmd_prune(host, args):
         seed = Path(seed).absolute() if seed and '://' not in seed else None
         if seed is not None and seed.is_dir():
             # The configured source can live under an old release even when its final component is a symlink.
-            keep.update(p.resolve() for p in (seed, *seed.parents) if p.parent == host.releases)
+            for release in (p.resolve() for p in (seed, *seed.parents) if p.parent == host.releases):
+                kept.setdefault(release, []).append('hermes_source')
+        for release, reasons in release_references(host, inspected).items():
+            kept.setdefault(release, []).extend(reasons)
+        keep = set(kept)
         kept_images = set().union(*(images(r) for r in keep)) | in_use
-        plan = []
-        for release in sorted(p for p in host.releases.iterdir() if p.is_dir() and p.resolve() not in keep):
-            if any(m == release or release in m.parents for m in mounted):
-                continue  # a live bind-mount source (e.g. the front config) stays until its container moves
-            plan.append({'release': str(release), 'images': sorted(images(release) - kept_images)})
+        plan = [{'release': str(release), 'images': sorted(images(release) - kept_images)}
+                for release in sorted(p for p in host.releases.iterdir() if p.is_dir() and p.resolve() not in keep)
+                if not only or release.name in only or (retiring and release.resolve() == previous)]
         natives = {(r / 'deploy/cloud/.build/hermes').resolve() for r in keep}
         native_root = Path(host.config.get('native_root', host.root / 'hermes-native'))
         if seed is not None and seed.is_dir() and seed.resolve().is_relative_to(native_root.resolve()):
             natives.add(seed.resolve())
         stale_natives = [str(p) for p in native_root.iterdir()
                          if not any(p.resolve() == n or p.resolve() in n.parents for n in natives)] if native_root.is_dir() else []
-        print(json.dumps({'keep': sorted(map(str, keep)), 'remove': plan, 'native_remove': stale_natives, 'execute': args.execute}, indent=2))
+        if only:  # a limited prune removes only the native trees of the releases it removes
+            mine = {(Path(row['release']) / 'deploy/cloud/.build/hermes').resolve() for row in plan}
+            stale_natives = [p for p in stale_natives if Path(p).resolve() in mine]
+        snapshot = release_data_reset.expired_keep_snapshot(host)
+        print(json.dumps({'keep': sorted(map(str, keep)), 'kept': {str(r): reasons for r, reasons in sorted(kept.items())},
+                          'remove': plan, 'native_remove': stale_natives, 'keep_snapshot_remove': snapshot,
+                          'retire_previous': str(previous) if retiring else None, 'execute': args.execute}, indent=2))
         if args.execute:
+            if retiring:
+                move_pair(host.root, [current, None], context={'operation': 'retire_previous', 'previous': str(previous)})
+            if snapshot:
+                shutil.rmtree(snapshot)
             for row in plan:
                 for image in row['images']:
                     subprocess.run(['docker', 'image', 'rm', image], capture_output=True)
                 shutil.rmtree(row['release'])
             for path in stale_natives:
                 shutil.rmtree(path)
+
+
+FRONT_LIVE_VARIABLE = 'PAIOS_FRONT_LIVE_DIR'
+
+
+def front_plan(planned, inspection, targets):
+    """Recreating front may change only where its two config files live: same image, same bytes in every other bind."""
+    binds = {volume['target']: Path(volume['source']).resolve() for volume in planned['volumes'] if volume['type'] == 'bind'}
+    if {key: str(binds[key]) if key in binds else None for key in FRONT_MOUNTS} != targets:
+        raise ValueError('FRONT_REBIND_PLAN_MISMATCH')
+    if release_build.image_id(planned['image']) != inspection['Image']:
+        raise ValueError('FRONT_REBIND_IMAGE_CHANGED')
+    live = {mount['Destination']: Path(mount['Source']).resolve() for mount in inspection['Mounts']}
+    drift = sorted(target for target, source in binds.items() if target in live and target not in FRONT_MOUNTS
+                   and source != live[target] and not (source.is_file() and live[target].is_file()
+                                                       and source.read_bytes() == live[target].read_bytes()))
+    if drift:
+        raise ValueError('FRONT_REBIND_MOUNT_DRIFT: ' + ','.join(drift))
+
+
+def front_namespace(host, planned, inspection):
+    """The containers inside the front's network namespace; each must be a declared service so Compose can rebuild it."""
+    modes = {'container:' + inspection['Id'], 'container:' + inspection['Name'].lstrip('/')}
+    attached = [c for c in containers_inspected() if c['HostConfig']['NetworkMode'] in modes]
+    services = {c['Config']['Labels'].get('com.docker.compose.service') for c in attached
+                if c['Config']['Labels'].get('com.docker.compose.oneoff', 'False') == 'False'}
+    declared = {name for name, service in planned.items() if service.get('network_mode') == 'service:front' + host.suffix}
+    if services - declared:
+        raise ValueError('FRONT_REBIND_UNDECLARED_DEPENDENT: ' + ','.join(sorted(map(str, services - declared))))
+    running = [c for c in attached if c['State']['Running']]
+    return sorted(services), [c['Id'] for c in running], {
+        c['Config']['Labels']['com.docker.compose.service']: c['Image'] for c in running
+        if c['Config']['Labels'].get('com.docker.compose.oneoff', 'False') == 'False'}
+
+
+def front_restart(host, current, run, target, services, images):
+    """Every member re-joins the new namespace, then the official start order brings the stack back on its images."""
+    if services:
+        run(['up', '--no-start', '--no-deps', '--no-build', '--pull', 'never', '--force-recreate', *services], capture_output=True)
+    start(host, current, run, target)
+    active = run(['ps', '--status', 'running', '--services'], capture_output=True, text=True).stdout.split()
+    if rest := sorted(set(images) - set(active)):
+        run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *rest], capture_output=True)
+    target['postcheck'] = release_checks.postcheck(run, host.suffix, expected=images,
+                                                   edge_forward='edge-forward' in host.config['profiles'])
+    if not target['postcheck']['passed']:
+        raise RuntimeError('POSTCHECK_FAILED')
+
+
+def front_rebind(host, live_dir):
+    """Move the live front's config mounts out of release directories into a host-owned one. A switch rewrites those
+    files in place and never recreates front, so a front created from an old release otherwise pins it forever."""
+    live_dir = Path(live_dir)
+    if not live_dir.is_absolute() or host.releases.resolve() in (live_dir.resolve(), *live_dir.resolve().parents):
+        raise ValueError('FRONT_LIVE_DIR_INVALID')
+    current, s = host.release('current'), host.suffix
+    records = front_records(host.releases)
+    old = live_front(host)
+    old_dir = Path(old[1][FRONT_MOUNTS[0]]).parent
+    if front_files(host, old_dir) != old[1]:
+        raise ValueError('FRONT_REBIND_SOURCES_UNRESTORABLE')
+    live_dir.mkdir(parents=True, exist_ok=True)
+    live_dir = live_dir.resolve()
+    targets = front_files(host, live_dir)
+    env = release_files(current)['env_file']
+    lines = read_env(env)
+    receipt = {'schema': 'paios.front-rebind.v1', 'attempt': now().strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:12],
+               'release': str(current), 'from': {'container': old[0], 'mount_sources': old[1]},
+               'to': {'mount_sources': targets}, 'started_at': now().isoformat()}
+    path = current / '.release' / f"front-rebind-{receipt['attempt']}.json"
+    run = host.runner(current)
+    def finish(path, record, binding):
+        done = binding[1] == record['to']['mount_sources']
+        # Both a normal completion and recovery must leave the retained release on the same live directory.
+        if done and (host.root / 'previous').exists():
+            previous = release_files(host.release('previous'))['env_file']
+            directory = str(Path(binding[1][FRONT_MOUNTS[0]]).parent)
+            write_env(previous, read_env(previous), {FRONT_LIVE_VARIABLE: directory})
+        record.update(state='done' if done else 'reverted', container=binding[0], finished_at=now().isoformat())
+        release_build.write(path, record)
+        return record
+    for prior in sorted((current / '.release').glob('front-rebind-*.json')):
+        unfinished = json.loads(prior.read_text())
+        if unfinished['state'] not in ('stopping', 'front_recreated'):
+            continue
+        # The process died while the stack was down: finish on whichever binding the live front has now.
+        if old[1] not in (unfinished['from']['mount_sources'], unfinished['to']['mount_sources']):
+            raise ValueError('FRONT_REBIND_RECOVERY_REQUIRED: ' + str(prior))
+        write_env(env, lines, {FRONT_LIVE_VARIABLE: str(old_dir)})
+        unfinished['resumed_records'] = rebind_front_records(
+            records, (unfinished['from']['container'], unfinished['from']['mount_sources']), old)
+        front_restart(host, current, run, unfinished, unfinished['services'], unfinished['images'])
+        return finish(prior, unfinished, old)
+    if old[1] == targets:
+        write_env(env, lines, {FRONT_LIVE_VARIABLE: str(live_dir)})
+        return {**receipt, 'state': 'already_bound'}
+    inspection = json.loads(subprocess.run(['docker', 'inspect', old[0]], check=True, capture_output=True, text=True).stdout)[0]
+    try:
+        write_env(env, lines, {FRONT_LIVE_VARIABLE: str(live_dir)})
+        planned = host.definition(current)['services']
+        front_plan(planned['front' + s], inspection, targets)
+        services, stop, images = front_namespace(host, planned, inspection)
+        images['front' + s] = inspection['Image']
+        receipt['sha256'] = copy_front(old[1], targets)
+        receipt['drain'] = release_checks.drain(run, s)
+        if not receipt['drain']['passed']:
+            raise RuntimeError('DRAIN_FAILED')
+    except BaseException as error:
+        write_env(env, lines, {})
+        receipt.update(state='refused', failure=type(error).__name__ + ': ' + str(error)[:500])
+        release_build.write(path, receipt)
+        raise
+    receipt.update(state='stopping', services=services, images=images)
+    release_build.write(path, receipt)
+    bound = old
+    def recreate(directory):
+        write_env(env, lines, {FRONT_LIVE_VARIABLE: str(directory)})
+        run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', '--force-recreate', 'front' + s], capture_output=True)
+        return live_front(host)
+    def restart(target):
+        front_restart(host, current, run, target, services, images)
+    try:
+        if stop:
+            subprocess.run(['docker', 'stop', '-t', '120', *stop], check=True, capture_output=True)
+        new = recreate(live_dir)
+        if new[1] != targets:
+            raise ValueError('FRONT_REBIND_NOT_BOUND')
+        if nginx(new[0], '-t', '-q'):
+            raise RuntimeError('FRONT_CONFIG_INVALID')
+        receipt['rebound_records'] = rebind_front_records(records, bound, new)
+        bound = new
+        receipt.update(state='front_recreated', container=new[0])
+        release_build.write(path, receipt)
+        restart(receipt)
+    except BaseException as error:
+        receipt['failure'] = type(error).__name__ + ': ' + str(error)[:500]
+        try:
+            reverted = recreate(old_dir)
+            if reverted[1] != old[1]:
+                raise ValueError('FRONT_REBIND_REVERT_NOT_BOUND')
+            receipt['reverted_records'] = rebind_front_records(front_records(host.releases), bound, reverted)
+            receipt['container'] = reverted[0]
+            restart(receipt.setdefault('restart', {}))
+            receipt['state'] = 'reverted'
+        except BaseException as failure:
+            receipt.update(state='revert_failed', revert_failure=type(failure).__name__ + ': ' + str(failure)[:500])
+            raise
+        finally:
+            release_build.write(path, receipt)
+        raise
+    return finish(path, receipt, new)
+
+
+def cmd_front_rebind(host, args):
+    with host.locked():
+        receipt = front_rebind(host, args.live_dir)
+    print(json.dumps({k: receipt.get(k) for k in ('attempt', 'state', 'container', 'services', 'rebound_records', 'to')}))
 
 
 def main():
@@ -991,13 +1417,20 @@ def main():
     p = commands.add_parser('stage'); p.add_argument('release'); p.add_argument('--snapshot')
     p = commands.add_parser('switch'); p.add_argument('release'); p.add_argument('--accepted'); p.add_argument('--front-sha')
     p.add_argument('--copy-secrets', action='store_true')
-    p.add_argument('--data-reset', choices=['RQ-102-N15'])
+    p.add_argument('--no-auto-rollback', action='store_true',
+                   help='owner-only: keep the candidate current if it fails; requires --owner-authorization')
+    p.add_argument('--owner-authorization', help='reviewed paios.owner-no-auto-rollback.v1 file for this commit')
+    p = commands.add_parser('data-reset', help='RQ-102 one-time history deletion on the current release')
+    p.add_argument('action', choices=['plan', 'coverage', 'delete', 'keep-remaining', 'recheck', 'restore-volume',
+                                      'restore-keep'])
     p.add_argument('--operator-apply-rq102', action='store_true')
-    p = commands.add_parser('data-reset')
-    p.add_argument('action', choices=['plan', 'quarantine', 'verify', 'rollback', 'expire'])
-    p.add_argument('--receipt')
-    p.add_argument('--operator-apply-rq102', action='store_true')
-    commands.add_parser('rollback')
+    p.add_argument('--owner-confirmed', action='store_true', help='keep-remaining / recheck / restore-volume / restore-keep: the owner confirmed')
+    p.add_argument('--cold', choices=['untouched', 'delete'])
+    p.add_argument('--backup-command')
+    p.add_argument('--verify-hashes', action='store_true')
+    p = commands.add_parser('rollback')
+    p.add_argument('--model-differences-ok', help="digest of the model differences the owner approved")
+    p.add_argument('--emergency', action='store_true', help='restore service now; model differences are reported, not gated')
     p = commands.add_parser('candidate'); p.add_argument('request')
     commands.add_parser('requests')
     commands.add_parser('ship')
@@ -1007,6 +1440,10 @@ def main():
         p.add_argument('--dry-run', action='store_true')
         p.add_argument('--production-record'); p.add_argument('--staging-record')
     p = commands.add_parser('prune'); p.add_argument('--execute', action='store_true')
+    p.add_argument('--release', action='append', help='remove only these release directory names')
+    p.add_argument('--retire-previous', action='store_true',
+                   help='also retire the previous release (an owner no-rollback decision); drops its pointer first')
+    p = commands.add_parser('front-rebind'); p.add_argument('--live-dir', required=True)
     args = parser.parse_args()
     os.umask(0o077)
     record_only = args.command in ('parity', 'sync') and args.dry_run and args.production_record and args.staging_record
@@ -1014,7 +1451,7 @@ def main():
     handler = {'adopt': cmd_adopt, 'source': cmd_source, 'build': cmd_build, 'suites': cmd_suites, 'stage': cmd_stage,
                'switch': cmd_switch, 'rollback': cmd_rollback, 'candidate': lambda h, a: candidate(h, a.request) and 0,
                'requests': cmd_requests, 'ship': cmd_ship, 'identity': cmd_identity, 'parity': cmd_parity,
-               'sync': cmd_parity, 'prune': cmd_prune, 'data-reset': release_data_reset.command}[args.command]
+               'sync': cmd_parity, 'prune': cmd_prune, 'front-rebind': cmd_front_rebind, 'data-reset': release_data_reset.command}[args.command]
     return handler(host, args) or 0
 
 

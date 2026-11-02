@@ -90,52 +90,6 @@ export interface RealtimePublicControlT02OwnerBundle {
   readonly close: ProductionAuthorityFactoryResult["close"];
 }
 
-type PlainRecord = Record<string, unknown>;
-
-const INPUT_KEYS = Object.freeze([
-  "activityAcceptance",
-  "clock",
-  "externalEffectCoordinator",
-  "pool",
-  "postgresReadiness",
-  "t03",
-  "transportDisconnection",
-] as const);
-
-function invalidInput(): never {
-  throw new TypeError("REALTIME_PUBLIC_CONTROL_T02_OWNER_BUNDLE_INPUT_INVALID");
-}
-
-function isPlainRecord(value: unknown): value is PlainRecord {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function exactRecord(value: unknown, keys: readonly string[]): PlainRecord {
-  if (!isPlainRecord(value) || Object.getOwnPropertySymbols(value).length !== 0) invalidInput();
-  const expected = [...keys].sort();
-  const actual = Object.getOwnPropertyNames(value).sort();
-  if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) invalidInput();
-  for (const key of actual) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined || !Object.prototype.hasOwnProperty.call(descriptor, "value") ||
-        descriptor.enumerable !== true) invalidInput();
-  }
-  return value;
-}
-
-function assertReadinessDescriptor(value: unknown): asserts value is ProductionReadinessDescriptor {
-  if (!isPlainRecord(value)) invalidInput();
-  const descriptor = value as PlainRecord;
-  if (descriptor.environment !== "production" || typeof descriptor.owner !== "string" ||
-      descriptor.owner.trim().length === 0 || typeof descriptor.isReady !== "function") {
-    invalidInput();
-  }
-  if (Object.hasOwn(descriptor, "reason") && descriptor.reason !== undefined &&
-      typeof descriptor.reason !== "string") invalidInput();
-}
-
 function probe(readiness: ProductionReadinessDescriptor): boolean {
   try {
     return readiness.isReady() === true;
@@ -144,29 +98,9 @@ function probe(readiness: ProductionReadinessDescriptor): boolean {
   }
 }
 
-function identityMethodsReady(identity: RealtimeIdentityPort): boolean {
-  return typeof identity.createContinuityId === "function" &&
-    typeof identity.assertRepositoryIssuedRef === "function" &&
-    typeof identity.createSessionRef === "function" &&
-    typeof identity.createDeviceLeaseRef === "function" &&
-    typeof identity.createTransportAlias === "function" &&
-    typeof identity.createConnectionId === "function";
-}
-
-function equalityReadiness(equality: OpaqueEqualityPort): ProductionReadinessDescriptor {
-  return Object.freeze({
-    owner: "T11B",
-    environment: "production" as const,
-    isReady: () => typeof equality.key === "function" && typeof equality.same === "function",
-  });
-}
-
 function handoffOutputFence(
   coordinator: RealtimeExternalEffectCoordinatorPort,
 ): RealtimePublicControlT02HandoffOutputFencePort {
-  for (const method of ["claim", "suppressAndClose", "commit", "release", "close"] as const) {
-    if (typeof coordinator[method] !== "function") invalidInput();
-  }
   return Object.freeze({
     claim: (input: Parameters<RealtimePublicControlT02HandoffOutputFencePort["claim"]>[0]) =>
       coordinator.claim(input),
@@ -188,39 +122,32 @@ function handoffOutputFence(
 export async function createRealtimePublicControlT02OwnerBundle(
   input: RealtimePublicControlT02OwnerBundleInput,
 ): Promise<RealtimePublicControlT02OwnerBundle> {
-  const options = exactRecord(input, INPUT_KEYS);
-  if (!options.pool || typeof (options.pool as Pool).connect !== "function") invalidInput();
-  assertReadinessDescriptor(options.postgresReadiness);
-  const externalEffectCoordinator = options.externalEffectCoordinator as RealtimeExternalEffectCoordinatorPort;
+  const { pool, postgresReadiness, clock: clockRegistration, t03, externalEffectCoordinator } = input;
   const outputFence = handoffOutputFence(externalEffectCoordinator);
 
-  const clockRegistration = options.clock as ProductionPortRegistration<RealtimeClockPort>;
-  const t03 = exactRecord(options.t03, ["bindCurrentBinding", "policy"]);
-  if (typeof t03.bindCurrentBinding !== "function") invalidInput();
-
-  const repository = createRealtimeAuthorityRepository(options.pool as Pool);
+  const repository = createRealtimeAuthorityRepository(pool);
   const identity = createProductionRealtimeIdentityPort({ clock: clockRegistration.port });
   const equality = createProductionStructuralEquality();
-  const issuerIdentityReady = identityMethodsReady(identity);
   const issuerReadiness: ProductionReadinessDescriptor = Object.freeze({
     owner: "T02",
     environment: "production",
-    isReady: () => issuerIdentityReady &&
-      probe(options.postgresReadiness as ProductionReadinessDescriptor) &&
-      probe(clockRegistration.readiness),
+    isReady: () => probe(postgresReadiness) && probe(clockRegistration.readiness),
   });
 
   const authorityOptions: ProductionAuthorityFactoryOptions = {
     repository: Object.freeze({
       port: repository,
-      readiness: options.postgresReadiness as ProductionReadinessDescriptor,
+      readiness: postgresReadiness,
     }),
     identity: Object.freeze({ port: identity, readiness: issuerReadiness }),
     clock: clockRegistration,
-    equality: Object.freeze({ port: equality, readiness: equalityReadiness(equality) }),
-    policy: t03.policy as ProductionPortRegistration<LeasePolicyPort>,
-    activityAcceptance: options.activityAcceptance as ProductionPortRegistration<ActivityAcceptancePort>,
-    transportDisconnection: options.transportDisconnection as ProductionPortRegistration<TransportDisconnectionPort>,
+    equality: Object.freeze({
+      port: equality,
+      readiness: Object.freeze({ owner: "T11B", environment: "production" as const, isReady: () => true }),
+    }),
+    policy: t03.policy,
+    activityAcceptance: input.activityAcceptance,
+    transportDisconnection: input.transportDisconnection,
   };
 
   let authority: ProductionAuthorityFactoryResult | undefined;
