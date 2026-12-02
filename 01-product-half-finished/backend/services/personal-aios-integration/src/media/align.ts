@@ -1,10 +1,10 @@
-import {publishRawRecord,streamManifestRevision} from '../stream-archive.ts';
+import {publishRawRecord,streamManifestRevision} from '../memory/stream-entry.ts';
 import {canonical, check, digest, validateRange} from '../contracts.ts';
 import type {ArchivedEvent, MediaSegment, TimeRange} from '../contracts.ts';
-import type {StoredChunk, StreamManifest} from '../stream-archive.ts';
-import type {DerivedManifest} from '../derived-archive.ts';
+import type {StoredChunk, StreamManifest} from '../memory/stream-entry.ts';
+import type {DerivedManifest} from '../memory/archive-entry.ts';
 import type {DerivedTrack} from './tracks.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 
 export interface ClockMap {
   modality: 'audio' | 'visual';

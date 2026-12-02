@@ -157,7 +157,7 @@ def test_server_call_item_matches_v5_contract_and_client_decoder_source():
     definitions = schema["$defs"]
     item_schema = definitions["timeline_item"]
     call_schema = definitions["timeline_call"]
-    assert schema["version"] == 5
+    assert schema["version"] == 7  # the ledger (hotfix 44) moved terminal-message to v7
     assert "call" in item_schema["properties"]["via"]["enum"]
     assert item_schema["properties"]["call"]["$ref"] == "#/$defs/timeline_call"
     assert set(item) <= set(item_schema["properties"])

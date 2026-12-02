@@ -8,15 +8,20 @@ model:
   api_mode: chat_completions
   context_length: ${PAIOS_MODEL_CONTEXT_LENGTH}
 memory:
-  provider: personal_aios
+  provider: personal_aios/memory
   memory_enabled: false
   user_profile_enabled: false
 cron:
   wrap_response: false
 plugins:
+  enabled: [personal_aios, yimi-gateway]
   entries:
     personal_aios:
       allow_tool_override: true
+    yimi-gateway:
+      settings:
+        internal_base_url: http://127.0.0.1:18641
+        internal_key_file: ${PAIOS_INTERNAL_KEY_FILE}
 platforms:
   personal_aios:
     enabled: true

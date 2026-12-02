@@ -4,8 +4,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import {HttpBodyBudget,readBody} from './http-body.ts';
 import { check, ContractError, EVENT_SCHEMA, type RawEvent, type Json } from './contracts.ts';
 import { PersonalAIOSRuntime, type RegisteredDevice, type ToolCall } from './runtime.ts';
-import type { Scope } from './memory/contracts.ts';
-import type {TrackChunk} from './stream-archive.ts';
+import type { Scope } from './memory/l3-entry.ts';
+import type {TrackChunk} from './memory/stream-entry.ts';
 import type {MediaProcessRequest} from './media/service.ts';
 import {decodeEmbedding, VoiceprintEnrollmentError, type OwnerChannel, type VoiceprintRegistry} from './voiceprint/registry.ts';
 import {monitorEventLoopDelay} from 'node:perf_hooks';
@@ -13,19 +13,26 @@ import {getHeapStatistics} from 'node:v8';
 import {speechResourcesSnapshot} from './voiceprint/engine.ts';
 import {emitRuntimeEvent} from './self-events.ts';
 import {createTSMcpHost, type CapabilityToolCatalog} from './capability/ts/host.ts';
+import {unavailableSafeCall} from './capability/gateway.ts';
+import {decideExecutionBoundary} from './capability/consent/decision.ts';
 import {deriveNativeProfileKey} from './hermes-client.ts';
 import type {NativeProfile} from './owner-authority.ts';
+import {watchdogKey,watchdogText,watchdogSuggestion,type WatchdogAlert,type WatchdogKind} from './watchdog.ts';
 
 function send(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, {'Content-Type': 'application/json;charset=utf-8', 'Cache-Control': 'no-store'});
   response.end(JSON.stringify(body));
 }
-async function json(request: IncomingMessage, maximum: number): Promise<Record<string, unknown>> {
-  let wire:Buffer|undefined=await readBody(request,maximum),text:string;
+async function json(request: IncomingMessage, maximum: number, expanded?:'registry'|'observe'): Promise<Record<string, unknown>> {
+  let wire:Buffer|undefined=await readBody(request,expanded?Math.max(maximum,4<<20):maximum),text:string;
+  const bytes=wire.length;
   try{text=new TextDecoder('utf-8',{fatal:true}).decode(wire);}catch{throw new ContractError('INVALID_REQUEST_JSON');}
   wire=undefined;let body:unknown;
   try {body=JSON.parse(text);}catch{throw new ContractError('INVALID_REQUEST_JSON');}
   check(body && typeof body === 'object' && !Array.isArray(body), 'REQUEST_OBJECT_REQUIRED');
+  const tool=String((body as Record<string,unknown>).tool_name);
+  check(bytes<=maximum||expanded&&(['paios_capability_registry','mcp__platform_ts__paios_capability_registry'].includes(tool)||
+    expanded==='observe'&&tool==='delegate_task'),'REQUEST_TOO_LARGE',413);
   return body as Record<string, unknown>;
 }
 function bearer(request: IncomingMessage): string {
@@ -131,22 +138,57 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
       }
       await options.capability_ready;
       if(['POST','PUT','PATCH'].includes(request.method??''))releaseBody=bodyBudget.acquire(request,
-        request.method==='PUT'&&url.pathname.startsWith('/v1/archive/backups/')?64*1024*1024:
-          /^\/internal\/hermes\/gateway\/(find|check|publish|rollback|status|monitor)$/u.test(url.pathname)?4<<20:
+        (request.method==='PUT'&&url.pathname.startsWith('/v1/archive/backups/')||url.pathname==='/internal/model-settings/vision')?64*1024*1024:
+          url.pathname==='/internal/capability/mcp'||/^\/internal\/hermes\/gateway\/(?:[^/]+\/)?(?:decide|receipt|observe|lifecycle)$/u.test(url.pathname)?Math.max(options.max_request_bytes,4<<20):
           url.pathname==='/internal/self/mcp'?262144:options.max_request_bytes);
       if(url.pathname.startsWith('/internal/model-settings/')){
-        await handleModelSettingsHttp(request,response,runtime,options.model_settings_key??'',options.max_request_bytes);return;
+        await handleModelSettingsHttp(request,response,runtime,options.model_settings_key??'',
+          url.pathname==='/internal/model-settings/vision'?64*1024*1024:options.max_request_bytes);return;
       }
       if(runtime.paymentAuthority&&await handlePaymentExecutor(request,response,runtime.paymentAuthority,options.payment_key,options.max_request_bytes))return;
       if(url.pathname==='/internal/capability/mcp'){
         check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
         await tsPackages.handle(request,response);return;
       }
+      if(url.pathname==='/internal/capability/effect-boundary'){
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);
+        check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
+        const body=await json(request,options.max_request_bytes),context=body.context as ToolCall['context'];
+        check(context&&typeof context.run_id==='string'&&typeof context.session_id==='string'&&typeof context.tool_call_id==='string'&&
+          typeof body.package==='string'&&((typeof body.host==='string'&&body.host.length>0&&body.application===undefined)||
+            (typeof body.application==='string'&&body.application.length>0&&body.host===undefined))&&
+          Object.keys(body).every(key=>['context','package','host','application'].includes(key)),'CAPABILITY_BOUNDARY_INVALID');
+        const entry=runtime.capabilityConsent?.executing(context)?.admission??runtime.admission.find(context.run_id,context.session_id);
+        check(entry,'RUN_BINDING_REQUIRED',403);
+        send(response,200,decideExecutionBoundary(runtime.capabilityGateway.tools,entry.d.principal_id,
+          {package:body.package,...(typeof body.host==='string'?{host:body.host}:{application:body.application as string})}));return;
+      }
       if(url.pathname==='/internal/desktop/mcp'&&options.desktop){check(request.headers.authorization===`Bearer ${options.internal_token}`,'INTERNAL_AUTHENTICATION_REQUIRED',401);await options.desktop(request,response);return;}
       if(url.pathname==='/internal/self/mcp'&&options.self){check(request.headers.authorization===`Bearer ${options.internal_token}`,'INTERNAL_AUTHENTICATION_REQUIRED',401);await options.self.handle(runtime,request,response);return;}
+      if(url.pathname==='/internal/watchdog/snapshot'||url.pathname==='/internal/watchdog/notify'){
+        check(bearer(request)===watchdogKey(options.internal_token),'WATCHDOG_AUTHENTICATION_REQUIRED',401);
+        if(url.pathname.endsWith('/snapshot')){check(request.method==='GET','METHOD_NOT_ALLOWED',405);send(response,200,await runtime.watchdogSnapshot());return;}
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);const body=await json(request,options.max_request_bytes);
+        check(Array.isArray(body.owners)&&body.owners.every(owner=>typeof owner==='string')&&Array.isArray(body.alerts),'WATCHDOG_NOTICE_INVALID');
+        const alerts:WatchdogAlert[]=body.alerts.map(item=>{
+          check(Array.isArray(item)&&item.length===5&&typeof item[0]==='string'&&typeof item[1]==='string'&&/^watchdog:[0-9a-f]{64}$/u.test(item[1])&&
+            typeof item[2]==='string'&&Object.hasOwn(watchdogText,item[2])&&Number.isSafeInteger(item[3])&&
+            typeof item[4]==='string'&&item[4].length<=210,'WATCHDOG_NOTICE_INVALID');
+          const [principal_id,id,kind,at_ms,scope]=item as [string,string,WatchdogKind,number,string];
+          return {principal_id,id,kind,at_ms,scope,suggestion:watchdogSuggestion(kind)};});
+        await runtime.watchdogSync(body.owners as string[],alerts);send(response,200,{status:'recorded'});return;
+      }
       if(url.pathname==='/internal/owner-mac/resolve'&&options.ownerMac){
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
         send(response,200,await options.ownerMac(runtime,await json(request,8192)));return;
+      }
+      if(url.pathname==='/internal/admission/background-fence'){
+        check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
+        if(request.method==='GET'){send(response,200,await runtime.admission.backgroundFence('status'));return;}
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);
+        const body=await json(request,8192);
+        check((body.action==='pause'||body.action==='resume')&&typeof body.fence_id==='string','ADMISSION_FENCE_INPUT_INVALID');
+        send(response,200,await runtime.admission.backgroundFence(body.action,body.fence_id));return;
       }
       if(request.method==='GET'&&url.pathname==='/internal/resources'){
         check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
@@ -187,21 +229,23 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         const operation=route.at(-1)!;
         if(operation==='catalog') {
           check(request.method==='GET','METHOD_NOT_ALLOWED',405);
-          send(response,200,runtime.capabilityGateway.catalog());return;
+          send(response,200,await runtime.capabilityCatalog());return;
         }
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);
         if(operation==='lifecycle'){
-          send(response,200,await runtime.capabilityHook(await json(request,options.max_request_bytes),profile));return;
+          send(response,200,await runtime.capabilityHook(await json(request,Math.max(options.max_request_bytes,4<<20)),profile));return;
         }
         if(operation==='model'){send(response,200,await runtime.capabilityModel(await json(request,options.max_request_bytes),profile));return;}
         if(operation==='prefetch'){send(response,200,await runtime.capabilityPrefetch(await json(request,options.max_request_bytes),profile));return;}
         if(operation==='source-receipt'){send(response,200,await runtime.capabilitySourceReceipt(await json(request,options.max_request_bytes),profile));return;}
         if(operation==='tool-context'){send(response,200,await runtime.capabilityToolContext(await json(request,options.max_request_bytes),profile));return;}
-        if(['find','check','publish','rollback','status','monitor'].includes(operation)){
-          send(response,200,await runtime.capabilityRegistryCall(operation as Parameters<PersonalAIOSRuntime['capabilityRegistryCall']>[0],await json(request,4<<20),profile));return;
-        }
         check(operation==='decide'||operation==='receipt'||operation==='observe','ROUTE_NOT_FOUND',404);
-        const result=await runtime.capabilityCall(operation,await json(request,options.max_request_bytes),profile);
+        const body=await json(request,options.max_request_bytes,operation==='observe'?'observe':'registry');
+        const result=await runtime.capabilityCall(operation,body,profile).catch(error=>{
+          // A policy refusal is the platform's answer, not an outage: Yimi gets the reason (safe calls keep the plugin's fail-open).
+          if(operation!=='decide'||!(error instanceof ContractError)||error.status>=500||unavailableSafeCall(body))throw error;
+          return {action:'block' as const,message:`平台拒绝了这次调用（${error.code}），不是服务故障，原样重试也不会成功；请换个做法，或如实告诉主人。`};
+        });
         if(operation==='observe'){response.writeHead(204);response.end();}else send(response,200,result);
         return;
       }
@@ -216,7 +260,7 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         const body = await json(request, options.max_request_bytes);
         check(body.context && body.args && typeof body.context === 'object' && typeof body.args === 'object',
           'TOOL_CONTEXT_REQUIRED');
-        runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile);
+        await runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile,true);
         const result = await runtime.tool(decodeURIComponent(url.pathname.slice('/internal/hermes/tools/'.length)),
           body as unknown as ToolCall);
         send(response, 200, result); return;
@@ -225,9 +269,10 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);const profile=hermesProfile(request,options.internal_token);
         const body=await json(request,options.max_request_bytes);
         check(body.context&&body.effect&&typeof body.context==='object'&&typeof body.effect==='object','EFFECT_CLASSIFICATION_REQUIRED');
-        runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile);
-        send(response,200,await runtime.effectConsent(body.context as ToolCall['context'],body.effect as Record<string,unknown>,body.approved===true,body.ride_ok===true,
-          typeof body.approval_request_id==='string'?body.approval_request_id:'',body.confirmation as import('./hermes-client.ts').OwnerConfirmation|undefined));return;
+        check(body.action===undefined||body.action==='revoke','EFFECT_ACTION_INVALID');
+        await runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile,true);
+        send(response,200,await (body.action==='revoke'?runtime.revokeEffect(body.context as ToolCall['context'],body.effect as Record<string,unknown>):
+          runtime.effectCheck(body.context as ToolCall['context'],body.effect as Record<string,unknown>,body.ride_ok===true)));return;
       }
       if(url.pathname==='/internal/hermes/payment-source'){
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
@@ -238,16 +283,31 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
         send(response,200,runtime.turnContext(await json(request,options.max_request_bytes)));return;
       }
-      if(['/internal/hermes/phone-task-context','/internal/hermes/schedule-context','/internal/hermes/reminders-changed','/internal/hermes/scheduled-delivery','/internal/hermes/scheduled-task'].includes(url.pathname)) {
+      if(url.pathname==='/internal/hermes/schedule-watch-import'){
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);
-        const contextRoute=url.pathname.endsWith('/schedule-context')||url.pathname.endsWith('/phone-task-context');
+        check(hermesProfile(request,options.internal_token)==='default','SCHEDULE_OWNER_REQUIRED',403);
+        const body=await json(request,options.max_request_bytes);
+        check(['principal_id','origin_processed_event_id','definition_key','job_id'].every(key=>typeof body[key]==='string'),
+          'SCHEDULE_WATCH_IMPORT_INVALID');
+        send(response,200,await runtime.importScheduleWatch(body as {principal_id:string;origin_processed_event_id:string;definition_key:string;job_id:string}));return;
+      }
+      if(['/internal/hermes/phone-task-context','/internal/hermes/schedule-context','/internal/hermes/schedule-watch-deletion','/internal/hermes/reminders-changed','/internal/hermes/scheduled-delivery','/internal/hermes/scheduled-task'].includes(url.pathname)) {
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);
+        const contextRoute=url.pathname.endsWith('/schedule-context')||url.pathname.endsWith('/phone-task-context')||url.pathname.endsWith('/schedule-watch-deletion');
         const profile=contextRoute?hermesProfile(request,options.internal_token):'default';
         if(!contextRoute)check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
         const body=await json(request,options.max_request_bytes);
-        if(url.pathname.endsWith('/schedule-context')||url.pathname.endsWith('/phone-task-context')) {
+        if(contextRoute) {
           check(body.context&&typeof body.context==='object','TOOL_CONTEXT_REQUIRED');
-          runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile);
-          send(response,200,await (url.pathname.endsWith('/phone-task-context')?runtime.phoneTaskContext(body.context as ToolCall['context']):runtime.scheduleContext(body.context as ToolCall['context'])));
+          await runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile,true);
+          if(url.pathname.endsWith('/schedule-watch-deletion')){
+            check(typeof body.create_key==='string'&&(body.operation==='check'||body.operation==='delete'||body.operation==='register')&&
+              (body.operation!=='register'||typeof body.job_id==='string'&&body.job_id.length>0)&&
+              (body.definition_key===undefined||typeof body.definition_key==='string')&&
+              (body.origin_processed_event_id===undefined||typeof body.origin_processed_event_id==='string'),'SCHEDULE_WATCH_DELETION_INVALID');
+            send(response,200,await runtime.scheduleWatchDeletion(body.context as ToolCall['context'],body.create_key,body.operation,
+              body.job_id as string|undefined,body.definition_key as string|undefined,body.origin_processed_event_id as string|undefined));
+          }else send(response,200,await (url.pathname.endsWith('/phone-task-context')?runtime.phoneTaskContext(body.context as ToolCall['context']):runtime.scheduleContext(body.context as ToolCall['context'])));
         } else if(url.pathname.endsWith('/reminders-changed')) {
           check(typeof body.principal_id==='string','PRINCIPAL_REQUIRED');await runtime.remindersChanged(body.principal_id);
           send(response,200,{status:'synced'});

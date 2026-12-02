@@ -6,7 +6,6 @@ import {localSpeechRuntime,localTurnRuntime,localFaceRuntime} from './model-sett
 import {localSpeakerIdentity,verifyLocalModel,type LocalModelSelection} from './model-settings-local-catalog.ts';
 import {PaymentAuthority} from './payment/authority.ts';
 import {openModelSettingsResources,type ModelSettingsConfiguration} from './model-settings-resources.ts';
-import {OwnerOverride} from './owner-override.ts';
 import {deploymentTimeZone} from './deployment-time.ts';
 import {parsePaymentConfig} from './payment/config.ts';
 import {PAYMENT_MAX_ENROLMENT_CHARS} from './payment/wire-budget.ts';
@@ -15,19 +14,19 @@ import { promises as fs } from 'node:fs';
 import { isAbsolute, normalize } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { check, digest } from './contracts.ts';
-import { PosixStorage } from './storage.ts';
+import { PosixStorage } from './memory/storage-entry.ts';
 import { acquireProcessLock } from './process-lock.ts';
 import { HermesClient } from './hermes-client.ts';
 import type { AdmissionPolicy } from './admission.ts';
 import type { FixtureRegisteredDevice } from './runtime.ts';
 import { createPersonalAIOSAssembly, type PersonalAIOSAssemblyResources } from './assembly.ts';
 import { DashScopeTts } from './tts.ts';
-import { loadHostConfiguration } from './host-configuration.ts';
-import { openFixtureDatabase } from './memory/fixture-database.ts';
+import { loadHostConfiguration, readHostKey as key } from './host-configuration.ts';
+import { openFixtureDatabase } from './memory/fixture-entry.ts';
 import { ActionAuthority, initializeActionSchema } from './actions/authority.ts';
 import { configureMediaReplay, parseMediaReplayConfiguration } from './media/setup.ts';
 import {resolveCallModel} from './voice/model-selection.ts';
-import {resolveDashScopeVoice,createAuthorityVoiceResources,authorityTtsSelection,authorityCallTurns} from './model-settings-voice-runtime.ts';
+import {resolveDashScopeVoice,createAuthorityVoiceResources,authorityTtsSelection} from './model-settings-voice-runtime.ts';
 import { createQwenVoiceResources, DASHSCOPE_DIALECTS, type DashScopeDialect } from './voice/qwen-resources.mjs';
 import { createFormalVoiceAuthority } from './voice/formal-authority.ts';
 import { configuredScoring, speakerModelIdentity, VoiceprintRegistry, DEFAULT_VOICEPRINT_POLICY, type VoiceprintScoringConfig, type VoiceprintThresholds, type AdaptiveVerifiedPolicy } from './voiceprint/registry.ts';
@@ -40,8 +39,7 @@ import {VisualMemory,type VisualRetention} from './visual/store.ts';
 import {describeVision} from './visual/models.ts';
 import {CpuFaceEngine} from './visual/image.ts';
 import { join } from 'node:path';
-import {openTurnModel,parseCallTurnConfiguration,THINKING_MAX_BYTES,type CallTurnConfiguration} from './voice/turn-model.mjs';
-import {verifyModelFile} from './voiceprint/engine.ts';
+import {openTurnModel,parseCallTurnConfiguration,type CallTurnConfiguration} from './voice/turn-model.mjs';
 
 function validThinkingMode(value:unknown):value is ThinkingModeConfiguration {
   if(!value||typeof value!=='object'||Array.isArray(value))return false;
@@ -55,16 +53,16 @@ function validThinkingMode(value:unknown):value is ThinkingModeConfiguration {
 }
 
 export interface CentralProvisionConfiguration {
+  owner_confirmation?:import('./host-configuration.ts').OwnerConfirmationMode;
   time_zone?:string;
   model_settings?:ModelSettingsConfiguration;
-  identity?:{owner_override_ttl_s?:number};
   payment?:unknown;
   storage_root: string; lock_file: string; port: number;
   shutdown_drain_ms?:number;
   session_folding?:boolean;
   /** L5 writer layout. Readers always resolve both; `records` writes archive rows and original segments (RQ-128). */
   storage_layout?:'files'|'records';
-  archive_tiering?:{cold:import('./cold-storage.ts').ColdConfig;hot_days?:number;min_free_bytes?:number;min_free_inodes?:number;max_upload_kbps?:number;paused?:boolean};
+  archive_tiering?:{cold:import('./memory/cold-entry.ts').ColdConfig;hot_days?:number;min_free_bytes?:number;min_free_inodes?:number;max_upload_kbps?:number;paused?:boolean};
   tts?: {provider: 'dashscope'; model: string; voice: string; sample_rate: number; endpoint?: string; instruction?: string; key_file?: string};
   /** Voice reply transport only; the target device is the paired device the execution owner was built for. */
   formal_voice?: {transport: 'wav_byte_stream_v1'};
@@ -96,7 +94,7 @@ export const CENTRAL_PROVISION_CONFIGURATION_FIELDS = Object.freeze({
   time_zone:false, storage_root:true, lock_file:true, port:true, hermes_base_url:true, hermes_key_file:true, internal_key_file:true, skill_file:true,
   native_request_timeout_ms:true, http_request_timeout_ms:true, max_request_bytes:true, max_event_bytes:true, max_read_bytes:true,
   admission:true, model_route:false, tts:false, formal_voice:false, voice_frontend:false, core_profile:false,
-  voiceprint:false, ambient:false, visual:false, archive_tiering:false, shutdown_drain_ms:false, session_folding:false, storage_layout:false, payment:false, identity:false,model_settings:false,
+  owner_confirmation:false,voiceprint:false, ambient:false, visual:false, archive_tiering:false, shutdown_drain_ms:false, session_folding:false, storage_layout:false, payment:false,model_settings:false,
 } satisfies {[K in keyof CentralProvisionConfiguration]-?: {} extends Pick<CentralProvisionConfiguration,K> ? false : true});
 export type CentralProvisionResources = Omit<PersonalAIOSAssemblyResources, 'devices' | 'sourceAuthority' | 'media' | 'output'> & {self_events?:RuntimeEventStore;tts?: DashScopeTts; formal_voice?: CentralProvisionConfiguration['formal_voice'];local_models?:ReturnType<typeof localSpeechRuntime>};
 interface Configuration extends CentralProvisionConfiguration {
@@ -105,12 +103,6 @@ interface Configuration extends CentralProvisionConfiguration {
   local_note_actions?: {local_notes_root: string};
   media_replay?: unknown;
 }
-async function key(path: string): Promise<string> {
-  const stat = await fs.lstat(path);
-  check(stat.isFile() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0, 'UNSAFE_KEY_FILE');
-  const value = (await fs.readFile(path, 'utf-8')).trim(); check(value.length >= 24, 'INVALID_KEY'); return value;
-}
-
 // One inherited budget: stop waiting with 15 s left for durable release. Actual work may still run.
 const shutdownContext=new AsyncLocalStorage<{signal:AbortSignal;deadline:number;pending:Set<Promise<void>>}>();
 export const DEFAULT_SHUTDOWN_DRAIN_MS=105000;
@@ -164,10 +156,6 @@ const validSessionOptions = (options: unknown) => options !== null && typeof opt
     key === 'presence_penalty' ? typeof value === 'number' && value >= -2 && value <= 2 : false);
 export async function provisionCentralResources(config: CentralProvisionConfiguration) {
   const time_zone=deploymentTimeZone(config.time_zone);
-  check(config.identity===undefined||config.identity!==null&&typeof config.identity==='object'&&!Array.isArray(config.identity)&&
-    Object.keys(config.identity).every(key=>key==='owner_override_ttl_s')&&
-    (config.identity.owner_override_ttl_s===undefined||Number.isSafeInteger(config.identity.owner_override_ttl_s)&&config.identity.owner_override_ttl_s>=0),
-    'OWNER_OVERRIDE_CONFIGURATION_INVALID');
   check(config.shutdown_drain_ms===undefined||Number.isSafeInteger(config.shutdown_drain_ms)&&config.shutdown_drain_ms>15000&&config.shutdown_drain_ms<=DEFAULT_SHUTDOWN_DRAIN_MS,'SHUTDOWN_DRAIN_INVALID');
   check(config.session_folding===undefined||typeof config.session_folding==='boolean','INVALID_SESSION_FOLDING');
   check(config.storage_layout===undefined||config.storage_layout==='files'||config.storage_layout==='records','INVALID_STORAGE_LAYOUT');
@@ -250,7 +238,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
   let speakerModel:Awaited<ReturnType<typeof speakerModelIdentity>>|undefined;let speakerSelection:LocalModelSelection|undefined;
   const lock = await acquireProcessLock(config.lock_file);
   let tts: DashScopeTts | undefined, voiceprint: VoiceprintRegistry | undefined, journal: AmbientJournal | undefined, health: HealthStore | undefined, contacts: ContactsStore | undefined,
-    care: CareAuthority | undefined,payment:PaymentAuthority|undefined,visual:VisualMemory|undefined,locations:DeviceLocations|undefined,ownerOverride:OwnerOverride|undefined;
+    care: CareAuthority | undefined,payment:PaymentAuthority|undefined,visual:VisualMemory|undefined,locations:DeviceLocations|undefined;
   let turnModel:Awaited<ReturnType<typeof openTurnModel>>|undefined;
   let disk:PosixStorage|undefined,selfEvents:RuntimeEventStore|undefined,detachSelf:(()=>void)|undefined;
   let modelSettings:ReturnType<typeof openModelSettingsResources>|undefined;
@@ -258,7 +246,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
   // The provisioning owner's release flushes write-behind voiceprint state and closes the journal before the lock goes.
   const release = async () => {
     const settled = await Promise.allSettled([Promise.resolve().then(async()=>{await embeddingRuntime?.close();await visual?.close();}),Promise.resolve().then(()=>turnModel?.close())]);
-    settled.push(...await Promise.allSettled([tts, voiceprint, journal, health, contacts, care,locations,payment,ownerOverride].map(owner => Promise.resolve().then(() => owner?.close()))));
+    settled.push(...await Promise.allSettled([tts, voiceprint, journal, health, contacts, care,locations,payment].map(owner => Promise.resolve().then(() => owner?.close()))));
     try{await disk?.close();}catch(reason){settled.push({status:'rejected',reason});}
     detachSelf?.();
     await modelSettings?.close();
@@ -273,19 +261,16 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
     await storage.recoverPending();
     selfEvents=new RuntimeEventStore({directory:join(storage.root,'runtime-events'),onError:error=>emitRuntimeEvent({central_text_failed:'RUNTIME_EVENT_STORE_FAILED',code:(error as NodeJS.ErrnoException).code,at:Date.now()})});
     await selfEvents.flush();detachSelf=installRuntimeEventStore(selfEvents);
-    ownerOverride=new OwnerOverride({storage,...(process.env.PAIOS_SECRET_ROOT?{secret_root:process.env.PAIOS_SECRET_ROOT}:{}),
-      ...(config.identity?.owner_override_ttl_s===undefined?{}:{ttl_s:config.identity.owner_override_ttl_s})});
-    await ownerOverride.status();
     journal = AmbientJournal.open(join(storage.root, 'ambient-journal'), ambientPolicy);
     health = HealthStore.open(join(storage.root, 'health'));
     contacts = ContactsStore.open(join(storage.root, 'contacts'));
     care = CareAuthority.open(join(storage.root, 'care'),Date.now,time_zone);
     locations=DeviceLocations.open(join(storage.root,'location'));
-    payment=PaymentAuthority.open(join(storage.root,'payment'),{config:paymentConfig,time_zone,owner_override_active:()=>ownerOverride!.active()});
+    payment=PaymentAuthority.open(join(storage.root,'payment'),{config:paymentConfig,time_zone,owner_confirmation:config.owner_confirmation});
     const modelServiceKey=config.model_settings?await key(config.model_settings.service_key_file):undefined;
     check(modelServiceKey===undefined||modelServiceKey!==internalKey&&modelServiceKey!==nativeKey,'MODEL_SETTINGS_SERVICE_KEY_NOT_SEPARATE');
     const turnConfig=voice?.call?.turn_manager===undefined?undefined:parseCallTurnConfiguration(voice.call.turn_manager);
-    if(config.model_settings&&modelServiceKey)modelSettings=openModelSettingsResources(storage.root,config.model_settings,config.hermes_base_url,modelServiceKey,turnConfig);
+    if(config.model_settings&&modelServiceKey)modelSettings=openModelSettingsResources(storage.root,config.model_settings,config.hermes_base_url,modelServiceKey);
     check(!voice&&!config.tts||modelSettings,'VOICE_MODEL_SETTINGS_REQUIRED',503);
     // Startup proves the saved call route is a DashScope realtime route; its voice never blocks startup.
     if(voice)resolveDashScopeVoice(modelSettings!.authority,'call.qwen');
@@ -313,7 +298,6 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
         prior_model_thresholds:priorModelThresholds,
         ...(speakerSelection&&speakerSelection.generation>0?{enrollment_generation:speakerSelection.generation,
           verification:{speaker_model:speakerModel,channels:speakerSelection.entry.kind==='voiceprint'?speakerSelection.entry.config.verified_channels??{}:{}}}:{}),
-        owner_override_active:()=>ownerOverride!.active(),
         ...(print.encryption_key_file?{cipher:await loadRegistryCipher(print.encryption_key_file)}:{})});
       // Persist legacy threshold provenance before settings can retire effective/previous pins.
       if(modelSettings)await voiceprint.owner();
@@ -327,11 +311,8 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
     let callTurns:Parameters<typeof createQwenVoiceResources>[0]['callTurns'];
     if(turnConfig?.enabled){
       const selectedTurn=modelSettings?await localTurnRuntime(modelSettings.authority)(turnConfig):undefined;
-      turnModel=selectedTurn?.engine??await openTurnModel(turnConfig.model);await verifyModelFile(turnConfig.thinking_sound);
-      const bytes=await fs.readFile(turnConfig.thinking_sound.path);
-      check(bytes.length>0&&bytes.length%2===0&&bytes.length<=THINKING_MAX_BYTES,'CALL_THINKING_SOUND_INVALID');
-      const thinking=Int16Array.from({length:bytes.length/2},(_,i)=>bytes.readInt16LE(i*2));
-      callTurns=authorityCallTurns(modelSettings!.authority,selectedTurn?.config??turnConfig,(samples,signal)=>turnModel!.score(samples,signal),thinking);
+      turnModel=selectedTurn?.engine??await openTurnModel(turnConfig.model);
+      callTurns={config:selectedTurn?.config??turnConfig,score:(samples,signal)=>turnModel!.score(samples,signal)};
     }
     if(config.visual){
       check(!Object.hasOwn(config.visual,'archive'),'VISUAL_ARCHIVE_REPLACED_BY_ARCHIVE_TIERING');
@@ -348,7 +329,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
       embeddingRuntime?.attach(visual);
     }
     const resources: CentralProvisionResources = {
-      time_zone,storage,self_events:selfEvents,owner_override:ownerOverride,session_folding:config.session_folding??true, get native() {return nativeClient();},
+      owner_confirmation:config.owner_confirmation,time_zone,storage,self_events:selfEvents,...(config.session_folding===undefined?{}:{session_folding:config.session_folding}), get native() {return nativeClient();},
       ...(tier?{archive_tiering:{hot_days:tier.hot_days,max_upload_kbps:tier.max_upload_kbps,paused:tier.paused}}:{}),
       ...(visual?{visual_memory:visual}:{}),
       // The native identity stays bound to Hermes; the generated view is writable only by the platform.
@@ -370,7 +351,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
           ...(voice.call?{call:{...callPolicy,...(turnConfig?{turn_manager:turnConfig}:{})}}:{})},{
           callModel:()=>resolveCallModel(modelSettings!.authority),...(callTurns?{callTurns}:{}),
           classifyCall:(text,signal,context)=>nativeClient().classifyCall(text,signal,context),
-          searchCall:(query,signal)=>nativeClient().searchCall(query,signal),...createFormalVoiceAuthority(storage),
+          ...createFormalVoiceAuthority(storage),
           onError:error=>console.error('VOICE_FRONTEND_FAILED',error instanceof Error?error.message:'unknown')});
       })()}:{}),
       admission: config.admission, skill, max_event_bytes: config.max_event_bytes, max_read_bytes: config.max_read_bytes,

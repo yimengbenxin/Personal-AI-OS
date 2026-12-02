@@ -9,7 +9,7 @@ import {ActivityProjection} from '../src/activity.ts';
 import {recordFacts} from '../src/capability/renderer.ts';
 import {checkReport} from '../src/capability/checker.ts';
 
-test('video fixture: three page edits wait together, one grant applies them and a later cover edit, four verified rows',async t=>{
+test('video fixture: owner-selected three page edits and a later cover edit produce four verified rows',async t=>{
   const lines=[
     [2,'三十万杯太虚了。换成每家店每天要卖多少杯，门店一看就懂。','预计 30 万杯','目标按每家店每天销量列示；待补门店数和营业天数'],
     [4,'外卖别等到四月，跟门店同一天上。新品头两周最要紧。','门店 3/15，外卖 4/1','外卖与门店同一天上新'],
@@ -31,15 +31,15 @@ test('video fixture: three page edits wait together, one grant applies them and 
   const plan=JSON.parse((await f.call('plan_text',{suggestion_ids:ids,base_snapshot_ref:base})).structuredContent.content.find(c=>c.key==='text_plan')!.text);
   assert.deepEqual(plan.edits.map((edit:any)=>edit.slide_number),[2,4,5]);
   const args={plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'video:first-three'};
-  assert.equal((await f.call('apply_text',args)).structuredContent.status.state,'waiting');assert.equal(f.writes(),0);
-  await f.approve();const first=await f.call('apply_text',args);assert.equal(first.structuredContent.status.state,'succeeded');assert.equal(f.writes(),1);
-  // The owner turns to page six; the subsequent cover reference never changes that selection.
-  f.snapshot.slide_id='slide:6';f.snapshot.slide_number=6;f.snapshot.deck_revision=sha256('demo-after-three');
+  const first=await f.call('apply_text',args);assert.equal(first.structuredContent.status.state,'succeeded');assert.equal(f.writes(),1);
+  // A later cover edit requires its own page image.
+  f.snapshot.slide_id='slide:1';f.snapshot.slide_number=1;f.snapshot.deck_revision=sha256('demo-after-three');
   const cover={...f.snapshot.elements[0]!,element_id:'text:1:1',text:'山茶乌龙新品上市计划',text_sha256:sha256('山茶乌龙新品上市计划')};
+  f.snapshot.elements=[cover];
   const invoke=f.ports.invoke;
   f.ports.invoke=async(binding,action,input,signal)=>action==='presentation_snapshot'?{...to_mcp_result(succeeded({content:[
     {key:'slide_snapshot',text:canonical(f.snapshot),provenance:'observed'},
-    {key:'deck_outline',text:canonical({version:1,target:f.target,deck_revision:f.snapshot.deck_revision,captured_at:f.snapshot.captured_at,source:'document_tree',slides:[{slide_id:'slide:1',slide_number:1,elements:[cover]}]}),provenance:'observed'}]})),content:[{type:'image',mimeType:'image/jpeg',data:f.image.toString('base64')}]} as any:invoke(binding,action,input,signal);
+    {key:'deck_outline',text:canonical({version:1,target:f.target,deck_revision:f.snapshot.deck_revision,observed_at:f.snapshot.observed_at,source:'document_tree',slides:[{slide_id:'slide:1',slide_number:1,elements:[cover]}]}),provenance:'observed'}]})),content:[{type:'image',mimeType:'image/jpeg',data:f.image.toString('base64')}]} as any:invoke(binding,action,input,signal);
   await f.observations.observe({principal_id:'owner',device_id:'glasses:demo',raw_ref:'l5:words:cover',archive_revision:'rev:demo',segment_id:'segment:cover',processed_event_id:'processed:cover',
     time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:f.now(),end_ms:f.now()+1},content:{audio_observations:[{segments:[{speaker:'speaker:meeting-other',text:'封面标题太长，就叫“山茶乌龙，三月上新”。'}]}]}} as unknown as ProcessedEvent);
   const context={run_id:'run:cover',session_id:'session:cover',tool_call_id:'call:cover'};
@@ -51,7 +51,7 @@ test('video fixture: three page edits wait together, one grant applies them and 
   const suggestion=JSON.parse(located.structuredContent.content.find(c=>c.key==='suggestion')!.text);
   const extra=JSON.parse((await call('plan_text',{suggestion_ids:[suggestion.id],base_snapshot_ref:ref})).structuredContent.content.find(c=>c.key==='text_plan')!.text);
   const fourth=await call('apply_text',{plan_id:extra.plan_id,plan_sha256:extra.plan_sha256,idempotency_key:'video:cover'});
-  assert.equal(fourth.structuredContent.status.state,'succeeded');assert.equal(f.writes(),2);assert.equal(f.snapshot.slide_number,6);assert.equal((await f.storage.list('scope-grants')).length,1);
+  assert.equal(fourth.structuredContent.status.state,'succeeded');assert.equal(f.writes(),2);assert.equal(f.snapshot.slide_number,1);assert.equal((await f.storage.list('scope-grants')).length,1);
   const ledger=new ReceiptLedger(f.storage);
   await ledger.admit({principal_id:'owner',run_id:f.context.run_id},{task_id:'first',tool_call_id:'first',tool_name:'any',args:{}},first.structuredContent);
   await ledger.admit({principal_id:'owner',run_id:context.run_id},{task_id:'fourth',tool_call_id:'fourth',tool_name:'any',args:{}},fourth.structuredContent);

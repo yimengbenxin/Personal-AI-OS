@@ -1,4 +1,4 @@
-import {withShutdownDrain,joinShutdown,shutdownSignal,DEFAULT_SHUTDOWN_DRAIN_MS} from '../../../services/personal-aios-integration/src/main.ts';
+import {withShutdownDrain,joinShutdown,shutdownSignal,DEFAULT_SHUTDOWN_DRAIN_MS} from '../../../services/personal-aios-integration/src/main-entry.ts';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { RealtimePublicControlController } from './realtime-public-control-controller.ts';
 

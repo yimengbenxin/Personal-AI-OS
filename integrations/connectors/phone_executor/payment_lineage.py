@@ -7,16 +7,7 @@ There is no timer and no separate payment ledger.
 """
 import json
 from pathlib import Path
-from errand_status import TERMINAL_STATES, _terminal_record
-
-
-def started(record):
-    # A present null is the current producer's explicit pre-handoff marker.
-    # Legacy terminal/running spools have no outcome contract: retain unknown,
-    # except a durable waiting marker which proves no phone handoff occurred.
-    if 'phone_started_at' in record:
-        return bool(record['phone_started_at'])
-    return record.get('state') != 'waiting' and bool(record.get('started_at') or record.get('finished_at'))
+from errand_status import TERMINAL_STATES, _terminal_record, started
 
 
 _SPOOL_STATES = tuple(TERMINAL_STATES[key] for key in

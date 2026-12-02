@@ -555,7 +555,7 @@ async def cron_native():
     from pathlib import Path
     from aiohttp import web
     from personal_aios import PersonalAIOSProvider
-    from personal_aios.cron import register, reminders
+    from personal_aios import register_cron as register, reminders
     from cron.jobs import get_job
     from cron.scheduler_provider import InProcessCronScheduler
     from gateway.config import Platform, PlatformConfig

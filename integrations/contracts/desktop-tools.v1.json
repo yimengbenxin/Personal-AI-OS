@@ -435,7 +435,7 @@
     {
       "name": "trash",
       "title": "移到废纸篓",
-      "description": "将最多50项授权文件移到废纸篓，可恢复；首次需要手机确认。",
+      "description": "将最多50项授权文件移到废纸篓，可恢复。",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

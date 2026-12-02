@@ -9,6 +9,7 @@
   "terminal_reasons": [
     "completed",
     "cancelled_by_user",
+    "cancelled_by_agent",
     "failed",
     "error",
     "timed_out",
@@ -20,13 +21,38 @@
     "preimages": "A recovered record retains its exact bytes at <original filename>.principal-recovery. A quarantined historical delivered record retains its exact bytes and source filename at <original filename>.quarantine-source; the active terminal becomes <job>.invalid.json.",
     "unknown": "Quarantined records without validated delivery-failure facts have unverified owner, time and outcome. Validated delivery failures retain their executor outcome even after quarantine. Self metrics expose a spool-wide unknown count and incomplete coverage; they exclude these records from owner success/failure counts."
   },
+  "active_index": "active/<job>.running.json links to the current running marker; readers exclude jobs with terminal records.",
   "fields": {
+    "deadline_at": {
+      "type": "UTC timestamp",
+      "required": false,
+      "records": ["running"],
+      "meaning": "The observation deadline from executor acceptance, based on its existing task timeout. Cleared during post-agent completion and payment checks."
+    },
+    "watchdog_indexed": {
+      "type": "true",
+      "required": false,
+      "records": ["done", "notified", "delivered", "delivery-failed", "invalid"],
+      "meaning": "This job was published to the active index before dispatch; older records may omit it."
+    },
+    "interruption_reason": {
+      "type": "executor_restart",
+      "required": false,
+      "records": ["done", "notified", "delivered", "delivery-failed", "invalid"],
+      "meaning": "The executor recovered this interrupted job after restarting."
+    },
     "partial_findings": {
       "type": "object",
       "required": false,
       "records": ["done", "notified", "delivered", "delivery-failed", "invalid"],
       "properties": {"verified": "string[]", "not_verified": "string[]", "last_screen_text": "string", "truncated": "boolean"},
       "meaning": "Non-success result only. Latest tagged todo ledger: only claimed_verified items enter verified; all other supported statuses stay not_verified. At most 32 ledger items and 6000 characters combined, plus 4000 characters of the last observed screen text. Truncation is explicit. Also retained as trace.findings in running and terminal records for restart recovery. Gateway forwards these observations to the reporting run; model claims are not independent action or payment receipts."
+    },
+    "capability_receipt": {
+      "type": "receipt.v1",
+      "required": false,
+      "records": ["running", "done", "notified", "delivered", "delivery-failed", "invalid"],
+      "meaning": "The job's one result record: consumers read capability_receipt.status for its outcome and its content for the result (verified findings one by one, else the whole answer). success and terminal_reason are executor-internal."
     },
     "delivery_failure": {
       "type": "object",
@@ -43,7 +69,7 @@
         "stage": "optional lowercase identifier: the delivery stage that failed, e.g. report_run (before recipient selection)",
         "reason": "optional text (1-1000): what failed at that stage, taken from the sealed report result"
       },
-      "meaning": "Gateway-owned report failure. Preserve the executor result, stop report retries, admit one errand_delivery_failed observation (with stage and reason when known) to the main agent, then quarantine. Notification admission is retried at most once a minute. The executor job's own outcome stays in success/terminal_reason."
+      "meaning": "Gateway-owned report failure. Preserve the executor result, stop report retries, admit one errand_delivery_failed observation (with stage and reason when known) to the main agent, then quarantine. Notification admission is retried at most once a minute. The executor job's own outcome stays in its capability_receipt."
     },
     "report_absorbed": {
       "type": "boolean",

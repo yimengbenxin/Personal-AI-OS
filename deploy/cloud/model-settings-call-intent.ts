@@ -3,8 +3,8 @@ import {parseArgs} from 'node:util';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {check} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
-import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings.ts';
-import {callIntentFallbackUpdate} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-call-intent.ts';
+import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
+import {callIntentFallbackUpdate} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-call-intent-entry.ts';
 
 /** Offline deployment migration. It stages a revision; the running service owns activation/ACK. */
 function main(){

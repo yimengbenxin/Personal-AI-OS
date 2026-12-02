@@ -51,7 +51,7 @@ struct DesktopComposerView: View {
                     .disabled(!model.connected)
                 Button { Task { await model.send() } } label: { Image(systemName: "arrow.up") }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(model.sending || !model.connected || (composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && composer.files.isEmpty))
+                    .disabled(model.sending || (!model.connected && model.pairing == nil) || (composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && composer.files.isEmpty))
             }
             if let error = composer.error {
                 HStack {
@@ -63,7 +63,7 @@ struct DesktopComposerView: View {
                     }
                 }
             }
-            Text(!model.connected ? "连上后才能发" : model.voiceNote ?? talkShortcut.map { "跟依米说… · 按住 \($0.description) 说话" } ?? "跟依米说…")
+            Text(model.voiceNote ?? talkShortcut.map { "跟依米说… · 按住 \($0.description) 说话" } ?? "跟依米说…")
                 .font(.caption).foregroundStyle(Yimi.ink3)
         }.padding(14).background(Yimi.ground)
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
@@ -91,6 +91,8 @@ private struct DesktopTextInput: NSViewRepresentable {
         let scroll = NSTextView.scrollableTextView()
         let editor = ComposerTextView()
         editor.delegate = context.coordinator; editor.isRichText = false; editor.font = .systemFont(ofSize: 14)
+        // Pasted code and JSON keep their straight quotes and hyphens; this view only, the system setting stays.
+        editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
         editor.drawsBackground = false; editor.textContainerInset = NSSize(width: 5, height: 8)
         editor.autoresizingMask = [.width]; editor.isVerticallyResizable = true
         editor.textContainer?.widthTracksTextView = true

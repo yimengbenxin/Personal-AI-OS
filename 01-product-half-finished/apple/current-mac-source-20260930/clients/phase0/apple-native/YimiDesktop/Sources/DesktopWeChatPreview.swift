@@ -9,13 +9,13 @@ import Foundation
     private let inbox: WeChatPreviewInbox
     private let session: URLSession
     private var task: Task<Void, Never>?
-    private var context: (() -> (RealtimeDevicePairing?, Bool, String?))?
+    private var context: (() -> (RealtimeDevicePairing?, Bool, Bool, String?))?
     private var generation = UUID()
 
     init(file: URL, session: URLSession = ProductionRealtimePublicControlProvider.makeSession()) throws {
         inbox = try WeChatPreviewInbox(file: file); self.session = session
     }
-    func activate(context: @escaping () -> (RealtimeDevicePairing?, Bool, String?)) {
+    func activate(context: @escaping () -> (RealtimeDevicePairing?, Bool, Bool, String?)) {
         self.context = context
         guard task == nil else { return }
         let generation = generation
@@ -23,32 +23,35 @@ import Foundation
             guard let self else { return }
             let loaded = await inbox.policy()
             guard !Task.isCancelled, self.generation == generation else { return }
-            policy = loaded
+            if policy != loaded { policy = loaded }
+            guard policy.enabled else { setStatus("微信预览未开启"); task = nil; return }
             while !Task.isCancelled {
-                let (pairing, connected, pauseReason) = context()
-                if !policy.enabled { status = "微信预览未开启" }
-                else if !connected || pairing == nil { status = "电脑暂时离线，连接后继续整理" }
-                else if let pauseReason { status = pauseReason }
+                let (pairing, connected, showDisconnect, pauseReason) = context()
+                if !connected || pairing == nil {
+                    setStatus(pairing != nil && !showDisconnect ? "微信通知预览已开启" : "电脑暂时离线，连接后继续整理")
+                }
+                else if let pauseReason { setStatus(pauseReason) }
                 else if let pairing {
                     do {
                         let reader = try WeChatNotificationReader(database: WeChatNotificationReader.systemDatabase())
                         let batch = try await inbox.prepare(reader: reader, owner: pairing.userID)
                         try Task.checkCancellation()
                         if let batch {
-                            latest = batch.previews; status = "正在交给依米整理…"
+                            if latest != batch.previews { latest = batch.previews }; setStatus("正在交给依米整理…")
                             try await upload(batch, pairing: pairing)
                             try Task.checkCancellation()
                             try await inbox.acknowledge(batch.batch_id)
-                            status = "预览已交给依米，摘要与草稿会出现在对话里"
-                        } else { status = latest.isEmpty ? "等候选定聊天的新通知预览" : "预览已交给依米，摘要与草稿会出现在对话里" }
+                            setStatus("预览已交给依米，摘要与草稿会出现在对话里")
+                        } else { setStatus(latest.isEmpty ? "等候选定聊天的新通知预览" : "预览已交给依米，摘要与草稿会出现在对话里") }
                     } catch is CancellationError { return }
                     catch let error as URLError where error.code == .cancelled { return }
-                    catch { if self.generation == generation { status = error.localizedDescription } }
+                    catch { if self.generation == generation { setStatus(error.localizedDescription) } }
                 }
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
         }
     }
+    private func setStatus(_ next: String) { if status != next { status = next } }
     func configure(enabled: Bool, names: String, owner: String) async throws {
         var next = WeChatPreviewPolicy()
         next.enabled = enabled

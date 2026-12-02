@@ -1,6 +1,8 @@
 import Combine
 import Foundation
 import CryptoKit
+import LocalAuthentication
+import Security
 
 /// A transient view of the server authority. Revisions and activation never originate here.
 @MainActor
@@ -8,10 +10,12 @@ final class AssistantModelSettingsModel: ObservableObject {
     typealias Sender = (Data, String, TimeInterval) async throws -> CentralTextPacket
     typealias Signer = (Data, String) async throws -> Data
     @Published private(set) var snapshot: ModelSettingsSnapshot?
+    @Published private(set) var activeVoiceSnapshot: ModelSettingsSnapshot?
     @Published private(set) var review: ModelSettingsReview?
     @Published private(set) var busy = false
     @Published private(set) var connected = false
     @Published private(set) var authorized = false
+    @Published private(set) var needsKeyReplacement = false
     @Published private(set) var error: String?
     @Published private(set) var message: String?
     @Published private(set) var pendingMacs: [ModelSettingsMac] = []
@@ -23,6 +27,11 @@ final class AssistantModelSettingsModel: ObservableObject {
     var signer: Signer?
     var clientModelsObserver: ((AssistantModelSettingsWire.State, CentralTransportBinding) -> Void)?
     var canWrite: Bool { connected && authorized && !busy }
+    var currentCallSnapshot: ModelSettingsSnapshot? {
+        guard let snapshot, let effective = snapshot.groups["brain"]?.effective, effective > 0 else { return nil }
+        if snapshot.revision == effective { return snapshot }
+        return activeVoiceSnapshot?.revision == effective ? activeVoiceSnapshot : nil
+    }
     private var send: Sender?
     private var events: Task<Void, Never>?
     private var needsRefresh = false
@@ -56,7 +65,7 @@ final class AssistantModelSettingsModel: ObservableObject {
             generation += 1
             binding = value; connected = true; authorized = value.deviceClass == "iphone"
             watching = false; state = nil; needsRefresh = false
-            snapshot = nil; review = nil; catalog = nil; pendingMacs = []; message = nil; undoSnapshot = nil
+            snapshot = nil; activeVoiceSnapshot = nil; catalog = nil; pendingMacs = []; message = nil; undoSnapshot = nil
             let attachedGeneration = generation
             Task { [weak self] in
                 guard let self, self.generation == attachedGeneration, self.snapshot == nil else { return }
@@ -65,7 +74,7 @@ final class AssistantModelSettingsModel: ObservableObject {
         case .detached, .failed:
             generation += 1
             binding = nil; connected = false; authorized = false
-            snapshot = nil; review = nil; pendingMacs = []; catalog = nil; testResult = nil; undoSnapshot = nil
+            snapshot = nil; activeVoiceSnapshot = nil; pendingMacs = []; catalog = nil; testResult = nil; undoSnapshot = nil
             watching = false; state = nil; needsRefresh = false
         case .output(let packet):
             guard let binding,
@@ -103,7 +112,7 @@ final class AssistantModelSettingsModel: ObservableObject {
                 // A push delivered during registration is newer than its receipt.
                 if self.stateVersion == stateBeforeWatch { self.accept(state) }
             }
-            self.snapshot = try await self.readSnapshot().0
+            try await self.readCurrentSnapshots()
             if self.binding?.deviceClass == "mac" {
                 do { _ = try await self.request("challenge"); self.authorized = true }
                 catch ModelSettingsError.server("MODEL_SETTINGS_MAC_UNAUTHORIZED") { self.authorized = false }
@@ -117,6 +126,7 @@ final class AssistantModelSettingsModel: ObservableObject {
         }
         if let snapshot, snapshot.environment_id != value.environment_id || value.desired < snapshot.desired { return }
         if let state, state.environment_id != value.environment_id || value.desired < state.desired { return }
+        let previousEffective = snapshot?.groups["brain"]?.effective
         stateVersion += 1
         state = value
         if let binding { clientModelsObserver?(value, binding) }
@@ -124,6 +134,12 @@ final class AssistantModelSettingsModel: ObservableObject {
             snapshot?.desired = value.desired
             snapshot?.groups = value.groups
             snapshot?.integrity = value.integrity
+            snapshot?.call = value.call
+        }
+        if let previousEffective, previousEffective != value.groups["brain"]?.effective {
+            activeVoiceSnapshot = nil
+            if busy { needsRefresh = true }
+            else { Task { [weak self] in await self?.refresh() } }
         }
     }
 
@@ -149,20 +165,34 @@ final class AssistantModelSettingsModel: ObservableObject {
     }
 
     /// Only encoded wire bytes cross the async boundary; neither the input nor a draft retains the key string.
-    func prepareKey(credentialRef: String, key: inout String) -> Task<Void, Never>? {
-        guard canWrite, let binding, let before = snapshot else { return nil }
+    func prepareKey(provider: ModelSettingsProvider, key: inout String, probe: ModelSettingsRoute, adding: Bool = false, role: ModelSettingsRole? = nil) -> Task<Void, Never>? {
+        guard canWrite, let binding, let before = snapshot, let credentialRef = provider.credential_ref else { return nil }
         do {
+            let requestGeneration = generation
             let id = "model-settings:" + UUID().uuidString
+            var request: [String: Any] = ["credential_ref": credentialRef, "key": key, "expected_revision": before.revision,
+                "probe": try AssistantModelSettingsWire.object(probe)]
+            if adding { request["provider"] = try AssistantModelSettingsWire.object(provider) }
+            if let role { request["role"] = try AssistantModelSettingsWire.object(role) }
             var bytes: Data? = try AssistantCentralTextWire.encode("model_settings_set_key", fields: ["control_id": id,
-                "request": ["credential_ref": credentialRef, "key": key, "expected_revision": before.revision]])
+                "request": request])
             key = ""
             return Task {
                 await perform {
-                    guard self.binding == binding else { throw ModelSettingsError.changed }
                     self.review = nil; self.message = nil
                     let packet = try await self.exchange(bytes!, id: id)
                     bytes = nil
+                    guard self.generation == requestGeneration else { throw ModelSettingsError.changed }
                     let draft = try AssistantModelSettingsWire.result(packet, as: ModelSettingsDraft.self)
+                    let result: [String: AssistantModelSettingsWire.Value] = try await self.result("test", request: [
+                        "draft_id": draft.draft_id])
+                    guard result["status"] == .string("passed"), result["draft_id"] == .string(draft.draft_id),
+                          result["change_sha256"] == .string(draft.change_sha256) else {
+                        let code: String?
+                        if case .string(let value)? = result["safe_error"] { code = value } else { code = nil }
+                        throw ModelSettingsError.connectionTestFailed(code)
+                    }
+                    guard self.generation == requestGeneration else { throw ModelSettingsError.changed }
                     try await self.finishReview(draft, before: before, binding: binding)
                 }
                 bytes = nil
@@ -192,26 +222,41 @@ final class AssistantModelSettingsModel: ObservableObject {
         }
     }
     func discardReview() { review = nil }
-    func reportError(_ error: Error) { self.error = error.localizedDescription }
-
-    func confirm() async {
-        await perform {
-            guard let review = self.review, review.complete, let signer = self.signer else {
-                throw ModelSettingsError.incomplete
+    func reportError(_ error: Error) {
+        if let error = error as? LAError {
+            switch error.code {
+            case .userCancel, .appCancel, .systemCancel: self.error = "Touch ID 确认已取消，设置未更改。"
+            case .biometryNotAvailable, .biometryNotEnrolled, .biometryLockout: self.error = "Touch ID 不可用，请检查系统设置后重试。"
+            default: self.error = "Touch ID 确认失败，设置未更改，请重试。"
             }
-            guard review.expiresAt > Date() else { self.review = nil; throw ModelSettingsError.expired }
-            guard self.binding == review.binding else { throw ModelSettingsError.changed }
+        } else if binding?.deviceClass == "mac", let keyError = error as? AssistantPaymentKeys.KeyError, case .missing = keyError {
+            authorized = false
+            review = nil
+            self.error = "这台 Mac 的安全密钥未登记，请重新登记。"
+        } else if (error as NSError).domain == NSOSStatusErrorDomain, (error as NSError).code == Int(errSecUserCanceled) {
+            self.error = "Touch ID 确认已取消，设置未更改。"
+        } else if error is CryptoKitError || (error as NSError).domain == NSOSStatusErrorDomain {
+            let status = error as NSError
+            if binding?.deviceClass == "mac", error is CryptoKitError ||
+                (status.domain == NSOSStatusErrorDomain && [Int(errSecAuthFailed), Int(errSecItemNotFound)].contains(status.code)) {
+                needsKeyReplacement = true
+            }
+            self.error = "无法使用这台设备的安全密钥，请检查系统设置或重新登记。"
+        } else { self.error = error.localizedDescription }
+    }
+
+    func confirm(_ review: ModelSettingsReview) async {
+        await perform {
+            guard let signer = self.signer else { throw ModelSettingsError.incomplete }
             let statement = try AssistantModelSettingsWire.statement(review: review)
             let signature = try await signer(statement, review.binding.deviceID)
-            guard self.binding == review.binding, self.review?.draft.draft_id == review.draft.draft_id else {
-                throw ModelSettingsError.changed
-            }
             do {
                 _ = try await self.request(review.draft.action, fields: ["request": ["draft_id": review.draft.draft_id],
                     "statement_b64": statement.base64EncodedString(), "signature_b64": signature.base64EncodedString()])
             } catch {
                 self.review = nil
                 if !(error is ModelSettingsError) { self.message = "提交结果尚未确认，请刷新查看已保存版本" }
+                self.error = error.localizedDescription
                 throw error
             }
             self.review = nil
@@ -221,15 +266,18 @@ final class AssistantModelSettingsModel: ObservableObject {
             case "authorize_mac": self.message = "这台 Mac 已获模型设置授权"
             default: self.message = "已保存，当前任务结束后生效"
             }
-            self.snapshot = try await self.readSnapshot().0
+            try await self.readCurrentSnapshots()
             if review.draft.action == "authorize_mac" { self.pendingMacs = [] }
         }
     }
 
-    func loadCatalog(providerRef: String, providers: [ModelSettingsProvider] = []) async {
-        await perform {
+    @discardableResult
+    func loadCatalog(providerRef: String, providers: [ModelSettingsProvider] = []) async -> ModelSettingsCatalog? {
+        let loadGeneration = generation
+        do {
             self.catalog = nil
-            let draft: ModelSettingsDraft = try await self.result("draft", request: ["expected_revision": try self.current().revision,
+            let revision = try self.current().revision
+            let draft: ModelSettingsDraft = try await self.result("draft", request: ["expected_revision": revision,
                 "providers": try AssistantModelSettingsWire.object(providers), "roles": [], "change_summary": "读取服务商模型列表"])
             var offset = 0, combined: ModelSettingsCatalog?
             while true {
@@ -244,31 +292,51 @@ final class AssistantModelSettingsModel: ObservableObject {
                 guard next > offset else { throw CentralTextError.invalidPacket }
                 offset = next
             }
+            guard !Task.isCancelled, generation == loadGeneration, snapshot?.revision == revision else { return nil }
             self.catalog = combined
+            return combined
+        } catch {
+            if !Task.isCancelled, generation == loadGeneration { reportError(error) }
+            return nil
         }
     }
 
-    func testConnection(role: ModelSettingsRole) async {
+    func testConnection(role: ModelSettingsRole, providers: [ModelSettingsProvider] = []) async {
         await perform {
             self.testResult = nil
             self.testedRole = nil
             let draft: ModelSettingsDraft = try await self.result("draft", request: ["expected_revision": try self.current().revision,
-                "providers": [], "roles": try AssistantModelSettingsWire.object([role]), "change_summary": "测试连接（不保存路由）"])
+                "providers": try AssistantModelSettingsWire.object(providers), "roles": try AssistantModelSettingsWire.object([role]), "change_summary": "测试连接（不保存路由）"])
             let packet = try await self.request("test", fields: ["request": ["draft_id": draft.draft_id, "profile": role.profile, "role": role.id]])
             let value: [String: AssistantModelSettingsWire.Value] = try AssistantModelSettingsWire.result(packet, as: [String: AssistantModelSettingsWire.Value].self)
-            self.testResult = try AssistantModelSettingsWire.pretty(value)
+            guard value["draft_id"] == .string(draft.draft_id), value["change_sha256"] == .string(draft.change_sha256) else {
+                throw CentralTextError.invalidPacket
+            }
+            guard value["status"] == .string("passed") else {
+                let code: String?
+                if case .string(let result)? = value["safe_error"] { code = result } else { code = nil }
+                throw ModelSettingsError.connectionTestFailed(code)
+            }
+            self.testResult = "连接成功"
             self.testedRole = role
         }
     }
 
-    func publishMacKey(publicKey: Data, principalID: String, recipient: Curve25519.KeyAgreement.PrivateKey) async {
+    func publishMacKey(principalID: String,
+                       identity: () async throws -> (Data, Curve25519.KeyAgreement.PrivateKey)) async {
         await perform {
             guard let binding = self.binding, binding.deviceClass == "mac" else { throw ModelSettingsError.changed }
+            let (publicKey, recipient) = try await identity()
+            guard self.binding == binding else { throw ModelSettingsError.changed }
             let challenge: AssistantModelSettingsWire.KeyChallenge = try await self.result("key_challenge")
             let fields = try AssistantModelSettingsWire.publication(publicKey: publicKey, recipient: recipient,
                 challenge: challenge, deviceID: binding.deviceID, principalID: principalID)
             _ = try await self.request("publish_key", fields: fields)
-            self.message = "已提交签名密钥，请在 iPhone 上授权这台 Mac"
+            guard self.binding == binding else { throw ModelSettingsError.changed }
+            let _: AssistantModelSettingsWire.Challenge = try await self.result("challenge")
+            self.authorized = true
+            self.needsKeyReplacement = false
+            self.message = "已登记这台 Mac，可以用 Touch ID 确认修改"
         }
     }
 
@@ -287,20 +355,27 @@ final class AssistantModelSettingsModel: ObservableObject {
     }
 
     private func finishReview(_ draft: ModelSettingsDraft, before: ModelSettingsSnapshot, binding: CentralTransportBinding) async throws {
-        guard self.binding == binding else { throw ModelSettingsError.changed }
         let (after, count, frozen) = try await readSnapshot(draftID: draft.draft_id)
-        guard let frozen, frozen.draft_id == draft.draft_id, frozen.action == draft.action,
-              after.revision == before.revision + 1 else { throw ModelSettingsError.incomplete }
+        guard let frozen else { throw ModelSettingsError.incomplete }
         let challenge: AssistantModelSettingsWire.Challenge = try await result("challenge")
         var payload = try AssistantModelSettingsWire.pretty(frozen.payload)
         if let key = draft.preview?.key {
             payload += "\n新密钥已准备，确认后保存。凭据：\(key.credential_ref)；末四位：\(key.last4)。"
         }
-        guard self.binding == binding else { throw ModelSettingsError.changed }
         review = ModelSettingsReview(draft: draft, before: before, after: after,
-            changes: try differences(before, after), payloadText: payload, pageCount: count, complete: true,
-            nonce: challenge.nonce, expiresAt: min(Date(timeIntervalSince1970: draft.expires_at_ms / 1000),
-                Date().addingTimeInterval(challenge.expires_in_ms / 1000)), binding: binding)
+            changes: try differences(before, after), payloadText: payload, pageCount: count,
+            nonce: challenge.nonce, binding: binding)
+    }
+
+    private func readCurrentSnapshots() async throws {
+        let previous = snapshot
+        let latest = try await readSnapshot().0
+        snapshot = latest
+        if let effective = latest.groups["brain"]?.effective, effective > 0, effective != latest.revision {
+            if activeVoiceSnapshot?.revision == effective { return }
+            if previous?.revision == effective { activeVoiceSnapshot = previous }
+            else { activeVoiceSnapshot = try await readSnapshot(revision: effective).0 }
+        } else { activeVoiceSnapshot = nil }
     }
 
     private func readSnapshot(draftID: String? = nil, revision: Int? = nil) async throws -> (ModelSettingsSnapshot, Int, AssistantModelSettingsWire.FrozenAction?) {
@@ -313,7 +388,7 @@ final class AssistantModelSettingsModel: ObservableObject {
             let page: AssistantModelSettingsWire.Page = try await result("read", request: request)
             if snapshot == nil {
                 snapshot = ModelSettingsSnapshot(environment_id: page.environment_id, revision: page.revision,
-                    desired: page.desired, groups: page.groups, usage: page.usage, integrity: page.integrity)
+                    desired: page.desired, groups: page.groups, usage: page.usage, integrity: page.integrity, call: page.call)
                 frozen = page.draft
             }
             guard snapshot?.revision == page.revision, snapshot?.environment_id == page.environment_id else { throw CentralTextError.invalidPacket }
@@ -336,6 +411,7 @@ final class AssistantModelSettingsModel: ObservableObject {
             snapshot.desired = state.desired
             snapshot.groups = state.groups
             snapshot.integrity = state.integrity
+            snapshot.call = state.call
         }
         return (snapshot, count, frozen)
     }
@@ -364,17 +440,17 @@ final class AssistantModelSettingsModel: ObservableObject {
         return try await exchange(bytes, id: id)
     }
     private func exchange(_ bytes: Data, id: String) async throws -> CentralTextPacket {
-        guard let binding, let send else { throw ModelSettingsError.changed }
-        let generation = generation
+        guard binding != nil, let send else { throw ModelSettingsError.changed }
         let packet = try await send(bytes, id, 30)
-        guard self.generation == generation, self.binding == binding else { throw ModelSettingsError.changed }
         guard try packet.fields.value("ok", as: Bool.self) == true else {
             throw ModelSettingsError.server(try packet.fields.value("error_code", as: String.self) ?? "MODEL_SETTINGS_RECEIPT_INVALID")
         }
         return packet
     }
     private func result<T: Decodable>(_ suffix: String, request: [String: Any]? = nil) async throws -> T {
+        let generation = generation
         let packet = try await self.request(suffix, fields: request.map { ["request": $0] } ?? [:])
+        guard self.generation == generation else { throw ModelSettingsError.changed }
         return try AssistantModelSettingsWire.result(packet, as: T.self)
     }
     private func perform(_ action: () async throws -> Void) async {
@@ -397,10 +473,10 @@ final class AssistantModelSettingsModel: ObservableObject {
             guard self.generation == generation else { return }
             if case ModelSettingsError.server("MODEL_SETTINGS_REVISION_CONFLICT") = error {
                 review = nil
-                do { snapshot = try await readSnapshot().0 }
+                do { try await readCurrentSnapshots() }
                 catch { self.error = error.localizedDescription; return }
             }
-            self.error = error.localizedDescription
+            self.reportError(error)
         }
     }
 }

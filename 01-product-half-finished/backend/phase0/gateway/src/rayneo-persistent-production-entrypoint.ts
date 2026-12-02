@@ -1,5 +1,5 @@
-import {resolveModelSettingsVideo} from '../../../services/personal-aios-integration/src/model-settings-video-runtime.ts';
-import {ModelSettingsAuthority} from '../../../services/personal-aios-integration/src/model-settings.ts';
+import {resolveModelSettingsVideo} from '../../../services/personal-aios-integration/src/model-settings-video-entry.ts';
+import {ModelSettingsAuthority} from '../../../services/personal-aios-integration/src/model-settings-authority-entry.ts';
 import {createTerminalExecutionOwners} from './terminal-execution-owners.ts';
 import {createAppearanceImages} from './avatar-appearance-images.ts';
 import {readAppearancePricing} from './avatar-appearance-wire.ts';
@@ -9,10 +9,10 @@ import {createViduAvatarAssets} from './vidu-avatar-assets.ts';
 import { publicApiOrigins } from './public-api-origins.ts';
 import { assertCanonicalLiveKitApiUrl } from './livekit-cloud-token-signer.ts';
 import { PRODUCT_RESOURCE_KEYS, PRODUCT_RESOURCE_OPTIONAL_KEYS } from './product-resource-keys.ts';
-import { L3Service, isL3Namespace } from '../../../services/personal-aios-integration/src/memory/l3.ts';
+import { L3Service, isL3Namespace } from '../../../services/personal-aios-integration/src/memory/l3-entry.ts';
 import {canonical,check,ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
-import {CENTRAL_PROVISION_CONFIGURATION_FIELDS, provisionCentralResources, createMainStop, withShutdownDrain, joinShutdown, type CentralProvisionConfiguration} from '../../../services/personal-aios-integration/src/main.ts';
-import type { createPersonalAIOSAssembly } from '../../../services/personal-aios-integration/src/assembly.ts';
+import {CENTRAL_PROVISION_CONFIGURATION_FIELDS, provisionCentralResources, createMainStop, withShutdownDrain, joinShutdown, type CentralProvisionConfiguration} from '../../../services/personal-aios-integration/src/main-entry.ts';
+import type { createPersonalAIOSAssembly } from '../../../services/personal-aios-integration/src/assembly-entry.ts';
 import { createPersistentPublicExecutionHost, createPersistentPublicExecutionOwner, type PersistentPublicExecutionSelection } from './persistent-public-execution-owner.ts';
 import {type ViduRetrieval} from './vidu-call-session.ts';
 import {createViduLiveJournal} from './vidu-live-journal.ts';
@@ -60,27 +60,27 @@ import {
 import {
   createProductionMemoryRuntime,
   type ProductionMemoryRuntime,
-} from '../../../services/platform-data/src/memory-runtime.ts';
+} from '../../../services/platform-data/src/memory-runtime-entry.ts';
 import { assertCanonicalTimestamp } from '../../../services/realtime-core/src/types.ts';
 import {
   createFinalTranscriptEvidencePostgresBridge,
   type FinalTranscriptEvidencePostgresBridge,
-} from '../../../services/platform-data/src/final-transcript-evidence-postgres.ts';
+} from '../../../services/platform-data/src/final-transcript-evidence-entry.ts';
 import {
   createFinalTranscriptEvidenceService,
   type FinalTranscriptEvidenceResult,
 } from '../../../services/realtime-core/src/final-transcript-evidence-service.ts';
-import { createPostgresPool } from '../../../services/platform-data/src/postgres-pool.ts';
+import { closePostgresPool, createPostgresPool } from '../../../services/platform-data/src/postgres-pool-entry.ts';
 import {
   createRealtimeConversationTurnPostgres,
   type RealtimeConversationTurnBinding,
-} from '../../../services/platform-data/src/realtime-conversation-turn-postgres.ts';
-import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-issuer.ts';
-import type { RealtimeExternalEffectCoordinatorPort } from '../../../services/platform-data/src/realtime-external-effect-coordinator.ts';
+} from '../../../services/platform-data/src/realtime-conversation-turn-entry.ts';
+import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-entry.ts';
+import type { RealtimeExternalEffectCoordinatorPort } from '../../../services/platform-data/src/realtime-external-effect-entry.ts';
 import {
   createRealtimePublicControlT02OwnerBundle,
   type RealtimePublicControlT02OwnerBundle,
-} from '../../../services/platform-data/src/realtime-public-control-t02-owner-bundle.ts';
+} from '../../../services/platform-data/src/realtime-public-control-t02-entry.ts';
 import type { ProductionPortRegistration } from '../../../services/realtime-core/src/production-owner-ports.ts';
 import type { RealtimeClockPort, RealtimeIdentityPort } from '../../../services/realtime-core/src/ports.ts';
 import {
@@ -166,7 +166,7 @@ import type {
   RealtimeAcceptedUserActivityOwnerSource,
 } from './realtime-accepted-user-activity-production.ts';
 import type { ExplicitUserRememberCommand } from '../../../services/memory-os/src/explicit-user-remember-service.ts';
-import { createRealtimeCredentialFence } from '../../../services/platform-data/src/realtime-credential-fence.ts';
+import { createRealtimeCredentialFence } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import type { CurrentBindingLookup } from '../../../services/realtime-core/src/types.ts';
 import {
   prepareRealtimePublicControlPersistentOwnerInputs,
@@ -758,6 +758,8 @@ function createPersistentGateway(resources?: ProductResourceConfiguration): Rayn
 export async function createPersistentPublicControlOwnerHandoff(
   input: Readonly<{
     readonly pool: ReturnType<typeof createPostgresPool>;
+    readonly listenerPool?: ReturnType<typeof createPostgresPool>;
+    readonly createListenerPool?: () => ReturnType<typeof createPostgresPool>;
     readonly postgresReadiness: ProductionPortRegistration<RealtimeClockPort>['readiness'];
     readonly postgresPassword: string;
     readonly identity: RealtimeIdentityPort;
@@ -799,7 +801,17 @@ export async function createPersistentPublicControlOwnerHandoff(
     paused:deviceId=>sharedExecution?.desktop?.paused(deviceId)}):undefined;
   // Read owner-Mac configuration before borrowing the paired-device LISTEN client.
   // The paired-device table is the one device authority: bearer, lease policy, ownership, E2EE recipient.
-  const devices = await createPairedTerminalAuthorities({ pool: input.pool, now, ownerUserId:input.policy.userId });
+  const ownedListenerPool = input.listenerPool === undefined ? input.createListenerPool?.() : undefined;
+  let listenerPoolClose: Promise<void> | undefined;
+  const closeListenerPool = (): Promise<void> =>
+    listenerPoolClose ??= ownedListenerPool && ownedListenerPool !== input.pool ? closePostgresPool(ownedListenerPool) : Promise.resolve();
+  let devices: Awaited<ReturnType<typeof createPairedTerminalAuthorities>>;
+  try {
+    devices = await createPairedTerminalAuthorities({ pool: input.pool, listenerPool: input.listenerPool ?? ownedListenerPool ?? input.pool, now, ownerUserId:input.policy.userId });
+  } catch (error) {
+    await closeListenerPool().catch(() => undefined);
+    throw error;
+  }
   const stopRevoked = devices.onRevoked(async deviceId=>{await Promise.all([participants.get(deviceId)?.disconnect(),ownerMac?.revoked(deviceId)]);});
   const executionByDevice = new Map<string, Awaited<ReturnType<typeof createPersistentPublicExecutionOwner>>>();
   const viduRetrieval:ViduRetrieval=new Map();
@@ -1104,15 +1116,17 @@ export async function createPersistentPublicControlOwnerHandoff(
       reference: Object.freeze({ name: 'paios-memory-pg18' }),
       resolvePassword: () => input.postgresPassword,
     });
-    const closePreparedAndT03 = async (): Promise<void> => {
+    let t03Close: Promise<void> | undefined;
+    const closePreparedAndT03 = (): Promise<void> => t03Close ??= (async () => {
       stopRevoked();
       const failures: unknown[] = [];
       try { await boundPrepared.close(); } catch (error) { failures.push(error); }
       try { await devices.close(); } catch (error) { failures.push(error); }
+      try { await closeListenerPool(); } catch (error) { failures.push(error); }
       const closed = await Promise.allSettled([...participants.values()].map(participant=>participant.close()));
       for(const result of closed) if(result.status==='rejected') failures.push(result.reason);
       if (failures.length !== 0) throw new AggregateError(failures, 'PERSISTENT_PUBLIC_CONTROL_OWNER_CLEANUP_FAILED');
-    };
+    })();
     return Object.freeze({
       ownerProtection: input.ownerProtection,
       secretFileReader: input.secretFileReader,
@@ -1141,6 +1155,7 @@ export async function createPersistentPublicControlOwnerHandoff(
     await Promise.resolve(assistantBridge?.close?.()).catch(() => undefined);
     if (assistantBridge === undefined) assistantProvider?.close();
     await devices.close().catch(() => undefined);
+    await closeListenerPool().catch(() => undefined);
     await Promise.allSettled([...participants.values()].map(participant=>participant.close()));
     if (!assistantBridge) {await executions.closeAll(); await sharedExecution?.desktop?.close();await sharedExecution?.closeResources();await sharedExecution?.assembly.close();}
     await publicPorts?.close().catch(() => undefined);
@@ -1181,12 +1196,15 @@ export async function createRayneoPersistentProductionHandoff(
   let sourceMedia: SourceMediaAuthorityPort | undefined;
   let publicControl: RayneoPersistentPublicControlOwnerHandoff | undefined;
   try {
-    pool = ports.createPool({
+    const pgConfig = {
       host: productResources.configuration.postgres.host,
       port: productResources.configuration.postgres.port,
       database: productResources.configuration.postgres.database,
       user: productResources.configuration.postgres.user,
       password: postgresPassword,
+    };
+    pool = ports.createPool({
+      ...pgConfig,
       max: 4,
       applicationName: 'paios-rayneo-persistent-gateway',
     });
@@ -1197,7 +1215,13 @@ export async function createRayneoPersistentProductionHandoff(
         clock: Object.freeze({now: () => assertCanonicalTimestamp(new Date().toISOString())}),
       });
       publicControl = await ports.createPublicOwner({
-        pool, postgresReadiness: productionReadiness('T02.postgres', postgresReady),
+        pool,
+        createListenerPool: () => ports.createPool({
+          ...pgConfig,
+          max: 1,
+          applicationName: 'paios-gateway-listen',
+        }),
+        postgresReadiness: productionReadiness('T02.postgres', postgresReady),
         postgresPassword, identity, livekit, ownerProtection, secretFileReader, policy,
         productResources,
         // The historical preflight field is an input-owner port, not transcript evidence.
@@ -1214,7 +1238,7 @@ export async function createRayneoPersistentProductionHandoff(
     await publicControl?.t02.publicControl.prebuiltT02Bundle.close().catch(() => undefined);
     await publicControl?.t03?.close().catch(() => undefined);
     await sourceMedia?.close().catch(() => undefined);
-    await pool?.end().catch(() => undefined);
+    if (pool) await closePostgresPool(pool).catch(() => undefined);
     throw error;
   }
   } catch(error) {
@@ -1257,8 +1281,11 @@ export async function startRayneoPersistentProduction(
     } catch (error) {
       await native?.close().catch(() => undefined);
       await control?.close().catch(() => undefined);
-      if (!control) await options.publicControl.centralTextAssembly.close().catch(() => undefined);
-      await input.pool.end().catch(() => undefined);
+      if (!control) {
+        await options.publicControl.centralTextAssembly.close?.().catch(() => undefined);
+        await options.publicControl.t03?.close().catch(() => undefined);
+      }
+      await closePostgresPool(input.pool).catch(() => undefined);
       throw error;
     }
     const boundNative = native;
@@ -1268,7 +1295,7 @@ export async function startRayneoPersistentProduction(
       const failures: unknown[] = [];
       const settled=await Promise.allSettled([joinShutdown(()=>boundControl.close()),joinShutdown(()=>boundNative.close())]);
       for(const result of settled)if(result.status==='rejected')failures.push(result.reason);
-      try{await joinShutdown(()=>input.pool.end());}catch(error){failures.push(error);}
+      try{await joinShutdown(()=>closePostgresPool(input.pool));}catch(error){failures.push(error);}
       if (failures.length) throw new AggregateError(failures, 'PERSISTENT_GATEWAY_CLEANUP_FAILED');
     })});
   }
@@ -1460,10 +1487,10 @@ export function createConfiguredProductResources(configuration: ProductResourceC
 }
 
 export interface HermesProductConfiguration extends CentralProvisionConfiguration {
-  capability_packages?:import('../../../services/personal-aios-integration/src/capability/packages.ts').PackageSelection;
-  timeline?:Omit<import('../../../services/personal-aios-integration/src/timeline.ts').TimelineOptions,'directory'|'queue'|'now'>;
+  capability_packages?:import('../../../services/personal-aios-integration/src/capability/capability-entry.ts').PackageSelection;
+  timeline?:Omit<import('../../../services/personal-aios-integration/src/memory/timeline-entry.ts').TimelineOptions,'directory'|'queue'|'now'>;
   executionOwner: 'hermes_text';
-  desktop?:{enabled?:boolean;relay?:Partial<import('./desktop-relay.ts').DesktopConfig['relay']>;files?:Partial<import('./desktop-relay.ts').DesktopConfig['files']>;queue?:import('../../../services/personal-aios-integration/src/timeline.ts').TimelineOptions['queue']};
+  desktop?:{enabled?:boolean;relay?:Partial<import('./desktop-relay.ts').DesktopConfig['relay']>;files?:Partial<import('./desktop-relay.ts').DesktopConfig['files']>;queue?:import('../../../services/personal-aios-integration/src/memory/timeline-entry.ts').TimelineOptions['queue']};
   l3?: {namespace: string};
   product_resources: ProductResourceConfiguration;
   /** Formal microphone PCM on the one SDK reader; clock is the server-receipt estimate with explicit uncertainty.

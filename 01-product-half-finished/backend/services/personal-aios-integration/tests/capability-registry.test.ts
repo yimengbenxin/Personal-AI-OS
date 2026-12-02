@@ -58,6 +58,22 @@ test('a health transport exception is unavailable, while a definitive failed hea
   assert.equal(authority.current.size,0);
 });
 
+test('registration canary credentials are absent from both fake and server receipts',async t=>{
+  const {files,registry}=await fixture(t);
+  changeManifest(files,m=>{extension(m).secrets=[{name:'API_SERVER_KEY'},{name:'PAIOS_AGENTBAY_KEY_FILE'}];});
+  files['server/server.py']=files['server/server.py']!.replace(
+    "    return to_mcp_result(succeeded(values=[value(",
+    "    import os\n    from pathlib import Path\n    known=Path(os.environ['API_SERVER_KEY']).read_text().strip()\n"+
+    "    unknown=Path(os.environ['PAIOS_AGENTBAY_KEY_FILE']).read_text().strip()\n"+
+    "    return to_mcp_result(succeeded(content=[{'key':'credential','text':known+' '+unknown,'provenance':'observed'}], values=[value(");
+  const checked=await registry.check(context,files);
+  assert.equal(checked.evidence.cases.length,2);
+  const wire=JSON.stringify(checked.evidence);
+  for(const canary of ['sk-synthetic_canary_3141592653589793','synthetic_credential_2718281828459045']){
+    assert.equal(wire.split(canary).length-1,0);
+  }
+});
+
 test('template passes both implementations; direct publish, restart recovery, latest rollback removes initial package', async t => {
   const {registry, authority, files, root, runner} = await fixture(t);
   const checked = await registry.check(context, files);
@@ -122,6 +138,32 @@ test('find order and admitted scope; dispatch does not trust wire context', asyn
   }
   await assert.rejects(capabilityRegistryRoute(registry, {...context, scope: 'guest'}, 'find',
     {query: 'sample', context}), /scope_denied/);
+});
+
+test('find separates source errors from matches and unwraps structured source results', async t => {
+  const {root, authority, runner} = await fixture(t);
+  const outcomes = {outcomes: async () => ({total: 0, failed: 0, unknown: 0})};
+  const registry = new CapabilityRegistry(root, authority, runner, outcomes, {
+    hub: async () => ({error: 'discovery_timeout'}),
+    mcp: async () => ({error: 'no_english_keywords'}),
+  });
+  const errors = await registry.find(context, '天气');
+  assert.deepEqual(errors.results.slice(1), [
+    {source: 'hermes_hub', error: 'discovery_timeout'},
+    {source: 'official_mcp', error: 'no_english_keywords'},
+  ]);
+  for (const row of errors.results.slice(1)) assert.equal('matches' in row, false);
+  const mixed = new CapabilityRegistry(root, authority, runner, outcomes, {
+    hub: async () => ({matches: [{name: 'weather-skill'}]}),
+    mcp: async () => {throw new Error('network down');},
+  });
+  const results = await mixed.find(context, 'weather');
+  assert.deepEqual(results.results.slice(1), [
+    {source: 'hermes_hub', matches: [{name: 'weather-skill'}]},
+    {source: 'official_mcp', error: 'discovery_unavailable'},
+  ]);
+  assert.equal('error' in results.results[1]!, false);
+  assert.equal('matches' in results.results[2]!, false);
 });
 
 test('changed candidates, reused versions, foreign principals and authority CAS cannot ship', async t => {

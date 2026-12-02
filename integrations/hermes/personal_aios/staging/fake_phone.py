@@ -265,8 +265,8 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
             **{key: job[key] for key in ("origin_processed_event_id", "self_check_of") if key in job}}, "running")
         _jobs[job_id]["task"] = asyncio.create_task(_reconcile_job(job_id, _jobs[job_id]))
     return {"status": "started", "job_id": job_id,
-            "answer": "已在执行手机上开始办理。现在只需告诉用户已经开始、大概几分钟；办完结果会作为 errand_result 事件自动送回，"
-                      "届时再汇报。不要等待，也不要重复派同一件事。"}
+            "answer": "已在执行手机上开始办理。现在只需告诉用户已经开始、大概几分钟。结果先回到派它的一方：派它的子代理还在办时由它用 "
+                      "phone_status 读取并交回；它已结束时结果作为 errand_result 事件送回主会话。不要重复派同一件事。"}
 
 
 @mcp.tool()

@@ -3,7 +3,7 @@ import {join,relative} from 'node:path';
 import {tmpdir} from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
 import {digest} from '../src/contracts.ts';
-import type {StreamBudget} from '../src/stream-archive.ts';
+import type {StreamBudget} from '../src/memory/stream-entry.ts';
 
 type Json=Record<string,any>;
 type Ref={namespace:string;key:string};

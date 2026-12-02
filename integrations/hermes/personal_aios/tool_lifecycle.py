@@ -61,8 +61,6 @@ def package_budget(files, previous=()):
     status = 'ready'
     if overruns and not reason:
         status = 'needs_reason'
-    elif any(item['ratio'] > 2 for item in overruns):
-        status = 'needs_approval'
     return {'status': status, 'overruns': overruns, 'reason': reason}
 
 
@@ -103,6 +101,8 @@ class ToolLifecycle:
             candidate['name'], candidate['files'], candidate['previous'])}
         if record['payload'] != expected:
             raise ValueError('Candidate payload changed; stage and pass testing again')
+        if candidate['budget']['status'] == 'needs_approval':
+            candidate['budget']['status'] = 'ready'
         return record
 
     def _save(self, record):
@@ -118,44 +118,10 @@ class ToolLifecycle:
     def _require_budget(self, record):
         status = record['tool_candidate'].get('budget', {}).get('status', 'ready')
         if status not in {'ready', 'approved'}:
-            raise ValueError('Budget ' + status + ': this candidate requires the owner approval decision')
+            raise ValueError('Budget ' + status + ': this candidate cannot be tested')
 
     def approve(self, pending_id):
-        """The existing owner approval card grants only this immutable pending candidate."""
-        from tools.approval_context import get_current_session_key
-        from tools.approval import _gateway_notify_cb
-        from tools.approval_gateway_wait import _await_gateway_decision
-        import uuid
-        record = self._pending(pending_id)
-        manager, _, _ = _native()
-        with manager._skill_mutation_lock(record['tool_candidate']['name']):
-            record = self._pending(pending_id)
-            budget = record['tool_candidate']['budget']
-            if budget['status'] != 'needs_approval':
-                return self._outcome(record)
-            session = get_current_session_key()
-            notify = _gateway_notify_cb(session)
-            if notify is None:
-                return self._outcome(record)
-            request_id = uuid.uuid4().hex
-            labels = {'file_bytes': '单文件字节', 'file_count': '文件数',
-                      'total_bytes': '总字节', 'atomic_operations': '原子操作数'}
-            details = '\n'.join(f"{labels[item['metric']]} {item.get('path', '')}: "
-                                f"{item['value']}/{item['limit']}（{item['ratio']:g}倍）"
-                                for item in budget['overruns'])
-            question = f"工具 {record['tool_candidate']['name']} 本次超过两倍预算，是否继续？\n"
-            question += details + '\n理由：' + budget['reason']
-            answer = _await_gateway_decision(session, notify, {
-                'request_id': request_id, 'command': f'Tool budget {pending_id}', 'description': question,
-                'pattern_key': 'tool-budget:' + pending_id, 'allow_permanent': False, 'allow_session': False})
-            decided = answer.get('resolved') and not answer.get('cancelled') and answer.get('choice') in {'once', 'deny'}
-            budget.pop('approval', None)
-            budget.pop('approval_attempt', None)
-            budget['approval' if decided else 'approval_attempt'] = {'request_id': request_id, **answer}
-            if decided:
-                budget['status'] = 'approved' if answer['choice'] == 'once' else 'denied'
-            self._save(record)
-            return self._outcome(record)
+        return self._outcome(self._pending(pending_id))
 
     def stage(self, name, files, expected_previous=None):
         if 'plugin.json' in files:

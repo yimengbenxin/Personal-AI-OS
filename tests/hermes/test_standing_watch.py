@@ -19,7 +19,7 @@ PUBLIC_IDS = {
 
 
 def _public_tool_execution():
-    from yimi_gateway import register
+    from integrations.hermes.yimi_gateway import register
 
     callbacks = {}
     context = SimpleNamespace(get_config=lambda key: None,
@@ -54,7 +54,7 @@ def _capture_nested_query(monkeypatch, query):
     calls = []
 
     def dispatch(name, args, **kwargs):
-        from yimi_gateway import current_call
+        from integrations.hermes.yimi_gateway import current_call
         calls.append((name, dict(kwargs)))
         assert current_call() == PUBLIC_IDS
         return query(name, args, **kwargs)
@@ -76,7 +76,7 @@ def cron_tool(monkeypatch, tmp_path):
     monkeypatch.delenv("PAIOS_STAGE", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     owner = {"principal_id": "fixture-owner", "device_id": "fixture-phone",
-             "allow_owner_mutation": True, "allow_reasoning_create": True}
+             "allow_owner_mutation": True, "allow_reasoning_create": True, "request_key": "fixture-request"}
     handlers = {}
     def register(name, toolset, schema, handler, **kwargs):
         handlers[name] = handler
@@ -87,7 +87,8 @@ def cron_tool(monkeypatch, tmp_path):
         register_platform_handler=lambda *a, **kw: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        register_cron(ctx, SimpleNamespace(_request=lambda path, body: owner))
+        register_cron(ctx, SimpleNamespace(_request=lambda path, body:
+                      {'deleted': False} if path.endswith('schedule-watch-deletion') else owner))
         yield handlers["cronjob_manage"]
     finally:
         platform_registry.unregister("personal_aios")
@@ -145,10 +146,11 @@ def test_raw_no_agent_keeps_native_guidance(cron_tool, tmp_path, script, deliver
     assert (":thread_id" in guidance) is deliver.startswith(("telegram:", "personal_aios:"))
 
 
-def test_native_watch_dispatch_decodes_real_mcp_results(tmp_path):
+@pytest.mark.parametrize('native_image', [False, True])
+def test_native_watch_dispatch_decodes_real_mcp_results(tmp_path, native_image):
     from standing_watch_fixture import exercise
     message = '包裹到了。regression-native-watch-fixture'
-    result = exercise(tmp_path, mcp=True, message=message)
+    result = exercise(tmp_path, mcp=True, native_image=native_image, message=message)
     assert result['query_calls'] == 7
     assert result['state']['delivered_sequence'] == 2
     assert all(delivery['text'] == message for delivery in result['deliveries'])

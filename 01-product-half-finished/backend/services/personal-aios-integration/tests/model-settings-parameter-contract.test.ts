@@ -38,6 +38,30 @@ test('provider parameters have protocol-specific types',()=>{
   assert.throws(()=>validateModelSnapshot(unknownFallback),/MODEL_SETTINGS_FALLBACK_INVALID/);
 });
 
+test('configured models constrain purpose, reasoning, thinking and voice on primary and fallback routes',()=>{
+  const snapshot=structuredClone(seed),provider=snapshot.providers[0]!,role=snapshot.roles[0]!;
+  provider.models=[{id:'fixture-model',purpose:'text',reasoning_efforts:['low'],thinking_toggle:false},
+    {id:'fallback-model',purpose:'text',reasoning_efforts:['low'],thinking_toggle:false}];
+  role.parameters.reasoning_effort='low';
+  role.ordered_fallbacks=[{provider_ref:provider.id,model_id:'fallback-model',parameters:{reasoning_effort:'low'}}];
+  assert.doesNotThrow(()=>validateModelSnapshot(snapshot));
+  for(const route of [role,role.ordered_fallbacks[0]!]){
+    route.parameters.reasoning_effort='high';assert.throws(()=>validateModelSnapshot(snapshot),/MODEL_SETTINGS_PARAMETERS_INVALID/);
+    route.parameters.reasoning_effort='low';route.parameters.thinking={enabled:false};
+    assert.throws(()=>validateModelSnapshot(snapshot),/MODEL_SETTINGS_PARAMETERS_INVALID/);delete route.parameters.thinking;
+  }
+  provider.models[1]!.purpose='realtime_voice';assert.throws(()=>validateModelSnapshot(snapshot),/MODEL_SETTINGS_ROLE_MODEL_PURPOSE_INVALID/);
+  provider.models[1]!.purpose='text';role.id='auxiliary.vision';assert.throws(()=>validateModelSnapshot(snapshot),/MODEL_SETTINGS_ROLE_MODEL_PURPOSE_INVALID/);
+  const live:ModelSnapshot={providers:[{...provider,wire_protocol:'openai_live',credential_ref:'fixture',models:[
+    {id:'gpt-live-1',purpose:'realtime_voice',voices:['marin']}]}],roles:[{id:'call.voice',profile:'owner',provider_ref:provider.id,
+      model_id:'gpt-live-1',parameters:{voice:'marin'},ordered_fallbacks:[],activation_boundary:'brain_idle'}]};
+  assert.doesNotThrow(()=>validateModelSnapshot(live));live.roles[0]!.parameters.voice='new-voice';
+  assert.throws(()=>validateModelSnapshot(live),/MODEL_SETTINGS_VOICE_INVALID/);
+  delete live.providers[0]!.models;assert.doesNotThrow(()=>validateModelSnapshot(live));
+  live.roles[0]!.parameters.voice=' ';assert.doesNotThrow(()=>validateModelSnapshot(live));
+  live.roles[0]!.parameters.voice='';assert.throws(()=>validateModelSnapshot(live),/MODEL_SETTINGS_VOICE_INVALID/);
+});
+
 test('default, const and enum in an output schema hold only literals (N16-DELTA-D-RR6-P2-04)',()=>{
   const withSchema=(property:Record<string,unknown>)=>{const snapshot=structuredClone(seed);snapshot.roles[0]!.parameters.extra_body={
     response_format:{type:'json_schema',json_schema:{name:'answer',schema:{type:'object',properties:{answer:{type:'string',...property}}}}}};return snapshot;};

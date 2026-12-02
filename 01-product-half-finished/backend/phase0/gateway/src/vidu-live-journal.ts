@@ -81,10 +81,11 @@ export async function retireViduLive(options:Live&{apiKey:string;fetch?:typeof f
   for(let attempt=0;attempt<21;attempt++){
     try{const live=await boundedViduOperation((async()=>{
         const response=await http(`${options.baseUrl}/live/v1/lives/${encodeURIComponent(options.id)}`,{headers,signal:AbortSignal.timeout(2000)});
-        check(response.ok,'VIDU_BILLING_FAILED',502);return (await response.json() as {live?:{status:string;billed_seconds:number;credits_cost:number}}).live;
+        check(response.ok,'VIDU_BILLING_FAILED',502);return (await response.json() as {live?:{status:string;billed_seconds:number|string;credits_cost:number|string}}).live;
       })(),2000,'VIDU_BILLING_TIMEOUT');
-      if(live?.status==='ended'&&Number.isFinite(live.billed_seconds)&&Number.isFinite(live.credits_cost)){
-        terminal={status:live.status,billed_seconds:live.billed_seconds,credits_cost:live.credits_cost};options.journal?.forget(options.id);break;}
+      if(live?.status==='ended'&&[live.billed_seconds,live.credits_cost].every(value=>
+        (typeof value==='number'||typeof value==='string'&&value.trim()!=='')&&Number.isFinite(Number(value)))){
+        terminal={status:live.status,billed_seconds:Number(live.billed_seconds),credits_cost:Number(live.credits_cost)};options.journal?.forget(options.id);break;}
     }catch(error){if(attempt===20)errors.push(error);}
     if(attempt<20)await new Promise(resolve=>setTimeout(resolve,1000));
   }

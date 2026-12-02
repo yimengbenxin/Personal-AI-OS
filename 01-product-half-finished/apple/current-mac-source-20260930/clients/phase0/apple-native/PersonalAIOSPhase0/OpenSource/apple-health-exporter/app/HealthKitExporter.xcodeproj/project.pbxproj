@@ -5,6 +5,8 @@
 	};
 	objectVersion = 56;
 	objects = {
+		A26300000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelSettingsPresentation.swift; sourceTree = "<group>"; };
+		A26300000000000000000002 = {isa = PBXBuildFile; fileRef = A26300000000000000000001; };
 		6C6FBF2D087643109EDC385C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantModelSettings.swift; sourceTree = "<group>"; };
 		8F7CF9F2585042EC824A20AC = {isa = PBXBuildFile; fileRef = 6C6FBF2D087643109EDC385C; };
 		2930CC966B9B46858D3E96B2 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantModelSettingsModel.swift; sourceTree = "<group>"; };
@@ -177,10 +179,8 @@
 		16D9D00AA0864DC18527948F /* MoveSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F76844C7DA343588F870683 /* MoveSession.swift */; };
 		91FBC9A31F5B465CA7521250 /* MoveSessionSensors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C3AA7A328A946E7995C18B3 /* MoveSessionSensors.swift */; };
 		AB3100000000000000000001 /* YimiPaymentCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3200000000000000000001 /* YimiPaymentCard.swift */; };
-		5C90B7D8CC3746218683F28E /* YimiOwnerOverrideSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DB26E858956435291C7D4EA /* YimiOwnerOverrideSection.swift */; };
 		AB3100000000000000000002 /* YimiPaymentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3200000000000000000002 /* YimiPaymentSettingsView.swift */; };
 		AB3100000000000000000003 /* YimiAppLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3200000000000000000003 /* YimiAppLock.swift */; };
-		A03708DC8FF640A29DD9E012 /* YimiOwnerOverrideModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5EF1A93E690401988A8A22D /* YimiOwnerOverrideModel.swift */; };
 		AB3100000000000000000004 /* YimiPaymentModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3200000000000000000004 /* YimiPaymentModel.swift */; };
 		AB3100000000000000000005 /* AssistantPayment.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3200000000000000000005 /* AssistantPayment.swift */; };
 		AB3100000000000000000006 /* AssistantPaymentKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3200000000000000000006 /* AssistantPaymentKeys.swift */; };
@@ -247,6 +247,7 @@
 		AC7100000000000000000008 /* AssistantCallPlaybackObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC7100000000000000000017 /* AssistantCallPlaybackObserver.swift */; };
 		AC2010000000000000000001 /* AssistantActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000001 /* AssistantActivity.swift */; };
 		AC2010000000000000000002 /* YimiActivityCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000002 /* YimiActivityCard.swift */; };
+		ECAB00000000000000000001 /* YimiExternalCheckoutCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECAB00000000000000000002 /* YimiExternalCheckoutCard.swift */; };
 		AC2010000000000000000003 /* AssistantActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000003 /* AssistantActivityTests.swift */; };
 		AC2010000000000000000004 /* activity-update.fixtures.json in Resources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000004 /* activity-update.fixtures.json */; };
 		AC2010000000000000000005 /* activity-update.fixtures.json in Resources */ = {isa = PBXBuildFile; fileRef = AC2020000000000000000004 /* activity-update.fixtures.json */; };
@@ -446,10 +447,8 @@
 		1F76844C7DA343588F870683 /* MoveSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoveSession.swift; sourceTree = "<group>"; };
 		1C3AA7A328A946E7995C18B3 /* MoveSessionSensors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoveSessionSensors.swift; sourceTree = "<group>"; };
 		AB3200000000000000000001 /* YimiPaymentCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiPaymentCard.swift; sourceTree = "<group>"; };
-		6DB26E858956435291C7D4EA /* YimiOwnerOverrideSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiOwnerOverrideSection.swift; sourceTree = "<group>"; };
 		AB3200000000000000000002 /* YimiPaymentSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiPaymentSettingsView.swift; sourceTree = "<group>"; };
 		AB3200000000000000000003 /* YimiAppLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiAppLock.swift; sourceTree = "<group>"; };
-		E5EF1A93E690401988A8A22D /* YimiOwnerOverrideModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Core/YimiOwnerOverrideModel.swift; sourceTree = "<group>"; };
 		AB3200000000000000000004 /* YimiPaymentModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiPaymentModel.swift; sourceTree = "<group>"; };
 		AB3200000000000000000005 /* AssistantPayment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantPayment.swift; sourceTree = "<group>"; };
 		AB3200000000000000000006 /* AssistantPaymentKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantPaymentKeys.swift; sourceTree = "<group>"; };
@@ -512,6 +511,7 @@
 		AC7100000000000000000017 /* AssistantCallPlaybackObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantCallPlaybackObserver.swift; sourceTree = "<group>"; };
 		AC2020000000000000000001 /* AssistantActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantActivity.swift; sourceTree = "<group>"; };
 		AC2020000000000000000002 /* YimiActivityCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiActivityCard.swift; sourceTree = "<group>"; };
+		ECAB00000000000000000002 /* YimiExternalCheckoutCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YimiExternalCheckoutCard.swift; sourceTree = "<group>"; };
 		AC2020000000000000000003 /* AssistantActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantActivityTests.swift; sourceTree = "<group>"; };
 		AC2020000000000000000004 /* activity-update.fixtures.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Tests/Fixtures/activity-update.fixtures.json; sourceTree = SOURCE_ROOT; };
 		A61000000000000000000002 /* WatchOnboardingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchOnboardingUITests.swift; sourceTree = "<group>"; };
@@ -618,14 +618,13 @@
 				665924F80322474991069331,
 				9BF63E3BC1734D098BE0099B,
 				AC2020000000000000000002 /* YimiActivityCard.swift */,
+				ECAB00000000000000000002 /* YimiExternalCheckoutCard.swift */,
 				D77F6E3F127649639277F6E1 /* YimiAppearancePhoto.swift */,
 				E956FF583DFD4CC59FB444CC /* YimiAppearanceView.swift */,
 				AC7100000000000000000011 /* CallActivityController.swift */,
 				BB2000000000000000000001 /* Assets.xcassets */,
-				E5EF1A93E690401988A8A22D /* YimiOwnerOverrideModel.swift */,
 				AB3200000000000000000004 /* YimiPaymentModel.swift */,
 				AB3200000000000000000003 /* YimiAppLock.swift */,
-				6DB26E858956435291C7D4EA /* YimiOwnerOverrideSection.swift */,
 				AB3200000000000000000002 /* YimiPaymentSettingsView.swift */,
 				AB3200000000000000000001 /* YimiPaymentCard.swift */,
 				F20000000000000000000009 /* YimiHealthView.swift */,
@@ -660,6 +659,7 @@
 			children = (
 				58FD32E45C834F81B8815D74,
 				2930CC966B9B46858D3E96B2,
+				A26300000000000000000001,
 				6C6FBF2D087643109EDC385C,
 				AC2020000000000000000001 /* AssistantActivity.swift */,
 				0501E6FE8A574BF582A0850A /* YimiCallWindowLayout.swift */,
@@ -1153,8 +1153,10 @@
 				FFC3C986D8474AF0BE8F16F8,
 				69BE8875996847C283423421,
 				F93E9F24F0BB4445937A985A,
+				A26300000000000000000002,
 				8F7CF9F2585042EC824A20AC,
 				AC2010000000000000000002 /* YimiActivityCard.swift in Sources */,
+				ECAB00000000000000000001 /* YimiExternalCheckoutCard.swift in Sources */,
 				AC2010000000000000000001 /* AssistantActivity.swift in Sources */,
 				91B932A1EE994592B5FE7B76 /* YimiAppearancePhoto.swift in Sources */,
 				CF62ABE73387463A88B92496 /* YimiCallWindowLayout.swift in Sources */,
@@ -1170,10 +1172,8 @@
 				AB3100000000000000000007 /* AssistantPaymentChannel.swift in Sources */,
 				AB3100000000000000000006 /* AssistantPaymentKeys.swift in Sources */,
 				AB3100000000000000000005 /* AssistantPayment.swift in Sources */,
-				A03708DC8FF640A29DD9E012 /* YimiOwnerOverrideModel.swift in Sources */,
 				AB3100000000000000000004 /* YimiPaymentModel.swift in Sources */,
 				AB3100000000000000000003 /* YimiAppLock.swift in Sources */,
-				5C90B7D8CC3746218683F28E /* YimiOwnerOverrideSection.swift in Sources */,
 				AB3100000000000000000002 /* YimiPaymentSettingsView.swift in Sources */,
 				AB3100000000000000000001 /* YimiPaymentCard.swift in Sources */,
 				F10000000000000000000009 /* YimiHealthView.swift in Sources */,
@@ -1476,7 +1476,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0;
 				PRODUCT_MODULE_NAME = HealthKitExporter;
 				PRODUCT_NAME = PersonalAIOSPhase0;
@@ -1501,7 +1501,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0;
 				PRODUCT_MODULE_NAME = HealthKitExporter;
 				PRODUCT_NAME = PersonalAIOSPhase0;
@@ -1659,7 +1659,7 @@
 				INFOPLIST_FILE = CallActivity/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.callactivity;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1682,7 +1682,7 @@
 				INFOPLIST_FILE = CallActivity/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.callactivity;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1705,7 +1705,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WatchWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.watch.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -1727,7 +1727,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WatchWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.1.6;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.paios.personal.phase0.watch.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;

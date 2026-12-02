@@ -1,11 +1,13 @@
-import { ContractError, check, digest, canonical, id, utc, validateProcessed, type AgentResult, type DeviceType, type Json, type ProcessedEvent } from './contracts.ts';
-import type { StoragePort } from './storage.ts';
+import { ContractError, check, digest, canonical, id, utc, type AgentResult, type DeviceType, type Json, type ProcessedEvent } from './contracts.ts';
+import type { StoragePort } from './memory/storage-entry.ts';
 import { randomUUID } from 'node:crypto';
 import { coalesceTts, inspectWav, type TtsAudio, type TtsPort } from './tts.ts';
-import { NATIVE_TERMINAL_STATUSES, nativeConversationSession, type NativeFinalResponse, type NativeRun } from './hermes-client.ts';
+import { NATIVE_TERMINAL_STATUSES, type NativeRun } from './hermes-client.ts';
 import type {CapabilityGateway} from './capability/gateway.ts';
-import {checkReport, factCarried, type CheckDecision} from './capability/checker.ts';
-import {recordFacts} from './capability/renderer.ts';
+import type {RunBinding} from './capability/ledger.ts';
+import {auditAbsence, factCarried, type CheckDecision} from './capability/checker.ts';
+import {receipt,effect} from '../../../../../capability/sdk/ts/receipt.ts';
+import {resultFacts} from '../../../../../capability/sdk/ts/receipt.ts';
 
 export interface OutputContext {
   /** Frozen requested native transcript lineage supplied by RunAdmission; delivery keeps session_id. */
@@ -17,28 +19,21 @@ export interface OutputContext {
   principal_id: string; run_id: string; session_id: string; tool_call_id: string; d: ProcessedEvent;
   target: {device_id: string; device_type: DeviceType; route_version: string; output_modes: string[]};
 }
-/** Results that reach report admission require an owner report. Active self-check owners absorb their results before admission. */
-export function errandReportRequired(d: ProcessedEvent): boolean {
-  const app = d.content.app_event as {kind?: unknown} | undefined;
-  return d.origin === 'device_observation' && app?.kind === 'errand_result';
-}
-/** Successful execution is final even when its owner report still needs delivery. */
-export function errandExecutionFacts(result:Partial<Pick<import('./runtime.ts').ErrandResult,'success'|'terminal_reason'>>) {
-  return {execution:{success:result.success??null,terminal_reason:result.terminal_reason??null},...(result.success===true?{task_retry_allowed:false}:{})};
-}
-/** Delivery diagnosis preserves executor facts and only calls a body published when OUT recorded the send. */
-export function errandDeliveryFacts(result:Pick<import('./runtime.ts').ErrandResult,'success'|'terminal_reason'>,
-  cause?:{stage:string;reason:string},publication?:TextDeliverySnapshot&{published_text_through_seq:number;accepted_text_through_seq:number}) {
+/** Delivery diagnosis only calls a body published when OUT recorded the send; the job's outcome stays in its receipt. */
+export function errandDeliveryFacts(cause?:{stage:string;reason:string},
+  publication?:TextDeliverySnapshot&{published_text_through_seq:number;accepted_text_through_seq:number}) {
   const report_guard=cause?.stage==='report_run'&&cause.reason.startsWith('{')?JSON.parse(cause.reason):undefined;
-  return {...errandExecutionFacts(result),
-    delivery:{scope:'owner_report',status:publication&&publication.published_text_through_seq>Math.max(publication.rendered_text_through_seq,publication.accepted_text_through_seq)?'body_sent_without_ack':cause?.stage==='report_run'?'not_delivered':'unknown',
-      body_complete:!!publication&&publication.text_chunk_count>0&&publication.published_text_through_seq>=publication.text_chunk_count,
-      stage:cause?.stage??null,reason:cause?.reason??null,...(report_guard?{report_guard}:{}),
+  const structured=report_guard?.cause!==undefined&&report_guard?.observations!==undefined;
+  const sent=publication?Math.max(publication.published_text_through_seq,publication.accepted_text_through_seq,publication.rendered_text_through_seq):0;
+  return {delivery:{scope:'owner_report',status:publication&&publication.text_chunk_count>0&&publication.rendered_text_through_seq>=publication.text_chunk_count?'delivered':
+      sent?'body_sent_without_ack':cause?.stage==='report_run'?'not_delivered':'unknown',
+      ...(publication?{body_complete:publication.text_chunk_count>0&&sent>=publication.text_chunk_count}:{}),
+      stage:cause?.stage??null,reason:structured?canonical(report_guard.cause):cause?.reason??null,
+      ...(structured?{observations:report_guard.observations}:report_guard?{report_guard}:{}),
       ...(publication&&publication.published_text_through_seq>0?publication:{})}};
 }
 export interface OpenReplyRequest {
-  reply_mode: AgentResult['reply_mode']; target_aliases?: string[]; output_modes?: string[];
-  receipt_refs?: string[]; evidence_refs?: string[]; continuity_ref?: string;
+  reply_mode: AgentResult['reply_mode']; say?: string;
 }
 export interface ServiceReceipt {receipt_ref: string; status: string; kind: 'l3' | 'action' | 'l2'; summary: Json}
 export interface ReceiptSourceStatus {
@@ -55,13 +50,11 @@ export interface OutputConfig {
   tts?: TtsPort; maxAudioBytes?: number;
   maxEpochs?: number; maxTextBytes?: number; chunkChars?: number; maxJournalEntries?: number;
   listRunReceipts?: (context: OutputContext) => Promise<RunReceiptRead>;
-  resolveReceipt?: (ref: string, context: OutputContext) => Promise<ServiceReceipt | null>;
-  authorizeEvidence?: (ref: string, context: OutputContext) => Promise<boolean>;
 }
 export interface OpenReplyReceipt {
   receipt_ref: string; status: 'opened' | 'silent' | 'rejected' | 'failed'; reply_id: string | null;
   reply_epoch: number; route_version: string; authorized_targets: string[]; error_code: string | null;
-  phase: 'final_buffer'; receipt_refs: string[]; reply_mode?: AgentResult['reply_mode'];
+  phase: 'final_buffer'; reply_mode?: AgentResult['reply_mode']; say?: string;
 }
 export interface TextChunk {
   output_id: string; reply_id: string; reply_epoch: number; message_ref: string; run_id: string;
@@ -74,7 +67,7 @@ export interface VoiceChunk {
   text_range: {start: number; end: number}; final: boolean;
 }
 export interface TextDeliverySnapshot {text_chunk_count: number; pending_text_chunk_count: number; rendered_text_through_seq: number}
-export interface OutputResult extends AgentResult {failure_notice?: string; native_final_response?: NativeFinalResponse & {reply_epoch: number};receipt_sources: ReceiptSourceStatus[]; receipt_status: 'complete' | 'partial' | 'unknown'; receipt_error: string | null; receipt_refs: string[]; voice_status: 'none' | 'pending' | 'ready' | 'failed' | 'reconcile_required'; voice_error: string | null}
+export interface OutputResult extends AgentResult {failure_notice?: string; receipt_sources: ReceiptSourceStatus[]; receipt_status: 'complete' | 'partial' | 'unknown'; receipt_error: string | null; receipt_refs: string[]; voice_status: 'none' | 'pending' | 'ready' | 'failed' | 'reconcile_required'; voice_error: string | null}
 interface ReceiptSnapshot {sources?: ReceiptSourceStatus[]; services: ServiceReceipt[]; status: 'complete' | 'partial' | 'unknown'; error: string | null}
 interface VoiceAttempt {attempt: number; owner: string; status: 'claimed' | 'ready' | 'failed'; audio_ref: string; error: string | null; chunk?: VoiceChunk; chunks?: VoiceChunk[]}
 export interface OutputAck {
@@ -83,23 +76,25 @@ export interface OutputAck {
 }
 export interface OutputAckReceipt extends OutputAck {receipt_ref: string}
 export interface OutputCancelReceipt {receipt_ref: string; reply_epoch: number; status: 'interrupted'}
+const deliveryBinding=(principal_id:string,job_id:string):RunBinding=>({principal_id,run_id:`delivery:${digest([principal_id,job_id])}`});
 interface Entry {
-  operation: string; fingerprint: string; binding: string;
+  operation: string; fingerprint: string;
   textPublished?: {reply_epoch:number;seq:number};
   callDelivery?:{reply_epoch:number;accepted_at:string;via:'voice'|'text_notification'|'text'};
   delivery?: {reply_epoch:number; target:OutputContext['target']};
   open?: OpenReplyReceipt; services?: ServiceReceipt[]; evidence?: string[];
   admissionDefault?: true;
   voiceChunk?: VoiceChunk; voice?: VoiceAttempt; voiceRefusal?: {reply_epoch: number; error: string}; voiceAdmission?: {queued_at_ms: number}; receipts?: ReceiptSnapshot;
-  nativeFinalResponse?: NativeFinalResponse & {reply_epoch: number};
-  nativeBoundaryEvidence?: NativeFinalResponse;
-  result?: AgentResult; chunks?: TextChunk[]; nativeFingerprint?: string; ack?: OutputAckReceipt; cancel?: OutputCancelReceipt;
-  capabilityCheck?: CheckDecision & {voice_text: string; chunks: TextChunk[]};
+  result?: AgentResult; chunks?: TextChunk[]; ack?: OutputAckReceipt; cancel?: OutputCancelReceipt;
+  capabilityCheck?: CheckDecision;
 }
 // Owners of voice generations running in this process (registered with the in-memory job). The output journal stays the
 // only claim record; storage has a single process owner (main lock), so a claim whose owner is not live here was left
 // by a crashed or settled generation. Remote synthesis may already have incurred cost; takeover requires explicit retry.
 const liveVoiceOwners = new Set<string>();
+/** A say declared for text in a run that is not a call's result is one message to the owner; the run's final text stays internal.
+ *  A call's result keeps say for the live front and its final text for chat, and text_and_voice keeps say as its speech. */
+const textSay=(ctx:OutputContext,open?:OpenReplyReceipt)=>ctx.delivery!=='text_notification'&&open?.status==='opened'&&open.reply_mode==='text'&&!!open.say?.trim();
 interface State {capabilityCheck?: Entry['capabilityCheck']; delivery?: Entry['delivery']; entries: Entry[]; active?: Entry; sealed?: Entry; cancelled: number[]; accepted: number; rendered: number; voiceAccepted: number; played: number; voice?: VoiceAttempt; voiceRefusal?: Entry['voiceRefusal']; receipts?: ReceiptSnapshot; receiptRevision?: number}
 
 // NEW business owner: phase, durable replay and delivery evidence. Native messages/history remain Hermes-owned.
@@ -108,9 +103,31 @@ export class OutputAuthority {
   private readonly config: OutputConfig;
   private capability: CapabilityGateway | undefined;
   setCapabilityGateway(gateway: CapabilityGateway): void {this.capability = gateway;}
+  async recordDeliveryFailure(principal:string,job:string,code:string,at:string,delivery:ReturnType<typeof errandDeliveryFacts>['delivery']):Promise<void> {
+    const ledger=this.capability!.ledger,binding=deliveryBinding(principal,job);
+    const details='observations' in delivery?JSON.parse(delivery.reason!):delivery.reason;
+    const known=delivery.status==='not_delivered'||delivery.status==='delivered',facts=resultFacts(details,at,'投递服务');
+    const status=delivery.status==='not_delivered'?'未送达':delivery.status==='delivered'?'已送达':delivery.status==='body_sent_without_ack'?'已有正文发送，尚未确认':undefined;
+    const body=await ledger.source(binding,'diagnosis',receipt(delivery.status==='delivered'?'succeeded':known?'failed':'unknown',{
+      status:{reason_code:code,ended_at:at},effects:[effect('observe','报告','投递状态',known?'verified':'unknown',delivery.status)],
+      values:[...(status?[{key:'报告投递状态',value:status,unit:'text',provenance:'observed' as const,source:'投递服务',as_of:at}]:[]),
+        ...facts.values,...('body_complete' in delivery?[{key:'报告正文已全部发送',value:delivery.body_complete,unit:'none',
+        provenance:'observed' as const,source:'投递服务',as_of:at}]:[])],
+      unknowns:[...facts.unknowns,...(!known?[{about:'报告是否送达',why:'投递结果尚未确认'}]:[]),
+        ...(!('body_complete' in delivery)?[{about:'报告正文是否全部发送',why:'没有正文发送记录'}]:[])],
+      content:[{key:'投递诊断',text:delivery.reason?`投递服务记录的原因：${delivery.reason}`:`投递服务诊断代码：${code}`,provenance:'observed'}]}));
+    await ledger.admit(binding,{task_id:job,tool_call_id:'delivery',tool_name:'platform.delivery',args:{}},body);
+  }
+  async carryDeliveryFailure(binding:RunBinding,job:string):Promise<void> {
+    const ledger=this.capability!.ledger,records=await ledger.records(deliveryBinding(binding.principal_id,job));
+    if(records.length)await ledger.carry(binding,records);
+  }
   private timeline:((ctx:OutputContext,result:AgentResult)=>void)|undefined;
   setTimeline(publish:(ctx:OutputContext,result:AgentResult)=>void):void {this.timeline=publish;}
   private readonly synthesis = new Map<string, {task: Promise<void>; admitted: Promise<void>; abort: AbortController; dequeue: (release?: boolean) => void; settled: boolean; owner: string}>();
+  private readonly reportJobs = new Set<Promise<void>>();
+  private readonly reportChecks = new Map<string,Promise<void>>();
+  private readonly receiptJobs = new Map<string,Promise<void>>();
   private closing?: Promise<void>;
   private activeVoice = 0;
   private readonly voiceQueue: Array<() => void> = [];
@@ -139,33 +156,22 @@ export class OutputAuthority {
     };
   }
   get maxTextBytes():number {return this.config.maxTextBytes??262144;}
-  /** The transcript names a tool by its transport (`mcp__platform_ts__paios_open_reply`); the package catalog names the tool. */
-  private toolName(transport:string):string|undefined {return this.capability?this.capability.resolve(transport)?.tool.name:transport;}
   constructor(storage: StoragePort, config: OutputConfig = {}) {
     this.storage = storage; this.config = config;
     this.capability = config.capability;
   }
-  private binding(ctx: OutputContext): string {
-    id(ctx.principal_id); id(ctx.run_id); id(ctx.session_id); id(ctx.tool_call_id);
-    id(ctx.target.device_id); id(ctx.target.route_version); validateProcessed(ctx.d);
-    check(ctx.principal_id === ctx.d.principal_id, 'OUTPUT_PRINCIPAL_MISMATCH', 403);
-    check(['glasses','phone','watch','mac'].includes(ctx.target.device_type), 'INVALID_OUTPUT_TARGET');
-    return digest({principal_id: ctx.principal_id, run_id: ctx.run_id, session_id: ctx.session_id,
-      d: ctx.d, target: ctx.target});
-  }
   private scope(ctx: OutputContext): string {return digest({principal_id: ctx.principal_id, run_id: ctx.run_id});}
   private async state(ctx: OutputContext): Promise<State> {
-    const binding = this.binding(ctx);
     const state: State = {entries: [], cancelled: [], accepted: 0, rendered: 0, voiceAccepted: 0, played: 0};
     for (let seq = 0; seq < (this.config.maxJournalEntries ?? 1024); seq++) {
       let bytes: Uint8Array;
       try {bytes = await this.storage.read('output-journal', digest({scope: this.scope(ctx), seq}));}
       catch (error) {if ((error as NodeJS.ErrnoException).code === 'ENOENT') break; throw error;}
       const entry = JSON.parse(Buffer.from(bytes).toString('utf8')) as Entry;
-      check(entry.binding === binding, 'OUTPUT_CONTEXT_CONFLICT', 409);
       state.entries.push(entry);
       if (entry.delivery) state.delivery = entry.delivery;
-      if (entry.open) {state.active = entry; state.accepted = 0; state.rendered = 0; state.voiceAccepted = 0; state.played = 0; delete state.voice; delete state.voiceRefusal;}
+      // A declaration that opens nothing neither replaces nor withdraws a text say already declared.
+      if (entry.open && (entry.open.status === 'opened' || !textSay(ctx,state.active?.open))) {state.active = entry; state.accepted = 0; state.rendered = 0; state.voiceAccepted = 0; state.played = 0; delete state.voice; delete state.voiceRefusal;}
       if (entry.result) state.sealed = entry;
       if (entry.capabilityCheck) state.capabilityCheck = entry.capabilityCheck;
       if (entry.voice) {state.voice = {...entry.voice, chunks: entry.voice.chunks ?? (entry.voice.chunk ? [entry.voice.chunk] : state.voice?.attempt === entry.voice.attempt ? state.voice.chunks ?? [] : [])}; delete state.voiceRefusal;}
@@ -189,11 +195,11 @@ export class OutputAuthority {
       const state = await this.state(ctx);
       const fingerprint = typeof fingerprintSource === 'function' ? fingerprintSource(state) : fingerprintSource;
       const replay = state.entries.find(e => e.operation === operation);
-      if (replay) {check(replay.fingerprint === fingerprint, 'OUTPUT_REPLAY_CONFLICT', 409); return replay;}
+      if (replay) {if(operation!=='seal'&&!operation.startsWith('open:'))check(replay.fingerprint === fingerprint, 'OUTPUT_REPLAY_CONFLICT', 409); return replay;}
       // A failed generation and an interruption must remain recordable at the journal boundary.
       const reserve = operation.startsWith('voice-finish:') ? 1 : operation.startsWith('cancel:') ? 0 : 2;
       check(state.entries.length < (this.config.maxJournalEntries ?? 1024) - reserve, 'OUTPUT_JOURNAL_FULL', 429);
-      const entry = {...await build(state), operation, fingerprint, binding: this.binding(ctx)};
+      const entry = {...await build(state), operation, fingerprint};
       const bytes = Buffer.from(canonical(entry));
       const stored = await this.storage.publish('output-journal', digest({scope: this.scope(ctx), seq: state.entries.length}), bytes);
       if (Buffer.from(stored).equals(bytes)) return entry;
@@ -202,21 +208,14 @@ export class OutputAuthority {
   }
   // Errand completion selects its outreach recipient once, independently of the immutable input route.
   async selectErrandRecipient(ctx:OutputContext,target:OutputContext['target']):Promise<OutputContext['target']> {
-    check(ctx.d.origin==='device_observation' && (ctx.d.content.app_event as {kind?:string}|undefined)?.kind==='errand_result',
-      'OUTPUT_ERRAND_REQUIRED',403);
     const current=await this.state(ctx);
     if(current.delivery)return structuredClone(current.delivery.target);
-    target=structuredClone(target);id(target.device_id);id(target.route_version);
-    check(['glasses','phone','watch','mac'].includes(target.device_type) && Array.isArray(target.output_modes) &&
-      target.output_modes.every(mode=>['text','voice','text_and_voice'].includes(mode)), 'INVALID_OUTPUT_TARGET');
+    target=structuredClone(target);
     const entry=await this.transact(ctx,'errand-recipient',digest(target),async state=>{
       const result=state.sealed?.result;
       check(result,'SEALED_TEXT_NOT_AVAILABLE',409);
       check(!state.entries.some(entry=>entry.ack),'OUTPUT_DELIVERY_ALREADY_STARTED',409);
-      const modes=result.reply_mode==='none'?[]:result.reply_mode==='text_and_voice'?['text','voice']:[result.reply_mode];
-      check(modes.every(mode=>target.output_modes.includes(mode)),
-        'OUTPUT_MODE_DENIED',403);
-      return {operation:'',fingerprint:'',binding:'',delivery:{reply_epoch:result.reply_epoch,target}};
+      return {operation:'',fingerprint:'',delivery:{reply_epoch:result.reply_epoch,target}};
     });
     return structuredClone(entry.delivery!.target);
   }
@@ -235,7 +234,7 @@ export class OutputAuthority {
       route_version:delivery.target.route_version} : chunk;
   }
   private textChunksIn(state:State):TextChunk[] {
-    return (state.capabilityCheck?.chunks ?? state.sealed?.chunks ?? []).map(chunk=>this.deliveryChunk(state,chunk));
+    return (state.sealed?.chunks ?? []).map(chunk=>this.deliveryChunk(state,chunk));
   }
   async open(ctx: OutputContext, args: OpenReplyRequest): Promise<OpenReplyReceipt> {
     return (await this.declare(ctx,args))!;
@@ -248,83 +247,59 @@ export class OutputAuthority {
   private async declare(ctx:OutputContext,args:OpenReplyRequest,admissionDefault=false):Promise<OpenReplyReceipt|undefined> {
     check(args && typeof args === 'object' && !Array.isArray(args) &&
       [Object.prototype, null].includes(Object.getPrototypeOf(args)), 'INVALID_OPEN_REPLY');
-    args = {...args};
-    for (const field of ['target_aliases', 'output_modes', 'receipt_refs', 'evidence_refs'] as const) {
-      const values = args[field];
-      check(values === undefined || Array.isArray(values) && values.length <= 64 &&
-        values.every(value => typeof value === 'string' && value.length <= 512), 'INVALID_OPEN_REPLY');
-      if (values !== undefined) args[field] = [...values];
-    }
+    check(args.say === undefined || typeof args.say === 'string' && Buffer.byteLength(args.say) <= this.maxTextBytes, 'INVALID_OPEN_REPLY');
+    args = {reply_mode:args.reply_mode,...(args.say===undefined?{}:{say:args.say})};
     const entry = await this.transact(ctx, admissionDefault?'admission-open':`open:${ctx.tool_call_id}`, digest(args), async state => {
       // Restoring an admitted run never replaces a model declaration or a sealed result.
-      if(admissionDefault&&(state.active||state.sealed))return {operation:'',fingerprint:'',binding:''};
+      if(admissionDefault&&(state.active||state.sealed))return {operation:'',fingerprint:''};
       check(!state.sealed, 'OUTPUT_ALREADY_SEALED', 409);
       // The admission default is replaced by the first model phase before any text is sealed.
       const epochs=state.entries.flatMap(e=>e.open&&!e.admissionDefault?[e.open.reply_epoch]:[]);
       const epoch = Math.max(0,...epochs,...state.cancelled) + 1;
-      check(epoch <= (this.config.maxEpochs ?? 8), 'OUTPUT_EPOCH_LIMIT', 429);
-      const refs = args.receipt_refs ?? [];
-      const evidence = args.evidence_refs ?? [];
-      const services: ServiceReceipt[] = [];
+      // The guard bounds replies that can reach the owner; a silent declaration sends nothing and never uses it up.
+      check(args.reply_mode === 'none' || state.entries.filter(e=>e.open?.status==='opened'&&!e.admissionDefault).length < (this.config.maxEpochs ?? 8),
+        'OUTPUT_EPOCH_LIMIT', 429);
       let error: string | null = null;
-      const allowedKeys = ['reply_mode','target_aliases','output_modes','receipt_refs','evidence_refs','continuity_ref'];
-      if (Object.keys(args).some(key => !allowedKeys.includes(key))) error = 'OUTPUT_ARGUMENT_UNSUPPORTED';
       if (!['none','text','voice','text_and_voice'].includes(args.reply_mode)) error = 'INVALID_REPLY_MODE';
-      if ((args.target_aliases ?? ['source']).some(alias => alias !== 'source')) error = 'OUTPUT_TARGET_DENIED';
       const requestedModes = args.reply_mode === 'none' ? [] : args.reply_mode === 'text_and_voice' ? ['text','voice'] : [args.reply_mode];
       // The host may select notification text without rewriting the captured route or old journal binding.
       const availableModes=ctx.delivery==='text_notification'?['text']:ctx.target.output_modes;
       const replyMode = requestedModes.includes('voice') && !availableModes.includes('voice') &&
         availableModes.includes('text') ? 'text' : args.reply_mode;
       const expectedModes = replyMode === 'none' ? [] : replyMode === 'text_and_voice' ? ['text','voice'] : [replyMode];
-      const modes = args.output_modes ?? requestedModes;
-      if (expectedModes.some(mode => !availableModes.includes(mode)) ||
-        canonical([...modes].sort()) !== canonical([...requestedModes].sort())) error = 'OUTPUT_MODE_DENIED';
-      if (args.reply_mode !== 'none' && args.target_aliases?.length === 0) error = 'OUTPUT_TARGET_DENIED';
-      if (args.reply_mode === 'none' && errandReportRequired(ctx.d)) error = 'ERRAND_REPORT_REQUIRED';
+      if (expectedModes.some(mode => !availableModes.includes(mode))) error = 'OUTPUT_MODE_DENIED';
       if ((replyMode === 'voice' || replyMode === 'text_and_voice') && !this.config.tts) error = 'TTS_NOT_CONFIGURED';
-      for (const ref of refs) {
-        let receipt: ServiceReceipt | null | undefined;
-        try {receipt = await this.config.resolveReceipt?.(ref, ctx);}
-        catch {error = 'OUTPUT_RECEIPT_SERVICE_UNAVAILABLE';}
-        if (!receipt || receipt.receipt_ref !== ref) error = 'OUTPUT_RECEIPT_UNVERIFIED';
-        else services.push(receipt);
-      }
-      for (const ref of evidence) {
-        if (ref === ctx.d.raw_ref) continue;
-        let authorized = false;
-        try {authorized = await this.config.authorizeEvidence?.(ref, ctx) ?? false;} catch { /* fail closed */ }
-        if (!authorized) error = 'OUTPUT_EVIDENCE_DENIED';
-      }
-      if (args.continuity_ref && args.continuity_ref !== ctx.d.continuation?.continuity_ref) error = 'OUTPUT_CONTINUITY_DENIED';
       const replyId = args.reply_mode === 'none' || error ? null : `reply:${digest({scope: this.scope(ctx), epoch})}`;
       const receipt: OpenReplyReceipt = {receipt_ref: `out:${digest({scope: this.scope(ctx), tool: ctx.tool_call_id})}`,
         status: error ? (error === 'TTS_NOT_CONFIGURED' ? 'failed' : 'rejected') : args.reply_mode === 'none' ? 'silent' : 'opened',
         reply_id: replyId, reply_epoch: epoch, route_version: ctx.target.route_version,
         authorized_targets: error || args.reply_mode === 'none' ? [] : [ctx.target.device_id],
-        error_code: error, phase: 'final_buffer', reply_mode: replyMode, receipt_refs: services.map(r => r.receipt_ref)};
-      return {operation: '', fingerprint: '', binding: '', open: receipt, services, evidence: error ? [] : evidence,
+        error_code: error, phase: 'final_buffer', reply_mode: replyMode, say:args.say ?? ''};
+      return {operation: '', fingerprint: '', open: receipt,
         ...(admissionDefault?{admissionDefault:true as const}:{})};
     });
     return entry.open!;
   }
   // Model-facing OPEN view. The full receipt remains in the authoritative journal.
-  async openForModel(ctx: OutputContext, args: OpenReplyRequest): Promise<Pick<OpenReplyReceipt, 'status' | 'error_code'>> {
+  async openForModel(ctx: OutputContext, args: OpenReplyRequest): Promise<Pick<OpenReplyReceipt, 'status' | 'error_code'> & {next?: string}> {
+    // A declaration lasts until replaced, so silence over silence changes nothing; the model was waiting inside the turn,
+    // holding the session while finished subagents could not be delivered (11-08). Not journaled: the run stays silent.
+    const last = (await this.state(ctx)).entries.findLast(entry => entry.open && !entry.admissionDefault);
+    if (args?.reply_mode === 'none' && last?.open?.status === 'silent' && last.operation !== `open:${ctx.tool_call_id}`)
+      return {status: 'rejected', error_code: 'OUTPUT_ALREADY_SILENT', next: '这一轮已经声明过静默。没有新内容要说就直接结束这一轮（不再调用工具）；子代理的结果会在这一轮结束后自动作为新的一轮送到你这里。'};
     const receipt = await this.open(ctx, args);
-    return {status: receipt.status, error_code: receipt.error_code};
+    return receipt.status === 'opened' && !!receipt.say?.trim()
+      ? {status: receipt.status, error_code: receipt.error_code, next: '已声明，say 会在这一轮结束时送达。没有别的话要说，就直接结束这一轮，不需要再声明 none。'}
+      : {status: receipt.status, error_code: receipt.error_code};
   }
-  private native(ctx: OutputContext, native: NativeRun): void {
-    check(native.run_id === ctx.run_id && nativeConversationSession(native) === (ctx.native_session_id ?? ctx.session_id), 'OUTPUT_NATIVE_BINDING_MISMATCH', 403);
-    check(NATIVE_TERMINAL_STATUSES.has(native.status), 'OUTPUT_NATIVE_NOT_TERMINAL', 409);
-  }
-  private allChunks(ctx: OutputContext, result: AgentResult, proof?: NativeFinalResponse): TextChunk[] {
+  private allChunks(ctx: OutputContext, result: AgentResult): TextChunk[] {
     if (!result.reply_id || result.reply_status !== 'complete' || !['text','text_and_voice'].includes(result.reply_mode)) return [];
     const text = Array.from(result.reply_text);
     const size = this.config.chunkChars ?? 1024;
     const chunks: TextChunk[] = [];
     for (let start = 0; start < text.length; start += size) chunks.push({
       output_id: `output:${digest({reply_id: result.reply_id})}`, reply_id: result.reply_id,
-      reply_epoch: result.reply_epoch, message_ref: proof ? `native-message:${proof.session_id}:${proof.message_id}` : `native-final:${ctx.run_id}`, run_id: ctx.run_id,
+      reply_epoch: result.reply_epoch, message_ref: `native-final:${ctx.run_id}`, run_id: ctx.run_id,
       event_id: ctx.d.event_id, target_device_id: ctx.target.device_id, route_version: ctx.target.route_version,
       seq: chunks.length + 1, text: text.slice(start, start + size).join(''), final: start + size >= text.length});
     return chunks;
@@ -404,7 +379,7 @@ export class OutputAuthority {
       const fingerprint = digest(snapshot);
       if (state.receipts && digest(state.receipts) === fingerprint) return state.receipts;
       check(state.entries.length < (this.config.maxJournalEntries ?? 1024) - 2, 'OUTPUT_JOURNAL_FULL', 429);
-      const entry: Entry = {operation: `receipts:${state.entries.length}`, fingerprint, binding: this.binding(ctx), receipts: snapshot};
+      const entry: Entry = {operation: `receipts:${state.entries.length}`, fingerprint, receipts: snapshot};
       const bytes = Buffer.from(canonical(entry));
       const stored = await this.storage.publish('output-journal', digest({scope: this.scope(ctx), seq: state.entries.length}), bytes);
       if (Buffer.from(stored).equals(bytes)) return snapshot;
@@ -413,14 +388,6 @@ export class OutputAuthority {
   }
   // Fixed ride/navigation plumbing owns these words. prompt:* identifies OUT, never a native run.
   async sealFixedPrompt(ctx:OutputContext,text:string):Promise<OutputResult> {
-    this.binding(ctx);
-    const app=ctx.d.content.app_event;
-    check(ctx.d.origin==='device_observation' && ctx.d.media_type==='app_event' && app &&
-      typeof app==='object' && !Array.isArray(app) && app.kind==='move_say' &&
-      (app.prompt_kind==='nav_prompt' || app.prompt_kind==='hr_alert') && app.text===text,
-      'OUTPUT_FIXED_PROMPT_SOURCE_DENIED',403);
-    check(ctx.target.device_type==='glasses' && ctx.run_id===`prompt:${digest({principal_id:ctx.principal_id,processed_event_id:ctx.d.processed_event_id})}`,
-      'OUTPUT_FIXED_PROMPT_BINDING_DENIED',403);
     check(typeof text==='string' && text.trim().length>0 && Buffer.byteLength(text)<=(this.config.maxTextBytes ?? 262144),
       'OUTPUT_FIXED_PROMPT_TEXT_INVALID');
     if(!(await this.state(ctx)).sealed)await this.open(ctx,{reply_mode:'voice'});
@@ -431,13 +398,13 @@ export class OutputAuthority {
       const result:AgentResult={schema_version:'paios.result.v1',processed_event_id:ctx.d.processed_event_id,
         event_id:ctx.d.event_id,session_id:ctx.session_id,run_id:ctx.run_id,consumed_revision:ctx.d.revision,result_revision:1,
         reply_id:open?.reply_id ?? null,reply_epoch:open?.reply_epoch ?? 0,
-        reply_phase:cancelled?'interrupted':success?'sealed':'failed',reply_mode:success?'voice':'none',reply_text:success?text:'',
+        reply_phase:cancelled?'interrupted':success?'sealed':'failed',reply_mode:success?'voice':'none',reply_text:success?text:'',say:'',
         output_plan:success?[{target_device_id:ctx.target.device_id,device_type:ctx.target.device_type,
           output_modes:['voice'],route_version:ctx.target.route_version}]:[],
         l3_updates:[],actions:[],l2_updates:[],evidence_refs:[ctx.d.raw_ref],warnings:open?.error_code?[open.error_code]:[],
         run_status:'not_applicable',reply_status:cancelled?'partial':success?'complete':'failed',delivery_status:'unknown',
         result_status:cancelled?'interrupted':success?'completed':'failed'};
-      return {operation:'',fingerprint:'',binding:'',result,chunks:[],receipts:{sources:[],services:[],status:'complete',error:null}};
+      return {operation:'',fingerprint:'',result,chunks:[],receipts:{sources:[],services:[],status:'complete',error:null}};
     });
     const state=await this.state(ctx),result=entry.result!;
     if(!this.closing && !state.cancelled.includes(result.reply_epoch) && result.result_status==='completed' &&
@@ -445,40 +412,24 @@ export class OutputAuthority {
     return (await this.readFinalized(ctx)).result;
   }
   async seal(ctx: OutputContext, native: NativeRun): Promise<OutputResult> {
-    this.native(ctx, native);
-    const receipts = await this.refreshReceipts(ctx);
-    const nativeFingerprint = (state: State) => {
-      const sealed = state.entries.find(entry => entry.operation === 'seal');
-      const priorProof = sealed?.nativeBoundaryEvidence;
-      return digest({status: native.status, output: native.output ?? null, turn_exit_reason: native.turn_exit_reason ?? null,
-        ...(state.active?.open?.status === 'silent' ? {} : {proof: native.native_final_response ?? priorProof ?? null,
-          proof_error: (priorProof || (native.native_final_response_error ? undefined : native.native_final_response ?? undefined)) ? null : native.native_final_response_error ?? null})});
-    };
-    const entry = await this.transact(ctx, 'seal', nativeFingerprint, async state => {
+    check(NATIVE_TERMINAL_STATUSES.has(native.status), 'OUTPUT_NATIVE_NOT_TERMINAL', 409);
+    const entry = await this.transact(ctx, 'seal', digest({status:native.status,output:native.output??null}), async state => {
+      const receipts:ReceiptSnapshot=state.receipts??{sources:[],services:[],status:'unknown',
+        error:this.config.listRunReceipts?null:'RUN_RECEIPTS_SOURCE_NOT_CONFIGURED'};
       const active = state.active;
       const open = active?.open;
       const silent = open?.status === 'silent';
-      const validText = typeof native.output === 'string' && native.output.trim().length > 0 &&
-        Buffer.byteLength(native.output) <= (this.config.maxTextBytes ?? 262144);
-      const suppliedProof = !silent && ('native_final_response' in native || 'native_final_response_error' in native);
-      const supplied = silent ? undefined : (native.native_final_response_error ? undefined : native.native_final_response ?? undefined);
-      // The transcript proof is evidence only: a completed run with an opened reply and text is delivered (L04).
-      const proofMismatch = suppliedProof && !supplied;
-      const phaseExpired = !state.entries.some(entry=>entry.operation==='admission-open') && open?.status === 'opened' && supplied !== undefined &&
-        (this.toolName(supplied.after_tool_name) !== 'paios_open_reply' || active?.operation !== `open:${supplied.after_tool_call_id}` ||
-          supplied.previous_message_role !== 'tool' || supplied.previous_message_id !== supplied.last_tool_message_id);
-      if (proofMismatch || phaseExpired) console.warn('SEAL_PROOF_MISMATCH', ctx.run_id, proofMismatch ? 'binding' : 'phase');
-      const proof = phaseExpired ? undefined : supplied;
+      const says = state.entries.flatMap(e => textSay(ctx,e.open) ? [e.open!.say!] : []), text = says.length ? says.join('\n\n') : native.output;
+      const validText = typeof text === 'string' && text.trim().length > 0 &&
+        Buffer.byteLength(text) <= (this.config.maxTextBytes ?? 262144);
       const cancelled = !!open && state.cancelled.includes(open.reply_epoch);
       const interrupted = cancelled || ['cancelled','canceled','interrupted'].includes(native.status);
       const turnLimited = native.status === 'failed' && /^max_iterations_reached\(\d+\/\d+\)$/u.test(native.turn_exit_reason ?? '');
       const success = !cancelled && (native.status === 'completed' && silent ||
-        (native.status === 'completed' || turnLimited && !!proof) && open?.status === 'opened' && validText);
+        (native.status === 'completed' || turnLimited) && open?.status === 'opened' && validText);
       const services = receipts.services;
-      const warnings = [proof ? 'FINAL_BUFFER_DURABLE_ASSISTANT_BOUNDARY' : 'FINAL_BUFFER_NO_VERIFIED_MESSAGE_BOUNDARY'];
+      const warnings:string[] = [];
       if (turnLimited) warnings.push('NATIVE_TURN_LIMIT_REACHED');
-      if (proofMismatch) warnings.push('NATIVE_FINAL_RESPONSE_BINDING_MISMATCH');
-      if (phaseExpired) warnings.push('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY');
       if (!open) warnings.push('OPEN_REQUIRED');
       if (open?.error_code) warnings.push(open.error_code);
       if (open?.status === 'opened' && !validText) warnings.push('NATIVE_FINAL_TEXT_MISSING_OR_OVERSIZE');
@@ -487,7 +438,8 @@ export class OutputAuthority {
         result_revision: 1, reply_id: open?.reply_id ?? null, reply_epoch: open?.reply_epoch ?? 0,
         reply_phase: interrupted ? 'interrupted' : success ? 'sealed' : 'failed',
         reply_mode: silent ? 'none' : open?.status === 'opened' ? open.reply_mode ?? 'text' : 'none',
-        reply_text: success && !silent ? native.output! : '',
+        reply_text: success && !silent ? text! : '', ...(success && says.length > 1 ? {says} : {}),
+        say: success && !silent && !interrupted ? open?.say ?? '' : '',
         output_plan: success && !silent ? [{target_device_id: ctx.target.device_id, device_type: ctx.target.device_type,
           output_modes: open?.reply_mode === 'voice' ? ['voice'] : open?.reply_mode === 'text_and_voice' ? ['text','voice'] : ['text'], route_version: ctx.target.route_version}] : [],
         l3_updates: services.filter(r => r.kind === 'l3').map(r => r.summary),
@@ -495,23 +447,24 @@ export class OutputAuthority {
         l2_updates: services.filter(r => r.kind === 'l2').map(r => r.summary), evidence_refs: active?.evidence ?? [], warnings,
         run_status: native.status, reply_status: interrupted ? 'partial' : success ? silent ? 'none' : 'complete' : 'failed',
         delivery_status: 'unknown', result_status: interrupted ? 'interrupted' : success ? 'completed' : 'failed'};
-      return {operation: '', fingerprint: '', binding: '', result, chunks: this.allChunks(ctx, result, proof), nativeFingerprint: nativeFingerprint(state),
-        ...(proof ? {nativeBoundaryEvidence: proof} : {}),
-        ...(proof && success ? {nativeFinalResponse: {...proof, reply_epoch: open!.reply_epoch}} : {})};
+      return {operation: '', fingerprint: '', result, chunks: this.allChunks(ctx, result),
+        ...(state.receipts?{}:{receipts})};
     });
-    await this.checkCapability(ctx, entry);
+    this.scheduleReceiptRefresh(ctx);
+    this.scheduleReportCheck(ctx,entry);
     let state = await this.state(ctx);
+    let result=this.resultProjection(ctx,entry,state,state.receipts!);
+    this.timeline?.(ctx,result);
     if (!this.closing && !state.cancelled.includes(entry.result!.reply_epoch) && entry.result!.result_status === 'completed' &&
       ['voice','text_and_voice'].includes(entry.result!.reply_mode) && !state.voiceRefusal && !['ready','failed'].includes(state.voice?.status ?? '')) {
-      await this.requestVoice(ctx, {...entry.result!, reply_text: state.capabilityCheck?.voice_text ?? entry.result!.reply_text});
+      await this.requestVoice(ctx, entry.result!);
       state = await this.state(ctx);
+      result=this.resultProjection(ctx,entry,state,state.receipts!);
     }
-    const result=this.resultProjection(ctx,entry,state,receipts);
-    this.timeline?.(ctx,result);
     return result;
   }
   private resultProjection(ctx: OutputContext, entry: Entry, state: State, receipts: ReceiptSnapshot): OutputResult {
-    const result: OutputResult = {...entry.result!, ...(entry.nativeFinalResponse ? {native_final_response: structuredClone(entry.nativeFinalResponse)} : {}), receipt_sources: receipts.sources ?? [], receipt_status: receipts.status, receipt_error: receipts.error,
+    const result: OutputResult = {...entry.result!, say:entry.result!.say ?? '', receipt_sources: receipts.sources ?? [], receipt_status: receipts.status, receipt_error: receipts.error,
       receipt_refs: receipts.services.map(r => r.receipt_ref), voice_status: 'none', voice_error: null, warnings: [...entry.result!.warnings],
       result_revision: state.receiptRevision ?? 1,
       l3_updates: receipts.services.filter(r => r.kind === 'l3').map(r => r.summary),
@@ -528,9 +481,7 @@ export class OutputAuthority {
       route_version:state.delivery!.target.route_version}));
     if (receipts.error) {
       result.warnings.push(receipts.error);
-      if (receipts.error !== 'RUN_RECEIPTS_SOURCE_NOT_CONFIGURED' && result.result_status === 'completed') result.result_status = 'failed';
     }
-    if (state.capabilityCheck) result.reply_text = state.capabilityCheck.text;
     const count = this.textChunksIn(state).length;
     const wantsVoice = ['voice','text_and_voice'].includes(result.reply_mode);
     if (wantsVoice) {
@@ -541,6 +492,7 @@ export class OutputAuthority {
       if (result.voice_error) result.warnings.push(result.voice_error);
     }
     if (state.cancelled.includes(result.reply_epoch)) {result.reply_phase = 'interrupted'; result.reply_status = 'partial'; result.result_status = 'interrupted';}
+    if (result.reply_phase !== 'sealed' || result.result_status !== 'completed' || result.reply_mode === 'none') result.say = '';
     const textDone = count === 0 || state.rendered >= count;
     const voiceDone = !wantsVoice || state.voice?.status === 'ready' && state.played >= this.voiceChunksIn(state).length;
     result.delivery_status = wantsVoice && voiceDone && textDone ? 'played' : !wantsVoice && count > 0 && textDone ? 'rendered' :
@@ -553,33 +505,33 @@ export class OutputAuthority {
   }
   async textDelivery(ctx: OutputContext): Promise<TextDeliverySnapshot> {return this.textSnapshot(await this.state(ctx));}
   async textPublished(ctx:OutputContext,chunk:TextChunk):Promise<void> {
+    let scheduled=false;
     await this.transact(ctx,`text-published:${chunk.reply_epoch}:${chunk.seq}`,digest(chunk),async state=>{
       const chunks = this.textChunksIn(state);
       check(chunks.some(value=>value.reply_epoch===chunk.reply_epoch&&value.seq===chunk.seq&&value.output_id===chunk.output_id),
         'OUTPUT_CHUNK_NOT_FOUND',409);
-      if (this.capability && state.capabilityCheck) {
-        const published = new Set([chunk.seq, ...state.entries.flatMap(entry=>
-          entry.textPublished?.reply_epoch===chunk.reply_epoch?[entry.textPublished.seq]:[])]);
-        // Match complete facts only within contiguous published spans; never join across an unsent chunk.
-        const spans: string[] = [];
-        let previous = 0;
-        for (const formal of chunks.filter(value=>value.reply_epoch===chunk.reply_epoch && published.has(value.seq))) {
-          if (formal.seq !== previous + 1 || !spans.length) spans.push('');
-          spans[spans.length - 1] += formal.text;
-          previous = formal.seq;
-        }
-        const facts = state.capabilityCheck.facts;
-        const carried = facts.filter(fact=>spans.some(text=>factCarried(fact,text,'text',facts))).map(fact=>fact.id);
-        // Actual send precedes this trusted callback. Persist truth first: journal failure cannot undo publication.
-        if (carried.length) await this.capability.ledger.published(ctx.principal_id, carried, `out-publication:${digest({
-          run_id:ctx.run_id,output_id:chunk.output_id,reply_epoch:chunk.reply_epoch,seq:chunk.seq})}`);
-      }
-      return {operation:'',fingerprint:'',binding:'',textPublished:{reply_epoch:chunk.reply_epoch,seq:chunk.seq}};
+      this.scheduleReportDelivery(ctx,chunk);scheduled=true;
+      return {operation:'',fingerprint:'',textPublished:{reply_epoch:chunk.reply_epoch,seq:chunk.seq}};
     });
+    if(!scheduled)this.scheduleReportDelivery(ctx,chunk);
   }
   async textPublication(ctx:OutputContext) {
     const state=await this.state(ctx),epoch=state.sealed?.result?.reply_epoch;
     return {...this.textSnapshot(state),accepted_text_through_seq:state.accepted,published_text_through_seq:Math.max(0,...state.entries.flatMap(entry=>entry.textPublished&&entry.textPublished.reply_epoch===epoch?[entry.textPublished.seq]:[]))};
+  }
+  /** Source references for the sealed epoch; publication and accepted ACKs do not prove rendering or playback. */
+  async errandReferences(ctx:OutputContext):Promise<{reply_epoch:number;publication_refs:string[];acknowledgements:OutputAckReceipt[];
+    call_delivery?:{ref:string;via:'voice'|'text_notification'|'text'}}> {
+    const state=await this.state(ctx),epoch=state.sealed?.result?.reply_epoch;
+    check(epoch!==undefined,'SEALED_TEXT_NOT_AVAILABLE',409);
+    const publication_refs:string[]=[],acknowledgements:OutputAckReceipt[]=[];
+    let call_delivery:{ref:string;via:'voice'|'text_notification'|'text'}|undefined;
+    for(const [seq,entry] of state.entries.entries()){
+      if(entry.textPublished?.reply_epoch===epoch)publication_refs.push(`output-journal:${digest({scope:this.scope(ctx),seq})}`);
+      if(entry.ack?.reply_epoch===epoch)acknowledgements.push(entry.ack);
+      if(entry.callDelivery?.reply_epoch===epoch)call_delivery={ref:`output-journal:${digest({scope:this.scope(ctx),seq})}`,via:entry.callDelivery.via};
+    }
+    return {reply_epoch:epoch,publication_refs,acknowledgements,...(call_delivery?{call_delivery}:{})};
   }
   // Read only: receipt coverage is the last journal snapshot, not a new authority lookup.
   async readSealedText(ctx: OutputContext) {return this.readFinalText(ctx,true);}
@@ -592,13 +544,14 @@ export class OutputAuthority {
   }
   private async readFinalSnapshot(ctx:OutputContext,replay:boolean) {
     const initial=await this.state(ctx);
-    if(initial.sealed?.operation==='seal')await this.checkCapability(ctx,initial.sealed);
+    if(initial.sealed?.operation==='seal'&&!initial.capabilityCheck)this.scheduleReportCheck(ctx,initial.sealed);
     const state=await this.state(ctx),entry=state.sealed;
     check(entry?.result && entry.chunks && state.receipts, 'SEALED_TEXT_NOT_AVAILABLE', 409);
     if(replay) check(state.active?.open?.reply_epoch === entry.result.reply_epoch && !state.cancelled.includes(entry.result.reply_epoch),
       'SEALED_TEXT_OLD_EPOCH', 409);
     if(replay) check(entry.result.reply_phase === 'sealed', 'SEALED_TEXT_NOT_AVAILABLE', 409);
-    const voice_chunks=!state.cancelled.includes(entry.result.reply_epoch)?this.voiceChunksIn(state).filter(chunk=>chunk.seq>state.played):[];
+    const spoken=state.entries.some(row=>row.callDelivery?.reply_epoch===entry.result!.reply_epoch&&row.callDelivery.via==='voice');
+    const voice_chunks=!spoken&&!state.cancelled.includes(entry.result.reply_epoch)?this.voiceChunksIn(state).filter(chunk=>chunk.seq>state.played):[];
     const result=this.resultProjection(ctx,entry,state,state.receipts);
     return {result,chunks:state.cancelled.includes(entry.result.reply_epoch) ? [] : this.textChunksIn(state),
       voice_chunks,pending_voice_chunk_count:voice_chunks.length,
@@ -610,15 +563,15 @@ export class OutputAuthority {
     if (state.cancelled.includes(result.reply_epoch)) return [];
     return this.textChunksIn(state).filter(chunk => chunk.seq > state.rendered);
   }
-  async callResultDelivered(ctx:OutputContext):Promise<boolean> {
+  async callResultDelivered(ctx:OutputContext):Promise<'voice'|'text_notification'|'text'|undefined> {
     const state=await this.state(ctx),epoch=state.sealed?.result?.reply_epoch;
-    return epoch!==undefined&&state.entries.some(entry=>entry.callDelivery?.reply_epoch===epoch);
+    return state.entries.find(entry=>entry.callDelivery?.reply_epoch===epoch)?.callDelivery?.via;
   }
   /** Accepted delivery for this sealed epoch; text publication is not a render or read ACK. */
   async recordCallResultDelivery(ctx:OutputContext,via:'voice'|'text_notification'|'text'):Promise<void> {
     await this.transact(ctx,'call-result-delivered',state=>digest({epoch:state.sealed?.result?.reply_epoch,via}),async state=>{
       check(state.sealed?.result,'SEALED_TEXT_NOT_AVAILABLE',409);
-      return {operation:'',fingerprint:'',binding:'',callDelivery:{reply_epoch:state.sealed.result.reply_epoch,accepted_at:new Date().toISOString(),via}};
+      return {operation:'',fingerprint:'',callDelivery:{reply_epoch:state.sealed.result.reply_epoch,accepted_at:new Date().toISOString(),via}};
     });
   }
   async ack(ctx: OutputContext, input: unknown): Promise<OutputAckReceipt> {
@@ -645,20 +598,38 @@ export class OutputAuthority {
       check(Number.isSafeInteger(request.highest_contiguous_seq) && request.highest_contiguous_seq > 0 &&
         request.highest_contiguous_seq <= chunks.length, 'OUTPUT_ACK_SEQUENCE_INVALID');
       check(request.highest_contiguous_seq >= (request.status === 'rendered' ? state.rendered : request.status === 'played' ? state.played : isVoice ? state.voiceAccepted : state.accepted), 'OUTPUT_ACK_REGRESSION', 409);
-      return {operation: '', fingerprint: '', binding: '', ack: {...request, receipt_ref: `out-ack:${digest(request)}`}};
+      return {operation: '', fingerprint: '', ack: {...request, receipt_ref: `out-ack:${digest(request)}`}};
     });
     // Even duplicate ACKs cannot reopen a cancelled epoch.
     const state = await this.state(ctx);
     check(!state.cancelled.includes(request.reply_epoch), 'OUTPUT_ACK_OLD_EPOCH', 409);
-    if(this.capability && state.capabilityCheck && request.status!=='accepted') {
-      const isVoice=request.status==='played', chunks=isVoice?this.voiceChunksIn(state):this.textChunksIn(state);
-      const carried=isVoice ? (request.highest_contiguous_seq===chunks.length ? state.capabilityCheck.voice_text : '') :
-        this.textChunksIn(state).filter(chunk=>chunk.seq<=request.highest_contiguous_seq).map(chunk=>chunk.text).join('');
-      const facts=state.capabilityCheck.facts.filter(fact=>factCarried(fact,carried,isVoice?'voice':'text',state.capabilityCheck!.facts)).map(fact=>fact.id);
-      await this.capability.ledger.delivered(ctx.principal_id,facts,entry.ack!.receipt_ref);
-    }
+    if(request.status!=='accepted')this.scheduleReportDelivery(ctx);
     if(state.sealed?.result&&state.receipts)this.timeline?.(ctx,this.resultProjection(ctx,state.sealed,state,state.receipts));
     return entry.ack!;
+  }
+  private scheduleReportCheck(ctx:OutputContext,sealed:Entry):void {
+    const key=this.scope(ctx);
+    if(!this.capability||this.closing||this.reportChecks.has(key))return;
+    const job=this.checkCapability(ctx,sealed).catch(()=>console.error('CAPABILITY_REPORT_CHECK_FAILED'))
+      .finally(()=>{this.reportChecks.delete(key);this.reportJobs.delete(job);});
+    this.reportChecks.set(key,job);this.reportJobs.add(job);
+  }
+  private scheduleReceiptRefresh(ctx:OutputContext):void {
+    const key=this.scope(ctx);
+    if(!this.config.listRunReceipts||this.closing||this.receiptJobs.has(key))return;
+    const job=this.refreshReceipts(ctx).then(async receipts=>{
+      const state=await this.state(ctx);
+      if(state.sealed?.result)this.timeline?.(ctx,this.resultProjection(ctx,state.sealed,state,receipts));
+    }).catch(()=>console.error('OUTPUT_RECEIPT_REFRESH_FAILED'))
+      .finally(()=>{this.receiptJobs.delete(key);this.reportJobs.delete(job);});
+    this.receiptJobs.set(key,job);this.reportJobs.add(job);
+  }
+  private scheduleReportDelivery(ctx:OutputContext,chunk?:TextChunk):void {
+    if(!this.capability||this.closing)return;
+    const job=(async()=>{await this.reportChecks.get(this.scope(ctx));await this.recordCapabilityDelivery(ctx,chunk);})()
+      .catch(()=>console.error('CAPABILITY_REPORT_DELIVERY_FAILED'))
+      .finally(()=>this.reportJobs.delete(job));
+    this.reportJobs.add(job);
   }
   private async checkCapability(ctx: OutputContext, sealed: Entry): Promise<void> {
     if (!this.capability || sealed.result?.reply_phase!=='sealed' || sealed.result.reply_mode==='none') return;
@@ -666,19 +637,63 @@ export class OutputAuthority {
     if (current.capabilityCheck) return;
     // A call that opened this reply is its carrier, not a fact it reports: identity from this journal, never the tool's name.
     const carriers=new Set(current.entries.filter(entry=>entry.open&&!entry.admissionDefault).map(entry=>entry.operation.slice('open:'.length)));
-    const records=(await this.capability.ledger.current(ctx)).filter(record=>!carriers.has(record.tool_call_id));
-    if (!records.length) return;
-    const receipts=records.map(record=>record.receipt);
-    const allFacts=recordFacts(records,ctx.run_id),facts=await this.capability.ledger.novel(ctx.principal_id,allFacts);
+    const history=await this.capability.ledger.records(ctx);
+    const records=(await this.capability.ledger.current(ctx,history)).filter(record=>!carriers.has(record.tool_call_id));
+    const receipts=this.capability.ownerRecords(records).map(record=>record.receipt);
+    const absence=auditAbsence([sealed.result.reply_text,sealed.result.say].join('\n'),receipts);
+    if(!records.length&&!absence.length)return;
+    const auditHistory=history.filter(record=>!carriers.has(record.tool_call_id));
+    const [validated,spoken]=await Promise.all([
+      this.capability.validateReport(ctx,records,sealed.result.reply_text,ctx.d.content.text??'',ctx.report_budget,auditHistory),
+      sealed.result.say?.trim()&&sealed.result.say!==sealed.result.reply_text
+        ? this.capability.validateReport(ctx,records,sealed.result.say,ctx.d.content.text??'',ctx.report_budget,auditHistory)
+        : Promise.resolve(undefined),
+    ]);
     await this.transact(ctx,`capability-check:${sealed.result.reply_epoch}`,digest(sealed.result.reply_text),async()=>{
-      const checked=checkReport(sealed.result!.reply_text,receipts,ctx.d.content.text??'',facts,'text',allFacts,ctx.report_budget);
-      const voice=checkReport(sealed.result!.reply_text,receipts,ctx.d.content.text??'',facts,'voice',allFacts,ctx.report_budget);
-      const chunks=this.allChunks(ctx,{...sealed.result!,reply_text:checked.text}).map(chunk=>({...chunk,
-        message_ref:`capability-report:${ctx.run_id}:${sealed.result!.reply_epoch}`}));
-      return {operation:'',fingerprint:'',binding:'',capabilityCheck:{...checked,
-        facts:[...new Map([...checked.facts,...voice.facts].map(fact=>[fact.id,fact])).values()],
-        voice_text:voice.text,chunks}};
+      const {text:checked,voice}=validated;
+      const reply=sealed.result!.reply_text;
+      const reports=[checked,voice,...(spoken?[spoken.text,spoken.voice]:[])];
+      const facts=[...new Map(reports.flatMap(report=>report.facts).map(fact=>[fact.id,fact])).values()];
+      const carried=facts.filter(fact=>factCarried(fact,reply,'text',facts)||factCarried(fact,reply,'voice',facts)||
+        !!spoken&&(factCarried(fact,sealed.result!.say,'text',facts)||factCarried(fact,sealed.result!.say,'voice',facts)));
+      const audited=new Map<string,Set<string>>();
+      for(const item of [...absence,...(records.length?reports.flatMap(report=>report.removed):[])]){
+        const reasons=audited.get(item.sentence)??new Set<string>();
+        item.reasons.forEach(reason=>reasons.add(reason));
+        audited.set(item.sentence,reasons);
+      }
+      return {operation:'',fingerprint:'',capabilityCheck:{...checked,text:reply,
+        removed:[...audited].map(([sentence,reasons])=>({sentence,reasons:[...reasons]})),
+        facts:carried,fact_ids:carried.map(fact=>fact.id)}};
     });
+    await this.recordCapabilityDelivery(ctx);
+  }
+  private async recordCapabilityDelivery(ctx:OutputContext,publishedChunk?:TextChunk):Promise<void> {
+    if(!this.capability)return;
+    const state=await this.state(ctx),facts=state.capabilityCheck?.facts,epoch=state.sealed?.result?.reply_epoch;
+    if(!facts?.length||epoch===undefined)return;
+    const chunks=this.textChunksIn(state),published=new Set(state.entries.flatMap(entry=>
+      entry.textPublished?.reply_epoch===epoch?[entry.textPublished.seq]:[]));
+    if(publishedChunk?.reply_epoch===epoch)published.add(publishedChunk.seq);
+    const spans:{text:string;last:TextChunk}[]=[];
+    for(const chunk of chunks.filter(chunk=>published.has(chunk.seq))){
+      const previous=spans.at(-1);
+      if(previous&&previous.last.seq+1===chunk.seq){previous.text+=chunk.text;previous.last=chunk;}
+      else spans.push({text:chunk.text,last:chunk});
+    }
+    for(const span of spans){
+      const carried=facts.filter(fact=>factCarried(fact,span.text,'text',facts)).map(fact=>fact.id);
+      if(carried.length)await this.capability.ledger.published(ctx.principal_id,carried,`out-publication:${digest({
+        run_id:ctx.run_id,output_id:span.last.output_id,reply_epoch:epoch,seq:span.last.seq})}`);
+    }
+    for(const {ack} of state.entries){
+      if(!ack||ack.reply_epoch!==epoch||ack.status==='accepted')continue;
+      const voice=ack.status==='played',voiceChunks=this.voiceChunksIn(state);
+      const text=voice?(ack.highest_contiguous_seq===voiceChunks.length?state.sealed!.result!.reply_text:''):
+        chunks.filter(chunk=>chunk.seq<=ack.highest_contiguous_seq).map(chunk=>chunk.text).join('');
+      const carried=facts.filter(fact=>factCarried(fact,text,voice?'voice':'text',facts)).map(fact=>fact.id);
+      if(carried.length)await this.capability.ledger.delivered(ctx.principal_id,carried,ack.receipt_ref);
+    }
   }
   private async requestVoice(ctx: OutputContext, result: AgentResult, retry = false): Promise<void> {
     try {await this.ensureVoice(ctx, result, retry);}
@@ -690,7 +705,7 @@ export class OutputAuthority {
   private async refuseVoice(ctx: OutputContext, result: AgentResult, error: string): Promise<void> {
     const state = await this.state(ctx), attempt = (state.voice?.attempt ?? 0) + 1;
     await this.transact(ctx, `voice-refusal:${attempt}:${error}`, digest({epoch: result.reply_epoch, error}), async () => ({
-      operation: '', fingerprint: '', binding: '', voiceRefusal: {reply_epoch: result.reply_epoch, error}}));
+      operation: '', fingerprint: '', voiceRefusal: {reply_epoch: result.reply_epoch, error}}));
   }
   private voiceChunksIn(state: State): VoiceChunk[] {return (state.voice?.chunks ?? (state.voice?.chunk ? [state.voice.chunk] : [])).map((chunk,index,list)=>this.deliveryChunk(state,state.voice?.status === 'ready' ? {...chunk,final:index === list.length-1} : chunk));}
   private ensureVoice(ctx: OutputContext, result: AgentResult, retry = false): Promise<void> | undefined {
@@ -716,7 +731,7 @@ export class OutputAuthority {
       const state = await this.state(ctx), attempt = state.voice ? state.voice.attempt + (retry ? 1 : 0) : 1;
       const entry = await this.transact(ctx, `voice-admission:${attempt}${retry ? ':retry:' + state.entries.length : ''}`, digest({epoch: result.reply_epoch, text: result.reply_text}), async current => {
         check(!current.cancelled.includes(result.reply_epoch), 'OUTPUT_VOICE_CANCELLED', 409);
-        return {operation: '', fingerprint: '', binding: '', voiceAdmission: {queued_at_ms: Date.now()}};
+        return {operation: '', fingerprint: '', voiceAdmission: {queued_at_ms: Date.now()}};
       });
       deadline = entry.voiceAdmission!.queued_at_ms + 60000;reconciling = Boolean(state.voice && !retry);
       if (waiting) timer = setTimeout(() => {expired = true;dequeue();}, Math.max(0, deadline - Date.now()));
@@ -748,7 +763,7 @@ export class OutputAuthority {
       // A takeover replaces only the exact abandoned claim it observed.
       if (stale) check(current.voice?.status === 'claimed' && current.voice.attempt === stale.attempt &&
         current.voice.owner === stale.owner, 'OUTPUT_VOICE_CLAIM_CHANGED', 409);
-      return {operation: '', fingerprint: '', binding: '', voice: {attempt, owner, status: 'claimed', audio_ref: audioRef, error: null}};
+      return {operation: '', fingerprint: '', voice: {attempt, owner, status: 'claimed', audio_ref: audioRef, error: null}};
     });
   }
   private async generateVoice(ctx: OutputContext, result: AgentResult, retry: boolean, signal: AbortSignal, owner: string): Promise<void> {
@@ -787,7 +802,7 @@ export class OutputAuthority {
       await this.transact(ctx, `voice-chunk:${attempt}:${seq}`, digest(chunk), async current => {
         check(!current.cancelled.includes(result.reply_epoch) && current.active?.open?.reply_epoch === result.reply_epoch, 'OUTPUT_VOICE_CANCELLED', 409);
         fence(current);
-        return {operation: '', fingerprint: '', binding: '', ...(seq === 1 ? {voice: {...claim.voice!, chunk}} : {voiceChunk: chunk})};
+        return {operation: '', fingerprint: '', ...(seq === 1 ? {voice: {...claim.voice!, chunk}} : {voiceChunk: chunk})};
       });
       if (this.config.tts!.stream) await this.voiceOwner?.(ctx);
     };
@@ -799,7 +814,7 @@ export class OutputAuthority {
     let seq = 0;
     const fail = (error: unknown) => this.transact(ctx, `voice-finish:${attempt}`, digest({attempt, status: 'failed'}), async current => {
       fence(current);
-      return {operation: '', fingerprint: '', binding: '', voice: {...claim.voice!, status: 'failed', chunks: this.voiceChunksIn(current),
+      return {operation: '', fingerprint: '', voice: {...claim.voice!, status: 'failed', chunks: this.voiceChunksIn(current),
         error: signal.aborted ? 'TTS_SYNTHESIS_CANCELLED' : error instanceof ContractError ? error.code : 'TTS_SYNTHESIS_FAILED'}};
     });
     try {
@@ -820,7 +835,7 @@ export class OutputAuthority {
       await this.transact(ctx, `voice-finish:${attempt}`, digest({attempt, status: 'ready'}), async current => {
         check(!current.cancelled.includes(result.reply_epoch) && current.active?.open?.reply_epoch === result.reply_epoch, 'OUTPUT_VOICE_CANCELLED', 409);
         fence(current);
-        return {operation: '', fingerprint: '', binding: '', voice: {...claim.voice!, status: 'ready', error: null, chunks: this.voiceChunksIn(current).map((chunk,index,list)=>({...chunk,final:index===list.length-1}))}};
+        return {operation: '', fingerprint: '', voice: {...claim.voice!, status: 'ready', error: null, chunks: this.voiceChunksIn(current).map((chunk,index,list)=>({...chunk,final:index===list.length-1}))}};
       });
     } finally {await iterator.return?.();}
   }
@@ -855,15 +870,14 @@ export class OutputAuthority {
     const state = await this.state(ctx);
     check(state.sealed?.result && !state.cancelled.includes(state.sealed.result.reply_epoch) &&
       (prior || recoverable(state) || state.voice?.status === 'failed' || state.voiceRefusal?.reply_epoch === state.sealed.result.reply_epoch), 'OUTPUT_VOICE_RETRY_NOT_SAFE', 409);
-    if (!this.synthesis.has(key)) await this.requestVoice(ctx, {...state.sealed.result,
-      reply_text:state.capabilityCheck?.voice_text??state.sealed.result.reply_text}, true);
+    if (!this.synthesis.has(key)) await this.requestVoice(ctx, state.sealed.result, true);
     await this.synthesis.get(key)?.task;
     return native?this.seal(ctx,native):(await this.readFinalized(ctx)).result;
   }
   async cancel(ctx: OutputContext, epoch: number): Promise<OutputCancelReceipt> {
     const entry = await this.transact(ctx, `cancel:${epoch}`, digest({epoch}), async state => {
       check(state.active?.open?.reply_epoch === epoch, 'OUTPUT_CANCEL_OLD_EPOCH', 409);
-      return {operation: '', fingerprint: '', binding: '', cancel: {receipt_ref: `out-cancel:${digest({scope: this.scope(ctx), epoch})}`, reply_epoch: epoch, status: 'interrupted'}};
+      return {operation: '', fingerprint: '', cancel: {receipt_ref: `out-cancel:${digest({scope: this.scope(ctx), epoch})}`, reply_epoch: epoch, status: 'interrupted'}};
     });
     const job = this.synthesis.get(`${this.scope(ctx)}:${epoch}`);job?.abort.abort();job?.dequeue(true);
     await this.voiceOwner?.(ctx);
@@ -872,7 +886,7 @@ export class OutputAuthority {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     for (const job of this.synthesis.values()) {job.abort.abort();job.dequeue();}
-    this.closing = Promise.allSettled([...this.synthesis.values()].map(job => job.task)).then(() => {});
+    this.closing = Promise.allSettled([...this.synthesis.values()].map(job => job.task).concat([...this.reportJobs])).then(() => {});
     return this.closing;
   }
 }

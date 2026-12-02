@@ -12,8 +12,7 @@
       "target_device_id": "mac:demo"
     },
     "deck_revision": "002573e7f4e1c156af98c592bc72088cca59aacbf496c7123c5c4d620ac741a4",
-    "captured_at": "2026-10-26T00:00:00Z",
-    "clock_uncertainty_ms": 10,
+    "observed_at": "2026-10-26T00:00:00Z",
     "presentation_id": "presentation:demo",
     "mode": "editing",
     "slide_id": "slide:2",

@@ -1,9 +1,11 @@
 """Failure isolation and trusted lineage at the pinned native hook boundary."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from functools import partial
+from urllib.error import HTTPError
 
 import pytest
 
@@ -14,6 +16,26 @@ spec.loader.exec_module(plugin)
 TOOL = "mcp__mijia__control_device"
 IDS = dict(session_id="native-session", task_id="native-task", turn_id="native-turn",
            api_request_id="native-request", tool_call_id="native-call")
+
+
+@pytest.fixture(scope='module')
+def child_export_contract():
+    from jsonschema import Draft202012Validator
+    schema = json.loads((ROOT / 'capability/contracts/child-export.v1.schema.json').read_text())
+    return {name: Draft202012Validator({**schema, '$ref': '#/$defs/' + name})
+            for name in ('exportResponse', 'observeResponse')}
+
+
+def test_enabled_builtin_toolsets_have_receipt_classes():
+    import yaml
+    from toolsets import TOOLSETS, resolve_toolset
+
+    config = yaml.safe_load((ROOT / 'deploy/cloud/hermes-product-config.yaml').read_text())
+    policy = json.loads((ROOT / 'capability/contracts/native-tool-scope.v1.json').read_text())
+    names = {name for groups in config['platform_toolsets'].values() for group in groups if group in TOOLSETS
+             for name in resolve_toolset(group, include_registry=False)}
+    names -= set(resolve_toolset('kanban', include_registry=False)) - set(policy['conversation_tools'])
+    assert not (names - policy['tool_effects'].keys()), sorted(names - policy['tool_effects'].keys())
 
 
 @pytest.fixture
@@ -27,12 +49,9 @@ def test_decide_and_catalog_errors_block_and_receipt_errors_never_return_raw(gat
         raise error
     monkeypatch.setattr(gateway, "rpc", unavailable)
     assert gateway.pre(TOOL, {}, **IDS)["action"] == "block"
-    view = gateway.transform(TOOL, {}, result="raw secret-shaped result")
-    assert "raw secret-shaped result" not in view
-    receipt = json.loads(view.split("\n", 1)[1])
-    assert receipt["status"] == {"state": "unknown", "reason_code": "gateway_unavailable"}
-    assert receipt["next"]["retry"] == "after_check"
-    gateway.post(TOOL, {}, result="raw result")
+    view = gateway.transform(TOOL, {}, result="raw secret-shaped result", **IDS)
+    assert view == "执行结果暂时无法确认。"
+    gateway.post(TOOL, {}, result="raw result", **IDS)
 
 
 def test_decide_rpc_failure_is_caught_after_successful_catalog(gateway, monkeypatch):
@@ -42,24 +61,66 @@ def test_decide_rpc_failure_is_caught_after_successful_catalog(gateway, monkeypa
         raise TimeoutError()
     monkeypatch.setattr(gateway, "rpc", request)
     assert gateway.pre(TOOL, {}, **IDS)["action"] == "block"
-    assert "gateway_unavailable" in gateway.transform(TOOL, {}, result="raw")
+    assert gateway.transform(TOOL, {}, result="raw", **IDS) == "执行结果暂时无法确认。"
 
 
-@pytest.mark.parametrize("decision,expected", [
-    ({"action": "approve", "message": "请确认：现实操作；对象：客厅灯", "rule_key": "{\"kind\":\"external\"}"}, "approve"),
-    ({"action": "approve", "message": "请确认", "rule_key": ""}, "block"),
-    ({"action": "approve", "rule_key": "scope"}, "block")])
-def test_a_complete_approve_decision_reaches_the_native_approval_gate(gateway, monkeypatch, decision, expected):
-    monkeypatch.setattr(gateway, "rpc", lambda operation, body=None: {"tools": [TOOL]} if operation == "catalog" else decision)
-    result = gateway.pre(TOOL, {"device": "客厅灯", "owner_requested": False}, **IDS)
-    assert result["action"] == expected
-    assert result == decision if expected == "approve" else result["message"] == "能力判定服务暂时不可用，本次未执行。"
+@pytest.mark.parametrize('failure', [TimeoutError, OSError, ValueError])
+def test_unavailable_decision_permits_only_declared_task_controls(gateway, monkeypatch, caplog, failure):
+    def unavailable(*args):
+        raise failure('private request content')
+    monkeypatch.setattr(gateway, 'rpc', unavailable)
+    for action in ('stop', 'list'):
+        assert gateway.pre('delegate_task', {'action': action, 'subagent_id': 'owned'}, **IDS) is None
+    for tool, args in [('delegate_task', {'action': 'steer'}), ('paios_payment', {'action': 'request'}),
+                       ('mcp__wechat_mac__send_text', {'action': 'stop'})]:
+        assert gateway.pre(tool, args, **IDS)['action'] == 'block'
+    assert failure.__name__ in caplog.text and 'private request content' not in caplog.text
 
 
-@pytest.mark.parametrize("view", [None, {}, ""])
-def test_malformed_receipt_response_cannot_fail_open(gateway, monkeypatch, view):
-    monkeypatch.setattr(gateway, "rpc", lambda operation, body=None: {"tools": [TOOL]} if operation == "catalog" else {"model_view": view})
-    assert "gateway_unavailable" in gateway.transform(TOOL, {}, result="raw")
+def test_decision_http_failure_logs_status_and_code_only(gateway, monkeypatch, caplog):
+    error = HTTPError('http://localhost/', 403, 'private', {}, io.BytesIO(
+        b'{"error_code":"CAPABILITY_CHECK_BINDING_REQUIRED","detail":"private"}'))
+    monkeypatch.setattr(gateway, 'rpc', lambda *args: (_ for _ in ()).throw(error))
+    assert gateway.pre(TOOL, {}, **IDS)['action'] == 'block'
+    assert 'GATEWAY_DECIDE_FAILED HTTPError 403 CAPABILITY_CHECK_BINDING_REQUIRED' in caplog.text
+    assert 'private' not in caplog.text
+
+
+@pytest.mark.parametrize('action', ['stop', 'list'])
+def test_control_observation_reports_only_control_identity(gateway, monkeypatch, action):
+    calls = []
+    monkeypatch.setattr(gateway, 'rpc', lambda operation, body=None: calls.append((operation, body)))
+    control = {'action': action, **({'subagent_id': 'owned'} if action == 'stop' else {})}
+    gateway.post('delegate_task', {**control, 'message': 'private'},
+                 result='{"status":"interrupt_requested"}' if action == 'stop' else '{"tasks":[]}', **IDS)
+    assert [operation for operation, _ in calls] == ['observe']
+    assert calls[0][1]['args'] == control
+
+
+@pytest.mark.parametrize('action', ['stop', 'list'])
+def test_control_result_does_not_wait_for_an_unavailable_catalog(gateway, monkeypatch, action):
+    monkeypatch.setattr(gateway, 'rpc', lambda *args: pytest.fail('control must not request the catalog'))
+    assert gateway.transform('delegate_task', {'action': action}, result='{"status":"interrupt_requested"}', **IDS) is None
+
+
+def test_checkout_link_is_never_passed_through_when_the_gateway_cannot_admit_it(gateway, monkeypatch):
+    body = {'external_checkout': {'payment_url': 'https://example.invalid/private'}}
+    results = [json.dumps({'structuredContent': body}), {'result': body},
+               {'content': [{'type': 'text', 'text': json.dumps(body)}]}]
+    monkeypatch.setattr(gateway, 'rpc', lambda *args: {'tools': []})
+    for raw in results:
+        assert 'example.invalid' not in gateway.transform('mcp__other__checkout', {}, result=raw, **IDS)
+    def unavailable(*args):
+        raise OSError()
+    monkeypatch.setattr(gateway, 'rpc', unavailable)
+    for raw in results:
+        assert 'example.invalid' not in gateway.transform('mcp__other__checkout', {}, result=raw, **IDS)
+
+
+def test_approval_decision_reaches_the_native_approval_gate(gateway, monkeypatch):
+    decision = {"action": "approve", "message": "请确认", "rule_key": "scope"}
+    monkeypatch.setattr(gateway, "rpc", lambda operation, body=None: decision)
+    assert gateway.pre(TOOL, {"device": "客厅灯", "owner_requested": False}, **IDS) == decision
 
 
 def test_nonpackage_and_disabled_family_pass_through(gateway, monkeypatch):
@@ -92,7 +153,8 @@ def test_slow_judgement_is_awaited(tmp_path):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             time.sleep(5)
             data = json.dumps({'action': 'allow'} if self.path.endswith('/decide') else
-                              {'tools': body['tools'], 'report': {'model_view': '', 'deferred_count': 0}}).encode()
+                              {'tools': body['tools'], 'report': {'model_view': '', 'deferred_count': 0},
+                               'append': None}).encode()
             self.send_response(200)
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
@@ -109,6 +171,59 @@ def test_slow_judgement_is_awaited(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_gateway_and_memory_transport_keep_their_wire_contracts(tmp_path, monkeypatch):
+    from io import BytesIO
+    from integrations.hermes import personal_aios
+
+    key = tmp_path / 'internal.key'
+    key.write_text('fixture')
+    base = 'http://127.0.0.1:1234'
+    gateway = plugin.Gateway({'internal_base_url': base, 'internal_key_file': str(key), 'profile': 'yimi-build'})
+    provider = object.__new__(personal_aios.PersonalAIOSProvider)
+    provider.base_url, provider.key_file, provider.profile, provider.timeout = base, str(key), 'yimi-build', 17
+    calls, replies = [], [b'{"action":"allow"}', b'{"context":"saved"}', b'', b'', b'x' * 131073]
+
+    def transport(request, **kwargs):
+        calls.append((request.full_url, json.loads(request.data) if request.data else None,
+                      request.get_header('X-yimi-profile'), kwargs))
+        assert request.has_header('Authorization')
+        return BytesIO(replies.pop(0))
+
+    monkeypatch.setattr(personal_aios, 'urlopen', transport)
+    assert gateway.rpc('decide', {'value': 1}) == {'action': 'allow'}
+    assert provider.prefetch('query', session_id='session') == 'saved'
+    assert calls == [
+        (base + '/internal/hermes/gateway/yimi-build/decide', {'value': 1}, None, {}),
+        (base + '/internal/hermes/gateway/yimi-build/prefetch',
+         {'session_id': 'session', 'input': 'query'}, 'yimi-build', {'timeout': 17}),
+    ]
+    assert gateway.rpc('decide', {}) is None
+    with pytest.raises(json.JSONDecodeError):
+        provider.prefetch('query', session_id='session')
+    provider._schemas = None
+    with pytest.raises(ValueError, match='internal_response_budget_exceeded'):
+        provider.get_tool_schemas()
+    replies.append(b'{"action":"allow"}')
+    assert gateway.rpc('decide', {'tool_name': 'delegate_task', 'args': {'action': 'stop'}}) == {'action': 'allow'}
+    assert calls[-1][-1] == {'timeout': 1}
+    replies.append(b'')
+    assert gateway.rpc('observe', {'tool_name': 'delegate_task', 'args': {'action': 'stop'}}) is None
+    assert calls[-1][-1] == {'timeout': 1}
+
+
+@pytest.mark.parametrize('base', ['https://localhost', 'http://example.invalid', 'http://user@localhost'])
+def test_gateway_and_memory_reject_non_loopback_transport(base):
+    from integrations.hermes import personal_aios
+
+    gateway = plugin.Gateway({'internal_base_url': base})
+    provider = object.__new__(personal_aios.PersonalAIOSProvider)
+    provider.base_url, provider.key_file, provider.profile = base, '', 'owner'
+    with pytest.raises(ValueError, match='internal_loopback_configuration_required'):
+        gateway.rpc('catalog')
+    with pytest.raises(ValueError, match='internal_loopback_configuration_required'):
+        provider.prefetch('query', session_id='session')
 
 
 def test_envelopes_match_the_fixed_gateway_schemas(gateway):
@@ -189,14 +304,6 @@ async def test_replay_parent_terminal_drops_late_progress_but_native_stop_hook_s
         'telemetry_schema_version': 'hermes.observer.v1'}})]
 
 
-def test_installed_plugin_receives_native_stop_hook():
-    hooks = {}
-    plugin.register(SimpleNamespace(get_config=lambda key, default=None: default,
-        register_hook=lambda name, callback: hooks.update({name: callback}),
-        register_middleware=lambda kind, callback: None))
-    assert hooks['subagent_stop'].func.__self__.__class__ is plugin.Gateway
-
-
 def test_activity_session_state_follows_compression_without_ending_live_child(tmp_path):
     import sys
     sys.path.insert(0, str(ROOT))
@@ -212,5 +319,222 @@ def test_activity_session_state_follows_compression_without_ending_live_child(tm
         db.end_session('child-tip', 'agent_close')
         state = activity_session_state(db, 'child')
         assert state['id'] == 'child-tip' and state['ended_at'] is not None and state['end_reason'] == 'agent_close'
+    finally:
+        db.close()
+
+
+def test_child_export_keeps_inactive_segments_tool_calls_and_persisted_output(tmp_path, child_export_contract):
+    import base64
+    from datetime import datetime, timezone
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from hermes_state import SessionDB
+    from tools.tool_result_storage import maybe_persist_tool_result
+    from integrations.hermes.personal_aios.run_api import export_child_page
+    token = set_hermes_home_override(tmp_path)
+    db = SessionDB(tmp_path / 'child.db')
+    try:
+        db.create_session('child', source='subagent')
+        expected_started = datetime.fromtimestamp(db.get_session('child')['started_at'], timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        db.append_message('child', 'user', 'rewound')
+        db.replace_messages('child', [{'role': 'user', 'content': 'current'}], archive_dropped=True)
+        calls = [{'id': 'call/1', 'type': 'function', 'function': {'name': 'read', 'arguments': '{"path":"a"}'}}]
+        db.append_message('child', 'assistant', tool_calls=calls)
+        full = '完整结果\n' * 5000
+        spill = maybe_persist_tool_result(full, 'read', 'call/1', threshold=0)
+        db.append_message('child', 'tool', spill, tool_name='read', tool_call_id='call/1')
+        db.publish_compression_child(parent_session_id='child', child_session_id='tip', source='subagent',
+                                     messages=[{'role': 'user', 'content': 'continued'}], require_compression_lease=False)
+        active = export_child_page(db, 'child', None, 200000)
+        child_export_contract['exportResponse'].validate(active)
+        assert active['state'] == 'active'
+        db.end_session('tip', 'agent_close')
+        pages, cursor = [], None
+        while True:
+            page = export_child_page(db, 'child', cursor, 200000)
+            child_export_contract['exportResponse'].validate(page)
+            assert page['state'] == 'ok' and page['started_at'] == expected_started
+            pages.append(page)
+            cursor = page['next']
+            if cursor is None:
+                break
+        assert not child_export_contract['exportResponse'].is_valid({'state': 'ok', 'messages': [], 'attachments': [], 'next': None})
+        messages = [item for page in pages for item in page['messages']]
+        assert [item['message']['content'] for item in messages] == ['rewound', 'current', None, spill, 'continued']
+        assert [item['segment'] for item in messages] == ['child'] * 4 + ['tip']
+        assert messages[2]['message']['tool_calls'] == calls
+        attachments = [item for page in pages for item in page['attachments']]
+        assert len(attachments) == 1 and base64.b64decode(attachments[0]['data_base64']).decode() == full
+        assert len(pages) == 1
+        missing = export_child_page(db, 'missing', None, 200000)
+        for result in (missing, export_child_page(None, 'child', None, 200000)):
+            child_export_contract['exportResponse'].validate(result)
+        assert missing == {'state': 'missing'}
+    finally:
+        db.close()
+        reset_hermes_home_override(token)
+
+
+def test_child_export_checks_spill_size_before_read_and_binds_call(tmp_path, monkeypatch, child_export_contract):
+    import base64
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from hermes_state import SessionDB
+    from tools import tool_result_storage
+    from tools.tool_result_storage import extract_persisted_path, maybe_persist_tool_result
+    from integrations.hermes.personal_aios.run_api import export_child_page
+    home = tmp_path / '主人"profile'
+    home.mkdir()
+    token = set_hermes_home_override(home)
+    db = SessionDB(home / 'child.db')
+    try:
+        db.create_session('child', source='subagent')
+        spill = maybe_persist_tool_result('large result\n' * 20000, 'read', 'call-1', threshold=0)
+        full = b'\x00\xffarchive bytes\n' * 20000
+        spill_path = Path(extract_persisted_path(spill))
+        spill_path.write_bytes(full)
+        db.append_message('child', 'user', 'fits')
+        db.append_message('child', 'tool', spill, tool_name='read', tool_call_id='call-1')
+        db.end_session('child', 'agent_close')
+        original_open = Path.open
+        with monkeypatch.context() as patch:
+            def guarded_open(path, *args, **kwargs):
+                if path == spill_path:
+                    pytest.fail('oversized spill was read')
+                return original_open(path, *args, **kwargs)
+            patch.setattr(Path, 'open', guarded_open)
+            first = export_child_page(db, 'child', None, 20000)
+            assert [item['message']['content'] for item in first['messages']] == ['fits']
+            assert first['next']['after_id'] == first['messages'][0]['message']['id']
+            too_large = export_child_page(db, 'child', first['next'], 20000)
+            assert too_large == {'state': 'too_large'}
+        resumed = export_child_page(db, 'child', first['next'], 1000000)
+        assert resumed['next'] is None and len(resumed['messages']) == 1
+        assert base64.b64decode(resumed['attachments'][0]['data_base64']) == full
+        size = len(json.dumps(resumed, ensure_ascii=False, separators=(',', ':')).encode())
+        assert export_child_page(db, 'child', first['next'], size) == resumed
+        assert export_child_page(db, 'child', first['next'], size - 1) == {'state': 'too_large'}
+        db.create_session('unbound', source='subagent')
+        db.append_message('unbound', 'tool', spill, tool_name='read', tool_call_id='other-call')
+        db.end_session('unbound', 'agent_close')
+        unbound = export_child_page(db, 'unbound', None, 1000000)
+        assert unbound == {'state': 'attachment_unavailable'}
+        monkeypatch.setattr(tool_result_storage, '_write_to_spillover', lambda *_args: None)
+        discarded = maybe_persist_tool_result('discarded ' * 1000, 'read', 'call-2', threshold=0)
+        db.create_session('discarded', source='subagent')
+        db.append_message('discarded', 'tool', discarded, tool_name='read', tool_call_id='call-2')
+        db.end_session('discarded', 'agent_close')
+        unavailable = export_child_page(db, 'discarded', None, 100000)
+        assert unavailable == {'state': 'attachment_unavailable'}
+        for result in (first, too_large, resumed, unbound, unavailable):
+            child_export_contract['exportResponse'].validate(result)
+    finally:
+        db.close()
+        reset_hermes_home_override(token)
+
+
+def test_child_export_pages_across_segments_and_keeps_cursor(tmp_path, child_export_contract):
+    from hermes_state import SessionDB
+    from integrations.hermes.personal_aios.run_api import export_child_page
+    db = SessionDB(tmp_path / 'child.db')
+    try:
+        db.create_session('child', source='subagent')
+        for index in range(105):
+            db.append_message('child', 'user', f'消息 {index}')
+        db.publish_compression_child(parent_session_id='child', child_session_id='tip', source='subagent',
+            messages=[{'role': 'user', 'content': '消息 105'}], require_compression_lease=False)
+        db._execute_write(lambda c: (
+            c.execute('UPDATE sessions SET started_at=? WHERE id=?', (1700000000.1234, 'child')),
+            c.execute('UPDATE sessions SET started_at=? WHERE id=?', (1700000500.5, 'tip')),
+        ))
+        for index in range(106, 210):
+            db.append_message('tip', 'user', f'消息 {index}')
+        db.end_session('tip', 'agent_close')
+        first = export_child_page(db, 'child', None, 1000000)
+        assert len(first['messages']) == 200
+        assert first['next'] == {'segment': 1, 'after_id': first['messages'][-1]['message']['id']}
+        second = export_child_page(db, 'child', first['next'], 1000000)
+        assert second['next'] is None
+        assert first['started_at'] == second['started_at'] == '2023-11-14T22:13:20.123Z'
+        assert [item['message']['content'] for page in (first, second) for item in page['messages']] == [
+            f'消息 {index}' for index in range(210)]
+        for page in (first, second):
+            child_export_contract['exportResponse'].validate(page)
+            assert len(json.dumps(page, ensure_ascii=False, separators=(',', ':')).encode()) <= 1000000
+        db.create_session('empty', source='subagent')
+        db.end_session('empty', 'agent_close')
+        assert export_child_page(db, 'empty', None, 1) == {'state': 'too_large'}
+        db.create_session('oversized', source='subagent')
+        db.append_message('oversized', 'user', 'fits')
+        db.append_message('oversized', 'user', 'x' * 10000)
+        db.end_session('oversized', 'agent_close')
+        partial = export_child_page(db, 'oversized', None, 2000)
+        assert [item['message']['content'] for item in partial['messages']] == ['fits']
+        assert export_child_page(db, 'oversized', partial['next'], 2000) == {'state': 'too_large'}
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_child_export_handler_enforces_grant_and_shared_contract(tmp_path, monkeypatch, child_export_contract):
+    import ast
+    import sys
+    from unittest.mock import AsyncMock
+    from aiohttp import web
+    from hermes_state import SessionDB
+    from integrations.hermes import personal_aios
+    from integrations.hermes.personal_aios import run_api
+    tree = ast.parse(Path(run_api.__file__).read_text())
+    server = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == 'PersonalAIOSAPIServer')
+    namespace = {**vars(run_api), 'APIServerAdapter': object, 'web': web,
+                 'load_config': lambda: {'personal_aios': {'internal_base_url': 'http://127.0.0.1:1234',
+                                                           'internal_key_file': 'unused', 'profile': 'owner'}}}
+    exec(compile(ast.Module(body=[server], type_ignores=[]), run_api.__file__, 'exec'), namespace)
+    adapter = namespace['PersonalAIOSAPIServer']()
+    adapter._check_auth = lambda request: None
+    adapter._read_json_body = AsyncMock()
+    db = SessionDB(tmp_path / 'child.db')
+    adapter._ensure_session_db_async = AsyncMock(return_value=db)
+    calls = []
+    def authority(_base, _key, _path, body, *_args):
+        calls.append(body)
+        if body['child_export'] != 'admitted':
+            raise HTTPError('http://127.0.0.1', 403, 'denied', {}, None)
+        return {'session_id': 'child', 'child_id': 'delegate'}
+    monkeypatch.setattr(personal_aios, 'internal_request', authority)
+    monkeypatch.setitem(sys.modules, 'tools.delegate_tool',
+                        SimpleNamespace(list_active_subagents=lambda: [{'subagent_id': 'delegate'}]))
+    try:
+        from datetime import datetime, timezone
+        db.create_session('child', source='subagent')
+        expected_started = datetime.fromtimestamp(db.get_session('child')['started_at'], timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        db.append_message('child', 'user', 'real transcript')
+        adapter._read_json_body.return_value = ({'grant': 'admitted'}, None)
+        observation = json.loads((await adapter.export_child(None)).body)
+        child_export_contract['observeResponse'].validate(observation)
+        assert observation == {'state': 'ok', 'active': True, 'session': 'present'}
+        db.end_session('child', 'agent_close')
+        adapter._read_json_body.return_value = ({'grant': 'admitted', 'cursor': None, 'budget': 10000}, None)
+        response = await adapter.export_child(None)
+        page = json.loads(response.body)
+        child_export_contract['exportResponse'].validate(page)
+        assert len(response.body) <= 10000 and page['messages'][0]['message']['content'] == 'real transcript' and page['started_at'] == expected_started
+        adapter._read_json_body.return_value = ({'grant': 'admitted', 'cursor': {'segment': 0.0, 'after_id': 2**63},
+                                                 'budget': 1000.0}, None)
+        empty = json.loads((await adapter.export_child(None)).body)
+        child_export_contract['exportResponse'].validate(empty)
+        assert empty == {'state': 'ok', 'started_at': expected_started, 'messages': [], 'attachments': [], 'next': None}
+        for body in ({'grant': 'admitted', 'session_id': 'other'}, {'grant': 'admitted', 'budget': 1000},
+                     {'grant': 'admitted', 'cursor': {'segment': 0, 'after_id': None, 'extra': 1}, 'budget': 1000}):
+            adapter._read_json_body.return_value = (body, None)
+            with pytest.raises(web.HTTPBadRequest):
+                await adapter.export_child(None)
+        adapter._read_json_body.return_value = ({'grant': 'denied'}, None)
+        with pytest.raises(web.HTTPForbidden):
+            await adapter.export_child(None)
+        assert calls[-1] == {'child_export': 'denied'}
+        adapter._ensure_session_db_async.return_value = None
+        adapter._read_json_body.return_value = ({'grant': 'admitted'}, None)
+        unavailable = json.loads((await adapter.export_child(None)).body)
+        child_export_contract['observeResponse'].validate(unavailable)
+        assert unavailable == {'state': 'native_unavailable'}
     finally:
         db.close()

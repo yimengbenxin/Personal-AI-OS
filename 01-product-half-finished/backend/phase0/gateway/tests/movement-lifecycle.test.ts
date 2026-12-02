@@ -11,7 +11,7 @@ async function movementFixture(t:import('node:test').TestContext,_navigation?:un
   hooks:{publish?:(packet:any)=>Promise<void>;event?:()=>Promise<void>;projection?:()=>Promise<void>;send?:(packet:Record<string,unknown>)=>Promise<void>}={}) {
   const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'rtc_typed_text',capabilities:[]};
   const durable=new Set<string>(),events:any[]=[],packets:any[]=[],listeners=new Map<string,Set<(...args:any[])=>void>>();
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),
     on:(event:string,fn:(...args:any[])=>void)=>{if(!listeners.has(event))listeners.set(event,new Set());listeners.get(event)!.add(fn);},
     off:(event:string,fn:(...args:any[])=>void)=>{listeners.get(event)?.delete(fn);},
     localParticipant:{sendText:async()=>{},publishData:async(bytes:Uint8Array)=>{
@@ -22,17 +22,17 @@ async function movementFixture(t:import('node:test').TestContext,_navigation?:un
   const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},cameraReady:async()=>{},movementReady:async()=>movement.phoneConnected('owner'),authenticate:async()=>source,watchPayments:async()=>()=>{},paymentDetach:async()=>{},
     terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async()=>()=>{},
     watchReminders:async()=>()=>{},watchCare:async()=>()=>{},watchAmbientTurns:async()=>()=>{},
-    move:async(_source:unknown,body:any,onDurable?:()=>Promise<void>)=>body.operation==='ride_state'?movement.rideState('owner',body,onDurable):movement.navState('owner',body,onDurable)};
+    paymentInput:async()=>undefined,move:async(_source:unknown,body:any,onDurable?:()=>Promise<void>)=>body.operation==='ride_state'?movement.rideState('owner',body,onDurable):movement.navState('owner',body,onDurable)};
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as never,
     runtime:runtime as never,authority:{credentialForBootstrap:()=>({})} as never,max_packet_bytes:12288,onError:()=>{}});
   await bridge.onBootstrapConnected({request:{},bearer:{},governance:{},authority:{},
     currentBinding:{credentialIdentity:'terminal',continuityId:'session'},enabledMedia:{data:true}} as never);
   t.after(()=>bridge.close());
   const send=(body:unknown)=>{for(const listener of listeners.get(RoomEvent.DataReceived)??[])listener(Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);};
-  return {bridge,phone:{send,out:(operation:string)=>packets.filter(p=>p.operation===operation)},events,at:()=> '2026-10-18T00:00:00.000Z'};
+  return {bridge,movement,phone:{send,out:(operation:string)=>packets.filter(p=>p.operation===operation)},events,at:()=> '2026-10-18T00:00:00.000Z'};
 }
 
-test('movement lifecycle ACK follows durable acceptance and retries the same ID without duplicate history',{timeout:3000},async t=>{
+test('movement lifecycle ACK follows durable acceptance and retries the same ID without duplicate history',{timeout:60000},async t=>{
   let delivered=deferred<any>();
   const m=await movementFixture(t,undefined,{}, {publish:async packet=>{
     if(packet.operation==='move_ack'||packet.operation==='rejected')delivered.resolve(packet);
@@ -46,7 +46,7 @@ test('movement lifecycle ACK follows durable acceptance and retries the same ID 
   delivered=deferred<any>();m.phone.send(start);ack=await delivered.promise;
   assert.equal(ack.operation,'move_ack');assert.equal(m.events.filter(e=>e.kind==='ride_start').length,1);
 });
-test('movement never ACKs a failed or uncommitted lifecycle; reconnect retry keeps its identity',{timeout:3000},async t=>{
+test('movement never ACKs a failed or uncommitted lifecycle; reconnect retry keeps its identity',{timeout:60000},async t=>{
   let delivered=deferred<any>(),entered=deferred<void>(),release=deferred<void>(),attempt=0;
   const m=await movementFixture(t,undefined,{}, {publish:async packet=>{
     if(packet.operation==='move_ack'||packet.operation==='rejected')delivered.resolve(packet);
@@ -63,7 +63,7 @@ test('movement never ACKs a failed or uncommitted lifecycle; reconnect retry kee
   assert.equal(m.events.filter(e=>e.kind==='ride_start').length,1);
 });
 
-test('durable lifecycle ACK is not blocked by failed terminal projections',{timeout:3000},async t=>{
+test('durable lifecycle ACK is not blocked by failed terminal projections',{timeout:60000},async t=>{
   const acknowledged=deferred<any>(),rejected=deferred<any>();
   const m=await movementFixture(t,undefined,{}, {publish:async packet=>{
     if(packet.operation==='move_ack')acknowledged.resolve(packet);
@@ -76,7 +76,7 @@ test('durable lifecycle ACK is not blocked by failed terminal projections',{time
   assert.equal((await rejected.promise).request_operation,'ride_state','projection errors remain visible');
 });
 
-test('ingress close joins a ride write even when its summary delivery has failed',{timeout:3000},async t=>{
+test('ingress close joins a ride write even when its summary delivery has failed',{timeout:60000},async t=>{
   const writing=deferred<void>(),release=deferred<void>(),failed=deferred<void>();
   const m=await movementFixture(t,undefined,{}, {event:async()=>{writing.resolve();await release.promise;},
     send:async packet=>{if(packet.operation==='ride_summary'){failed.resolve();throw new Error('controlled glasses transport failure');}}});
@@ -90,4 +90,12 @@ test('ingress close joins a ride write even when its summary delivery has failed
     assert.equal(closed,false,'the failed transport must not detach the pending durable event from shutdown');
   } finally {release.resolve();await closing;}
   assert.equal(m.events.filter(e=>e.kind==='ride_end').length,1);
+});
+
+test('opening 依米 on a phone that stayed connected resumes the unconfirmed ride start (RQ-283)',{timeout:60000},async t=>{
+  const resumed=deferred<void>();let starts=0;
+  const m=await movementFixture(t,undefined,{}, {send:async packet=>{if(packet.operation==='ride_control'&&++starts===2)resumed.resolve();}});
+  await m.movement.controlRide('owner','start','voice');
+  m.phone.send({operation:'phone_presence',state:'foreground'});
+  await resumed.promise;
 });

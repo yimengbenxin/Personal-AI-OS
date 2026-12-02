@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:paios:child-export:1",
+  "$defs": {
+    "cursor": {
+      "type": "object",
+      "properties": {
+        "segment": {"type": "integer", "minimum": 0},
+        "after_id": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}
+      },
+      "required": ["segment", "after_id"]
+    },
+    "exportRequest": {
+      "type": "object",
+      "properties": {
+        "grant": {"type": "string", "minLength": 1},
+        "cursor": {"anyOf": [{"type": "null"}, {"type": "object", "$ref": "#/$defs/cursor", "unevaluatedProperties": false}]},
+        "budget": {"type": "integer", "minimum": 1, "maximum": 2097152}
+      },
+      "required": ["grant", "cursor", "budget"],
+      "additionalProperties": false
+    },
+    "observeRequest": {
+      "type": "object",
+      "properties": {"grant": {"type": "string", "minLength": 1}},
+      "required": ["grant"],
+      "additionalProperties": false
+    },
+    "exportResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "ok"},
+            "started_at": {"type": "string", "minLength": 1},
+            "messages": {"type": "array", "items": {
+              "type": "object", "properties": {"segment": {"type": "string"}, "message": {"type": "object"}},
+              "required": ["segment", "message"]
+            }},
+            "attachments": {"type": "array", "items": {
+              "type": "object", "properties": {"path": {"type": "string"}, "data_base64": {"type": "string"}},
+              "required": ["path", "data_base64"]
+            }},
+            "next": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/cursor"}]}
+          },
+          "required": ["state", "started_at", "messages", "attachments", "next"]
+        },
+        {
+          "type": "object", "properties": {"state": {"enum": ["missing", "active", "too_large", "native_unavailable", "attachment_unavailable"]}},
+          "required": ["state"]
+        }
+      ]
+    },
+    "observeResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"state": {"const": "ok"}, "active": {"type": "boolean"}, "session": {"enum": ["present", "missing"]}},
+          "required": ["state", "active", "session"]
+        },
+        {"type": "object", "properties": {"state": {"const": "native_unavailable"}}, "required": ["state"]}
+      ]
+    }
+  }
+}

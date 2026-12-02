@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 // Opt-in consumer contract against a producer built from this checkout's lock.
 // From the repository root, install the checkout-owned producer and Python environment:
 //   bash ci/install.sh gateway
@@ -46,12 +47,29 @@ function stubModel(internalKey:string):Server {
       if(req.headers.authorization!=='Bearer '+internalKey){res.writeHead(401);res.end();return;}
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(enabledToolSchemas({memory:false})));return;
     }
+    if(req.url==='/internal/hermes/gateway/default/catalog'){
+      assert.equal(req.headers.authorization,'Bearer '+internalKey);
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({tools:[]}));return;
+    }
     let raw=''; for await (const chunk of req) raw+=String(chunk);
     if(req.url==='/internal/hermes/gateway/default/prefetch'){
       assert.equal(req.method,'POST');assert.equal(req.headers.authorization,'Bearer '+internalKey);
       const body=JSON.parse(raw);assert.equal(typeof body.session_id,'string');
       turnContextSessions.push(body.session_id);
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({context:turnContext+'\nproducer fact true'}));return;
+    }
+    if(req.url?.startsWith('/internal/hermes/gateway/default/')){
+      assert.equal(req.headers.authorization,'Bearer '+internalKey);
+      const body=JSON.parse(raw) as {tools?:unknown[];task_id?:string;session_id?:string;turn_id?:string;tool_call_id?:string};
+      const operation=req.url.split('/').at(-1);
+      let result:object;
+      if(operation==='model')result={tools:body.tools,append:null};
+      else if(operation==='decide')result={action:'allow'};
+      else if(operation==='tool-context'){
+        assert.ok(body.task_id&&body.session_id&&body.turn_id&&body.tool_call_id);
+        result={context:{run_id:body.task_id,session_id:body.session_id,tool_call_id:body.tool_call_id}};
+      }else {assert.equal(operation,'lifecycle');result={};}
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(result));return;
     }
     if(req.url?.startsWith('/internal/model-settings/')){
       assert.equal(req.headers.authorization,'Bearer '+serviceToken);
@@ -85,11 +103,6 @@ function stubModel(internalKey:string):Server {
 }
 const listen=(server:Server)=>new Promise<number>(resolve=>server.listen(0,'127.0.0.1',()=>resolve((server.address() as AddressInfo).port)));
 async function freePort():Promise<number> {const probe=createServer(); const port=await listen(probe); await new Promise(r=>probe.close(r)); return port;}
-async function until(read:()=>Promise<NativeRun>,done:(run:NativeRun)=>boolean,ms=180000):Promise<NativeRun> {
-  const deadline=Date.now()+ms;
-  for(;;){const run=await read(); if(done(run))return run; assert.ok(Date.now()<deadline,`timeout: ${JSON.stringify(run).slice(0,400)}`);
-    await new Promise(resolve=>setTimeout(resolve,250));}
-}
 const terminal=(run:NativeRun)=>['completed','failed','cancelled','interrupted'].includes(run.status);
 
 test('real rebuilt producer satisfies HermesClient create/status/replay/read-only-memory/stop',{skip,timeout:600000},async t=>{
@@ -102,6 +115,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   const key='producer-contract-'+sha256(parent).slice(0,24);
   await mkdir(join(home,'plugins'),{mode:0o700});
   await symlink(join(repoRoot,'integrations/hermes/personal_aios'),join(home,'plugins/personal_aios'));
+  await symlink(join(repoRoot,'integrations/hermes/yimi_gateway'),join(home,'plugins/yimi_gateway'));
   const internalKey='producer-contract-internal-fixture-key';await writeFile(join(home,'internal.key'),internalKey,{mode:0o600});
   const model=stubModel(internalKey); const modelPort=await listen(model);
   t.after(()=>{model.closeAllConnections(); model.close();});
@@ -118,14 +132,17 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
     model_settings:{environment_id:'producer-contract',profile:'owner',revision:1,group:'brain'},
     secrets:{environment:'profile',personal_aios:{enabled:true,projection:projectionPath}},
     agent:{max_turns:3,api_max_retries:0,auto_recovery_cycles:0},tools:{tool_search:{enabled:false}},platform_toolsets:{api_server:['memory','personal_aios']},
-    memory:{provider:'personal_aios',memory_enabled:false,user_profile_enabled:false},plugins:{entries:{personal_aios:{allow_tool_override:true}}},
+    memory:{provider:'personal_aios/memory',memory_enabled:false,user_profile_enabled:false},plugins:{enabled:['personal_aios','yimi-gateway'],
+      entries:{personal_aios:{allow_tool_override:true},'yimi-gateway':{settings:{internal_base_url:`http://127.0.0.1:${modelPort}`,
+        internal_key_file:join(home,'internal.key')}}}},
     personal_aios:{internal_base_url:`http://127.0.0.1:${modelPort}`,internal_key_file:join(home,'internal.key')},
     compression:{enabled:false},platforms:{api_server:{enabled:true},personal_aios:{enabled:true}}};
   await writeFile(join(home,'config.yaml'),JSON.stringify(nativeConfig));
-  for(const selected of ['yimi-guest','yimi-uncertain']){
+  for(const selected of ['yimi-guest','yimi-uncertain'] as const){
     const target=join(home,'profiles',selected);await mkdir(join(target,'plugins'),{recursive:true,mode:0o700});
     await symlink(join(repoRoot,'integrations/hermes/personal_aios'),join(target,'plugins/personal_aios'));
     await writeFile(join(target,'config.yaml'),JSON.stringify({...nativeConfig,platform_toolsets:{api_server:['web']},
+      plugins:{enabled:[]},
       memory:{provider:'none',memory_enabled:false,user_profile_enabled:false},
       personal_aios:{...nativeConfig.personal_aios,profile:selected}}));
     await writeFile(join(target,'.env'),'API_SERVER_KEY='+deriveNativeProfileKey(key,selected)+'\n',{mode:0o600});
@@ -134,7 +151,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   await writeFile(join(home,'memories','MEMORY.md'),'producer fact true');
   await writeFile(join(home,'memories','USER.md'),'');
   const port=await freePort();
-  const env={PATH:'/usr/bin:/bin',LANG:'en_US.UTF-8',PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:dir,HERMES_HOME:home,
+  const env={PATH:'/usr/bin:/bin',LANG:'en_US.UTF-8',HOME:home,TMPDIR:parent,PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:[dir,repoRoot].join(':'),HERMES_HOME:home,
     API_SERVER_HOST:'127.0.0.1',API_SERVER_PORT:String(port),API_SERVER_KEY:key,PAIOS_MODEL_SETTINGS_PROJECTION:projectionPath,
     PAIOS_MODEL_SETTINGS_SERVICE_URL:`http://127.0.0.1:${modelPort}`,PAIOS_MODEL_SETTINGS_TOKEN_FILE:join(home,'service.key'),NO_PROXY:'127.0.0.1,localhost'};
   // The imported producer is the rebuilt tree, not the venv's editable install.
@@ -146,18 +163,16 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   let log=''; child.stdout.on('data',d=>{log+=String(d);process.stdout.write(d);}); child.stderr.on('data',d=>{log+=String(d);process.stderr.write(d);});
   t.after(async()=>{if(child.exitCode===null){child.kill('SIGINT'); await new Promise(r=>{const k=setTimeout(()=>child.kill('SIGKILL'),10000); child.once('exit',()=>{clearTimeout(k);r(null);});});}assert.equal(child.exitCode,0,'planned native shutdown must finish before deleting its home');});
   t.after(()=>rm(parent,{recursive:true,force:true}));
-  const startupDeadline=Date.now()+180000;
-  while(true){
+  await until(async()=>{
     if(child.exitCode!==null)throw new Error(`Hermes exited ${child.exitCode}:\n${log}`);
     let response;
     try{response=await fetch(`http://127.0.0.1:${port}/health/detailed`,{headers:{Authorization:'Bearer '+key}});}
     catch(error){
       if(!(error instanceof TypeError&&(error.cause as {code?:string})?.code==='ECONNREFUSED'))throw error;
     }
-    if(response?.ok){const health=await response.json(); if(['running','degraded'].includes(health.gateway_state))break;}
-    if(Date.now()>startupDeadline)throw new Error('Hermes did not start:\n'+log);
-    await new Promise(resolve=>setTimeout(resolve,100));
-  }
+    if(response?.ok){const health=await response.json();return ['running','degraded'].includes(health.gateway_state);}
+    return false;
+  });
   const client=new HermesClient(`http://127.0.0.1:${port}`,key,60000,1<<20,profile);
   assert.equal(await client.ready(1<<16),true);
   for(const selected of ['yimi-guest','yimi-uncertain'] as const){
@@ -200,9 +215,8 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
       captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:'app_event',mime:'application/json',
       representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'voice_turn',speaker,user:text}))},
       {principal_id:'owner',device_id:'glasses',device_type:'glasses',consent_ref:'fixture',channel:'fixture',submission:'observation'});
-    let record=await admission.admit(d,'conv-memory-true','Reply briefly.');const deadline=Date.now()+180000;
-    while(!record.run_id){assert.ok(Date.now()<deadline,'isolated profile submission did not settle');
-      await new Promise(resolve=>setTimeout(resolve,25));record=(await admission.getAsync('owner','conv-memory-true',d.processed_event_id))!;}
+    let record=await admission.admit(d,'conv-memory-true','Reply briefly.');
+    await until(async()=>{if(!record.run_id)record=(await admission.getAsync('owner','conv-memory-true',d.processed_event_id))!;return !!record.run_id;});
     const binding=await admission.getNativeBinding('owner','conv-memory-true',d.processed_event_id);assert.ok(binding);
     assert.equal(record.session_id,'conv-memory-true');assert.notEqual(binding.requested_session_id,record.session_id);
     const result=await until(()=>client.status(record.run_id!,client.consumerScope(binding)),terminal);

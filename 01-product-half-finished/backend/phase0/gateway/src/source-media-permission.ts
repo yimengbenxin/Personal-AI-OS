@@ -4,7 +4,7 @@ import {
   type CurrentBindingLookup, type RealtimeCurrentBindingProjection, type OpaqueCanonicalRef,
 } from '../../../services/realtime-core/src/types.ts';
 import type { OpaqueEqualityPort } from '../../../services/realtime-core/src/ports.ts';
-import type { CredentialFencePort, CredentialFenceTuple, CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence.ts';
+import type { CredentialFencePort, CredentialFenceTuple, CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 
 export type SourceMediaModality = 'audio' | 'video' | 'data';
 

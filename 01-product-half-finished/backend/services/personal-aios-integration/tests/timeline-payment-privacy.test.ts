@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -11,10 +12,6 @@ import {PaymentAuthority} from '../src/payment/authority.ts';
 import {EVENT_SCHEMA,sha256,type RawEvent} from '../src/contracts.ts';
 import {PHONE_CAPABILITIES} from '../src/source-authority.ts';
 
-async function until<T>(read:()=>T|Promise<T>,done:(value:T)=>boolean):Promise<T>{
-  const deadline=Date.now()+5000;
-  for(;;){const value=await read();if(done(value))return value;assert.ok(Date.now()<deadline,'runtime did not settle');await new Promise(resolve=>setTimeout(resolve,10));}
-}
 async function fixture(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'timeline-payment-')),storage=new PosixStorage(join(root,'storage'));
   const runs=new Map<string,NativeRun>(),errors:unknown[]=[];let sequence=0;
@@ -61,7 +58,7 @@ for(const reconciliation of [false,true])test(reconciliation?
     {kind:'payment_update',event:'card_opened'});
   assert.equal((await f.finish(payment,session,'敏感付款结果')).result.private,'payment');
   const later=await f.submit('later-owner',session,'敏感的后续问题');await f.finish(later,session,'后续回答');
-  const call=await f.submit('call-turn',session,{kind:'voice_turn',call_id:'call-1',turn:0,speaker:'owner',user:'电话中的付款问题',assistant:'电话中的付款回答'},true);
+  const call=await f.submit('call-turn',session,{kind:'voice_turn',call_id:'call-1',turn:0,speaker:'owner',route:'handoff',user:'电话中的付款问题',assistant:'电话中的付款回答'},true);
   await f.finish(call,session,'电话最终回答');
   assert.deepEqual(f.current.runtime.timeline!.page('owner').items,[]);
   await f.restart();assert.equal(f.current.payment.replyPrivacy('owner',session).private,'payment');

@@ -1,0 +1,71 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "luckin",
+  "version": "0.1.0",
+  "description": "瑞幸官方 MCP 查店、选品与订单预览",
+  "extensions": {
+    "ai.yimi.capability": {
+      "schema": "yimi.capability.v1",
+      "receipt_schema": 1,
+      "compat": {
+        "hermes": ">=0.22.5 <0.24",
+        "gateway_api": 1
+      },
+      "maintainer": "lead",
+      "runtime": {
+        "server": "luckin",
+        "lazy": true,
+        "idle_timeout_seconds": 900,
+        "host": "dedicated"
+      },
+      "secrets": [
+        {
+          "name": "LUCKIN_MCP_TOKEN"
+        }
+      ],
+      "network": {
+        "egress": [
+          "gwmcp.lkcoffee.com"
+        ]
+      },
+      "scopes": [
+        "owner"
+      ],
+      "tools": {
+        "luckin_query": {
+          "retry": "forbidden",
+          "effect_by_arg": {
+            "$.operation": {
+              "describe": "observe",
+              "queryShopList": "observe",
+              "searchProductForMcp": "observe",
+              "switchProduct": "observe",
+              "queryProductDetailInfo": "observe",
+              "previewOrder": "observe",
+              "queryOrderDetailInfo": "observe",
+              "prepareOrder": "spend"
+            }
+          }
+        }
+      },
+      "staging": {
+        "fake": {
+          "command": "python3",
+          "args": [
+            "fake/server.py"
+          ]
+        }
+      },
+      "tests": {
+        "contract": "tests/contract.yaml"
+      },
+      "provenance": {
+        "source_commit": "8906997cf",
+        "workshop_run": null,
+        "adapter_modules": [
+          "server/server.py"
+        ]
+      }
+    }
+  }
+}

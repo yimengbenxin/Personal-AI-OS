@@ -21,8 +21,6 @@ final class AssistantViewModel: ObservableObject {
     @Published private(set) var notificationOpenRevision: UInt64 = 0
     private var answeringQuestion = false
     private var answeredQuestion: AssistantQuestionSelection?
-    let ownerOverride = YimiOwnerOverrideModel()
-    private var ownerOverrideObservation: AnyCancellable?
     let payment: YimiPaymentModel
     let modelSettings = AssistantModelSettingsModel()
     private var paymentObservation: AnyCancellable?
@@ -315,11 +313,9 @@ final class AssistantViewModel: ObservableObject {
 
     /// Chat and Watch share one selection admission and the owner's existing timeline.
     func answerQuestion(cardID: String, optionID: String) async -> Bool {
-        guard !answeringQuestion, canAcceptPrompt, let identity = ownerProjectionIdentity,
-              ownerSessionIdentity.matches(identity), let card = questionCard else { return false }
-        let selection = AssistantQuestionSelection(identity: identity, cardID: cardID, optionID: optionID)
-        guard !(answeredQuestion?.identity == identity && answeredQuestion?.cardID == cardID),
-              let text = try? selection.text(for: card, now: Date()) else { return false }
+        guard !answeringQuestion, canAcceptPrompt, let card = questionCard else { return false }
+        let selection = AssistantQuestionSelection(cardID: cardID, optionID: optionID)
+        guard answeredQuestion?.cardID != cardID, let text = try? selection.text(for: card) else { return false }
         answeringQuestion = true
         defer { answeringQuestion = false }
         let result = await conversation.send(text, question: selection)
@@ -506,7 +502,6 @@ final class AssistantViewModel: ObservableObject {
             else if self.lastError == self.avatarError { self.lastError = nil }
             self.avatarError = error
         }
-        self.ownerOverrideObservation = ownerOverride.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         self.paymentObservation = payment.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         self.notificationCenter.onPaymentOpen = { [weak self] in
             await MainActor.run { self?.openPaymentRequested = true }
@@ -843,7 +838,7 @@ final class AssistantViewModel: ObservableObject {
             if let retained {
                 try await coordinator.submitPrompt(envelope, retained: retained)
             } else {
-                let place = await currentLocation()
+                let place = currentLocation()
                 try await coordinator.submitPrompt(envelope, location: place.fix, consent: place.consent, question: question)
             }
             if !isActivePromptSession(fence) { pendingPromptIDs.remove(id) }
@@ -1033,34 +1028,30 @@ final class AssistantViewModel: ObservableObject {
         try? await coordinator.reportLocation(fix, unavailable: unavailable, consent: consent)
     }
 
-    /// A call never waits on GPS: a fix under 10 minutes old rides on call_open; otherwise one is taken meanwhile and goes
-    /// to central on its own (the call's turns are located by the phone's latest fix there).
+    /// A call never waits on GPS: uses the shared cached-fix or background-capture decision.
     private func callLocation() -> AssistantLocationObservation? {
-        if let fix = cachedLocation() { return fix }
-        if locationEnabled { Task { await captureLocation() } }
-        return nil
+        currentLocation().fix
     }
 
-    private func cachedLocation() -> AssistantLocationObservation? {
-        guard locationEnabled else { return nil }
-        if let fix = latestLocation, fix.quality != .unavailable, Date().timeIntervalSince(fix.observedAt) < 600 { return fix }
-        return nil
+    /// Returns a cached fix under 10 minutes old for the current consent without starting GPS.
+    private func cachedLocation(choice: (enabled: Bool, version: UInt64)? = nil) -> AssistantLocationObservation? {
+        let choice = choice ?? coordinator.locationChoice()
+        guard locationEnabled, choice.enabled, let fix = latestLocation,
+              latestLocationConsent == choice.version, fix.quality != .unavailable,
+              Date().timeIntervalSince(fix.observedAt) < 600 else { return nil }
+        return fix
     }
 
-    /// Where the user is for this turn: a fix under 10 minutes old is sent at once (refreshed in the background after
-    /// 2 minutes, so typing never waits on GPS); only a missing or older fix is taken before sending.
-    private func currentLocation() async -> (fix: AssistantLocationObservation?, consent: UInt64) {
+    /// A send never waits on GPS: returns a cached fix under 10 minutes old (refreshing after 2 minutes), or nil while capturing in the background.
+    private func currentLocation() -> (fix: AssistantLocationObservation?, consent: UInt64) {
         let choice = coordinator.locationChoice()
         guard locationEnabled, choice.enabled else { return (nil, choice.version) }
-        if let fix = latestLocation, latestLocationConsent == choice.version, fix.quality != .unavailable {
-            let age = Date().timeIntervalSince(fix.observedAt)
-            if age < 600 {
-                if age > 120 { Task { await captureLocation() } }
-                return (fix, choice.version)
-            }
+        if let fix = cachedLocation(choice: choice) {
+            if Date().timeIntervalSince(fix.observedAt) > 120 { Task { await captureLocation(consent: choice.version) } }
+            return (fix, choice.version)
         }
-        await captureLocation(consent: choice.version)
-        return (coordinator.acceptsLocation(choice.version) && locationEnabled ? latestLocation : nil, choice.version)
+        Task { await captureLocation(consent: choice.version) }
+        return (nil, choice.version)
     }
 
     private static func place(of fix: AssistantLocationObservation) async -> String? {
@@ -1316,7 +1307,6 @@ final class AssistantViewModel: ObservableObject {
             guard let self else { return }
             Task { await self.coordinator.applyWakeModel(snapshot, binding: binding) }
         }
-        ownerOverride.connect(coordinator)
         await coordinator.setCentralTextObserver { [weak self] consumer in
             Task { @MainActor in self?.consumeCentralState(consumer) }
         }
@@ -1401,10 +1391,10 @@ final class AssistantViewModel: ObservableObject {
             if pendingPortraitStart == nil { callPortrait = captureCallPortrait() }
             pendingPortraitStart = nil; portraitCallID = consumer.call.id
         }
-        call = consumer.call
+        if call != consumer.call { call = consumer.call }
 
         if errands != consumer.errands { errands = consumer.errands }
-        activities = consumer.activities.cards
+        if activities != consumer.activities.cards { activities = consumer.activities.cards }
         projectOwnerVoice(consumer.ownerVoice, identity: consumer.ownerPairingIdentity)
         do {
             typedRecoveryEventID = consumer.eventID
@@ -1474,7 +1464,7 @@ final class AssistantViewModel: ObservableObject {
 
     private func projectOwnerVoice(_ owner: CentralOwnerVoice, identity: String?) {
         let currentOwner = ownerSessionIdentity.matches(identity)
-        let newQuestion = currentOwner ? owner.questionCard : nil
+        let newQuestion = owner.questionCard
         let questionChanged = questionCard?.id != newQuestion?.id
         ownerProjectionIdentity = currentOwner ? identity : nil
         clearCallPortraitForOwner(ownerProjectionIdentity)
@@ -1504,7 +1494,7 @@ final class AssistantViewModel: ObservableObject {
         if ambientReplies != owner.ambientReplies { ambientReplies = owner.ambientReplies }
         guard background else { return }
         let notifications = notificationCenter
-        if questionChanged, let card = newQuestion, card.deadline > Date() {
+        if questionChanged, let card = newQuestion {
             Task { _ = await notifications.deliver(.question(card)) }
         }
         for prompt in newPrompts {

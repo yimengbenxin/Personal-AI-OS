@@ -11,7 +11,7 @@ import {soak} from './l5-fold-soak-run.ts';
 import {verify} from './l5-fold-soak-verify.ts';
 import {report} from './l5-fold-soak-report.ts';
 import {fakeRemote} from './l5-fold-soak-remote.ts';
-import type {ColdConfig} from '../src/cold-storage.ts';
+import type {ColdConfig} from '../src/memory/cold-entry.ts';
 
 async function main(){
   const {values,positionals}=parseArgs({allowPositionals:true,options:{root:{type:'string'},'prod-layout':{type:'string'},'capacity-summary':{type:'string'},

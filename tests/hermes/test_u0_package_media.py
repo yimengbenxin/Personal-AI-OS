@@ -15,6 +15,16 @@ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 SCHEMA=json.loads((ROOT/'capability/contracts/receipt.v1.schema.json').read_text())
 
 
+def test_owner_mac_command_output_and_exit_status_are_verified():
+    body=module.convert('exec',{'command':'date'},{'returncode':0,'output':'fixture date'})
+    jsonschema.validate(body,SCHEMA)
+    assert body['status']['state']=='succeeded'
+    assert body['effects'][0]['verification']=='verified'
+    assert body['content'][0]['text']=='fixture date' and not body['unknowns']
+    assert module.convert('exec',{'command':'date'},{'returncode':124,'output':''})['status']['state']=='unknown'
+    assert module.convert('write',{'path':'/fixture'}, {'bytes_written':4})['unknowns']
+
+
 def test_owner_mac_image_coordinates_and_media_attachment_are_preserved():
     raw={'_multimodal':True,'text_summary':'capture','content':[
         {'type':'text','text':'coordinate map: 2x2'},

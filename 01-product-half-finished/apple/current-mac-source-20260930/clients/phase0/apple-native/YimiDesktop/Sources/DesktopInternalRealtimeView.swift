@@ -7,17 +7,23 @@ import SwiftUI
 struct DesktopCallView: View {
     @ObservedObject var model: DesktopAppModel
     @State private var failure: String?
+    @State private var missingCallEngine = false
     @State private var working = false
     @State private var retryAction: (@MainActor (DesktopCallEngine) async throws -> Void)?
     @State private var lastVideo = false
     @State private var swapped = false
+    @State private var pendingPrice: AssistantAvatarPrice?
+    @State private var showingPrice = false
     @State private var cameras: [AVCaptureDevice] = []
     private var active: Bool { model.call.isActive || model.callSnapshot?.isDialing == true }
     private var mic: AssistantMediaPhase { model.callSnapshot?.media.microphone ?? .off }
     private var camera: AssistantMediaPhase { model.callSnapshot?.media.camera ?? .off }
     private var thinking: Bool { model.call.conversationMode == .thinking }
     private var avatar: Bool { model.call.avatarAllowed && model.callSnapshot?.videoCallRequested == true }
+    private var requestedAvatar: Bool { model.callSnapshot?.videoCallRequested == true }
+    private var avatarPrice: AssistantAvatarPrice? { model.appearanceState.options?.call_quote }
     private var problem: String? {
+        if missingCallEngine && model.callEngine == nil { return model.connectionLabel + "，暂时无法通话。" }
         if let failure { return failure }
         guard let code = model.callSnapshot?.callFailure else { return nil }
         return ComponentVideoFailureCode(rawValue: code)?.message ?? "通话没接通。请重试，或回到语音。"
@@ -38,9 +44,6 @@ struct DesktopCallView: View {
                     if thinking {
                         Text("思考模式下不能用数字人，镜头仍可使用").foregroundStyle(Yimi.ink2)
                             .accessibilityIdentifier("call.avatar.reason")
-                    } else {
-                        Text(DesktopCallError.avatarUnavailableMessage).foregroundStyle(Yimi.ink2)
-                            .accessibilityIdentifier("call.avatar.reason")
                     }
                     Text(muteStatus).foregroundStyle(mic == .unknown ? Yimi.danger : Yimi.ink2)
                         .accessibilityIdentifier("call.mute.status").accessibilityLabel(muteAnnouncement)
@@ -54,10 +57,15 @@ struct DesktopCallView: View {
                             run { try await $0.setCamera(camera != .on && camera != .unknown) }
                         }.disabled(working || !model.call.isActive || camera == .opening || camera == .closing).accessibilityIdentifier("call.camera")
                         Menu("更多", systemImage: "ellipsis") {
-                            Button(avatar ? "关闭数字人" : "开启数字人") {
+                            Button(requestedAvatar ? "关闭数字人" : "开启数字人") {
                                 swapped = false
-                                run { try await $0.setAvatar(!avatar) }
-                            }.disabled(!avatar || !model.call.avatarAllowed).accessibilityIdentifier("call.avatar")
+                                if requestedAvatar { run { try await $0.setAvatar(false) } }
+                                else { pendingPrice = avatarPrice; showingPrice = true }
+                            }.disabled(!requestedAvatar && !model.call.avatarAllowed).accessibilityIdentifier("call.avatar")
+                            if !requestedAvatar {
+                                Button("重新获取收费信息") { Task { await model.refreshAppearance() } }
+                                    .accessibilityIdentifier("call.avatar.refreshPrice")
+                            }
                             deviceChoices
                         }.disabled(working || !model.call.isActive).accessibilityIdentifier("call.more")
                         Button(mic == .unknown ? "结束通话" : "挂断", systemImage: "phone.down.fill", role: .destructive) {
@@ -72,7 +80,7 @@ struct DesktopCallView: View {
                         YimiPortrait(breathes: false).frame(width: 100, height: 136).clipShape(RoundedRectangle(cornerRadius: 16))
                     }
                     Text(model.call.id == nil ? "和依米通话" : "通话已结束").font(.title3)
-                    Text("语音通话用麦克风；视频通话还需要摄像头权限。" + DesktopCallError.avatarUnavailableMessage)
+                    Text("语音通话用麦克风；视频通话还需要摄像头权限。数字人可在通话中查看费用并确认开启。")
                         .foregroundStyle(Yimi.ink2).multilineTextAlignment(.center)
                     HStack(spacing: 16) {
                         Button("语音通话", systemImage: "phone") { start(video: false) }.accessibilityIdentifier("call.start.voice")
@@ -104,6 +112,27 @@ struct DesktopCallView: View {
                 guard model.call.isActive else { return }
                 NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
                     userInfo: [.announcement: muteAnnouncement, .priority: NSAccessibilityPriorityLevel.low.rawValue])
+            }
+            .alert("打开数字人？", isPresented: $showingPrice) {
+                Button("先不开", role: .cancel) { pendingPrice = nil }.accessibilityIdentifier("call.avatar.cancel")
+                if pendingPrice != nil {
+                    Button("确认开启") {
+                        guard let approved = pendingPrice, approved == avatarPrice else {
+                            pendingPrice = nil; failure = DesktopCallError.avatarQuoteRequired.localizedDescription; return
+                        }
+                        pendingPrice = nil
+                        run { try await $0.setAvatar(true, confirmedQuote: approved) }
+                    }.disabled(working || !model.call.isActive || requestedAvatar || !model.call.avatarAllowed || pendingPrice != avatarPrice)
+                        .accessibilityIdentifier("call.avatar.confirm")
+                }
+            } message: {
+                if let price = pendingPrice { Text("显示她的视频形象会产生费用。\n\(price.priceText)\n\(price.scopeText)") }
+                else { Text("收费信息暂未取得，数字人保持关闭。你的镜头与声音继续。") }
+            }
+            .task(id: model.connected) { if model.connected { await model.refreshAppearance() } }
+            .onChange(of: model.call.id) { _, _ in pendingPrice = nil; showingPrice = false }
+            .onChange(of: model.call.conversationMode) { _, mode in
+                if mode == .thinking { pendingPrice = nil; showingPrice = false }
             }
             .task { do { cameras = try await CameraCapturer.captureDevices() } catch { failure = DesktopUserFacingError.message(error) } }
     }
@@ -177,7 +206,7 @@ struct DesktopCallView: View {
     @ViewBuilder private var deviceChoices: some View {
         Menu("麦克风") {
             ForEach(AudioManager.shared.inputDevices) { device in
-                Button(device.name) { AudioManager.shared.inputDevice = device }.accessibilityIdentifier("call.device.microphone.\(device.id)")
+                Button(device.name) { run { try await $0.coordinator.selectMicrophone(device.deviceId) } }.accessibilityIdentifier("call.device.microphone.\(device.id)")
             }
         }.accessibilityIdentifier("call.device.microphone")
         Menu("输出设备") {
@@ -209,7 +238,8 @@ struct DesktopCallView: View {
         }
     }
     private func run(sharedFailure: Bool = false, _ action: @escaping @MainActor (DesktopCallEngine) async throws -> Void) {
-        guard let engine = model.callEngine else { failure = "还没连接。请先连接，再开始通话。"; return }
+        guard let engine = model.callEngine else { missingCallEngine = true; return }
+        missingCallEngine = false
         failure = nil; retryAction = nil; working = true
         Task {
             defer { working = false }

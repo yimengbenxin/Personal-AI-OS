@@ -7,40 +7,58 @@ import assert from 'node:assert/strict';
 import {createAvatarCallPlayout} from '../src/avatar-call-playout.ts';
 import {CallPcmBudget,CALL_PCM_LIMITS,SKIP_FADE_SAMPLES,type CallPlayout} from '../src/call-playout.ts';
 import {createViduComponentPlayout,LEAD_MS,RENDER_MS} from '../src/vidu-component-playout.ts';
-import {VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL,VIDU_IDLE_MOTION} from '../src/vidu-call-session.ts';
+import {assertVideoCallConfiguration,VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL,VIDU_IDLE_MOTION} from '../src/vidu-call-session.ts';
+
+test('video call configuration accepts component assets and rejects unsupported providers and non-origin URLs',()=>{
+  const configuration={provider:'vidu_component' as const,base_url:'https://renderer.invalid',avatar_id:'avatar',component_model:'renderer',action_library_id:'gestures'};
+  assert.doesNotThrow(()=>assertVideoCallConfiguration(configuration));
+  assert.throws(()=>assertVideoCallConfiguration({...configuration,provider:'other' as 'vidu_component'}),/PRODUCT_VIDEO_PROVIDER_UNSUPPORTED/);
+  for(const base_url of ['http://renderer.invalid','https://renderer.invalid/path'])
+    assert.throws(()=>assertVideoCallConfiguration({...configuration,base_url}),/PRODUCT_VIDEO_BASE_URL_INVALID/);
+});
 
 function harness(ready=true,enabled=true) {
   const archived:number[]=[],logs:Record<string,unknown>[]=[],spoken:number[]=[],resets:string[]=[],sent:(string|Buffer)[]=[],tokens:unknown[]=[];
   const pressure:boolean[]=[],budget=new CallPcmBudget(paused=>pressure.push(paused));
-  let opened=0,interrupted=0,probes=0,voicePlayed=0;
+  let opened=0,interrupted=0,probes=0,voicePlayed=0,gaps=0;
   const voice:CallPlayout={open:async()=>{opened++;},push:(pcm,credit)=>{for(const sample of pcm)spoken.push(sample);credit?.release(pcm.length);},playedSamples:()=>voicePlayed,interrupt:preserve=>{interrupted++;voicePlayed=0;if(!preserve)budget.reset();},drain:async()=>{},close:async()=>{}};
   const ws={bufferedAmount:0,onopen:undefined as undefined|(()=>void),onmessage:undefined as undefined|((event:{data:string})=>void),
     onerror:undefined as undefined|(()=>void),onclose:undefined as undefined|((event?:{code:number;reason:string})=>void),close:()=>{},send:(data:string|Buffer)=>sent.push(data)};
   const emit=(message:object)=>ws.onmessage?.({data:JSON.stringify(message)});
-  const output=createAvatarCallPlayout({room:{},id:'call',enabled,origin:'https://avatar.test:9443',token:'worker-credential',voice,budget,onPlayed:pcm=>archived.push(...pcm),log:record=>logs.push(record),reset:sid=>resets.push(sid),onError:()=>{},
+  const output=createAvatarCallPlayout({room:{},id:'call',enabled,origin:'https://avatar.test:9443',token:'worker-credential',voice,budget,onPlayed:pcm=>archived.push(...pcm),onTransient:()=>{gaps++;},log:record=>logs.push(record),reset:sid=>resets.push(sid),onError:()=>{},
     participant:{snapshot:()=>({connected:true,transportState:'connected',roomName:'call-room',projectUrl:'wss://ai.example.invalid'}),
       withEncryptionKey:async(use:(key:Uint8Array)=>Promise<unknown>)=>use(new Uint8Array(32))} as never,
     signer:{sign:async(input:unknown)=>{tokens.push(input);return 'participant-jwt';}} as never,
     fetch:async url=>{assert.equal(url,'https://avatar.test:9443/health');probes++;return {ok:true,json:async()=>({ready})} as never;},
     socket:url=>{assert.equal(url,'wss://avatar.test:9443/call');setImmediate(()=>{ws.onopen?.();emit({type:'ready',sid:'avatar-audio'});});return ws as unknown as WebSocket;}});
-  return {output,voice,budget,ws,emit,logs,spoken,archived,resets,sent,tokens,pressure,opened:()=>opened,interrupted:()=>interrupted,probes:()=>probes,playVoice:(samples:number)=>{voicePlayed+=samples;}};
+  return {output,voice,budget,ws,emit,logs,spoken,archived,resets,sent,tokens,pressure,gaps:()=>gaps,opened:()=>opened,interrupted:()=>interrupted,probes:()=>probes,playVoice:(samples:number)=>{voicePlayed+=samples;}};
 }
 
 function componentHarness(createGate?:Promise<void>,connecting=false,mediaGate?:Promise<void>,ack=true,journal?:ReturnType<typeof createViduLiveJournal>) {
   const mediaEntered=Promise.withResolvers<void>();
-  const retired:number[]=[],packets:(string|Buffer)[]=[],creates:any[]=[],media:unknown[]=[],errors:unknown[]=[],pressure:boolean[]=[],billingStatuses:string[]=[];let billingQueries=0;
+  const retired:number[]=[],packets:(string|Buffer)[]=[],creates:any[]=[],media:unknown[]=[],errors:unknown[]=[],pressure:boolean[]=[],billingStatuses:string[]=[];let billingQueries=0,gaps=0;
   const budget=new CallPcmBudget(paused=>pressure.push(paused)),listeners=new Map<string,(...args:any[])=>void>();
   const socket={readyState:connecting?0:1,bufferedAmount:0,on:(event:string,fn:(...args:any[])=>void)=>{listeners.set(event,fn);return socket;},off:()=>socket,
     send:(packet:string|Buffer)=>{packets.push(Buffer.isBuffer(packet)?Buffer.from(packet):packet);if(typeof packet==='string'&&JSON.parse(packet).type===1&&ack)
       listeners.get('message')?.(JSON.stringify({type:2,payload:{conn_init_ack:{success:true}}}));},ping:()=>{},terminate:()=>{socket.readyState=3;listeners.get('close')?.();},close:()=>{socket.readyState=3;listeners.get('close')?.();}};
   const output=createViduComponentPlayout({id:'component',budget,...(journal?{journal}:{}),apiKey:'fixture-key',configuration:{provider:'vidu_component',api_key_file:'/fixture',
     base_url:'https://renderer.invalid',avatar_id:'operator-avatar',component_model:'render-model',action_library_id:'gesture-library'},
-    onMedia:async rtc=>{media.push(rtc);mediaEntered.resolve();await mediaGate;},onEnded:()=>{},onError:error=>errors.push(error),onRetired:pcm=>retired.push(...pcm),
+    onMedia:async rtc=>{media.push(rtc);mediaEntered.resolve();await mediaGate;},onEnded:()=>{},onError:error=>errors.push(error),onRetired:pcm=>retired.push(...pcm),onTransient:()=>{gaps++;},
     fetch:async(_url,init)=>{if(init?.method==='POST'){creates.push(JSON.parse(String(init.body)));await createGate;return Response.json({live:{id:'render-live'},managed_rtc:{provider:'artc',app_id:'a',channel_id:'c',user_id:'u',token:'fixture-rtc-token',token_expire_at:'2000000000'}});}
       billingQueries++;return Response.json({live:{status:billingStatuses.shift()??'ended',billed_seconds:1,credits_cost:1}});},connect:(url,headers)=>{assert.match(url,/^wss:\/\/renderer.invalid\/live\/v1\/external-lives\/render-live\/stream\?conn_id=/);
       assert.equal(headers.Authorization,'Token fixture-key');if(!connecting)setImmediate(()=>listeners.get('open')?.());return socket;}});
-  return {output,retired,packets,creates,media,mediaEntered:mediaEntered.promise,errors,pressure,socket,budget,billingStatuses,billingQueries:()=>billingQueries,opened:()=>{socket.readyState=1;listeners.get('open')?.();}};
+  return {output,retired,packets,creates,media,mediaEntered:mediaEntered.promise,errors,pressure,socket,budget,gaps:()=>gaps,billingStatuses,billingQueries:()=>billingQueries,opened:()=>{socket.readyState=1;listeners.get('open')?.();}};
 }
+
+test('component playback excludes a transient cue from the reply archive',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});const h=componentHarness();await h.output.open();
+  try{
+    const cue=h.budget.reserve(480);cue.transient=true;h.output.push(new Int16Array(480).fill(222),cue,true);
+    t.mock.timers.tick(RENDER_MS+100);assert.equal(h.output.playedSamples!(),480);assert.deepEqual(h.retired,[]);assert.equal(h.gaps(),1);
+    h.output.push(new Int16Array(480).fill(111));t.mock.timers.tick(RENDER_MS+100);h.output.playedSamples!();
+    assert.deepEqual(h.retired,new Array(480).fill(111));assert.deepEqual(h.errors,[]);
+  }finally{await h.output.close();}
+});
 
 test('component routes first PCM and gestures to Vidu only; interrupt flushes buffered and late local PCM',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});const h=componentHarness();await h.output.open();
@@ -259,6 +277,15 @@ test('avatar token is room-bound, short-lived, publish-only; raw audio stays out
 test('unavailable avatar renderer opens the existing voice playout without minting a token',async()=>{
   const h=harness(false);await h.output.open();h.output.push(new Int16Array([7,8]));
   assert.equal(h.opened(),1);assert.deepEqual(h.tokens,[]);assert.deepEqual(h.spoken,[7,8]);await h.output.close();
+});
+
+test('avatar playback excludes a transient cue from the reply archive',async()=>{
+  const h=harness();await h.output.open();
+  try{
+    const cue=h.budget.reserve(1);cue.transient=true;h.output.push(new Int16Array([222]),cue,true);
+    h.emit({type:'played',epoch:0,samples:1});assert.deepEqual(h.archived,[]);assert.equal(h.gaps(),1);
+    h.output.push(new Int16Array([111]));h.emit({type:'played',epoch:0,samples:2});assert.deepEqual(h.archived,[111]);
+  }finally{await h.output.close();}
 });
 
 test('worker drop retires its SID and replays only unacknowledged audio',async()=>{

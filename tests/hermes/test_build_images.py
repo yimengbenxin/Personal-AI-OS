@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -40,6 +41,9 @@ class ImageBuildTests(unittest.TestCase):
     def test_parent_build_updates_native_and_changed_dependencies_for_both_consumers(self):
         contract_path = ROOT / 'deploy/cloud/build-parents.n15.json'
         contract = json.loads(contract_path.read_text())
+        original_source = '2' * 40
+        hermes_source = '1' * 40
+        contract['source_commit'] = {role: hermes_source if role == 'hermes' else original_source for role in images.ROLES}
         actual_blobs = {name: images.blob(name) for name in [*contract['inputs'], images.INTEGRATION + '/package-lock.json']}
         contract['inputs'] = {name: actual_blobs[name] for name in contract['inputs']}
         calls = []
@@ -49,7 +53,13 @@ class ImageBuildTests(unittest.TestCase):
         parent_tree = ['gateway/run.py', 'tools/kept.py', 'gateway/platforms/old_reporting.py',
                        'tests/fixtures/old_contract.json', 'tools/old dispatch.py']
         new_tree = ['gateway/run.py', 'tools/kept.py', 'tools/new_thing.py']
+        deleted_product = 'integrations/connectors/phone_executor/mac_android.py'
+        deleted_from_hermes_parent = 'integrations/connectors/phone_executor/hermes_only.py'
         def tree_listing(command):
+            if command[0] == 'git' and 'diff' in command:
+                return (deleted_from_hermes_parent if command[-2] == hermes_source else deleted_product) + '\0'
+            if command[0] == 'git' and 'show' in command:
+                return (ROOT / command[-1].split(':', 1)[1]).read_text()
             if command[:2] == ['git', '-C']:
                 return '\0'.join(new_tree) + '\0'
             if command[:2] == ['docker', 'run']:
@@ -82,26 +92,41 @@ class ImageBuildTests(unittest.TestCase):
                     patch.object(images, 'layout', side_effect=lambda image, path: 'oci-layout://' + str(path) + '@' + image), \
                     patch.object(images.subprocess, 'run'), \
                     patch('sys.argv', ['build_images.py', '--parents', str(contract_path), '--builder', 'warm-builder']):
-                result = images.main()
+                for revision in 'abc':
+                    os.environ['PAIOS_BUILD_COMMIT'] = revision * 40
+                    result = images.main()
+                for role in images.ROLES[1:]:
+                    os.environ.pop('PAIOS_' + role.upper() + '_IMAGE')
+                gateway_only = images.main()
         self.assertEqual(set(result['images']), set(images.ROLES))
         self.assertEqual(result['parents'], contract['images'])
+        self.assertEqual(set(gateway_only['images']), {'gateway'})
         by_role = {tag.split(':')[0].removeprefix('paios-'): (text, contexts, kwargs)
                    for tag, text, contexts, kwargs in calls}
-        for role, (text, contexts, _) in by_role.items():
+        self.assertEqual(len(calls), 3 * len(images.ROLES) + 1)
+        for tag, text, contexts, _ in calls:
+            role = tag.split(':')[0].removeprefix('paios-')
             self.assertIn('@' + contract['images'][role], contexts['source_parent'])
-            self.assertTrue(text.startswith('FROM source_parent\n'))
+            final = text.split('FROM source_parent\n', 1)[1]
+            if role in ('gateway', 'hermes', 'workshop'):
+                self.assertEqual(sum(line.startswith(('RUN ', 'COPY ', 'ADD ', 'WORKDIR ')) for line in final.splitlines()), 1)
         gateway, _, _ = by_role['gateway']
         self.assertIn('npm ci --omit=dev', gateway)
         self.assertIn('ENV NODE_ENV=production', gateway)
         self.assertTrue(gateway.endswith('USER paios\n'))
         hermes, contexts, kwargs = by_role['hermes']
+        for dockerfile, deleted in ((gateway, deleted_product), (hermes, deleted_from_hermes_parent)):
+            run = next(line for line in dockerfile.splitlines() if line.startswith('RUN --mount='))
+            commands = shlex.split(run)[-1]
+            self.assertIn('/opt/paios/' + deleted, commands)
+            self.assertLess(commands.index('/opt/paios/' + deleted), commands.index('tar -C '))
         self.assertIn('COPY --from=hermes_native /hermes/ /opt/hermes/', hermes)
         self.assertIn('--check-running /opt/hermes', hermes)
         self.assertNotIn('native_remove', contract)
-        removal = next(line for line in hermes.splitlines() if line.startswith('RUN ["rm"'))
-        self.assertEqual(json.loads(removal[4:]), ['rm', '/opt/hermes/gateway/platforms/old_reporting.py',
-                                                   '/opt/hermes/tests/fixtures/old_contract.json', '/opt/hermes/tools/old dispatch.py'])
-        self.assertLess(hermes.index('RUN ["rm"'), hermes.index('COPY --from=hermes_native'))
+        commands = shlex.split(next(line for line in hermes.splitlines() if line.startswith('RUN --mount=')))[-1]
+        for removed in ('gateway/platforms/old_reporting.py', 'tests/fixtures/old_contract.json', 'tools/old dispatch.py'):
+            self.assertIn(shlex.quote('/opt/hermes/' + removed), commands)
+            self.assertLess(commands.index(shlex.quote('/opt/hermes/' + removed)), commands.index('tar -C '))
         self.assertIn('hermes_native', contexts)
         self.assertEqual(kwargs['mirror'], '0')
         workshop, contexts, _ = by_role['workshop']

@@ -14,7 +14,7 @@ const base=Date.parse('2026-10-19T16:28:00.000Z');
 function harness(saved?:ActivitySaved){
   let clock=base;const packets:ActivityUpdate[]=[];
   const projection=new ActivityProjection('owner','session-test','processed-test',packet=>{
-    assert.ok(validate(packet),JSON.stringify(validate.errors));packets.push(packet);
+    assert.ok(validate({schema_version:schema.schema,...packet}),JSON.stringify(validate.errors));packets.push(packet);
   },()=>clock,saved);
   return {projection,packets,at:(ms:number)=>{clock=base+ms;},now:()=>clock,latest:()=>projection.snapshot()!.packet.card};
 }
@@ -33,19 +33,39 @@ const done=(id:string,status='completed')=>({event:'subagent.complete',subagent_
   ...(status==='completed'?{exit_reason:'completed',outcome:'succeeded' as const,outcome_reason:''}:{})});
 const progress={job_id:'job-test',title:'打开云手机',app:'phone',state:'running' as const,
   started_at:new Date(base).toISOString(),step:1,max_steps:10};
-const result=(success:boolean,terminal_reason:'completed'|'timed_out'='completed')=>({principal_id:'owner',
-  job_id:'job-test',task:'synthetic',success,answer:'private raw answer',finished_at:new Date(base+60000).toISOString(),terminal_reason});
+const result=(state:'succeeded'|'unknown'|'cancelled'='succeeded',reason_code='completed')=>({principal_id:'owner',
+  job_id:'job-test',task:'synthetic',success:state==='succeeded',answer:'private raw answer',finished_at:new Date(base+60000).toISOString(),
+  capability_receipt:receipt(state,{status:{reason_code,ended_at:new Date(base+60000).toISOString()},job:{id:'job-test',revision:2}})});
 
-test('receipt-derived states satisfy the existing card and item wire requirements',()=>{
+test('anonymous upstream tool events keep activity generic and allow it to finish',async()=>{
+  const h=harness();await sse(h,[{event:'tool.started',tool_call_id:undefined,preview:'internal detail'},
+    {event:'tool.completed',tool_call_id:undefined}]);
+  assert.equal(h.latest().summary,'正在处理这件事');
+  h.projection.settle('completed');assert.equal(h.latest().state,'succeeded');h.projection.close();
+});
+
+test('receipt states remain visible without treating an active child as finished',()=>{
   for(const state of ['succeeded','failed','partial','unknown','waiting','accepted'] as const){
     const h=harness();
     h.projection.event({run_id:'run-test',event:'subagent.start',subagent_id:'child',goal:'处理事情',timestamp:base/1000});
     h.projection.receipts([{id:'record',task_id:'child',tool_call_id:'call',tool:'opaque',invocation:'opaque',fingerprint:'opaque',receipt:receipt(state)}]);
     const expected=state==='accepted'?'running':state;
-    assert.equal(h.latest().state,expected);assert.equal(h.latest().items[0]!.state,expected);
-    h.projection.event({run_id:'run-test',event:'subagent.complete',subagent_id:'child',status:'failed',timestamp:(base+1000)/1000});
+    const before=['waiting','unknown'].includes(state)?state:'running';
+    assert.equal(h.latest().state,before);assert.equal(h.latest().items[0]!.state,before);
+    h.projection.event({run_id:'run-test',event:'subagent.complete',subagent_id:'child',status:'completed',timestamp:(base+1000)/1000});
     assert.equal(h.latest().items[0]!.state,expected);h.projection.close();
   }
+});
+
+for(const taskId of ['child','other'])test(`a ${taskId} receipt cannot finish a live child`,async()=>{
+  const h=harness();await sse(h,[start('child')]);
+  h.projection.receipts([{id:'record',task_id:taskId,tool_call_id:'call',tool:'opaque',invocation:'opaque',fingerprint:'opaque',receipt:receipt('succeeded')}]);
+  h.projection.settle('interrupted');
+  assert.equal(h.latest().state,'running');assert.equal(h.latest().completed_at,undefined);
+  assert.equal(h.latest().items.find(item=>item.kind==='subagent')?.state,'running');
+  await sse(h,[done('child','interrupted')]);
+  assert.notEqual(h.latest().state,'running');
+  h.projection.close();
 });
 
 test('an owner payment check remains a visible waiting card after the reporting run completes',()=>{
@@ -57,7 +77,19 @@ test('an owner payment check remains a visible waiting card after the reporting 
       next:{retry:'after_check',check_with:'phone_status',waiting_on:'owner'},job:{id:'job-0123456789ab',revision:1}})}]);
   h.projection.settle('completed');
   const card=h.latest();assert.equal(card.state,'waiting');assert.equal(card.items[0]!.state,'waiting');
-  assert.equal(card.completed_at,undefined);assert.match(card.summary,/主人/u);assert.equal(card.failure_reason,undefined);
+  assert.equal(card.completed_at,undefined);assert.equal(card.summary,'等你确认。');assert.equal(card.failure_reason,undefined);
+  h.projection.close();
+});
+
+test('a pending owner decision takes precedence over running work without exposing tool identifiers',()=>{
+  const h=harness();
+  h.projection.event({run_id:'run-test',event:'subagent.start',subagent_id:'child',goal:'处理事情',timestamp:base/1000});
+  h.projection.receipts([
+    {id:'working',task_id:'child',tool_call_id:'one',tool:'internal_tool',invocation:'one',fingerprint:'one',receipt:receipt('running')},
+    {id:'approval',task_id:'child',tool_call_id:'two',tool:'internal_tool',invocation:'two',fingerprint:'two',
+      receipt:receipt('waiting',{next:{waiting_on:'owner',retry:'forbidden'}})}
+  ]);
+  assert.equal(h.latest().state,'waiting');assert.equal(h.latest().summary,'等你确认。');
   h.projection.close();
 });
 
@@ -92,6 +124,7 @@ test('bounded titles keep exact-fit text and whole Chinese or English words',()=
 test('a child business outcome remains partial with its reason through SSE, settlement and recovery',async()=>{
   const h=harness();await sse(h,[{...start('excel'),goal:'计算 Excel 并通过微信发送'}]);
   h.at(61000);await sse(h,[{...done('excel'),exit_reason:'completed',outcome:'partial',outcome_reason:'Excel 已完成；微信发送已停止'}]);
+  h.projection.receipts([{id:'record',task_id:'excel',tool_call_id:'call',tool:'opaque',invocation:'opaque',fingerprint:'opaque',receipt:receipt('succeeded')}]);
   h.projection.settle('completed');
   const card=h.latest();assert.equal(card.state,'partial');assert.equal(card.items[0]!.state,'partial');
   assert.equal(card.failure_reason,'Excel 已完成；微信发送已停止');
@@ -108,17 +141,27 @@ test('an exhausted child with returned text is not a completed task',async()=>{
   h.projection.close();
 });
 
-test('a legacy completed child without a business outcome remains unverified',async()=>{
+test('a completed child without a separate outcome is shown as completed',async()=>{
   const h=harness();await sse(h,[start('legacy')]);
   await sse(h,[{event:'subagent.complete',subagent_id:'legacy',status:'completed',exit_reason:'completed'}]);
-  h.projection.settle('completed');assert.equal(h.latest().state,'partial');
-  assert.equal(h.latest().items[0]!.failure_reason,'子任务已结束，完成情况待核对');
-  assert.equal(h.latest().counts.succeeded,0);h.projection.close();
+  h.projection.settle('completed');assert.equal(h.latest().state,'succeeded');
+  assert.equal(h.latest().counts.succeeded,1);h.projection.close();
+});
+
+test('replay corrects an old completed card that was marked as needing verification',async()=>{
+  const h=harness();await sse(h,[start('legacy'),{event:'subagent.complete',subagent_id:'legacy',status:'completed',exit_reason:'completed'}]);
+  h.projection.settle('completed');const saved=h.projection.snapshot()!;
+  for(const item of [saved.items[0]!,saved.packet.card.items[0]!]){item.state='partial';item.failure_reason='子任务已结束，完成情况待核对';}
+  saved.packet.card.state='partial';saved.packet.card.failure_reason='子任务已结束，完成情况待核对';h.projection.close();
+  const restored=harness(saved);
+  await sse(restored,[{event:'subagent.complete',subagent_id:'legacy',status:'completed',exit_reason:'completed'}]);
+  assert.equal(restored.latest().state,'succeeded');assert.equal(restored.latest().failure_reason,undefined);
+  restored.projection.close();
 });
 
 test('an errand terminal receipt keeps its supplied title and cannot become running progress',async()=>{
   const h=harness();await sse(h,[{event:'tool.started'}]);
-  h.projection.errand({...result(true),title:'核对报表并发送'});h.projection.settle('completed');
+  h.projection.errand({...result(),title:'核对报表并发送'});h.projection.settle('completed');
   assert.equal(h.latest().state,'succeeded');assert.equal(h.latest().items[0]!.summary,'核对报表并发送');
   assert.equal(h.latest().items[0]!.state,'succeeded');h.projection.close();
 });
@@ -127,20 +170,18 @@ test('a verified dispatch stage finishes while its errand still owns the busines
   const h=harness();await sse(h,[{...start('dispatch'),goal:'发起手机报价查询'}]);h.projection.errand(progress);
   await sse(h,[done('dispatch')]);h.projection.settle('completed');
   assert.equal(h.latest().state,'running');assert.equal(h.latest().counts.running,1);
-  h.at(60000);h.projection.errand(result(true));
+  h.at(60000);h.projection.errand(result());
   assert.equal(h.latest().state,'succeeded');assert.equal(h.latest().counts.succeeded,2);h.projection.close();
 });
 
-test('executor partial findings retain a partial card while cancellation keeps its terminal authority',async()=>{
-  for(const cancelled of [false,true]){
+test('a finished errand item shows its receipt status: an uncertain timeout, an owner stop or an agent stop',async()=>{
+  for(const [state,reason] of [['unknown','timed_out'],['cancelled','cancelled_by_user'],['cancelled','cancelled_by_agent']] as const){
     const h=harness();await sse(h,[{event:'tool.started'}]);h.projection.errand(progress);
-    h.at(60000);h.projection.errand({...result(false,'timed_out'),
-      terminal_reason:cancelled?'cancelled_by_user':'timed_out',
+    h.at(60000);h.projection.errand({...result(state,reason),success:false,
       partial_findings:{verified:['private observed content'],not_verified:['private missing requirement'],last_screen_text:'private screen',truncated:false}});
     h.projection.settle('completed');
-    const card=h.latest();assert.equal(card.state,cancelled?'cancelled':'partial');
-    assert.equal(card.items[0]!.state,card.state);assert.equal(card.counts.succeeded,0);
-    if(!cancelled){assert.equal(card.counts.partial,1);assert.equal(card.failure_reason,'超时，结果未知');}
+    const card=h.latest();assert.equal(card.state,state);
+    assert.equal(card.items[0]!.state,state);assert.equal(card.counts.succeeded,0);
     assert.ok(!JSON.stringify(card).includes('private'));h.projection.close();
   }
 });
@@ -175,13 +216,13 @@ test('six delegates keep two early successes while the other four run; mixed res
   assert.ok(h.latest().failure_reason);assert.equal(h.latest().items[0]!.elapsed_ms,6000);h.projection.close();
 });
 
-test('errand outlives final run and timeout gives the safe Chinese reason',async()=>{
+test('errand outlives final run and an uncertain timeout stays unknown',async()=>{
   const h=harness();await sse(h,[{event:'tool.started'}]);h.projection.errand(progress);
   h.at(1000);h.projection.settle('completed');assert.equal(h.latest().state,'running');
   assert.equal(h.latest().completed_at,undefined);
-  h.at(60000);h.projection.errand(result(false,'timed_out'));
-  const card=h.packets.at(-1)!.card;assert.equal(card.state,'failed');
-  assert.equal(card.failure_reason,'超时，结果未知');assert.equal(card.items[0]!.failure_reason,'超时，结果未知');
+  h.at(60000);h.projection.errand(result('unknown','timed_out'));
+  const card=h.packets.at(-1)!.card;assert.equal(card.state,'unknown');
+  assert.equal(card.failure_reason,undefined);assert.equal(card.items[0]!.state,'unknown');
   assert.equal(card.elapsed_ms,60000);h.projection.close();
 });
 
@@ -242,14 +283,14 @@ test('tool arguments previews results and unsafe public text never reach activit
     {event:'subagent.start',subagent_id:'private-subagent-id',goal:`正在访问 ${secrets[1]}`},
     {event:'tool.started',tool_call_id:'tool-test',public_intent:`token ${secrets[0]}`},
     {event:'tool.completed',result:secrets.join(' ')}]);
-  h.projection.errand({...progress,title:`打开 ${secrets[2]}`});h.at(60000);h.projection.errand({...result(true),answer:secrets.join(' ')});
+  h.projection.errand({...progress,title:`打开 ${secrets[2]}`});h.at(60000);h.projection.errand({...result(),answer:secrets.join(' ')});
   await sse(h,[done('private-subagent-id')]);h.projection.settle('completed');h.projection.close();
   const wire=JSON.stringify(h.packets);for(const secret of [...secrets,'private_tool_name','private-subagent-id','private raw answer'])assert.ok(!wire.includes(secret),secret);
 });
 
 test('an errand result before the first progress sweep never exposes its raw task argument',()=>{
   const h=harness();h.projection.event({event:'tool.started',run_id:'run-test',timestamp:base/1000});
-  h.projection.errand({...result(true),task:'原始工具任务参数不可展示'});h.projection.settle('completed');
+  h.projection.errand({...result(),task:'原始工具任务参数不可展示'});h.projection.settle('completed');
   assert.equal(h.latest().items[0]!.summary,'正在处理这件事');assert.ok(!JSON.stringify(h.packets).includes('原始工具任务参数不可展示'));
 });
 
@@ -283,17 +324,44 @@ test('authoritative snapshot replaces native items, keeps errands, and restores 
   assert.ok(!JSON.stringify(h.latest()).includes('旧任务'));h.projection.close();
 });
 
-test('interrupted native children settle while detached errand still waits for its own result',async()=>{
+test('a truncated replay stays unknown across restart until a complete snapshot restores child evidence',async()=>{
+  const h=harness();await sse(h,[{event:'tool.started'},
+    {event:'replay.truncated',requested_seq:0,oldest_retained_seq:10},{event:'tool.completed'}]);
+  h.projection.settle('completed');assert.equal(h.latest().state,'unknown');
+  const resumed=harness(JSON.parse(JSON.stringify(h.projection.snapshot())));h.projection.close();
+  assert.equal(resumed.latest().state,'unknown');
+  await sse(resumed,[{event:'run.snapshot',run:{schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,
+    profile_home:'/fixture',run_id:'run-test',status:'completed'},activity_events:[
+      {...start('recovered'),run_id:'run-test',timestamp:base/1000},
+      {...done('recovered'),run_id:'run-test',timestamp:base/1000}]}]);
+  assert.equal(resumed.latest().state,'succeeded');assert.equal(resumed.latest().items[0]?.state,'succeeded');
+  resumed.projection.close();
+});
+
+test('a successful receipt cannot hide a missing part of the run stream',async()=>{
+  const h=harness();await sse(h,[{event:'replay.truncated',requested_seq:0,oldest_retained_seq:10}]);
+  h.projection.receipts([{id:'record',task_id:'task',tool_call_id:'call',tool:'opaque',invocation:'opaque',
+    fingerprint:'opaque',receipt:receipt('succeeded')}]);
+  h.projection.settle('completed');assert.equal(h.latest().state,'unknown');
+  assert.equal(h.latest().summary,'任务状态尚未核清');assert.equal(h.latest().progress,undefined);h.projection.close();
+});
+
+test('a stopped parent cannot settle its live child without that child’s terminal evidence',async()=>{
   const h=harness();await sse(h,[start('unfinished')]);h.projection.errand(progress);
   h.at(60000);h.projection.settle('interrupted',base+30000);
-  assert.equal(h.latest().state,'running');assert.equal(h.latest().counts.cancelled,1);
+  assert.equal(h.latest().state,'running');assert.equal(h.latest().items.find(item=>item.kind==='subagent')?.state,'running');
+  assert.equal(h.latest().counts.cancelled,0);
   assert.equal(h.latest().elapsed_ms,60000);
-  h.projection.errand(result(true));assert.equal(h.latest().state,'partial');h.projection.close();
+  await sse(h,[done('unfinished','interrupted')]);
+  assert.equal(h.latest().items.find(item=>item.kind==='subagent')?.state,'unknown');
+  h.projection.confirmChildStopped('unfinished');
+  assert.equal(h.latest().items.find(item=>item.kind==='subagent')?.state,'cancelled');
+  h.projection.errand(result());assert.equal(h.latest().state,'partial');h.projection.close();
 });
 
 test('offline native settlement cannot predate a detached errand result',async()=>{
   const h=harness();await sse(h,[{event:'tool.started'}]);h.projection.errand(progress);
-  h.at(90000);h.projection.errand(result(true));h.projection.settle('completed',base+30000);
+  h.at(90000);h.projection.errand(result());h.projection.settle('completed',base+30000);
   assert.equal(h.latest().elapsed_ms,60000);assert.equal(h.latest().completed_at,new Date(base+60000).toISOString());
   h.projection.close();
 });
@@ -302,7 +370,7 @@ test('late detached result after restart uses the retained native time and actua
   const h=harness();await sse(h,[{event:'tool.started'}]);h.projection.errand(progress);
   h.at(90000);h.projection.settle('completed',base+30000);
   const saved=h.projection.snapshot()!;h.projection.close();
-  const resumed=harness(saved);resumed.at(120000);resumed.projection.errand(result(true));
+  const resumed=harness(saved);resumed.at(120000);resumed.projection.errand(result());
   assert.equal(resumed.latest().elapsed_ms,60000);assert.equal(resumed.latest().completed_at,new Date(base+60000).toISOString());
   resumed.projection.close();
 });
@@ -354,14 +422,15 @@ test('numeric progress needs a positive total and clears when work switches or c
   h.projection.errand(progress);assert.ok(!h.latest().step_summary?.includes('1/10'));
   assert.equal(h.latest().items[0]!.progress,undefined);
   h.projection.settle('completed');assert.equal(h.latest().progress,undefined);
-  h.projection.errand(result(true));assert.equal(h.latest().progress,undefined);h.projection.close();
+  h.projection.errand(result());assert.equal(h.latest().progress,undefined);h.projection.close();
 });
 
-test('restored delegated progress uses the saved authority and terminal settlement clears it',async()=>{
+test('restored delegated progress stays until the child itself ends',async()=>{
   const first=harness();await sse(first,[start('child'),{event:'subagent.progress',subagent_id:'child',progress:1,total:4}]);
   const saved=first.projection.snapshot()!;first.projection.close();
   const resumed=harness(saved);assert.deepEqual(resumed.latest().items[0]!.progress,{version:1,value:1,total:4});
-  resumed.projection.settle('interrupted');assert.equal(resumed.latest().progress,undefined);
+  resumed.projection.settle('interrupted');assert.deepEqual(resumed.latest().items[0]!.progress,{version:1,value:1,total:4});
+  await sse(resumed,[done('child','interrupted')]);assert.equal(resumed.latest().progress,undefined);
   assert.equal(resumed.latest().items[0]!.progress,undefined);resumed.projection.close();
 });
 
@@ -390,4 +459,75 @@ test('errand preceding a numeric delegate cannot replace its card action or deno
   await sse(h,[done('research')]);
   assert.equal(h.latest().progress,undefined);assert.equal(h.latest().step_summary,'打开云手机 · 正在处理');
   h.projection.close();
+});
+
+test('a pending phone errand receipt keeps the card running when its subagent ends unknown',async()=>{
+  for(const phoneState of ['accepted','running'] as const){
+    const h=harness();
+    await sse(h,[{...start('worker'),goal:'查询天气'}]);
+    h.projection.receipts([
+      {id:'native',task_id:'worker',tool_call_id:'c1',tool:'terminal',invocation:'i1',fingerprint:'f1',receipt:receipt('unknown')},
+      {id:'phone',task_id:'phone-job',tool_call_id:'c2',tool:'mcp__phone__phone_task',invocation:'i2',fingerprint:'f2',
+        receipt:receipt(phoneState,{job:{id:'job-phone',revision:1}})}
+    ]);
+    await sse(h,[done('worker','timeout')]);
+    h.projection.settle('completed');
+    assert.equal(h.latest().items[0]!.state,'unknown');
+    assert.equal(h.latest().state,'running');
+    assert.equal(h.latest().completed_at,undefined);
+    h.projection.receipts([
+      {id:'native',task_id:'worker',tool_call_id:'c1',tool:'terminal',invocation:'i1',fingerprint:'f1',receipt:receipt('unknown')},
+      {id:'phone',task_id:'phone-job',tool_call_id:'c2',tool:'mcp__phone__phone_task',invocation:'i2',fingerprint:'f2',
+        receipt:receipt('succeeded',{job:{id:'job-phone',revision:2}})}
+    ]);
+    assert.equal(h.latest().state,'unknown');
+    assert.ok(h.latest().completed_at);
+    h.projection.close();
+  }
+  // Pending waiting receipt (owner or external) also takes precedence over an unknown subagent.
+  const w=harness();
+  await sse(w,[{...start('worker'),goal:'查询天气'}]);
+  w.projection.receipts([
+    {id:'native',task_id:'worker',tool_call_id:'c1',tool:'terminal',invocation:'i1',fingerprint:'f1',receipt:receipt('unknown')},
+    {id:'wait',task_id:'phone-job',tool_call_id:'c2',tool:'mcp__phone__phone_task',invocation:'i2',fingerprint:'f2',
+      receipt:receipt('waiting',{next:{waiting_on:'external',retry:'after_check'}})}
+  ]);
+  await sse(w,[done('worker','timeout')]);
+  w.projection.settle('completed');
+  assert.equal(w.latest().state,'waiting');assert.equal(w.latest().completed_at,undefined);
+  w.projection.close();
+  // sourceUnavailable handling stays unchanged while work is still open.
+  const u=new ActivityProjection('owner','session-test','processed-test',()=>{},()=>base,undefined,{passive:true});
+  u.event({run_id:'run-test',event:'subagent.start',subagent_id:'worker',goal:'查询天气',timestamp:base/1000});
+  u.receipts([{id:'phone',task_id:'phone-job',tool_call_id:'c2',tool:'mcp__phone__phone_task',invocation:'i2',fingerprint:'f2',
+    receipt:receipt('running',{job:{id:'job-phone',revision:1}})}]);
+  u.sourceAvailability(false);
+  assert.equal(u.snapshot()!.packet.card.state,'unknown');assert.equal(u.snapshot()!.packet.card.summary,'任务状态尚未核清');
+});
+
+test('partial cards default to 有一步没成功 while failed cards and timeouts keep their reasons',()=>{
+  const cardOnly=harness();
+  cardOnly.projection.event({run_id:'run-test',event:'tool.started',timestamp:base/1000});
+  cardOnly.projection.receipts([
+    {id:'ok',task_id:'t1',tool_call_id:'c1',tool:'opaque',invocation:'i1',fingerprint:'f1',receipt:receipt('succeeded')},
+    {id:'bad',task_id:'t2',tool_call_id:'c2',tool:'opaque',invocation:'i2',fingerprint:'f2',receipt:receipt('failed')},
+  ]);
+  cardOnly.projection.settle('completed');
+  assert.equal(cardOnly.latest().state,'partial');assert.equal(cardOnly.latest().failure_reason,'有一步没成功');cardOnly.projection.close();
+  const child=harness();
+  child.projection.event({run_id:'run-test',event:'subagent.start',subagent_id:'worker',goal:'处理事情',timestamp:base/1000});
+  child.projection.receipts([{id:'part',task_id:'worker',tool_call_id:'c1',tool:'opaque',invocation:'i1',fingerprint:'f1',receipt:receipt('partial')}]);
+  child.projection.event({run_id:'run-test',event:'subagent.complete',subagent_id:'worker',status:'completed',timestamp:(base+1000)/1000});
+  child.projection.settle('completed');
+  assert.equal(child.latest().state,'partial');assert.equal(child.latest().items[0]!.failure_reason,'有一步没成功');
+  assert.equal(child.latest().failure_reason,'有一步没成功');child.projection.close();
+  const errandPartial=harness();
+  errandPartial.projection.event({run_id:'run-test',event:'tool.started',timestamp:base/1000});
+  errandPartial.projection.errand({...result('succeeded'),success:false,capability_receipt:receipt('partial',{status:{reason_code:'step_failed',ended_at:new Date(base+60000).toISOString()}})});
+  errandPartial.projection.settle('completed');
+  assert.equal(errandPartial.latest().state,'partial');assert.equal(errandPartial.latest().failure_reason,'有一步没成功');errandPartial.projection.close();
+  for(const [status,expected] of [['failed','这件事未办成'],['timeout','超时，结果未知']] as const){
+    const h=harness();h.projection.event({run_id:'run-test',event:'tool.started',timestamp:base/1000});
+    h.projection.settle(status);assert.equal(h.latest().state,'failed');assert.equal(h.latest().failure_reason,expected);h.projection.close();
+  }
 });

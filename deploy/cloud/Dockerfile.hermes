@@ -32,6 +32,9 @@ RUN uv --no-config pip install --python /opt/hermes/.venv/bin/python --target /o
 COPY deploy/cloud/licenses/s6-overlay.COPYING /usr/share/licenses/s6-overlay/COPYING
 COPY --chmod=a+rX,go-w integrations /opt/paios/integrations
 COPY --chmod=a+rX,go-w capability /opt/paios/capability
+# Official FlyAI CLI is installed at build time, never fetched or compiled at tool-call time.
+RUN if [ "$PAIOS_BUILD_MAINLAND_MIRRORS" = "1" ]; then export npm_config_registry=https://registry.npmmirror.com; fi && \
+    npm install --prefix /opt/paios/capability/packages/flyai --omit=dev --ignore-scripts --no-audit --no-fund
 COPY --from=phone_observation_build --chmod=0644 /build/phone-observation.jar /opt/paios/integrations/connectors/phone_executor/phone-observation.jar
 COPY --chmod=a+rX,go-w 01-product-half-finished/backend/services/personal-aios-integration/src/hermes-client.ts /opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/
 COPY --chmod=a+rX,go-w 01-product-half-finished/backend/services/personal-aios-integration/src/native-run.shape.schema.json /opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/
@@ -42,6 +45,6 @@ RUN git config --system --add safe.directory /opt/hermes && node /opt/paios/inte
 # Keep upstream setup, but cloud runs only run_api, never imported profile gateways.
 # Seed the product before 01-hermes-setup creates upstream defaults; keep owner config.
 RUN rm /etc/cont-init.d/02-reconcile-profiles && printf '#!/command/with-contenv sh\nexec /opt/hermes/.venv/bin/python /opt/paios/hermes-init.py --seed-only\n' > /etc/cont-init.d/00-paios-seed && printf '#!/command/with-contenv sh\nexec /opt/hermes/.venv/bin/python /opt/paios/hermes-init.py\n' > /etc/cont-init.d/03-paios && chmod +x /etc/cont-init.d/00-paios-seed /etc/cont-init.d/03-paios
-ENV HERMES_DISABLE_LAZY_INSTALLS=0
+ENV HERMES_DISABLE_LAZY_INSTALLS=0 PYTHONPATH=/opt/hermes:/opt/paios
 CMD ["/opt/hermes/.venv/bin/python", "/opt/paios/hermes-start.py"]
 COPY --chmod=a+rX,go-w deploy/cloud/hermes-start.py /opt/paios/hermes-start.py

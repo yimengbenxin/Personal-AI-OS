@@ -69,7 +69,7 @@ test('real HTTP upload is paired-authenticated, owner-scoped, immutable and driv
   }finally{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));await rm(directory,{recursive:true,force:true});}
 });
 
-test('prices default unavailable and stale consent cannot reach preparation on phone or Mac',async()=>{
+test('phone and glasses receive the configured call quote, and stale consent cannot reach preparation',async()=>{
   assert.deepEqual(readAppearancePricing(),{});
   assert.throws(()=>readAppearancePricing('{"preparationQuote":{"quote_id":"x","price_text":"","scope_text":"all"}}'),/AVATAR_QUOTE_CONFIG_INVALID/);
   const service=new AvatarProfileService({store:new Store(),looks:[]});
@@ -79,7 +79,14 @@ test('prices default unavailable and stale consent cannot reach preparation on p
   assert.equal(frames.at(-1)?.preparation_quote,undefined);
   const body={request_id:'prepare',command_id:'command',look_id:'none',expected_version:0,quote_id:'stale',confirmed_quote:{...quote,price_text:'旧价格'},owner_request:'confirmation',focus:{x:.5,y:.4}};
   await disabled.handle('avatar_prepare',body,phone,publish);assert.equal(frames.at(-1)?.error,'AVATAR_PREPARATION_UNAVAILABLE');
-  const wire=createAppearanceWire(service,{preparationQuote:quote});
+  const callQuote={quote_id:'call-price-v1',price_text:'实际通话报价',scope_text:'本次通话'};
+  const wire=createAppearanceWire(service,{preparationQuote:quote,callQuote});
+  await wire.handle('avatar_options',{request_id:'phone-options'},phone,publish);
+  const phoneQuote=frames.at(-1)?.call_quote;
+  assert.deepEqual(phoneQuote,callQuote);
+  await wire.handle('avatar_options',{request_id:'glasses-options'},{...phone,device_type:'glasses',device_id:'glasses',capabilities:[]},publish);
+  assert.equal(frames.at(-1)?.request_id,'glasses-options');
+  assert.deepEqual(frames.at(-1)?.call_quote,phoneQuote);
   await wire.handle('avatar_prepare',body,phone,publish);assert.equal(frames.at(-1)?.error,'AVATAR_QUOTE_CHANGED');
   await wire.handle('avatar_prepare',{...body,quote_id:quote.quote_id},{...phone,device_type:'mac'},publish);
   assert.equal(frames.at(-1)?.error,'AVATAR_QUOTE_CHANGED');

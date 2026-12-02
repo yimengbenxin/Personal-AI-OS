@@ -13,14 +13,15 @@ const WebSocket=createRequire(new URL('../../../services/qwen-embedded/server/sr
 // under the call's one PCM budget (CALL_PCM_LIMITS, as in voice calls). A cap near RENDER_MS starved the feed and cut replies.
 export const RENDER_MS=2400;
 /** Reply audio leaves up to LEAD_MS ahead of that schedule, as the voice route's native AudioSource queues 100 ms: an
- * event-loop stall (GC, CPU throttling) shorter than that never leaves the renderer without audio. The thinking hum is
- * sent on the schedule itself, so skipping it never delays her reply. */
+ * event-loop stall (GC, CPU throttling) shorter than that never leaves the renderer without audio. */
 export const LEAD_MS=100;
+/** Vidu start latency (3–5.5 s) plus motion duration: speech drain inside this window does not overwrite an explicit action with idle. */
+export const ACTION_HOLD_MS=10000;
 const FRAME_SAMPLES=480;
 type Tail={pcm:Int16Array;credit:CallPcmReservation};
 /** Renderer transport only; the call owns input, turns, PCM admission and route changes. */
 export function createViduComponentPlayout(options:{id:string;configuration:VideoCallConfiguration;apiKey:string;modelRevision?:number;budget:CallPcmBudget;
-  onMedia(media:NonNullable<CallStateExtra['media']>):Promise<void>;onEnded(reason:CallReason):void;onError(error:unknown):void;onReset?():void;onRetired?(pcm:Int16Array):void;journal?:ViduLiveJournal;
+  onMedia(media:NonNullable<CallStateExtra['media']>):Promise<void>;onEnded(reason:CallReason):void;onError(error:unknown):void;onReset?():void;onRetired?(pcm:Int16Array):void;onTransient?():void;journal?:ViduLiveJournal;
   fetch?:typeof fetch;connect?:(url:string,headers:{Authorization:string})=>ViduSocket}):CallPlayout&{action(action:unknown):{sent:boolean};takeUnplayed():Tail[]} {
   const config=options.configuration,http=options.fetch??fetch,headers={Authorization:`Token ${options.apiKey}`},conn_id=randomUUID();
   let socket:ViduSocket|undefined,live_id:string|undefined,seq=0,closed=false,failed=false,live=false,opening:Promise<void>|undefined,closing:Promise<void>|undefined;
@@ -28,7 +29,7 @@ export function createViduComponentPlayout(options:{id:string;configuration:Vide
   void cancelled.promise.catch(()=>{});
   void ready.promise.catch(()=>{});
   let heartbeat:NodeJS.Timeout|undefined,retry:NodeJS.Timeout|undefined,timer:NodeJS.Timeout|undefined;
-  let base=0,sentSamples=0,played=0,epoch=0,clip:(Tail&{offset:number})|undefined;
+  let base=0,sentSamples=0,played=0,epoch=0,clip:(Tail&{offset:number})|undefined,lastActionAt:number|undefined;
   const pending:(Tail&{offset:number})[]=[],history:(Tail&{start:number;offset:number;flushed:boolean})[]=[],waiters=new Set<()=>void>(),cleanupErrors:unknown[]=[];
   const stage=(name:string,fields:object={})=>{emitRuntimeEvent({vidu_component_stage:name,call_id:options.id,live_id,at:Date.now(),...fields});};
   const send=(type:number,payload:object={})=>socket!.send(JSON.stringify({type,live_id,conn_id,seq_id:++seq,payload}));
@@ -41,11 +42,15 @@ export function createViduComponentPlayout(options:{id:string;configuration:Vide
       flushed-=item.pcm.length;through=item.start+item.pcm.length/24;
       if(!item.flushed)continue;
       const end=Math.min(item.pcm.length,Math.max(item.offset,Math.floor((now-item.start-RENDER_MS)*24)));
-      if(end>item.offset){const retired=item.pcm.slice(item.offset,end);item.credit.release(end-item.offset);played+=end-item.offset;item.offset=end;options.onRetired?.(retired);}
+      if(end>item.offset){const retired=item.pcm.slice(item.offset,end);item.credit.release(end-item.offset);played+=end-item.offset;item.offset=end;if(item.credit.transient)options.onTransient?.();else options.onRetired?.(retired);}
     }while(history[0]?.offset===history[0]?.pcm.length&&history.length)history.shift();
-    // Restore the idle request once at estimated audio drain, never infer gesture completion.
-    if(hadAudio&&!history.length&&!pending.length&&live&&!closed&&!failed&&socket?.readyState===1)
-      control(9,{text_msg:{msg_id:randomUUID(),content:VIDU_IDLE_MOTION,timestamp:now}});
+    // Restore the idle request once at estimated audio drain, unless an explicit action is still within its hold window.
+    if(hadAudio&&!history.length&&!pending.length&&live&&!closed&&!failed&&socket?.readyState===1){
+      if(lastActionAt===undefined||now-lastActionAt>=ACTION_HOLD_MS){
+        lastActionAt=undefined;
+        control(9,{text_msg:{msg_id:randomUUID(),content:VIDU_IDLE_MOTION,timestamp:now}});
+      }
+    }
     return played;};
   const takeUnplayed=()=>{reap();clearTimeout(timer);timer=undefined;settle();const tail=[...history,...pending].map(item=>({pcm:item.pcm.slice(item.offset),credit:item.credit}));
     history.length=pending.length=0;base=sentSamples=0;epoch++;return tail;};
@@ -118,14 +123,15 @@ export function createViduComponentPlayout(options:{id:string;configuration:Vide
       reap();if(!pending.length&&Date.now()>=base+sentSamples/24){base=Date.now();sentSamples=0;}
       const item={pcm:pcm.slice(),offset:0,credit:reservation??options.budget.reserve(pcm.length)};pending.push(item);if(skippable)clip=item;clearTimeout(timer);pump();
     },skip:()=>{const item=clip,index=item?pending.indexOf(item):-1;clip=undefined;if(!item||index<0)return 0;
-      // Same rule as the voice track: unsent hum after a 40 ms fade (all of it if none was sent) is dropped and its credit returned.
       const keep=item.offset?Math.min(item.pcm.length,item.offset+SKIP_FADE_SAMPLES):0,dropped=item.pcm.length-keep;
       for(let i=item.offset;i<keep;i++)item.pcm[i]=Math.round(item.pcm[i]!*(keep-i)/(keep-item.offset));
       if(keep)item.pcm=item.pcm.subarray(0,keep);else pending.splice(index,1);item.credit.release(dropped,false);return dropped;},interrupt,drain:async()=>{const generation=epoch;reap();if((pending.length||history.length)&&generation===epoch&&!closed&&!failed)
       await new Promise<void>(resolve=>waiters.add(resolve));},action:action=>{
       const content=action==='wave'?'向镜头挥手':action==='heart'?'对镜头比心':action==='rest'?VIDU_IDLE_MOTION:typeof action==='string'?action.trim():undefined;
       check(content,'VIDU_GESTURE_UNSUPPORTED',422);if(!live||closed||failed)return {sent:false};
-      const sent=control(9,{text_msg:{msg_id:randomUUID(),content,timestamp:Date.now()}});if(sent)stage('action',{action});return {sent};
+      const sent=control(9,{text_msg:{msg_id:randomUUID(),content,timestamp:Date.now()}});
+      if(sent){lastActionAt=content===VIDU_IDLE_MOTION?undefined:Date.now();stage('action',{action});}
+      return {sent};
     },close:()=>closing??=(async()=>{
       closed=true;controller.abort();discard();live=false;stop();ready.reject(new ContractError('VOICE_CALL_SUPERSEDED',409));
       cancelled.reject(new ContractError('VOICE_CALL_SUPERSEDED',409));

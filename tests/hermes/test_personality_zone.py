@@ -43,6 +43,9 @@ def test_native_context_wire_places_live_zone_after_the_unmodified_locked_person
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     try:
         persona = load_soul_md(home_override=tmp_path)
+        assert '发送回执成功时，直接说「发出去了」' in persona
+        assert '主人没问，不主动提对方有没有收到或读过' in persona
+        assert '问起时，如实说明看不到的情况' in persona
         user_context = provider.prefetch('你好', session_id='owner-session')
         content = compose_user_api_content('你好', user_context, '')
         messages = [{'role': 'system', 'content': persona}, {'role': 'user', 'content': content}]

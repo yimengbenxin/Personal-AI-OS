@@ -7,12 +7,12 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {check,sha256} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
 import {loadHostConfiguration} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/host-configuration.ts';
-import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings.ts';
-import {migrateRunningModelSettings,type RunningModelSettings,type MigrationApproval} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-migration.ts';
-import {quarantineGate} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-integrity.ts';
-import {legacyConsumerDifferences,type LegacyConsumers} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-consumers.ts';
-import type {BundledWake} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-installed-migration.ts';
-import {writeModelSettingsProjection,verifyModelSettingsRollback,type RollbackRelease} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-projection.ts';
+import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
+import {migrateRunningModelSettings,type RunningModelSettings,type MigrationApproval} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-migration-entry.ts';
+import {quarantineGate} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
+import {legacyConsumerDifferences,type LegacyConsumers} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-migration-entry.ts';
+import type {BundledWake} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-migration-entry.ts';
+import {writeModelSettingsProjection,verifyModelSettingsRollback,type RollbackRelease} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
 
 const wakeManifests={'client.apple.wakeword':'apple/current-mac-source-20260930/clients/phase0/apple-native/VoiceWake/Sources/VoiceWake/Resources/kws/manifest.json',
   'client.glasses.wakeword':'glasses-android/app/src/main/assets/kws/manifest.json'};

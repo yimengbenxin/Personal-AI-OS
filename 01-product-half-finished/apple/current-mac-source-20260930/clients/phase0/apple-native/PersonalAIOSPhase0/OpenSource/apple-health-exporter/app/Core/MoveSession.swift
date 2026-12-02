@@ -132,6 +132,7 @@ struct RideStatistics: Codable, Sendable {
     private(set) var distance = 0.0, moving = 0.0, maximum = 0.0
     private(set) var elevationGain: Double?
     var average: Double { moving > 0 ? movingDistance / moving * 3.6 : 0 }
+    var lastSampleAt: Date { [speedSampleAt, lastHeart?.at].compactMap { $0 }.max() ?? startedAt }
     init(startedAt: Date) { self.startedAt = startedAt }
 
     mutating func record(_ fix: MoveFix) {
@@ -320,9 +321,11 @@ struct MoveSession: Codable, Sendable {
     private var startedBy = "phone", sequence = 0
     private var fix: MoveFix?
     private(set) var watchWorkoutID: String?
-    private var awaitingWatchSnapshot = false
+    private(set) var awaitingWatchSnapshot = false
     private(set) var lastWatchSnapshotSequence: UInt64 = 0
-    var isActive: Bool { !awaitingWatchSnapshot && (ride != nil || navigation != nil) }
+    var isActive: Bool { navigation != nil || isRiding }
+    /// A recovered Watch ride records nothing until its Watch reports or the owner starts a new ride.
+    var isRiding: Bool { ride != nil && !awaitingWatchSnapshot }
 
     init() {}
     init(checkpoint: Data) throws {
@@ -372,13 +375,15 @@ struct MoveSession: Codable, Sendable {
     mutating func clearFeedback() { feedback = nil }
 
     mutating func startRide(by source: String, at date: Date) -> [MoveEvent] {
+        // A new start is the exit from a recovered ride its Watch never closed; it ends at its last sample.
+        let ended = awaitingWatchSnapshot ? endRide(at: ride!.lastSampleAt) : []
         guard ride == nil else { return [] }
         if !isActive { sequence = 0; fix = nil }
         let id = UUID().uuidString.lowercased()
         rideID = id; ride = RideStatistics(startedAt: date); startedBy = source; feedback = nil
         let state = RideState(ride_id: id, state: "started", at: date, started_by: source)
         lastRideState = state; lastRideWorkoutID = nil
-        return [.rideState(state)]
+        return ended + [.rideState(state)]
     }
     mutating func endRide(at date: Date) -> [MoveEvent] {
         guard let rideID, let ride else { return [] }
@@ -407,7 +412,7 @@ struct MoveSession: Codable, Sendable {
         guard fix.position.accuracy_m >= 0, fix.position.accuracy_m <= 20 else { ride?.loseFix(); navigation?.loseFix(); return [] }
         guard self.fix == nil || fix.at > self.fix!.at else { return [] }
         self.fix = fix
-        if fix.at >= (ride?.startedAt ?? fix.at) { ride?.record(fix) }
+        if isRiding, fix.at >= ride!.startedAt { ride?.record(fix) }
         return advanceNavigation(fix)
     }
     private mutating func advanceNavigation(_ fix: MoveFix, countOffRouteFix: Bool = true) -> [MoveEvent] {
@@ -447,14 +452,15 @@ struct MoveSession: Codable, Sendable {
         return events
     }
     mutating func loseWatch() { ride?.loseWatch() }
-    mutating func recordAltitude(_ meters: Double) { ride?.recordAltitude(meters) }
+    mutating func recordAltitude(_ meters: Double) { if isRiding { ride?.recordAltitude(meters) } }
     mutating func frame(at date: Date, cadence: Double?) -> MoveEvent? {
         guard isActive else { return nil }
         if let fix, !(0...5).contains(date.timeIntervalSince(fix.at)) { loseFix() }
         sequence += 1
         var sampledPosition = fix?.position
         sampledPosition?.at = fix?.at
-        return .frame(MoveFrame(ride_id: rideID, nav_id: navigation?.route.nav_id, seq: sequence, at: date,
-            position: sampledPosition, ride: ride?.metrics(at: date, cadence: cadence), nav: fix == nil ? nil : navigation?.progress))
+        return .frame(MoveFrame(ride_id: isRiding ? rideID : nil, nav_id: navigation?.route.nav_id, seq: sequence, at: date,
+            position: sampledPosition, ride: isRiding ? ride?.metrics(at: date, cadence: cadence) : nil,
+            nav: fix == nil ? nil : navigation?.progress))
     }
 }

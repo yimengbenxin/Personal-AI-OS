@@ -29,7 +29,7 @@ async function fixture(t:test.TestContext,real:false|true|'posix'=false){
   const binding={continuityId:'continuity',connectionEpoch:'1',userId:'owner',deviceId:'phone'};
   const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'rtc',consent_ref:'consent',route_version:'route',submission:'observation'};
   const track={sid:'microphone'},publication={track,kind:TrackKind.KIND_AUDIO,source:TrackSource.SOURCE_MICROPHONE};
-  const peer={identity:'terminal',trackPublications:new Map([['mic',publication]])};
+  const peer={identity:'terminal',info:{state:2},trackPublications:new Map([['mic',publication]])};
   const room=Object.assign(new EventEmitter(),{isConnected:true,remoteParticipants:new Map([['terminal',peer]])});
   let controller!:ReadableStreamDefaultController<PcmFrame>,hold:Promise<void>|undefined;
   let tapped=Promise.withResolvers<void>();

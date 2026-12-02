@@ -1,5 +1,5 @@
-import type { IdempotencyRecord } from '../../../services/platform-data/src/idempotency-ledger.ts';
-import { ApplePhysicalCanaryBindingPostgresError, assertAppleFormalWatchBindingReceipt, type AppleCompanionBindingPostgresPort } from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
+import type { IdempotencyRecord } from '../../../services/platform-data/src/idempotency-entry.ts';
+import { ApplePhysicalCanaryBindingPostgresError, assertAppleFormalWatchBindingReceipt, type AppleCompanionBindingPostgresPort } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import {
   type LiveKitCloudGrantInput,
   type LiveKitCloudTokenInput,

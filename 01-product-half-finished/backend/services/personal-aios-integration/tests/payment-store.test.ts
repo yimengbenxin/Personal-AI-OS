@@ -58,3 +58,52 @@ test('payee identity and query-derived usage/anomalies have no mutable counters'
   const policy={limits:{auto_order_fen:200},auto_enabled:true,principal_id:'owner',voice_enabled:true,version:1,paused_until_ms:null,updated_at_ms:10};
   store.setPolicy(policy);assert.deepEqual(store.policy('owner'),policy);
 });
+
+test('legacy intent migration preserves card and grant references without assigning a worker',t=>{
+  const {store,directory}=fixture(t);store.insertIntent(intent);store.insertPayment(payment);
+  const grant={grant_id:'legacy-grant',payment_id:payment.payment_id,amount_fen:100,payee_key:'key',method:'card' as const,
+    device_id:'phone',issued_at_ms:10,expires_at_ms:100,taps:0,first_tap_at_ms:null};
+  store.insertGrant(grant);
+  const sql=(store.db.prepare("SELECT sql FROM sqlite_master WHERE name='intents'").get()!.sql as string)
+    .replace('CREATE TABLE intents(', 'CREATE TABLE legacy_intents(').replace(' child_id TEXT,','')
+    .replace('UNIQUE(run_id, child_id, tool_call_id)','UNIQUE(run_id, tool_call_id)');
+  const columns=(store.db.prepare('PRAGMA table_info(intents)').all() as {name:string}[])
+    .map(column=>column.name).filter(name=>name!=='child_id').join(',');
+  store.db.exec('PRAGMA foreign_keys=OFF;');
+  store.tx(()=>store.db.exec(`${sql}; INSERT INTO legacy_intents(${columns}) SELECT ${columns} FROM intents;
+    DROP TABLE intents; ALTER TABLE legacy_intents RENAME TO intents;`));
+  store.close();const migrated=PaymentStore.open(directory);
+  try{
+    assert.deepEqual(migrated.getIntent(intent.intent_id),intent);
+    assert.deepEqual(migrated.getPayment(payment.payment_id),payment);
+    assert.deepEqual(migrated.getGrant(payment.payment_id),grant);
+    assert.equal(migrated.db.prepare('SELECT child_id FROM intents').get()!.child_id,null);
+    assert.deepEqual(migrated.db.prepare('PRAGMA foreign_key_check').all(),[]);
+    for(const child_id of ['worker-a','worker-b'])migrated.insertIntent({...intent,intent_id:`pi-${child_id}`,child_id});
+    assert.throws(()=>migrated.insertIntent({...intent,intent_id:'duplicate',child_id:'worker-a'}),/UNIQUE/);
+  }finally{migrated.close();}
+});
+
+
+test('external checkout migration preserves legacy payments, grants, voice attempts and indexes',t=>{
+  const {store,directory}=fixture(t);store.insertIntent(intent);store.insertPayment(payment);
+  const grant={grant_id:'migration-grant',payment_id:payment.payment_id,amount_fen:100,payee_key:'key',method:'card' as const,
+    device_id:'phone',issued_at_ms:10,expires_at_ms:100,taps:0,first_tap_at_ms:null};store.insertGrant(grant);
+  store.db.prepare("INSERT INTO voice_attempts(attempt_id,payment_id,device_id,at_ms,verdict) VALUES('attempt','pay-1','phone',10,'fail')").run();
+  const sql=(store.db.prepare("SELECT sql FROM sqlite_master WHERE name='payments'").get()!.sql as string)
+    .replace('CREATE TABLE payments(', 'CREATE TABLE legacy_payments(').replace("'order_card','cashier','external'", "'order_card','cashier'")
+    .replace('screen_sha256 TEXT, external_checkout TEXT,','screen_sha256 TEXT NOT NULL,');
+  const columns=(store.db.prepare('PRAGMA table_info(payments)').all() as {name:string}[]).map(c=>c.name).filter(n=>n!=='external_checkout').join(',');
+  store.db.exec('PRAGMA foreign_keys=OFF;');store.tx(()=>store.db.exec(`${sql};
+    INSERT INTO legacy_payments(${columns}) SELECT ${columns} FROM payments;
+    DROP TABLE payments; ALTER TABLE legacy_payments RENAME TO payments;`));store.close();
+  const migrated=PaymentStore.open(directory);
+  try{
+    assert.deepEqual(migrated.getPayment(payment.payment_id),payment);assert.deepEqual(migrated.getGrant(payment.payment_id),grant);
+    assert.equal(migrated.db.prepare('SELECT payment_id FROM voice_attempts').get()!.payment_id,payment.payment_id);
+    assert.deepEqual(migrated.db.prepare('PRAGMA foreign_key_check').all(),[]);
+    assert.equal((migrated.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='index' AND name LIKE 'payments_%'").get()!.n),6);
+    assert.equal(migrated.db.prepare('PRAGMA foreign_keys').get()!.foreign_keys,1);
+    assert.equal(migrated.getPayment(payment.payment_id)!.external_checkout,undefined);
+  }finally{migrated.close();}
+});

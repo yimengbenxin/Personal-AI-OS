@@ -11,7 +11,19 @@ TERMINAL_STATES = SPOOL_CONTRACT["states"]
 RECENT_S = 600  # Goal deduplication and status window; targeted job identity never expires.
 
 
-def _terminal_record(folder: Path, job_id: str, now: float, *, recent_only: bool = True) -> tuple[float, dict | None, bool]:
+def started(record):
+    # A present null proves no phone handoff; old terminal records do not.
+    if 'phone_started_at' in record:
+        return bool(record['phone_started_at'])
+    return record.get('state') != 'waiting' and bool(record.get('started_at') or record.get('finished_at'))
+
+
+def unresolved_effect(record):
+    return (not record.get('success') and record.get('task_type') not in ('read', 'read_app')
+            and started(record) and record.get('business_action_not_started') is not True)
+
+
+def _terminal_record(folder: Path, job_id: str, now: float, *, recent_only: bool = True, retain_unresolved: bool = False) -> tuple[float, dict | None, bool]:
     # An open descriptor pins one record across the gateway's atomic state transitions.
     # Resolve the entire family twice; a vanished identity is unknown, never evidence of absence.
     finished, record = now, None
@@ -26,7 +38,8 @@ def _terminal_record(folder: Path, job_id: str, now: float, *, recent_only: bool
                     not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", record["finished_at"])):
                     return finished, record if isinstance(record, dict) else None, False
                 finished = datetime.fromisoformat(record["finished_at"].replace("Z", "+00:00")).timestamp()
-                if recent_only and now - finished > RECENT_S:
+                unresolved = retain_unresolved and unresolved_effect(record)
+                if recent_only and now - finished > RECENT_S and not unresolved:
                     return finished, None, True
                 # Gateway report failure does not invalidate the executor's completed action or permit another dispatch.
                 if (state == TERMINAL_STATES["quarantined"] and not isinstance(record.get("delivery_failure"), dict) or record.get("job_id") != job_id or
@@ -50,7 +63,7 @@ def _terminal_record(folder: Path, job_id: str, now: float, *, recent_only: bool
         pass
     return finished, None, False
 
-def terminal_records(folder: Path, now: float, *, job_id: str | None = None) -> list:
+def terminal_records(folder: Path, now: float, *, job_id: str | None = None, retain_unresolved: bool = False) -> list:
     identities = set()
     # Keep the existing dedup reader's union across the gateway's finite rename family.
     for _ in TERMINAL_STATES:
@@ -58,7 +71,7 @@ def terminal_records(folder: Path, now: float, *, job_id: str | None = None) -> 
                           if path.name.startswith("job-") and any(path.name.endswith(f".{state}.json") for state in (*TERMINAL_STATES.values(), "running")))
     if job_id is not None:
         identities.intersection_update({job_id})
-    return [(jid, _terminal_record(folder, jid, now, recent_only=job_id is None)) for jid in identities]
+    return [(jid, _terminal_record(folder, jid, now, recent_only=job_id is None, retain_unresolved=retain_unresolved)) for jid in identities]
 
 
 def job_status(spool: str | None, running: dict, principal_id: str, *, job_id: str | None = None) -> dict:
@@ -69,7 +82,7 @@ def job_status(spool: str | None, running: dict, principal_id: str, *, job_id: s
     now = time.time()
     jobs = {jid: {"job_id": jid, "app": job["app"], "task": job["goal"][:120], "state": job["state"],
                   "seconds": int(now - job["since"]), **step_trace.snapshot(job),
-                  **{key: job[key] for key in ("capability_receipt", "receipt_revision", "task_type", "storage_error") if key in job},
+                  **{key: job[key] for key in ("backend", "capability_receipt", "receipt_revision", "task_type", "storage_error", "deadline_at") if key in job},
                   **({"self_check_of": job["self_check_of"]} if "self_check_of" in job else {})}
             for jid, job in running.items() if job["principal_id"] == principal_id and (job_id is None or jid == job_id)}
     if spool and Path(spool).exists():
@@ -85,5 +98,5 @@ def job_status(spool: str | None, running: dict, principal_id: str, *, job_id: s
                 jobs[jid] = {"job_id": jid, "app": record.get("app"), "task": record["task"][:120],
                              "state": reason or "finished", "success": record["success"], "terminal_reason": reason,
                              "answer": record["answer"][:300], "finished_at": record["finished_at"],
-                             **{key: record[key] for key in ("title", "evidence_ref", "trace", "self_check_of", "partial_findings", "capability_receipt", "receipt_revision", "task_type") if key in record}}
+                             **{key: record[key] for key in ("backend", "title", "evidence_ref", "trace", "self_check_of", "partial_findings", "capability_receipt", "receipt_revision", "task_type", "interruption_reason") if key in record}}
     return {"jobs": list(jobs.values())}

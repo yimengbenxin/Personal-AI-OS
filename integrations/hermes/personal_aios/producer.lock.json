@@ -1,5 +1,5 @@
 {
-  "schema": "paios.hermes-producer-lock.v1",
+  "schema": "paios.hermes-producer-lock.v2",
   "contract": "hermes.run.v2",
   "upstream": {
     "repository": "https://github.com/NousResearch/hermes-agent.git",
@@ -7,19 +7,18 @@
   },
   "patch": {
     "path": "native-context.patch",
-    "sha256": "444aa7a2dfcd1dfc86600c76b5c15f29deca33e23e9ea42c50e7261004231533"
+    "sha256": "c944f9c3242e6c9c61f1701125c35703b44303021e5249500547c32f84f4d7e6"
   },
-  "result_tree": "5d05b70ebf58718af8ab85d346dd751085efc305",
+  "result_tree": "c99971198a1bdd2cbc8a3402a0138dfdb66a34e3",
   "shape_sha256": "f32838886f0daee3c6509de2e4b47a656faab398d9044d32565fc3491ee944f5",
   "producer": {
-    "publisher": "gateway/platforms/api_server_runs.py",
-    "shape_schema": "gateway/platforms/native-run.shape.schema.json"
+    "publisher": "gateway/platforms/api_server_runs.py"
   },
   "consumer": {
     "pin": "01-product-half-finished/backend/services/personal-aios-integration/src/hermes-client.ts",
     "shape_schema": "01-product-half-finished/backend/services/personal-aios-integration/src/native-run.shape.schema.json"
   },
-  "exported_from_commit": "80840575bb1385ed31ed6c3ee8993f951d189d4a",
+  "exported_from_commit": "cd578d2ed95b0739e200f0cc00053b01a651a605",
   "residual_patch_status": "TEMPORARY",
   "build_products": {
     "dockerfile_sha256": "96f5e732fbf60c96bc8416a33f838470ddf126df0d2a4d0c7a393967198f2eda",

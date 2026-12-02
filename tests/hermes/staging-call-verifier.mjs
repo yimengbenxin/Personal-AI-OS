@@ -37,7 +37,9 @@ async function check(name,change,accept=true,kind='call'){
     async read(ns,id){reads.push([ns,id]);if(!data.has(key(ns,id)))throw Object.assign(Error('ENOENT'),{code:'ENOENT'});return Buffer.from(JSON.stringify(data.get(key(ns,id))));}
     async close(){}
   }
-  class Database{prepare(){return {all:()=>rows};}close(){}}
+  class Database{prepare(sql){return {all:(...args)=>sql.includes('principal_id=? AND processed_event_id=? AND kind=?')?
+    rows.filter(r=>r.principal_id===args[0]&&r.processed_event_id===args[1]&&r.kind===args[2]):
+    sql.includes('WHERE processed_event_id=?')?rows.filter(r=>r.processed_event_id===args[0]):rows};}close(){}}
   const exports={DatabaseSync:Database,join:(...x)=>x.join('/'),setTimeout:async()=>{},
     loadHostConfiguration:async()=>({storage_root:'/fixture'}),PosixStorage:Storage,digest,runScope:d=>d.scope};
   const module=new vm.SourceTextModule(source,{context});
@@ -75,3 +77,75 @@ await check('front_only preserves original timeline contract',f=>f.simple('front
 await check('ordinary handoff preserves own binding',f=>f.simple('handoff'));
 await check('chat preserves original event/run contract',f=>{f.simple('handoff');f.final.content={text:'request'};},true,'chat');
 await check('chat rejects different native run',f=>{f.simple('handoff');f.final.content={text:'request'};f.receipt.run_id='other';},false,'chat');
+function sendApproval(f,kind='capability_call'){
+  f.simple('handoff');f.final.content={text:'request'};
+  const id='confirmation',approval={kind,native_run_id:'native-run',processed_event_id:'final',principal_id:'owner',
+    capability_call:{consent:{effect:'send'}},effect_consent:{effect:{kind:'send'}}};
+  const decision={confirmation_id:id,device_id:'phone',confirmation:{confirmation_id:id,confirmed_by:'owner',surface:{device_id:'phone'}}};
+  f.receipt.approvals=[{confirmation_id:id,choice:'approve'}];
+  f.data.set(f.key('voice-confirmations',id),approval);
+  f.data.set(f.key('voice-confirmation-decisions',id),decision);
+  return {approval,decision};
+}
+await check('approved capability send',f=>sendApproval(f),true,'chat');
+await check('approved legacy send',f=>sendApproval(f,'effect_consent'),true,'chat');
+await check('native tool approval rejected',f=>sendApproval(f,'native_approval'),false,'chat');
+await check('denied send rejected',f=>sendApproval(f).decision.choice='deny',false,'chat');
+await check('another principal cannot approve',f=>sendApproval(f).decision.confirmation.confirmed_by='other',false,'chat');
+
+function continuationApproval(f){
+  const {approval}=sendApproval(f),unit='child:1',profile='default',native='native-session';
+  Object.assign(approval,{processed_event_id:'continuation',native_run_id:'continuation-run',session_id:'session'});
+  const completion={principal_id:'owner',session_id:'session',origin_processed_event_id:'final',run_id:'native-run',
+    profile,native_session_id:native,unit};
+  const key=digest([profile,native,unit]);
+  f.data.set(f.key('native-completion-events',key),completion);
+  f.put('processed-events',{principal_id:'owner',processed_event_id:'continuation'},
+    {principal_id:'owner',device_id:'phone',event_id:`native-completion:${key}`,source:{channel:'background_scheduled'},
+     content:{app_event:{kind:'capability_result',origin_processed_event_id:'final',native_completion:{key,unit}}}});
+  f.put('run-bindings',{principal_id:'owner',session_id:'session',processed_event_id:'continuation'},
+    {run_id:'continuation-run'});
+  return {approval,completion};
+}
+await check('approved send from the same native completion',f=>continuationApproval(f),true,'chat');
+await check('continuation from another request is rejected',f=>{continuationApproval(f).completion.origin_processed_event_id='other';},false,'chat');
+await check('continuation from another run is rejected',f=>{continuationApproval(f).completion.run_id='other';},false,'chat');
+
+function queuedApproval(f){
+  const {approval}=sendApproval(f),ready={queue_id:'queued',offer_revision:1},native_binding={profile:'owner'};
+  Object.assign(approval,{processed_event_id:'continuation',native_run_id:'continuation-run',session_id:'session'});
+  const event={principal_id:'owner',event_id:'delegate-ready:queued:1',source:{channel:'background_scheduled'},
+    content:{app_event:{kind:'capability_result',origin_processed_event_id:'final',delegate_ready:ready}}};
+  f.put('processed-events',{principal_id:'owner',processed_event_id:'continuation'},event);
+  const original={run_id:'native-run',session_id:'session',native_binding};
+  f.put('run-bindings',{principal_id:'owner',session_id:'session',processed_event_id:'final'},original);
+  f.put('run-bindings',{principal_id:'owner',session_id:'session',processed_event_id:'continuation'},
+    {run_id:'continuation-run',session_id:'session',native_binding});
+  return {event,original};
+}
+await check('approved send from the same queued delegate',f=>queuedApproval(f),true,'chat');
+await check('queued send with another original run is rejected',f=>queuedApproval(f).original.run_id='other',false,'chat');
+await check('queued send with another native binding is rejected',f=>queuedApproval(f).original.native_binding={profile:'other'},false,'chat');
+
+function projectedErrand(f){
+  f.simple('handoff');f.final.origin='explicit_user_prompt';f.final.content={text:'request token'};
+  f.rows.find(r=>r.kind==='owner').text='request token';
+  const e={token:'token',job_id:'job',event_id:'errand:job',processed_event_id:'report',run_id:'report-run',
+    output_id:'out',reply_id:'reply',reply_epoch:1,route_version:'route',target_device_id:'phone',highest_contiguous_seq:1,status:'rendered'};
+  f.receipt.errand=e;
+  const d={principal_id:'owner',device_id:'phone',processed_event_id:'report',event_id:e.event_id,
+    content:{app_event:{kind:'errand_result',job_id:'job',task:'token',success:true,terminal_reason:'completed'}}};
+  f.put('processed-events',{principal_id:'owner',processed_event_id:'report'},d);
+  f.put('d-session-bindings',{principal_id:'owner',processed_event_id:'report'},{session_id:'session'});
+  f.put('run-terminals',{principal_id:'owner',session_id:'session',processed_event_id:'report'},{status:'completed',run_id:e.run_id});
+  f.rows.push({principal_id:'owner',processed_event_id:'report',kind:'yimi',text:'checked reply',seq:8});
+  const chunk=Object.fromEntries(['output_id','reply_id','reply_epoch','route_version','target_device_id','run_id','event_id'].map(k=>[k,e[k]]));
+  const seal={operation:'seal',result:{processed_event_id:'report',reply_text:'raw reply',reply_phase:'sealed',reply_id:'reply',reply_epoch:1},chunks:[chunk]};
+  const checked={text:'checked reply',chunks:[chunk]};
+  const entries=[seal,{capabilityCheck:checked},{ack:{...chunk,highest_contiguous_seq:1,status:'rendered'}}];
+  for(const [run,values] of [['native-run',[{operation:'seal',result:{run_status:'completed',reply_mode:'none'}}]],['report-run',entries]])
+    values.forEach((value,seq)=>f.put('output-journal',{scope:digest({principal_id:'owner',run_id:run}),seq},value));
+  return checked;
+}
+await check('errand verifies the delivered capability projection',f=>projectedErrand(f),true,'chat');
+await check('errand rejects a different timeline projection',f=>{projectedErrand(f).text='other';},false,'chat');

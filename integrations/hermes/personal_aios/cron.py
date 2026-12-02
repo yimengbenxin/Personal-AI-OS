@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import copy
+from contextlib import nullcontext
 import hashlib
 from http.client import HTTPException
 import json
@@ -13,6 +14,7 @@ STAGING_TOOLSETS = ["delegation", "memory", "session_search", "cronjob", "todo",
 STAGING_API_TOOLSETS = list(STAGING_TOOLSETS)
 GROWTH_TOOLSETS = ["delegation", "memory", "skills", "terminal", "file", "code_execution", "skills_hub", "todo"]
 TASK_SCRIPT = "personal-aios-task.py"
+WATCH_INITIALIZING = "Personal-AIOS watch initialization pending"
 
 
 def plugin_script(job):
@@ -96,6 +98,11 @@ def job_owner(job):
     return json.loads(base64.urlsafe_b64decode(job["deliver"].split(":", 1)[1]))
 
 
+def watch_definition_key(watch):
+    return hashlib.sha256(json.dumps({key: value for key, value in watch["definition"].items() if key != "message"},
+                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def reminders(principal_id):
     from cron.jobs import list_jobs
     prefix = "personal_aios:"
@@ -166,7 +173,7 @@ def release_reminder(owner, reference, fire_at, text, provider):
 
 def register(ctx, provider):
     from aiohttp import web
-    from cron.jobs import get_job, list_jobs, parse_schedule, update_job, pause_job, resume_job, trigger_job, get_ticker_heartbeat_age
+    from cron.jobs import get_job, list_jobs, parse_schedule, update_job, pause_job, resume_job, trigger_job, get_ticker_heartbeat_age, _jobs_lock
     from cron.executions import get_execution
     from cron.occurrences import scheduled_instant
     from hermes_cli.cron import _ticker_age_is_fresh
@@ -182,20 +189,28 @@ def register(ctx, provider):
         script.write_text('print("personal-aios-reminder")\n')
     task_script = script.with_name(TASK_SCRIPT)
     task_script.write_text('print("personal-aios-task")\n')
-    for job in list_jobs(include_disabled=True):
-        if (job.get("deliver", "").startswith("personal_aios:") and not job.get("script")
-                and not job.get("no_agent")):
-            if update_job(job["id"], {"no_agent": True, "script": TASK_SCRIPT}) is None:
-                raise RuntimeError("Personal-AIOS reasoning job conversion failed: " + job["id"])
-        elif (job.get("deliver", "").startswith("personal_aios:") and job.get("script")
-              and not job.get("no_agent") and job.get("state") != "paused"):
-            if pause_job(job["id"], reason="Use an admitted reasoning task or an explicit no_agent script job.") is None:
-                raise RuntimeError("Personal-AIOS script reasoning job pause failed: " + job["id"])
+    with _jobs_lock():
+        for job in list_jobs(include_disabled=True):
+            if not job.get("deliver", "").startswith("personal_aios:"):
+                continue
+            owner = job_owner(job)
+            previous_watch = job.get("standing_watch") or owner.get("watch_initialization", {}).get("watch")
+            if previous_watch and owner.get("origin_processed_event_id"):
+                provider._request("/internal/hermes/schedule-watch-import", {"principal_id": owner["principal_id"],
+                    "origin_processed_event_id": owner["origin_processed_event_id"], "definition_key": watch_definition_key(previous_watch),
+                    "job_id": job["id"]})
+            if not job.get("script") and not job.get("no_agent"):
+                if update_job(job["id"], {"no_agent": True, "script": TASK_SCRIPT}) is None:
+                    raise RuntimeError("Personal-AIOS reasoning job conversion failed: " + job["id"])
+            elif job.get("script") and not job.get("no_agent") and job.get("state") != "paused":
+                if pause_job(job["id"], reason="Use an admitted reasoning task or an explicit no_agent script job.") is None:
+                    raise RuntimeError("Personal-AIOS script reasoning job pause failed: " + job["id"])
 
     from .watch import WATCH_SCHEMA, definition, register as register_watch
 
     def handle(args, **kwargs):
-        owner = provider._request("/internal/hermes/schedule-context", {"context": tool_context(provider)["context"]})
+        context = tool_context(provider)["context"]
+        owner = provider._request("/internal/hermes/schedule-context", {"context": context})
         action = args.get("action")
         watch = args.get("standing_watch")
         if watch is not None:
@@ -274,22 +289,66 @@ def register(ctx, provider):
                 values.update(no_agent=True, script=TASK_SCRIPT)
         if watch is not None:
             values["paused"] = True
+            values["paused_reason"] = WATCH_INITIALIZING
             values["prompt"] = values.get("prompt") or "Run paios_watch_check and remain silent; it owns transition notification."
+            destination_owner = job_owner({"deliver": destination})
+            destination_owner["watch_initialization"] = {"watch": watch, "paused": bool(args.get("paused"))}
+            values["deliver"] = values["failure_deliver"] = target(destination_owner)
+            kwargs = {**kwargs, "create_key": json.dumps(
+                ["personal_aios", "watch", owner["principal_id"], owner["request_key"],
+                 {key: value for key, value in watch["definition"].items() if key != "message"}],
+                sort_keys=True, separators=(",", ":"))}
         if build:
             kwargs = {**kwargs, "create_key": json.dumps(
                 ["personal_aios", "build", owner["principal_id"], owner["build_input_ref"],
                  *([owner["build_origin"]["failed_card"]] if owner.get("build_origin", {}).get("kind") == "system_selfcheck" else [])], separators=(",", ":"))}
-        result = json.loads(_cronjob_handler(values, **kwargs))
-        if watch is not None and result.get("success"):
-            saved = update_job(result["job_id"], {"standing_watch": watch})
-            if saved is None:
-                raise RuntimeError("Standing watch disappeared before definition persistence.")
-            if not args.get("paused"):
-                saved = resume_job(result["job_id"])
-                if saved is None:
-                    raise RuntimeError("Standing watch disappeared before scheduling.")
-                result["message"] = "Standing watch created and scheduled."
-            result.update(next_run_at=saved["next_run_at"], job=_format_job(saved))
+        removed = next((job for job in owned if job["id"] == args.get("job_id")), None) if action == "remove" else None
+        removed_owner = job_owner(removed) if removed else {}
+        removed_watch = removed and (removed.get("standing_watch") or removed_owner.get("watch_initialization", {}).get("watch"))
+        with _jobs_lock() if watch is not None or removed_watch else nullcontext():
+            saved_watch = None
+            if watch is not None or removed_watch:
+                watch_key = hashlib.sha256((removed.get("create_key", "legacy:" + removed["id"]) if removed_watch else kwargs["create_key"]).encode()).hexdigest()
+                definition_key = watch_definition_key(removed_watch or watch)
+                request = {"context": context, "create_key": watch_key, "definition_key": definition_key,
+                           "operation": "delete" if removed_watch else "check"}
+                if removed_watch and removed_owner.get("origin_processed_event_id"):
+                    request["origin_processed_event_id"] = removed_owner["origin_processed_event_id"]
+                deletion = provider._request("/internal/hermes/schedule-watch-deletion", request)
+                if not removed_watch and deletion.get("job_id"):
+                    saved_watch = get_job(deletion["job_id"])
+                if not removed_watch and (deletion["deleted"] or deletion.get("job_id") and not saved_watch):
+                    if not deletion["deleted"]:
+                        provider._request("/internal/hermes/schedule-watch-deletion", {
+                            "context": context, "create_key": watch_key, "operation": "delete"})
+                    return json.dumps({"success": False, "error": "This watch was deleted. A new owner request is required."})
+            if saved_watch:
+                if not saved_watch.get("create_key"):
+                    saved_watch = next((job for job in list_jobs(include_disabled=True)
+                                        if job.get("create_key") == kwargs["create_key"]), None) or update_job(
+                                            saved_watch["id"], {"create_key": kwargs["create_key"]})
+                kwargs = {**kwargs, "create_key": saved_watch["create_key"]}
+            result = json.loads(_cronjob_handler(values, **kwargs))
+            if watch is not None and result.get("success"):
+                saved = get_job(result["job_id"])
+                saved_owner = job_owner(saved)
+                intent = saved_owner.pop("watch_initialization", None)
+                if intent is not None:
+                    clean_destination = target(saved_owner)
+                    updates = {"standing_watch": intent["watch"], "deliver": clean_destination,
+                               "failure_deliver": clean_destination}
+                    if saved.get("paused_reason") == WATCH_INITIALIZING:
+                        updates["paused_reason"] = None
+                        if not intent["paused"]:
+                            # Native update derives next_run_at in this same persisted update.
+                            updates.update(enabled=True, state="scheduled", paused_at=None)
+                    saved = update_job(result["job_id"], updates)
+                    if saved is None:
+                        raise RuntimeError("Standing watch disappeared before initialization.")
+                provider._request("/internal/hermes/schedule-watch-deletion", {
+                    "context": context, "create_key": watch_key, "operation": "register", "job_id": result["job_id"]})
+                result.update(next_run_at=saved["next_run_at"], job=_format_job(saved),
+                              message="Standing watch is scheduled." if saved["enabled"] else "Standing watch is paused.")
         if result.get("gateway_running") is False and _ticker_age_is_fresh(get_ticker_heartbeat_age()):
             result["scheduler_active"] = True
             result.pop("gateway_running", None)

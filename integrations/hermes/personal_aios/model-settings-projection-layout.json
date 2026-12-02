@@ -1,7 +1,10 @@
 {
-  "version": 2,
+  "version": 5,
   "immutable_directories": {
     "1": "revisions",
-    "2": "revisions-v2"
+    "2": "revisions-v2",
+    "3": "revisions-v3",
+    "4": "revisions-v4",
+    "5": "revisions-v5"
   }
 }

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -23,7 +24,7 @@ test('a pre-ledger journal becomes due after its actual session read clock',asyn
   assert.equal(await storage.lastSessionRead({namespace:record.namespace,key}),0,'the legacy alias has no owner edge');
   await archive.maintenance(1,Date.now());
   assert.deepEqual(Buffer.from(await storage.readHot(record.namespace,key)),bytes);
-  await archive.maintenance(1,Date.now()+25*3600000);
+  await until(async()=>{await archive.maintenance(1,Date.now()+25*3600000);return !(await storage.listHot(record.namespace)).includes(key);});
   await assert.rejects(storage.readHot(record.namespace,key),{code:'ENOENT'});
   assert.deepEqual(await storage.cold!.read(record.namespace,key),bytes);
 });

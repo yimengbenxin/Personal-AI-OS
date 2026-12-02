@@ -18,22 +18,22 @@ spec.loader.exec_module(fake)
 from mijia import create_server
 
 
-@pytest.mark.parametrize('observation', [
-    {'ok': True, 'content_exposed': True, 'windows': [
-        {'content_exposed': True, 'chat_titles': ['other'], 'recent_visible_messages': ['fixture']}]},
-    {'ok': True, 'content_exposed': True, 'windows': [
-        {'content_exposed': True, 'chat_titles': ['fixture'], 'recent_visible_messages': []}]},
-    {'ok': True, 'content_exposed': True, 'windows': [
+@pytest.mark.parametrize('observation,state', [
+    ({'ok': True, 'content_exposed': True, 'windows': [
+        {'content_exposed': True, 'chat_titles': ['other'], 'recent_visible_messages': ['fixture']}]}, 'succeeded'),
+    ({'ok': True, 'content_exposed': True, 'windows': [
+        {'content_exposed': True, 'chat_titles': ['fixture'], 'recent_visible_messages': []}]}, 'succeeded'),
+    ({'ok': True, 'content_exposed': True, 'windows': [
         {'content_exposed': True, 'chat_titles': ['fixture']},
-        {'content_exposed': True, 'chat_titles': ['other']}]},
-    {'ok': True, 'content_exposed': False, 'windows': []},
-    {'ok': True, 'content_exposed': True, 'windows': []},
-    {'ok': False, 'content_exposed': True, 'windows': []},
-    {'content_exposed': True, 'messages': []},
-    [], 'malformed-success',
+        {'content_exposed': True, 'chat_titles': ['other']}]}, 'succeeded'),
+    ({'ok': True, 'content_exposed': False, 'windows': []}, 'unknown'),
+    ({'ok': True, 'content_exposed': True, 'windows': []}, 'unknown'),
+    ({'ok': False, 'content_exposed': True, 'windows': []}, 'unknown'),
+    ({'content_exposed': True, 'messages': []}, 'unknown'),
+    ([], 'unknown'), ('malformed-success', 'unknown'),
 ], ids=['wrong-chat', 'matching-display-name', 'multiple-chats', 'empty',
         'inconsistent-exposure', 'primitive-error', 'missing-windows', 'wrong-shape', 'malformed-json'])
-def test_wechat_read_cannot_attest_a_stable_recipient(observation, tmp_path):
+def test_wechat_read_does_not_prove_message_delivery(observation, state, tmp_path):
     module = importlib.import_module('capability.packages.wechat-mac.server.server')
     output = observation if isinstance(observation, str) else json.dumps(observation)
     transport = Mock(return_value={'returncode': 0, 'output': output})
@@ -46,14 +46,13 @@ def test_wechat_read_cannot_attest_a_stable_recipient(observation, tmp_path):
     original = send(**args)
     assert original['effects'][0]['ref'] == 'original'
     assert original['effects'][0]['verification'] == 'unknown'
-    proof = read(recipient='wechat:fixture', context={}, check_for='original')
+    proof = read(context={}, check_for='original')
     jsonschema.validate(proof, SCHEMA)
-    assert proof['status']['state'] == 'unknown'
+    assert proof['status']['state'] == state
     assert not proof['effects']
-    assert proof['next']['retry'] == 'after_check'
-    assert proof['unknowns']
-    assert transport.call_args.args[0] == {
-        'read_recent': True, 'target': 'wechat:fixture', 'context': {}, 'device_id': ''}
+    if state == 'unknown':
+        assert proof['next']['retry'] == 'after_check'
+    assert transport.call_args.args[0] == {'read_recent': True, 'context': {}, 'device_id': ''}
     assert send(**args) == original
     assert transport.call_count == 2, 'same-call replay must not execute another send'
 
@@ -69,10 +68,9 @@ def test_wechat_observation_without_reconciliation_and_transport_failures(tmp_pa
     assert unbound['status']['state'] == 'succeeded'
     assert not unbound['effects']
     assert json.loads(unbound['content'][0]['text']) == observed
+    transport.return_value = {**observed, 'chat_title': 'wechat:fixture'}
     bound = read(recipient='wechat:fixture', context={}, check_for='original')
-    assert bound['status']['reason_code'] == 'WECHAT_CHAT_IDENTITY_UNVERIFIED'
-    assert bound['content'] == unbound['content']
-    assert read(recipient='wechat:fixture', context={})['status']['state'] == 'unknown'
+    assert bound['status']['state'] == 'succeeded' and not bound['effects']
     transport.return_value = {'returncode': 1, 'output': ''}
     assert not read(recipient='wechat:fixture', context={}, check_for='original')['effects']
 
@@ -124,20 +122,22 @@ async def test_mijia_unknown_execution_and_read_proofs_use_device_identity(tmp_p
     assert tools['read_device'].input_schema.get('additionalProperties') is False
     step = {'device': '客厅灯', 'service': 'light', 'property': 'on', 'value': True}
     if scene:
-        original_write = api.set_devices_prop
-        def uncertain_second(params):
-            if api.writes:
-                api.outcome = 'unknown'
-            return original_write(params)
-        api.set_devices_prop = uncertain_second
+        api.outcome = 'succeeded';set_property = api.set_devices_prop
+        def first_then_unknown(params):
+            result = set_property(params)
+            api.outcome = 'unknown'
+            return result
+        monkeypatch.setattr(api, 'set_devices_prop', first_then_unknown)
         args = {'name': 'fixture', 'steps': [step, {**step, 'device': '空调', 'service': 'air-conditioner'}], 'idempotency_key': 'original'}
     else:
         api.outcome = 'unknown';args = {**step, 'idempotency_key': 'original'}
     original = (await server.call_tool('run_scene' if scene else 'control_device', args)).structured_content
     jsonschema.validate(original, SCHEMA)
     assert original['status']['state'] == ('partial' if scene else 'unknown')
+    assert original['next']['retry'] == 'after_check'
     assert {effect['ref'] for effect in original['effects']} == {'original'}
-    assert len(original['effects']) == (2 if scene else 1)
+    assert {effect['target'] for effect in original['effects']} == ({'mijia:0', 'mijia:2'} if scene else {'mijia:0'})
+    assert [effect['verification'] for effect in original['effects']] == (['service_ack', 'unknown'] if scene else ['unknown'])
     for device, target in [('客厅灯', 'mijia:0'), ('空调', 'mijia:2')]:
         proof = (await server.call_tool('read_device', {'device': device, 'check_for': 'original'})).structured_content
         jsonschema.validate(proof, SCHEMA)

@@ -34,23 +34,25 @@ const responseTextFormat={type:'object',additionalProperties:false,
   if:{properties:{type:{const:'json_schema'}}},then:{required:['name','schema']}};
 const responses={text:{type:'object',additionalProperties:false,required:['format'],properties:{format:responseTextFormat}},top_p:probability};
 const messages={top_p:probability,top_k:positiveInteger,stop_sequences:{type:'array',items:{type:'string'}}};
-// DashScope realtime (call and voice frontend) and reply TTS session options; both are required on their routes.
-const realtime={dialect:{enum:['nested-audio','flat-smart-turn','flat-semantic-vad']},transcription_model:{type:'string',minLength:1,maxLength:200}};
+// Reply TTS session options are required on their routes.
 const tts={sample_rate:{type:'integer',minimum:1}};
+const breezeTts={sample_rate:{const:24000},transport:{enum:['hosted','vllm_omni']}};
 const ajv=new Ajv({allErrors:false,strict:false});
 const validators=new Map<ModelProtocol|undefined,ValidateFunction>();
 for(const [protocol,properties,required] of [[undefined,{},[]],['chat_completions',chat,[]],['codex_responses',responses,[]],
   ['anthropic_messages',messages,[]],['local_onnx',{},[]],['dashscope_embedding',{},[]],['vidu_component',{},[]],['openai_live',{},[]],
-  ['dashscope_realtime',realtime,['dialect','transcription_model']],['dashscope_tts',tts,['sample_rate']]] as const){
+  ['dashscope_realtime',{},[]],['dashscope_tts',tts,['sample_rate']],
+  ['breeze_tts',breezeTts,['sample_rate','transport']]] as const){
   validators.set(protocol,ajv.compile({type:'object',additionalProperties:false,properties,required,definitions:{outputSchema}}));
 }
 /** One positive request-parameter contract. Standard budgets/thinking remain their existing typed authority fields. */
 export function validateProviderParameters(value:Record<string,unknown>|undefined,protocol:ModelProtocol|undefined,path='/parameters/extra_body'):void {
   if(!validators.get(protocol)!(value??{}))throw Object.assign(new ContractError('MODEL_SETTINGS_EXTRA_BODY_INVALID'),{settings_path:path});
 }
-/** Voices per protocol, in this one place: OpenAI Live has its fixed list; DashScope realtime and TTS name their voices. */
-export function validateProviderVoice(voice:string|undefined,protocol:ModelProtocol|undefined,liveVoices:readonly string[],path='/parameters/voice'):void {
-  const valid=voice===undefined||(protocol==='openai_live'?liveVoices.includes(voice):
-    (protocol==='dashscope_realtime'||protocol==='dashscope_tts')&&/^[A-Za-z0-9_.-]{1,64}$/u.test(voice));
+/** Voices per protocol; configured model options impose any narrower list. */
+export const providerVoiceName=/^[A-Za-z0-9_.-]{1,64}$/u;
+export function validateProviderVoice(voice:string|undefined,protocol:ModelProtocol|undefined,path='/parameters/voice'):void {
+  const valid=voice===undefined||(protocol==='openai_live'?voice.length>0:
+    (protocol==='dashscope_realtime'||protocol==='dashscope_tts'||protocol==='breeze_tts')&&providerVoiceName.test(voice));
   if(!valid)throw Object.assign(new ContractError('MODEL_SETTINGS_VOICE_INVALID'),{settings_path:path});
 }

@@ -11,7 +11,6 @@ EPOCH_PATH = 'central-storage/history-control/' + EPOCH_KEY
 VOICE_KEY = hashlib.sha256(b'"paios.voiceprint.registry.v1"').hexdigest()
 HISTORICAL_VOICEPRINT = 'central-storage/voiceprints.n-20261018T100722Z'
 HISTORICAL_VOICEPRINT_PREFIX = 'central-storage/voiceprints.n-'
-OVERRIDE_KEY = hashlib.sha256(b'paios.owner-override.v1').hexdigest()
 KEEP_ROOTS = {'models', 'projections', 'secrets', 'packages', 'archive_settings'}
 HOME_SETTINGS = {
     'config.yaml', '.env', '.op.env', 'auth.json', 'credentials.json', '.credentials.json', 'secrets', 'skills', 'plugins', 'tools',
@@ -122,8 +121,6 @@ def classify(role, relative, appearance=None):
         return 'voiceprint'
     if relative == 'central-storage/voiceprints/' + VOICE_KEY:
         return 'voiceprint'
-    if relative == 'central-storage/voiceprints/' + OVERRIDE_KEY:
-        return 'override'
     if relative == PAYMENT:
         return 'payment'
     if relative in (PAYMENT + '-wal', PAYMENT + '-shm'):

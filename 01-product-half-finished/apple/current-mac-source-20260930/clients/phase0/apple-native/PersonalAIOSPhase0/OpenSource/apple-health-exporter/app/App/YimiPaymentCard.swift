@@ -17,7 +17,7 @@ struct YimiPaymentCard: View {
                     amount
                     details
                     status(at: clock.date)
-                    if canDecide(at: clock.date) { actions }
+                    if card.state.canDecide { actions }
                 }
             }
             .padding(18)
@@ -113,9 +113,7 @@ struct YimiPaymentCard: View {
                 if card.methods.voice.available {
                     Text("说「付吧」也行 · 或点下面的付款").font(.subheadline).foregroundStyle(Yimi.ink)
                 }
-                let seconds = remaining(card.expires_in_ms, at: date)
-                Text(seconds > 0 ? "\(seconds / 60):\(String(format: "%02d", seconds % 60)) 内可确认 · 执行手机停在收银台等你" : "确认时间已到，等待服务器更新")
-                    .font(.caption).foregroundStyle(Yimi.ink2).monospacedDigit()
+                Text("执行手机停在收银台等你").font(.caption).foregroundStyle(Yimi.ink2)
             }
         }
     }
@@ -130,11 +128,6 @@ struct YimiPaymentCard: View {
 
     private func remaining(_ milliseconds: Int, at date: Date) -> Int {
         max(0, Int(ceil((Double(milliseconds) / 1000) - max(0, date.timeIntervalSince(payment.receivedAt)))))
-    }
-
-    private func canDecide(at date: Date) -> Bool {
-        [.awaiting_owner, .auto_pending, .verifying].contains(card.state)
-            && remaining(card.expires_in_ms, at: date) > 0
     }
 
     private var actions: some View {
@@ -199,7 +192,6 @@ struct YimiPaymentCallBar: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { clock in
             let elapsed = max(0, clock.date.timeIntervalSince(payment.receivedAt))
-            let expires = max(0, Int(ceil(Double(card.expires_in_ms) / 1000 - elapsed)))
             let auto = max(0, Int(ceil(Double(card.auto_in_ms ?? 0) / 1000 - elapsed)))
             VStack(alignment: .leading, spacing: 8) {
                 Button(action: onOpen) {
@@ -219,7 +211,7 @@ struct YimiPaymentCallBar: View {
                 } else if card.state == .verifying {
                     Text("发起这件事的那句 +「付吧」").font(.caption).foregroundStyle(Yimi.ink2)
                 }
-                if card.state.canDecide, expires > 0 {
+                if card.state.canDecide {
                     actionLayout {
                         Button("取消") { Task { await payment.decide(card, decision: "cancel") } }
                             .buttonStyle(YimiPaymentActionStyle(primary: card.state == .auto_pending))
@@ -247,30 +239,27 @@ struct YimiPaymentApprovalCard: View {
     private var supplement: Bool { approval.kind == "voice_enrollment" }
     private var voice: Bool { enrolment || supplement }
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { clock in
-            let remaining = max(0, Int(ceil(Double(approval.expires_in_ms) / 1000 - max(0, clock.date.timeIntervalSince(payment.approvalReceivedAt)))))
-            VStack(alignment: .leading, spacing: 14) {
-                Label(supplement ? "眼镜要补充你的声音" : enrolment ? "眼镜要录入你的声音" : "眼镜要解锁依米", systemImage: voice ? "person.wave.2" : "eyeglasses")
-                    .font(.headline)
-                Text(approval.device_label + " · " + (remaining > 0 ? "等待确认 \(remaining) 秒" : "已过确认时间"))
-                    .font(.caption).foregroundStyle(Yimi.ink2).monospacedDigit()
-                Text(supplement ? "只有你本人该点。允许后，戴着眼镜和依米聊一会儿，让她在眼镜上更熟悉你的声音；不用于付款。不是你发起的，点「不是我」。"
-                     : enrolment ? "只有你本人该点。录入后，眼镜上的「付吧」才认得你的声音。不是你发起的，点「不是我」。" : "是你戴上的吗？确认后，眼镜在你戴着的时候保持解锁；摘下、断线或息屏会重新上锁。")
-                    .font(.subheadline).foregroundStyle(Yimi.ink2)
-                if payment.submitted.contains(approval.approval_id) {
-                    Text("正在等待确认结果").font(.subheadline).foregroundStyle(Yimi.ink2)
+        VStack(alignment: .leading, spacing: 14) {
+            Label(supplement ? "眼镜要补充你的声音" : enrolment ? "眼镜要录入你的声音" : "眼镜要解锁依米", systemImage: voice ? "person.wave.2" : "eyeglasses")
+                .font(.headline)
+            Text(approval.device_label + " · 等待确认")
+                .font(.caption).foregroundStyle(Yimi.ink2)
+            Text(supplement ? "只有你本人该点。允许后，戴着眼镜和依米聊一会儿，让她在眼镜上更熟悉你的声音；不用于付款。不是你发起的，点「不是我」。"
+                 : enrolment ? "只有你本人该点。录入后，眼镜上的「付吧」才认得你的声音。不是你发起的，点「不是我」。" : "是你戴上的吗？确认后，眼镜在你戴着的时候保持解锁；摘下、断线或息屏会重新上锁。")
+                .font(.subheadline).foregroundStyle(Yimi.ink2)
+            if payment.submitted.contains(approval.approval_id) {
+                Text("正在等待确认结果").font(.subheadline).foregroundStyle(Yimi.ink2)
+            }
+            actionLayout {
+                Button("不是我") { Task { await payment.approve(approval, allow: false) } }.buttonStyle(YimiPaymentActionStyle())
+                if !payment.submitted.contains(approval.approval_id) {
+                    Button { Task { await payment.approve(approval, allow: true) } } label: {
+                        Label(voice ? "允许录入" : "允许解锁", systemImage: "faceid")
+                    }.buttonStyle(YimiPaymentActionStyle(primary: true)).disabled(payment.busy)
                 }
-                actionLayout {
-                        Button("不是我") { Task { await payment.approve(approval, allow: false) } }.buttonStyle(YimiPaymentActionStyle())
-                        if !payment.submitted.contains(approval.approval_id) {
-                            Button { Task { await payment.approve(approval, allow: true) } } label: {
-                                Label(voice ? "允许录入" : "允许解锁", systemImage: "faceid")
-                            }.buttonStyle(YimiPaymentActionStyle(primary: true)).disabled(payment.busy || remaining == 0)
-                        }
-                }.disabled(!payment.available)
-            }.foregroundStyle(Yimi.ink).padding(18).background(Yimi.surface, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Yimi.hair, lineWidth: 1))
-        }
+            }.disabled(!payment.available)
+        }.foregroundStyle(Yimi.ink).padding(18).background(Yimi.surface, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Yimi.hair, lineWidth: 1))
     }
     private var actionLayout: AnyLayout {
         dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))

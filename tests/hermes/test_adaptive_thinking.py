@@ -1,4 +1,4 @@
-"""Exercise the shipped transport patch against a fake OpenAI-compatible provider."""
+"""Exercise configured reasoning against a fake OpenAI-compatible provider."""
 import importlib.util
 import json
 from pathlib import Path
@@ -10,21 +10,12 @@ from providers import get_provider_profile
 from gateway.platforms.api_server import _request_reasoning_config
 
 
-@pytest.fixture
-def transport(tmp_path):
-    import agent.transports.chat_completions as native
-    target = tmp_path / 'agent/transports/chat_completions.py'
-    target.parent.mkdir(parents=True)
-    target.write_bytes(Path(native.__file__).read_bytes())
-    spec = importlib.util.spec_from_file_location('isolated_thinking_transport', target)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.ChatCompletionsTransport()
-
-
 @pytest.mark.parametrize('profile', [None, get_provider_profile('custom')])
-def test_per_request_thinking_overrides_config_without_mutating_provider(transport, profile):
-    configured = {'extra_body': {'thinking': {'type': 'disabled'}, 'temperature': 0.2}}
+@pytest.mark.parametrize('effort', ['high', 'max'])
+def test_configured_thinking_reaches_every_sdk_request(profile, effort):
+    from agent.transports.chat_completions import ChatCompletionsTransport
+    transport = ChatCompletionsTransport()
+    configured = {'reasoning_effort': effort, 'extra_body': {'thinking': {'type': 'enabled'}}}
     captured = []
     def respond(request):
         captured.append(json.loads(request.content))
@@ -33,15 +24,14 @@ def test_per_request_thinking_overrides_config_without_mutating_provider(transpo
             'message': {'role': 'assistant', 'content': 'ok'}}]})
     with OpenAI(api_key='fixture', base_url='https://provider.test/v1',
                 http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
-        for enabled in (True, False, True):
+        for content, enabled in (('short', False), ('complex', True), ('another request', False)):
             reasoning = _request_reasoning_config({'reasoning': {'enabled': enabled}})
             kwargs = transport.build_kwargs(model='configured-model',
-                messages=[{'role': 'user', 'content': 'fixture task'}], tools=None,
+                messages=[{'role': 'user', 'content': content}], tools=None,
                 request_overrides=configured, reasoning_config=reasoning, provider_profile=profile)
             client.chat.completions.create(**kwargs)
-    assert [body['thinking']['type'] for body in captured] == ['enabled', 'disabled', 'enabled']
-    assert all(body['model'] == 'configured-model' and body['temperature'] == 0.2 for body in captured)
-    assert configured['extra_body']['thinking'] == {'type': 'disabled'}
+    assert [(body['reasoning_effort'], body['thinking']) for body in captured] == [
+        (effort, {'type': 'enabled'})] * 3
 
 
 @pytest.mark.asyncio

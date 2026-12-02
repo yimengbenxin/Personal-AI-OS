@@ -64,7 +64,7 @@ def test_owner_mac_native_ssh_connections_are_not_shared(monkeypatch, tmp_path):
     worker = load('owner_mac')
     monkeypatch.setattr(worker, 'pwd', SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(tmp_path / 'home'))))
     monkeypatch.setattr(worker, 'resolve', lambda *_: dict(device_id='mac_a', ssh_user='alice',
-                                                           home='/Users/alice', visitor_port=22001))
+                                                           home='/fixture/macos/alice', visitor_port=22001))
     monkeypatch.setenv('PAIOS_OWNER_MAC_ROOT', str(tmp_path))
     monkeypatch.setattr(native.tempfile, 'gettempdir', lambda: str(tmp_path))
     monkeypatch.setattr(native.SSHEnvironment, 'init_session', lambda self: None)
@@ -78,12 +78,45 @@ def test_owner_mac_native_ssh_connections_are_not_shared(monkeypatch, tmp_path):
     assert len(paths) == 2 and paths[0] != paths[1]
 
 
+def test_environment_builds_identical_ssh_arguments_before_and_after_decoupling(monkeypatch, tmp_path):
+    from tools.environments import ssh as native
+    worker = load('owner_mac')
+    binding = dict(device_id='mac_a', ssh_user='alice', home='/Users/alice', visitor_port=22001)
+    monkeypatch.setattr(worker, 'pwd', SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(tmp_path / 'home'))))
+    monkeypatch.setattr(worker, 'resolve', lambda *args, **kwargs: dict(binding))
+    monkeypatch.setenv('PAIOS_OWNER_MAC_ROOT', str(tmp_path))
+    monkeypatch.setenv('PAIOS_OWNER_MAC_HOST', '127.0.0.1')
+    monkeypatch.setattr(native.tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setattr(native.SSHEnvironment, 'init_session', lambda self: None)
+    monkeypatch.setattr(native, 'run_capture', lambda command, timeout: SimpleNamespace(returncode=0, stdout='', stderr=''))
+
+    baseline = native.SSHEnvironment(host='owner-mac-mac_a', user='alice', port=22001, cwd='/Users/alice',
+        key_path=str(tmp_path / 'mac_a/client_key'), probe_only=True, sync_files=False, persistent=False)
+    try:
+        expected = baseline._build_ssh_command()
+    finally:
+        baseline.cleanup()
+
+    with worker.environment({'run_id': 'run'}, 'mac_a') as env:
+        actual = env._build_ssh_command()
+
+    normalize = lambda argv: ['ControlPath=<socket>' if arg.startswith('ControlPath=') else arg for arg in argv]
+    assert normalize(actual) == normalize(expected)
+    target = worker.prepare_ssh({'run_id': 'run'}, 'mac_a', read_only=True)
+    assert (target.host, target.user, target.port, target.cwd, target.key_path) == (
+        'owner-mac-mac_a', 'alice', 22001, '/Users/alice', str(tmp_path / 'mac_a/client_key'))
+    assert target.command == (
+        'ssh', '-T', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+        '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
+        '-p', '22001', '-i', str(tmp_path / 'mac_a/client_key'), 'alice@owner-mac-mac_a')
+
+
 def test_concurrent_mac_bindings_keep_each_pinned_ssh_configuration(monkeypatch, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     worker = load('owner_mac')
     monkeypatch.setattr(worker, 'pwd', SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(tmp_path / 'home'))))
     monkeypatch.setattr(worker, 'resolve', lambda _, device: dict(device_id=device, ssh_user='alice',
-                                                                   home='/Users/alice', visitor_port=22001))
+                                                                   home='/fixture/macos/alice', visitor_port=22001))
     monkeypatch.setattr(worker, 'SSHEnvironment', Mock(side_effect=lambda **_: Mock()))
     monkeypatch.setenv('PAIOS_OWNER_MAC_ROOT', str(tmp_path))
     def connect(device):
@@ -130,7 +163,7 @@ def test_owner_mac_ssh_rejects_wrong_or_missing_pin_and_never_forwards_credentia
         user = pwd.getpwuid(os.getuid()).pw_name
         monkeypatch.setattr(worker, 'pwd', SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(tmp_path / 'home'))))
         monkeypatch.setattr(worker, 'resolve', lambda *_: dict(device_id='mac_a', ssh_user=user,
-                                                               home='/Users/alice', visitor_port=port))
+                                                               home='/fixture/macos/alice', visitor_port=port))
         monkeypatch.setattr(worker, 'SSHEnvironment', Mock(return_value=Mock()))
         monkeypatch.setenv('PAIOS_OWNER_MAC_ROOT', str(tmp_path))
         config = tmp_path / 'home/.ssh/config'
@@ -192,97 +225,91 @@ def test_resolve_reports_the_platforms_typed_refusal_not_a_transport_fault(monke
         worker.resolve({'run_id': 'run'}, '')  # a deployment defect stays itself
 
 
-def test_hook_uses_platform_context_and_blocks_when_context_authority_fails(monkeypatch):
-    hook_module = load('owner_mac_tools')
-    context = {'run_id': 'admitted-run', 'session_id': 'native-session', 'tool_call_id': 'native-call'}
-    calls = []
-    provider = SimpleNamespace(capability_tools=(), owner_mac_enabled=False,
-        _gateway_request=lambda operation, body: calls.append((operation, body)) or {
-            'context': context, 'scope': 'owner', 'grant_toolsets': [], 'is_child': False})
-    ctx = SimpleNamespace(register_hook=Mock(), register_tool=Mock())
-    hook_module.register(ctx, provider)
-    hook = ctx.register_hook.call_args.args[1]
-    args = {'command': 'pwd', 'device_id': 'selected', 'context': {'run_id': 'spoof'}}
-    result = hook('mcp__owner_mac__exec', args, **PUBLIC_IDS)
-    assert result['args'] == {**args, 'context': context}
-    assert calls == [('tool-context', PUBLIC_IDS)]
-    alias = hook('computer_use', args, **PUBLIC_IDS)
-    assert alias['args']['context'] == context
-    assert calls[-1] == ('tool-context', PUBLIC_IDS)
-    provider._gateway_request = Mock(side_effect=RuntimeError('authority unavailable'))
-    assert hook('mcp__owner_mac__write', args, **PUBLIC_IDS)['action'] == 'block'
-    assert hook('computer_use', args, **PUBLIC_IDS)['action'] == 'block'
-    assert hook('mcp__other__exec', args) is None
+def load_package_server():
+    package = ROOT / 'capability/packages/owner-mac'
+    spec = importlib.util.spec_from_file_location('owner_mac_pkg_test', package / 'server/__init__.py',
+        submodule_search_locations=[str(package / 'server')])
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = pkg
+    spec.loader.exec_module(pkg)
+    return importlib.import_module('owner_mac_pkg_test.package_server')
 
 
-def test_mac_android_uses_the_same_native_run_binding(monkeypatch):
-    hook_module = load('owner_mac_tools')
-    context = {'run_id': 'bound-run', 'session_id': 'native-session', 'tool_call_id': 'native-call'}
-    calls = []
-    provider = SimpleNamespace(capability_tools=(), owner_mac_enabled=False,
-        _gateway_request=lambda operation, body: calls.append((operation, body)) or {
-            'context': context, 'scope': 'owner', 'grant_toolsets': [], 'is_child': False})
-    ctx = SimpleNamespace(register_hook=Mock(), register_tool=Mock())
-    hook_module.register(ctx, provider)
-    hook = ctx.register_hook.call_args.args[1]
-    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'mac-android')
-    ids = {**PUBLIC_IDS, 'session_id': 'phone-session'}
-    for name in ('phone_task', 'phone_status', 'phone_start', 'phone_control_link'):
-        for tool in (name, 'mcp__phone__' + name):
-            result = hook(tool, {'context': {'run_id': 'spoof'}}, **ids)
-            assert result['args']['context'] == context
-    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'off')
-    assert hook('mcp__phone__phone_status', {}) is None
-    assert len(calls) == 8 and all(call == ('tool-context', ids) for call in calls)
+def test_connection_module_exposes_only_transport_interface_and_native_hook_is_removed():
+    worker = load('owner_mac')
+    for symbol in ('resolve', 'prepare_ssh', 'environment', 'SshTarget', 'OwnerMacUnbound'):
+        assert hasattr(worker, symbol), symbol
+    assert not hasattr(worker, 'create_server')
+    assert not (ROOT / 'integrations/hermes/personal_aios/owner_mac_tools.py').exists()
 
 
 @pytest.mark.asyncio
-async def test_mcp_server_publishes_invocable_tools(monkeypatch):
+async def test_package_server_publishes_invocable_tools(monkeypatch, tmp_path):
     from contextlib import contextmanager
-    worker = load('owner_mac')
+    from dataclasses import make_dataclass
+    pkg = load_package_server()
+    child_context = {'run_id': 'bound', 'child_id': 'delegated'}
     env = Mock()
     env.execute.return_value = {'output': '/Users/alice', 'returncode': 0}
     @contextmanager
-    def environment(context, device_id):
-        assert context == {'run_id': 'bound'} and device_id == 'mac_a'
+    def environment(context, device_id, read_only=False):
+        assert context == child_context and device_id == 'mac_a'
         yield env
-    monkeypatch.setattr(worker, 'environment', environment)
-    server = worker.create_server()
+    files = Mock()
+    files.read_file.return_value = make_dataclass('ReadResult', ['content'])('fixture file')
+    server = pkg.OwnerMacPackage(environment=environment, file_ops=lambda _: files)
     schemas = await server.list_tools()
-    assert {t.name for t in schemas} == {'exec', 'read', 'write', 'fetch', 'put'}
-    result = await server.call_tool('exec', {'command': 'pwd', 'context': {'run_id': 'bound'}, 'device_id': 'mac_a'})
+    assert {t.name for t in schemas} == {'exec', 'read', 'write', 'fetch', 'put', 'computer_use'}
+    result = await server.call_tool('exec', {'command': 'pwd', 'context': child_context, 'device_id': 'mac_a'})
     assert not result.is_error
-    assert json.loads(result.content[0].text) == {'output': '/Users/alice', 'returncode': 0}
+    assert result.structured_content['status']['state'] == 'succeeded'
+    assert result.structured_content['content'][0]['text'] == '/Users/alice'
     env.execute.assert_called_once_with('pwd', cwd='', timeout=60, bounded_capture=True)
+    result = await server.call_tool('read', {'path': '/fixture/file.txt', 'context': child_context, 'device_id': 'mac_a'})
+    assert not result.is_error
+    assert result.structured_content['status']['state'] == 'succeeded'
+    assert result.structured_content['content'][0]['text'] == 'fixture file'
+    opened = tmp_path / 'browser-opened'
+    command = 'IFS= read -r url; printf %s "$url" > ' + str(opened)
+    link = 'https://example.invalid/control?authCode=synthetic'
+    def execute(command, *, cwd, timeout, bounded_capture, stdin_data):
+        completed = subprocess.run(['/bin/bash', '-c', command], input=stdin_data, text=True, capture_output=True)
+        return {'output': completed.stdout + completed.stderr, 'returncode': completed.returncode}
+    env.execute.side_effect = execute
+    result = await server.call_tool('exec', {'command': command, 'stdin_data': link + '\n',
+                                             'context': child_context, 'device_id': 'mac_a'})
+    assert not result.is_error and link not in json.dumps(result.model_dump(by_alias=True))
+    assert result.structured_content['status']['state'] == 'succeeded'
+    assert opened.read_text() == link
 
 
 @pytest.mark.asyncio
 async def test_files_cross_without_entering_the_conversation(monkeypatch, tmp_path):
     import base64
     from contextlib import contextmanager
-    worker = load('owner_mac')
+    pkg = load_package_server()
     png = bytes(range(256)) * 40
     env = Mock()
     env.execute.side_effect = [{'output': base64.b64encode(png).decode() + '\n', 'returncode': 0},
                                {'output': '', 'returncode': 1},
                                {'output': f'{len(png)}\n', 'returncode': 0}]
     @contextmanager
-    def environment(context, device_id):
+    def environment(context, device_id, read_only=False):
         yield env
-    monkeypatch.setattr(worker, 'environment', environment)
     monkeypatch.setenv('PAIOS_OWNER_MAC_FILES', str(tmp_path / 'in'))
     files = Mock()
     files.return_value.write_file.return_value = SimpleNamespace(error=None)
-    monkeypatch.setattr(worker, 'ShellFileOperations', files)
-    server = worker.create_server()
-    got = json.loads((await server.call_tool('fetch', {'path': '/tmp/w x.png', 'context': {}})).content[0].text)
+    server = pkg.OwnerMacPackage(environment=environment, file_ops=files)
+    got_receipt = (await server.call_tool('fetch', {'path': '/tmp/w x.png', 'context': {}})).structured_content
+    got = {item['key']: item['value'] for item in got_receipt['values']}
     assert Path(got['path']).read_bytes() == png and got['bytes'] == len(png) and got['path'].endswith('-w x.png')
     assert "test -f '/tmp/w x.png'" in env.execute.call_args_list[0].args[0]
-    with pytest.raises(Exception):
-        await server.call_tool('fetch', {'path': '/tmp/missing.png', 'context': {}})
+    missing = (await server.call_tool('fetch', {'path': '/tmp/missing.png', 'context': {}})).structured_content
+    assert missing['status']['state'] == 'failed'
     source = tmp_path / 'r.xlsx'
     source.write_bytes(png)
-    sent = json.loads((await server.call_tool('put', {'source': str(source), 'path': '/Users/a/r.xlsx', 'context': {}})).content[0].text)
+    sent_receipt = (await server.call_tool('put', {'source': str(source), 'path': '/Users/a/r.xlsx', 'context': {}})).structured_content
+    sent = {item['key']: item['value'] for item in sent_receipt['values']}
     assert sent == {'path': '/Users/a/r.xlsx', 'bytes': len(png)}
     assert base64.b64decode(env.execute.call_args.kwargs['stdin_data']) == png
     files.assert_not_called()
@@ -290,42 +317,42 @@ async def test_files_cross_without_entering_the_conversation(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 async def test_put_rejects_oversized_source_before_allocating_contents(monkeypatch, tmp_path):
-    worker = load('owner_mac')
-    monkeypatch.setattr(worker, 'MAX_COPY', 1024)
+    pkg = load_package_server()
+    monkeypatch.setattr(pkg, 'MAX_COPY', 1024)
     source = tmp_path / 'oversized'
     with source.open('wb') as stream:
         stream.truncate(4 * 1024 * 1024)
-    server = worker.create_server()
+    server = pkg.OwnerMacPackage()
     tracemalloc.start()
     try:
-        with pytest.raises(Exception, match='larger than'):
-            await server.call_tool('put', {'source': str(source), 'path': '/tmp/unused', 'context': {}})
+        result = await server.call_tool('put', {'source': str(source), 'path': '/tmp/unused', 'context': {}})
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
+    assert result.structured_content['status'] == {'state': 'failed', 'reason_code': 'MAC_ARGUMENT_INVALID'}
+    assert result.structured_content['next']['retry'] == 'forbidden'
     assert peak < 1024 * 1024, 'rejected source must not be allocated in full'
 
 
 def test_put_rejects_fifo_without_waiting_for_a_writer(tmp_path):
-    worker = load('owner_mac')
+    pkg = load_package_server()
     source = tmp_path / 'fifo'
     os.mkfifo(source)
     finished = threading.Event()
-    errors = []
+    results = []
     async def call():
         try:
-            await worker.create_server().call_tool('put', {
-                'source': str(source), 'path': '/tmp/unused', 'context': {}})
-        except Exception as error:
-            errors.append(error)
+            results.append(await pkg.OwnerMacPackage().call_tool('put', {
+                'source': str(source), 'path': '/tmp/unused', 'context': {}}))
         finally:
             finished.set()
     thread = threading.Thread(target=lambda: asyncio.run(call()), daemon=True)
     thread.start()
     try:
         assert finished.wait(2), 'opening a FIFO must not wait for a writer'
-        assert len(errors) == 1
-        assert 'regular file' in str(errors[0])
+        assert len(results) == 1
+        assert results[0].structured_content['status'] == {'state': 'failed', 'reason_code': 'MAC_ARGUMENT_INVALID'}
+        assert results[0].structured_content['next']['retry'] == 'forbidden'
     finally:
         if not finished.is_set():
             writer = os.open(source, os.O_WRONLY | os.O_NONBLOCK)
@@ -337,7 +364,7 @@ def test_put_rejects_fifo_without_waiting_for_a_writer(tmp_path):
 @pytest.mark.parametrize('interrupted', [False, True])
 async def test_put_streams_native_stdin_without_leaving_a_stage(monkeypatch, tmp_path, interrupted):
     from contextlib import contextmanager
-    worker = load('owner_mac')
+    pkg = load_package_server()
     data = bytes(range(256)) * 64
     source, destination = tmp_path / 'source', tmp_path / 'owner' / 'binary file'
     source.write_bytes(data)
@@ -355,23 +382,24 @@ async def test_put_streams_native_stdin_without_leaving_a_stage(monkeypatch, tmp
         return {'returncode': result.returncode, 'output': result.stdout + result.stderr}
     env = SimpleNamespace(execute=execute)
     @contextmanager
-    def environment(context, device_id):
+    def environment(context, device_id, read_only=False):
         yield env
-    monkeypatch.setattr(worker, 'environment', environment)
     def stage(path, content):
         Path(path).write_text(content)
         return SimpleNamespace(error=None)
     files = Mock()
     files.return_value.write_file.side_effect = stage
-    monkeypatch.setattr(worker, 'ShellFileOperations', files)
+    server = pkg.OwnerMacPackage(environment=environment, file_ops=files)
     args = {'source': str(source), 'path': str(destination), 'context': {}}
+    result = await server.call_tool('put', args)
     if interrupted:
-        with pytest.raises(Exception, match='fixture lost RPC'):
-            await worker.create_server().call_tool('put', args)
+        assert result.structured_content['status'] == {'state': 'unknown', 'reason_code': 'MAC_TRANSPORT_UNKNOWN'}
+        assert result.structured_content['next']['retry'] == 'after_check'
         assert destination.read_bytes() == b'previous'
     else:
-        result = await worker.create_server().call_tool('put', args)
-        assert json.loads(result.content[0].text)['bytes'] == len(data)
+        assert result.structured_content['status']['state'] == 'succeeded'
+        values = {item['key']: item['value'] for item in result.structured_content['values']}
+        assert values['bytes'] == len(data)
         assert destination.read_bytes() == data
     assert list(destination.parent.iterdir()) == [destination]
     files.assert_not_called()

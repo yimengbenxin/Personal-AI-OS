@@ -4,6 +4,19 @@ struct ModelSettingsThinking: Codable, Equatable, Sendable {
     var enabled: Bool
     var budget: Int? = nil
 }
+enum ModelSettingsReasoningEffort: String, CaseIterable {
+    case none, minimal, low, medium, high, xhigh, max
+}
+struct ModelSettingsConfiguredModel: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var display_name: String? = nil
+    var purpose: String
+    var reasoning_efforts: [String]? = nil
+    var thinking_toggle: Bool? = nil
+    var voices: [String]? = nil
+    var dialect: String? = nil
+    var transcription_model: String? = nil
+}
 struct ModelSettingsParameters: Codable, Equatable, Sendable {
     var voice: String? = nil
     var thinking: ModelSettingsThinking? = nil
@@ -18,11 +31,9 @@ struct ModelSettingsParameters: Codable, Equatable, Sendable {
         extra_body = text.isEmpty ? nil : try JSONDecoder().decode(
             [String: AssistantModelSettingsWire.Value].self, from: Data(text.utf8))
     }
-    static let liveVoices = [
-        "alloy", "ash", "ballad", "beacon", "bossa", "cedar", "cinder", "coral",
-        "delta", "echo", "gleam", "marin", "meridian", "quartz", "ripple", "sage",
-        "shida", "shimmer", "stone", "tempo", "verse", "vesper", "willow"
-    ]
+    static func reasoningTitle(_ value: String) -> String {
+        ["none": "无", "minimal": "最少", "low": "低", "medium": "中", "high": "高", "xhigh": "极高", "max": "最高"][value] ?? value
+    }
 }
 struct ModelSettingsProvider: Codable, Equatable, Identifiable, Sendable {
     var id: String
@@ -35,6 +46,22 @@ struct ModelSettingsProvider: Codable, Equatable, Identifiable, Sendable {
     var catalog_capability: String? = nil
     var usage_capability: String? = nil
     var session_affinity: String? = nil
+    var models: [ModelSettingsConfiguredModel]? = nil
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(display_name, forKey: .display_name)
+        try values.encode(wire_protocol, forKey: .wire_protocol)
+        try values.encode(base_url, forKey: .base_url)
+        try values.encode(credential_ref, forKey: .credential_ref)
+        try values.encodeIfPresent(egress_proxy, forKey: .egress_proxy)
+        try values.encodeIfPresent(region, forKey: .region)
+        try values.encodeIfPresent(catalog_capability, forKey: .catalog_capability)
+        try values.encodeIfPresent(usage_capability, forKey: .usage_capability)
+        try values.encodeIfPresent(session_affinity, forKey: .session_affinity)
+        try values.encodeIfPresent(models, forKey: .models)
+    }
 }
 struct ModelSettingsRoute: Codable, Equatable, Sendable {
     var provider_ref: String
@@ -57,6 +84,14 @@ struct ModelSettingsRole: Codable, Equatable, Sendable {
     }
     var isCallVoice: Bool { profile == "owner" && id == "call.voice" }
     var key: String { profile + "/" + id }
+    func resolvedModelID(in roles: [ModelSettingsRole]) -> String? {
+        var current = self
+        while let parent = current.inherit_from,
+              let inherited = roles.first(where: { $0.profile == current.profile && $0.id == parent }) {
+            current = inherited
+        }
+        return current.model_id
+    }
     var editable: Bool { read_only != true && activation_boundary != "read_only" && profile != "local" }
     var isClientStartupModel: Bool { activation_boundary == "client_restart" }
     var isInstalledOCR: Bool { profile == "executor" && ["executor.ocr.det", "executor.ocr.cls", "executor.ocr.rec"].contains(id) }
@@ -82,7 +117,7 @@ struct ModelSettingsRole: Codable, Equatable, Sendable {
         case "delegation": "子代理"
         case "compression": "上下文压缩"
         case "build": "构建"
-        case "call.voice": "通话语音"
+        case "call.voice", "call.qwen": "通话"
         default: id
         }
     }
@@ -94,6 +129,13 @@ struct ModelSettingsCredential: Codable, Equatable, Sendable {
     var last4: String?
     var updated_at: String?
     var test_status: String?
+    var tested_at: String? = nil
+}
+struct ModelSettingsCall: Codable, Equatable, Sendable {
+    var provider_ref: String
+    var provider_name: String
+    var model_id: String
+    var voice: String
 }
 struct ModelSettingsGroup: Codable, Equatable, Sendable {
     var desired: Int
@@ -146,6 +188,7 @@ struct ModelSettingsSnapshot: Codable, Equatable, Sendable {
     var credentials: [ModelSettingsCredential] = []
     var usage: ModelSettingsUsage? = nil
     var integrity: ModelSettingsIntegrity? = nil
+    var call: ModelSettingsCall? = nil
     var activationText: String {
         if let group = groups.values.first(where: { $0.error == "MODEL_SETTINGS_QUARANTINED" }) { return group.failureText! }
         if groups.values.contains(where: { $0.status == "failed" }) { return "应用失败，仍用原设置" }
@@ -186,10 +229,81 @@ struct ModelSettingsReview: Sendable {
     var changes: [ModelSettingsDifference]
     var payloadText: String
     var pageCount: Int
-    var complete: Bool
     var nonce: String
-    var expiresAt: Date
     var binding: CentralTransportBinding
+
+    var summary: String {
+        if draft.action == "commit" {
+            if let role = after.roles.first(where: { new in
+                guard new.disabled != true else { return false }
+                guard let old = before.roles.first(where: { $0.key == new.key }) else { return true }
+                return old.provider_ref != new.provider_ref || old.model_id != new.model_id || old.inherit_from != new.inherit_from ||
+                    old.parameters.reasoning_effort != new.parameters.reasoning_effort || old.parameters.thinking != new.parameters.thinking ||
+                    old.parameters.voice != new.parameters.voice
+            }) {
+                let display = ModelSettingsPresentation(snapshot: after)
+                if role.inherit_from == "brain" { return role.displayName + "：跟随主脑 · 强度 " + strength(role) }
+                let option = ["call.voice", "call.qwen"].contains(role.id) ? "声音 " + (role.parameters.voice ?? "未设置") : "强度 " + strength(role)
+                let previous = before.roles.first { $0.key == role.key }?.model_id
+                let change = previous.flatMap { $0 == role.model_id ? nil : "（原：" + $0 + "）" } ?? ""
+                return role.displayName + "：" + display.routeName(role) + " · " + option + change
+            }
+            if let provider = after.providers.first(where: { new in
+                before.providers.first(where: { $0.id == new.id })?.models != new.models
+            }) {
+                let names = provider.models?.map(\.id).joined(separator: "、") ?? ""
+                return "服务商：" + provider.display_name + " · 模型 " + (names.isEmpty ? "无" : names)
+            }
+        }
+        switch draft.action {
+        case "resume": return "恢复今天的付费工作"
+        case "pause": return "更改用量设置"
+        case "authorize_mac": return "授权这台 Mac 修改模型设置"
+        case "set_key":
+            let ref = draft.preview?.key?.credential_ref
+            let old = before.providers.first { $0.credential_ref == ref }
+            let name = old?.display_name ?? after.providers.first { $0.credential_ref == ref }?.display_name ?? "服务商"
+            let change = old == nil ? "添加\(name)并保存密钥" : "更换\(name)的密钥"
+            let prior = ModelSettingsPresentation(snapshot: before).callRole
+            if let current = ModelSettingsPresentation(snapshot: after).callRole, current != prior {
+                return change + "；通话模型：" + (current.model_id ?? "未设置")
+            }
+            return change
+        default: break
+        }
+        var parts: [String] = []
+        for new in after.roles {
+            guard let old = before.roles.first(where: { $0.key == new.key }), old != new else { continue }
+            let name: String
+            switch new.id {
+            case "brain": name = "主脑"
+            case "delegation": name = "子代理"
+            default: name = new.id.hasPrefix("call.") ? "通话" : "后台模型"
+            }
+            if old.model_id != new.model_id || old.provider_ref != new.provider_ref {
+                parts.append("\(name)模型：\(old.model_id ?? "未设置") → \(new.model_id ?? "未设置")")
+            }
+            if old.inherit_from != new.inherit_from {
+                parts.append(new.inherit_from == "brain" ? "\(name)：跟随主脑" : "\(name)：\(ModelSettingsPresentation(snapshot: after).routeName(new))")
+            }
+            if old.parameters.thinking != new.parameters.thinking || old.parameters.reasoning_effort != new.parameters.reasoning_effort {
+                let oldLevel = strength(old), newLevel = strength(new)
+                parts.append(oldLevel == newLevel ? "\(name)思考设置已更改" : "\(name)思考强度：\(oldLevel) → \(newLevel)")
+            }
+            if old.parameters.voice != new.parameters.voice { parts.append("\(name)声音：\(old.parameters.voice ?? "默认") → \(new.parameters.voice ?? "默认")") }
+            if old.parameters.context_limit != new.parameters.context_limit { parts.append("\(name)上下文上限已更改") }
+            if old.parameters.max_output_tokens != new.parameters.max_output_tokens { parts.append("\(name)最大输出已更改") }
+            if old.parameters.temperature != new.parameters.temperature { parts.append("\(name)温度已更改") }
+            if old.parameters.extra_body != new.parameters.extra_body { parts.append("\(name)高级参数已更改") }
+            if old.ordered_fallbacks != new.ordered_fallbacks { parts.append("\(name)备用模型已更改") }
+        }
+        return parts.isEmpty ? "更改模型设置" : parts.joined(separator: "；")
+    }
+
+    private func strength(_ role: ModelSettingsRole) -> String {
+        if role.parameters.thinking?.enabled == false { return "关" }
+        return role.parameters.reasoning_effort.map(ModelSettingsParameters.reasoningTitle) ?? "由服务商决定"
+    }
 }
 struct ModelSettingsMac: Decodable, Identifiable, Sendable {
     var device_id: String
@@ -202,6 +316,13 @@ struct ModelSettingsMac: Decodable, Identifiable, Sendable {
 struct ModelSettingsCatalogItem: Decodable, Identifiable, Equatable, Sendable {
     var id: String
     var display_name: String?
+    var source: String?
+    var purpose: String?
+    var reasoning_efforts: [String]?
+    var thinking_toggle: Bool?
+    var voices: [String]?
+    var dialect: String? = nil
+    var transcription_model: String? = nil
 }
 struct ModelSettingsCatalog: Decodable, Sendable {
     var status: String
@@ -219,17 +340,30 @@ struct ModelSettingsCatalog: Decodable, Sendable {
 }
 
 enum ModelSettingsError: LocalizedError {
-    case server(String), incomplete, expired, changed
+    case server(String), incomplete, changed, connectionTestFailed(String?)
     var errorDescription: String? {
         switch self {
         case .server("MODEL_SETTINGS_REVISION_CONFLICT"): return "设置已在另一台设备修改。已读取最新设置，请重新检查并确认。"
         case .server("MODEL_SETTINGS_KEY_REENTRY_REQUIRED"): return "那一版的密钥已被替换，请在服务商详情中重新填写，再检查改回去的版本。"
-        case .server("MODEL_SETTINGS_MAC_UNAUTHORIZED"): return "在 iPhone 上授权这台 Mac"
+        case .server("MODEL_SETTINGS_MAC_UNAUTHORIZED"): return "请先在这台 Mac 上登记模型设置。"
         case .server("MODEL_SETTINGS_MAC_KEY_CHANGED"): return "Mac 的签名密钥已变化，请刷新授权列表后重新检查。"
+        case .server("MODEL_SETTINGS_URL_INVALID"): return "服务地址不正确，请填写完整的 HTTPS 地址。"
+        case .server("MODEL_SETTINGS_URL_PRIVATE"): return "服务地址不可用于连接，请检查地址。"
+        case .server("MODEL_SETTINGS_DESTINATION_UNRESOLVED"): return "无法找到服务商，请检查服务地址和网络。"
+        case .server("MODEL_SETTINGS_KEY_INVALID"): return "密钥格式不正确，请检查后重试。"
         case .server(let code): return "模型设置操作失败（\(code)），请检查后重试。"
         case .incomplete: return "未读完冻结草稿，请重新读取后确认。"
-        case .expired: return "确认已过期，请重新读取草稿后再确认。"
         case .changed: return "连接或身份已变化，请重新检查设置。"
+        case .connectionTestFailed(let code):
+            switch code {
+            case "invalid_api_key", "authentication_error": return "密钥无效，请检查后重试。"
+            case "insufficient_balance": return "服务商账户余额不足，请充值后重试。"
+            case "model_not_found": return "服务商找不到验证模型，请检查模型或账户权限。"
+            case "rate_limit_exceeded": return "服务商请求过于频繁，请稍后再试。"
+            case "MODEL_SETTINGS_PROVIDER_REJECTED": return "服务商拒绝连接，请检查密钥和账户权限。"
+            case "MODEL_SETTINGS_PROBE_TIMEOUT": return "连接超时，请检查网络后重试。"
+            default: return "连接验证失败，请检查密钥或服务商状态。"
+            }
         }
     }
 }

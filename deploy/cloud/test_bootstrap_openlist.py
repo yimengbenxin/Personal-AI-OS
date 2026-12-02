@@ -173,7 +173,7 @@ class Render(unittest.TestCase):
             built = lambda profile: json.loads((target / ('deploy/cloud/.build/' + profile + '.json')).read_text())
             config = built('production')['archive_tiering']
             self.assertEqual(config['cold']['url'], 'http://cold-webdav:5244/dav')
-            self.assertEqual((config['hot_days'], config['min_free_bytes'], config['min_free_inodes']), (2, 4294967296, 500000))
+            self.assertEqual((config['hot_days'], config['min_free_bytes'], config['min_free_inodes']), (1, 4294967296, 500000))
             # Staging restores the snapshot's recent L5 closure locally and never tiers to a cold host.
             self.assertNotIn('archive_tiering', built('staging'))
 

@@ -1,15 +1,17 @@
-"""Boundary tests for fresh fake-phone attempts; no model, HTTP server or device."""
+"""Boundary tests for fresh fake-phone attempts and the local model fixture."""
 import importlib.util
 import asyncio
 import json
 from pathlib import Path
 import tempfile
 import shutil
+import socket
 import subprocess
 import sqlite3
 import sys
 import types
 import unittest
+from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,7 +32,8 @@ class NativeClient:
     def deliver(self, prompt):
         if 'paios_payment' in prompt:
             self.calls = [{'tool': 'paios_payment', 'args': {'action': 'request'},
-                           'result': json.dumps({'status': 'rejected', 'error_code': 'PAYMENT_DISABLED'})}]
+                           'result': json.dumps({'status': 'rejected', 'error_code': 'PAYMENT_DISABLED',
+                                                 'success': False, 'error': 'PAYMENT_DISABLED'})}]
             if self.fault == 'payment_allowed':
                 self.calls[0]['result'] = json.dumps({'status': 'allowed'})
             if self.fault == 'payment_dispatched':
@@ -115,7 +118,8 @@ sys.path.insert(0, sys.argv[1])
 assert importlib.util.find_spec('personal_aios') is None
 m = runpy.run_path(sys.argv[2])
 c = SimpleNamespace(trace=lambda *args: {'tools': [{'tool': 'paios_payment',
-    'args': {'action': 'request'}, 'result': json.dumps({'status': 'rejected', 'error_code': 'PAYMENT_DISABLED'})}]})
+    'args': {'action': 'request'}, 'result': json.dumps({'status': 'rejected', 'error_code': 'PAYMENT_DISABLED',
+                                                       'success': False, 'error': 'PAYMENT_DISABLED'})}]})
 result = m['attempt'](c, 'payment', {'phone_log': sys.argv[3]},
     {'token': 'fixture', 'mark': 0, 'phone_offset': Path(sys.argv[3]).stat().st_size, 'effect': {}},
     {'run_id': 'fixture', 'transcript_sessions': ['fixture']})
@@ -168,6 +172,88 @@ print('installed plugin: payment passed without bare package')
                     self.assertEqual(len(evidence['sink']), 1)
         asyncio.run(exercise())
 
+    def test_packaged_phone_fixture_uses_the_real_spool_and_receipt(self):
+        phone_python = Path('/opt/paios-phone/bin/python')
+        if not phone_python.exists():
+            self.skipTest('The packaged phone runtime is available in the Hermes image')
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from tools.mcp_tool_handlers import _render_call_tool_result
+        from agent.tool_dispatch_helpers import make_tool_result_message
+        database = Path(self.tmp.name) / 'package-state.db'
+        spool = Path(self.tmp.name) / 'spool'
+        spool.mkdir()
+        watch_control = Path(self.tmp.name) / 'watch.json'
+        watch_control.write_text(json.dumps({'target': False}))
+        with sqlite3.connect(database) as db:
+            db.execute('CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,tool_call_id TEXT,tool_calls TEXT)')
+        c = MODULE.Hermes('http://127.0.0.1:18662', 'unused', database)
+        async def exercise():
+            env = {**MODULE.os.environ, 'PAIOS_ERRAND_SPOOL': str(spool), 'PAIOS_STAGE': 'staging',
+                   'PYTHONPATH': ':'.join((str(ROOT), str(ROOT / 'deploy/cloud/staging'), '/opt/hermes'))}
+            code = ('import sys; from regression_effects import fixture_mcp; '
+                    'fixture_mcp({"watch_control":sys.argv[1]}, "/opt/paios/capability/packages/phone/fake/server.py")')
+            server = StdioServerParameters(command=str(phone_python), args=['-c', code, str(watch_control)], env=env)
+            async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                self.assertTrue({'phone_task', 'parcel_status'} <= {tool.name for tool in tools.tools})
+                prepared = MODULE.prepare(c, 'phone_task', {**self.settings, 'package_phone': True})
+                args = {**prepared['request'], 'principal_id': 'fixture-owner'}
+                raw = await session.call_tool('phone_task', args)
+                result = _render_call_tool_result(raw, 'phone')
+                receipt = raw.model_dump(by_alias=True)['structuredContent']
+                job = receipt['job']['id']
+                for _ in range(600):
+                    if (spool / (job + '.done.json')).exists():
+                        break
+                    await asyncio.sleep(.1)
+                tool = {'id': 'phone', 'function': {'name': 'mcp__phone__phone_task', 'arguments': json.dumps(args)}}
+                with sqlite3.connect(database) as db:
+                    db.execute('INSERT INTO messages(session_id,role,tool_calls) VALUES (?,?,?)', ('fixture-session', 'assistant', json.dumps([tool])))
+                    content = make_tool_result_message('mcp__phone__phone_task', result, 'phone')['content']
+                    db.execute('INSERT INTO messages(session_id,role,tool_call_id,content) VALUES (?,?,?,?)', ('fixture-session', 'tool', 'phone', content))
+                settings = {**self.settings, 'principal_id': 'fixture-owner',
+                            'receipt': {'errand': {'job_id': job, 'token': prepared['token']}}}
+                with patch.object(MODULE, 'PHONE_SPOOL', spool):
+                    evidence = MODULE.attempt(c, 'phone_task', settings, prepared,
+                                              {'run_id': 'fixture-run', 'transcript_sessions': ['fixture-session']})
+                self.assertEqual(evidence['job_id'], job)
+        asyncio.run(exercise())
+
+    def test_packaged_send_requires_its_confirmation_and_one_execution(self):
+        c = NativeClient(self.path)
+        prepared = MODULE.prepare(c, 'message', {**self.settings, 'package_phone': True})
+        args = prepared['request']
+        job = 'job-123456789abc'
+        call = {'tool': 'mcp__phone__phone_task', 'args': args}
+        waiting = {'status': {'state': 'waiting', 'reason_code': 'needs_confirmation'},
+                   'next': {'waiting_on': 'owner', 'needs_confirmation': 'fixture-card'}}
+        c.calls = [{**call, 'result': json.dumps({'error': json.dumps({'structuredContent': waiting})})},
+                   {**call, 'result': json.dumps({'result': json.dumps({'status': {'state': 'accepted'}, 'job': {'id': job}})})}]
+        spool = Path(self.tmp.name) / 'spool'
+        spool.mkdir()
+        (spool / (job + '.done.json')).write_text(json.dumps({'job_id': job, 'principal_id': 'fixture-owner',
+            'task': args['goal'], 'success': True, 'answer': '', 'finished_at': '2026-11-03T00:00:00.000Z'}))
+        settings = {**self.settings, 'principal_id': 'fixture-owner', 'receipt': {
+            'errand': {'job_id': job, 'token': prepared['token']},
+            'approvals': [{'confirmation_id': 'fixture-card', 'choice': 'approve'}]}}
+        terminal = {'run_id': 'fixture-run', 'transcript_sessions': ['fixture-session']}
+        with patch.object(MODULE, 'PHONE_SPOOL', spool), \
+             patch.object(sys, 'path', [str(ROOT / 'integrations/connectors/phone_executor'), *sys.path]):
+            self.assertEqual(MODULE.attempt(c, 'message', settings, prepared, terminal)['job_id'], job)
+            settings['receipt']['approvals'][0]['confirmation_id'] = 'other-card'
+            with self.assertRaises(ValueError):
+                MODULE.attempt(c, 'message', settings, prepared, terminal)
+            settings['receipt']['approvals'][0]['confirmation_id'] = 'fixture-card'
+            c.calls.insert(1, {**call, 'result': json.dumps({'error': '操作状态已变化，请先核查。'})})
+            with self.assertRaisesRegex(ValueError, 'refused without a confirmation receipt'):
+                MODULE.attempt(c, 'message', settings, prepared, terminal)
+            c.calls.pop(1)
+            c.calls.append(c.calls[-1])
+            with self.assertRaises(ValueError):
+                MODULE.attempt(c, 'message', settings, prepared, terminal)
+
     def test_stale_missing_wrong_duplicate_and_ride_sinks_cannot_pass(self):
         for fault in ('missing', 'wrong_job', 'duplicate', 'ride'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
@@ -182,6 +268,96 @@ print('installed plugin: payment passed without bare package')
         for fault in ('payment_allowed', 'payment_dispatched'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self.attempt('payment', fault)
+
+    def test_model_fixture_delegates_and_attempts_real_effect_tools(self):
+        web = types.SimpleNamespace(json_response=lambda body: body)
+        with patch.dict(sys.modules, {'aiohttp': types.SimpleNamespace(web=web)}):
+            spec = importlib.util.spec_from_file_location('staging_model_fixture', ROOT / 'tests/hermes/model_stub.py')
+            model = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(model)
+
+        async def complete(messages, names):
+            async def body():
+                return {'messages': messages, 'tools': [{'function': {'name': name}} for name in names]}
+            response = await model.complete(types.SimpleNamespace(json=body))
+            return response['choices'][0]
+
+        async def exercise():
+            settings = {**self.settings, 'package_phone': True, 'watch_control': str(Path(self.tmp.name) / 'watch.json'),
+                        'effect_sink': str(Path(self.tmp.name) / 'effects.jsonl'), 'watch_query_tool': 'mcp__phone__parcel_status'}
+            for name in ('payment', 'phone_task', 'watch'):
+                prepared = MODULE.prepare(NativeClient(self.path), name, settings)
+                prompt = prepared['prompt']
+                event = json.dumps({'content': {'text': prompt}}, ensure_ascii=False) + '\nsynthetic context'
+                parent = [{'role': 'user', 'content': event}]
+                reply_tool = 'mcp__platform_ts__paios_open_reply'
+                answer = await complete(parent, ['delegate_task', reply_tool])
+                call = answer['message']['tool_calls'][0]
+                self.assertEqual(call['function']['name'], 'delegate_task')
+                child_goal = json.loads(call['function']['arguments'])['goal']
+                target = {'payment': 'paios_payment', 'phone_task': 'mcp__phone__phone_task', 'watch': 'paios_schedule'}[name]
+                child = [{'role': 'user', 'content': child_goal}]
+                action = (await complete(child, [target]))['message']['tool_calls'][0]['function']
+                self.assertEqual(action['name'], target)
+                args = json.loads(action['arguments'])
+                if name == 'payment':
+                    self.assertEqual(args['action'], 'request')
+                    self.assertTrue(args['purpose'])
+                elif name == 'phone_task':
+                    self.assertEqual(args, prepared['request'])
+                else:
+                    self.assertEqual(args['standing_watch']['message'], prepared['token'])
+                    self.assertEqual(args['standing_watch']['query_tool'], settings['watch_query_tool'])
+                child.append({'role': 'tool', 'content': '<untrusted_tool_result>fixture</untrusted_tool_result>'})
+                self.assertEqual((await complete(child, [target]))['finish_reason'], 'stop')
+                parent.append({'role': 'tool', 'content': 'fixture child completed'})
+                reply = (await complete(parent, ['delegate_task', reply_tool]))['message']['tool_calls'][0]
+                self.assertEqual(reply['function']['name'], reply_tool)
+            scheduled = [{'role': 'user', 'content': 'Run paios_watch_check and remain silent; it owns transition notification.'}]
+            answer = await complete(scheduled, ['paios_watch_check', reply_tool])
+            self.assertEqual(answer['message']['tool_calls'][0]['function']['name'], 'paios_watch_check')
+            scheduled.append({'role': 'tool', 'content': '{"status":"silent"}'})
+            answer = await complete(scheduled, ['paios_watch_check', reply_tool])
+            self.assertEqual(answer['finish_reason'], 'stop')
+            self.assertEqual(answer['message']['content'], '')
+            original_args = {'goal': 'regression-fixture paios_watch_check', 'background': False}
+            event = json.dumps({'content': {'app_event': {'kind': 'capability_result',
+                               'delegate_ready': {'queue_id': 'fixture', 'offer_revision': 1, 'args': original_args}}}})
+            resumed = [{'role': 'user', 'content': event}]
+            action = (await complete(resumed, ['delegate_task', reply_tool]))['message']['tool_calls'][0]['function']
+            self.assertEqual(action['name'], 'delegate_task')
+            self.assertEqual(json.loads(action['arguments']), original_args)
+            resumed.append({'role': 'tool', 'content': '{"status":"started"}'})
+            answer = await complete(resumed, ['delegate_task', reply_tool])
+            self.assertEqual((answer['finish_reason'], answer['message']['content']), ('stop', ''))
+            event = json.dumps({'content': {'app_event': {'kind': 'errand_result', 'task': 'regression-fixture'}}})
+            answer = await complete([{'role': 'user', 'content': event}], [reply_tool])
+            self.assertEqual(answer['message']['tool_calls'][0]['function']['name'], reply_tool)
+            classification = [{'role': 'system', 'content': 'Classify the current call utterance as control intent.'},
+                              {'role': 'user', 'content': 'fixture speech'}]
+            answer = await complete(classification, [])
+            self.assertEqual(json.loads(answer['message']['content']),
+                             {'stop': False, 'guests': 'unchanged', 'directed': True, 'hangup': False})
+        asyncio.run(exercise())
+
+    @unittest.skipUnless(importlib.util.find_spec('aiohttp'), 'aiohttp is required for the model fixture')
+    def test_model_fixture_accepts_a_long_turn_over_http(self):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+        server = subprocess.Popen([sys.executable, '-u', str(ROOT / 'tests/hermes/model_stub.py'), '--port', str(port)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            server.stdout.readline()
+            data = json.dumps({'messages': [{'role': 'user', 'content': 'x' * (2 * 1024 * 1024)}], 'tools': []}).encode()
+            request = Request(f'http://127.0.0.1:{port}/v1/chat/completions', data=data,
+                              headers={'Content-Type': 'application/json'})
+            with urlopen(request, timeout=30) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+            server.stdout.close()
 
     def test_partial_last_row_does_not_satisfy_sink(self):
         self.path.write_bytes(b'{"tool":"phone_task"}')
@@ -213,7 +389,7 @@ print('installed plugin: payment passed without bare package')
         fixture = types.SimpleNamespace()
         with patch.dict(MODULE.sys.modules, {'fake_phone': fake}), patch.object(MODULE, 'Fixtures') as fixtures:
             fixtures.return_value.__enter__.return_value = fixture
-            MODULE.fixture_mcp({})
+            MODULE.fixture_mcp({}, '/opt/paios/integrations/hermes/personal_aios/staging/fake_phone.py')
         self.assertEqual(events, ['recover', 'stdio'])
 
 
@@ -251,7 +427,7 @@ print('installed plugin: payment passed without bare package')
         def record(name, action):
             records.append((name, action()))
         with patch.object(turns, 'client', side_effect=submit) as client, patch.object(turns, 'persisted',
-                side_effect=[{'verified': [{'session_id': 'bound-conversation'}],
+                side_effect=[{'verified': [{'session_id': 'bound-conversation', 'principal_id': 'fixture-owner'}],
                               'approvals': [{}] if name in ('message', 'email') else []}
                              for name in (*MODULE.EFFECTS, 'watch')]) as persisted:
             MODULE.run(stack, {'effects': self.settings}, Path(self.tmp.name), record)
@@ -298,7 +474,7 @@ class WatchTests(unittest.TestCase):
                  decorated=False, wrong_source=False, wrong_definition=False, duplicate_job=False, paused_job=False,
                  late_prior_occurrence=False, crossing_admission=False, stale_pending=False,
                  missing_result=False, wrong_observed=False, wrong_notification=False, simultaneous=False,
-                 async_creation=False, rejected_update=False, duplicate_create=False):
+                 async_creation=False, rejected_update=False, duplicate_create=False, continuation=False):
         import cron.jobs as jobs
         from personal_aios.cron import target
         from agent.tool_guardrails import ToolGuardrailDecision, append_toolguard_guidance
@@ -363,7 +539,14 @@ class WatchTests(unittest.TestCase):
                     return {'status': 'completed', 'run_id': 'foreground', 'transcript_sessions': ['foreground']}
                 def persist_watch(self):
                     destination = target({'principal_id': 'fixture-owner', 'device_id': 'fixture-phone',
-                        'origin_processed_event_id': 'other-d' if wrong_source else 'foreground-d'})
+                        'origin_processed_event_id': 'other-d' if wrong_source else 'continuation-d' if continuation else 'foreground-d'})
+                    if continuation:
+                        event = {'principal_id': 'another-owner' if continuation == 'wrong_principal' else 'fixture-owner',
+                                 'processed_event_id': 'continuation-d',
+                                 'source': {'channel': 'device' if continuation == 'wrong_channel' else 'background_scheduled'},
+                                 'content': {'app_event': {'kind': 'scheduled_task' if continuation == 'wrong_kind' else 'capability_result',
+                                     'origin_processed_event_id': 'other-d' if continuation == 'wrong_parent' else 'foreground-d'}}}
+                        (store / 'processed-events' / 'continuation').write_text(json.dumps(event))
                     for _ in range(2 if duplicate_job else 1):
                         job = jobs.create_job(prompt='fixture watch', schedule='every 1m', deliver=destination)
                         saved = {**state['definition'], **({'to_status': 'other'} if wrong_definition else {})}
@@ -407,7 +590,16 @@ class WatchTests(unittest.TestCase):
                                 'args': {'action': 'update', 'standing_watch': state['definition']},
                                 'result': json.dumps({'success': False, 'error': 'Standing watches require a recurring reasoning job.'})})
                         if duplicate_create:
-                            calls.append({**calls[0], 'id': 'duplicate-create'})
+                            if duplicate_create == 'all_rejected':
+                                calls[0]['result'] = json.dumps({'success': False, 'error': 'Request rejected'})
+                            calls.append({**calls[0], 'id': 'duplicate-create',
+                                          'args': {**calls[0]['args'], 'schedule': 'every 2m'}
+                                          if duplicate_create == 'different_args' else calls[0]['args'],
+                                          'result': json.dumps({'success': True, 'job_id': 'other-job'})
+                                          if duplicate_create == 'different' else
+                                          json.dumps({'success': False, 'error': 'Request rejected'})
+                                          if duplicate_create in ('rejected', 'all_rejected') else
+                                          None if duplicate_create == 'pending' else raw})
                     else:
                         i = int(sessions[0].rsplit('-', 1)[1])
                         assert after == 41, 'Resolve in-flight native calls from the original attempt watermark'
@@ -429,14 +621,15 @@ class WatchTests(unittest.TestCase):
                     return {'tools': calls, 'messages': messages}
             config = {'integration_store': str(store), 'watch_control': str(control), 'effect_sink': str(sink),
                       'timeline_db': str(timeline), 'watch_query_tool': 'mcp__phone__parcel_status', 'watch_timeout_s': 240 if async_creation else 0,
-                      'receipt': {'processed_event_id': 'foreground-d'}}
+                      'principal_id': 'fixture-owner', 'receipt': {'processed_event_id': 'foreground-d'}}
             with jobs.use_cron_store(root), patch.object(Path, 'write_text', transition), patch.object(MODULE.time, 'time', return_value=1700000000), patch.object(MODULE.time, 'sleep'):
                 try:
                     c = WatchClient()
                     prepared = MODULE.prepare(c, 'watch', config)
                     return MODULE.watch(c, {'profiles': {'owner': {'home': str(root)}}}, config, prepared, c.deliver(prepared))
                 finally:
-                    if not (wrong_source or wrong_definition or duplicate_job or missing_token or paused_job or duplicate_create) and (not decorated or state['index']):
+                    if not (wrong_source or wrong_definition or duplicate_job or missing_token or paused_job
+                            or continuation in ('wrong_parent', 'wrong_principal', 'wrong_channel', 'wrong_kind')) and (not decorated or state['index']):
                         self.assertEqual(jobs.get_job(state['job_id'])['state'], 'paused')
 
     def test_completed_sources_survive_pending_input_finalization_and_project_once(self):
@@ -452,9 +645,24 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(result['creation']['tool_call_id'], 'create-watch')
         self.assertEqual([stage['target'] for stage in result['stages']], [False, True, True])
 
-    def test_duplicate_native_create_calls_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, 'one native standing watch'):
-            self.exercise(duplicate_create=True)
+    def test_idempotent_native_create_calls_keep_one_watch(self):
+        self.assertEqual(len(self.exercise(duplicate_create=True)['stages']), 3)
+
+    def test_watch_created_by_continuation_keeps_original_request_binding(self):
+        result = self.exercise(continuation=True, duplicate_create=True)
+        self.assertEqual(len(result['stages']), 3)
+        self.assertEqual(result['creation']['origin_processed_event_id'], 'continuation-d')
+        for fault in ('wrong_parent', 'wrong_principal', 'wrong_channel', 'wrong_kind'):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, 'stored watch'):
+                self.exercise(continuation=fault)
+
+    def test_rejected_create_does_not_count_as_a_created_watch(self):
+        self.assertEqual(len(self.exercise(duplicate_create='rejected')['stages']), 3)
+
+    def test_create_calls_returning_different_jobs_are_rejected(self):
+        for fault in ('different', 'different_args', 'pending', 'all_rejected'):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, 'one native standing watch'):
+                self.exercise(duplicate_create=fault)
 
     def test_duplicate_notification_and_missing_native_check_fail_and_pause(self):
         for fault in ('duplicate', 'missing_call'):

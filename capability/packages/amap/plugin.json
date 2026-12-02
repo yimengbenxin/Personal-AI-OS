@@ -1,0 +1,67 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "amap",
+  "version": "0.1.0",
+  "description": "高德地图官方 Streamable HTTP MCP：地点、天气、路线、导航及打车唤端与专属地图",
+  "license": "ISC",
+  "extensions": {
+    "ai.yimi.capability": {
+      "schema": "yimi.capability.v1",
+      "receipt_schema": 1,
+      "compat": {
+        "hermes": ">=0.22.5 <0.24",
+        "gateway_api": 1
+      },
+      "maintainer": "yimi",
+      "runtime": {
+        "server": "amap",
+        "lazy": true,
+        "idle_timeout_seconds": 900,
+        "host": "dedicated"
+      },
+      "secrets": [
+        {
+          "name": "AMAP_WEB_SERVICE_KEY"
+        }
+      ],
+      "network": {
+        "egress": [
+          "mcp.amap.com"
+        ]
+      },
+      "scopes": [
+        "owner"
+      ],
+      "tools": {
+        "amap_query": {
+          "effect": "observe",
+          "retry": "allowed"
+        },
+        "amap_personal_map": {
+          "effect": "owner_data",
+          "retry": "after_check",
+          "task_type": "amap:personal_map",
+          "target": "$.arguments"
+        }
+      },
+      "staging": {
+        "fake": {
+          "command": "python3",
+          "args": [
+            "fake/server.py"
+          ]
+        }
+      },
+      "tests": {
+        "contract": "tests/contract.yaml"
+      },
+      "provenance": {
+        "source_commit": "af910b59d2c41499917fb6baedae0d440637d819",
+        "workshop_run": null,
+        "adapter_modules": [
+          "server/server.py"
+        ]
+      }
+    }
+  }
+}

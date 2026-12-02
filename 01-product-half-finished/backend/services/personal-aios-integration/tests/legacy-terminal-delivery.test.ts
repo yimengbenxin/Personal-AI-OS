@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -14,10 +15,6 @@ import {policy,readonlyRuntime} from './sealed-replay-check.ts';
 
 const device={principal_id:'owner',device_id:'mac',device_type:'mac' as const,channel:'text',consent_ref:'fixture',
   route_version:'fixture',output_modes:['text'],token_sha256:sha256('fixture-token')};
-async function until(check:()=>Promise<boolean>){
-  for(let n=0;n<200;n++){if(await check())return;await new Promise(resolve=>setTimeout(resolve,5));}
-  assert.fail('durable terminal delivery did not settle');
-}
 async function legacy(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'paios-legacy-output-')),storage=new PosixStorage(root);
   const native={create:async()=>({run_id:'legacy-run',session_id:'session',conversation_session_id:'session',status:'running'}),
@@ -36,14 +33,15 @@ async function legacy(t:test.TestContext){
   await storage.publish('run-terminals',key,Buffer.from(canonical({status:'completed',run_id:completed.run_id,native:completed})));
   const ctx={principal_id:'owner',run_id:completed.run_id,session_id:'session',tool_call_id:'final-buffer',d,
     target:{device_id:'mac',device_type:'mac' as const,route_version:'fixture',output_modes:['text']}};
-  t.after(async()=>{await first.close();await storage.close();await rm(root,{recursive:true,force:true});});
-  return {root,storage,d,key,completed,ctx,output};
+  const runtimes=[first];
+  t.after(async()=>{for(const runtime of runtimes)await runtime.close();await storage.close();await rm(root,{recursive:true,force:true});});
+  return {root,storage,d,key,completed,ctx,output,runtimes};
 }
 
 test('legacy sealed OUT replays after execution binding cleanup without native reads or writes',async t=>{
   const f=await legacy(t);
   await f.output.openAdmittedPrompt(f.ctx);await f.output.seal(f.ctx,f.completed);await f.storage.removePending(f.key);
-  const fresh=readonlyRuntime(f.root,[device]);t.after(()=>fresh.runtime.close());
+  const fresh=readonlyRuntime(f.root,[device]);f.runtimes.push(fresh.runtime);
   const result=await fresh.runtime.result(await fresh.runtime.authenticate('fixture-token'),'session',f.d.processed_event_id,{text_replay:'sealed'});
   assert.equal(result.result.reply_text,f.completed.output);assert.equal(result.result.reply_phase,'sealed');
   assert.deepEqual(fresh.calls,{native:0,writes:0,receipts:0,tts:0});
@@ -55,7 +53,7 @@ test('retained legacy terminal snapshot completes delivery after restart without
   const admission=new RunAdmission(f.storage,native,policy),output=new OutputAuthority(f.storage);
   const runtime=new PersonalAIOSRuntime({storage:f.storage,native,admission,output,archive:new RawArchive(f.storage,8192),
     devices:[device],skill:'fixed',max_read_bytes:8192,automatic_output:{onError:error=>errors.push(error)}});
-  t.after(()=>runtime.close());await admission.recover();
+  f.runtimes.push(runtime);await admission.recover();
   await until(async()=>!(await f.storage.list('admission-inputs')).includes(f.key));
   const sealed=await output.readSealedText(f.ctx);assert.equal(sealed.result.reply_text,f.completed.output);
   assert.equal(calls,0);assert.deepEqual(errors,[]);
@@ -63,7 +61,7 @@ test('retained legacy terminal snapshot completes delivery after restart without
 
 // The three glasses replies N16 retried every 30 s for 13 days: a completed wake request, a voice origin
 // on a device that is not connected, and the owner's other terminals up but unable to take it.
-async function glasses(t:test.TestContext,aged:boolean){
+async function glasses(t:test.TestContext,aged:boolean,say:boolean){
   const root=await mkdtemp(join(tmpdir(),'paios-glasses-output-')),storage=new PosixStorage(root),session='session',skill='fixed',run='wake-run';
   t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
   const text=await new UnifiedIngress(new RawArchive(storage,8192)).accept({schema_version:EVENT_SCHEMA,event_id:'wake-skeleton',device_id:'mac',device_type:'mac',
@@ -86,12 +84,14 @@ async function glasses(t:test.TestContext,aged:boolean){
     arrival_seq:1,state:'pending',idempotency_key:`paios:${key}`,created_at_ms:at,deadline_ms:at+policy.max_event_age_ms,policy_version:policy.policy_version});
   await write('run-bindings',key,{run_id:run,session_id:session,native_binding:{...binding,profile_home},run_order:1});await write('run-terminals',key,{status:'completed',run_id:run,native:completed});
   const output=new OutputAuthority(storage);
-  await output.openAdmittedPrompt({principal_id:'owner',run_id:run,session_id:session,tool_call_id:'final-buffer',d:wake,target,delivery:'text_notification'});
+  const ctx={principal_id:'owner',run_id:run,session_id:session,tool_call_id:'final-buffer',d:wake,target,delivery:'text_notification' as const};
+  await output.openAdmittedPrompt(ctx);
+  if(say)await output.open(ctx,{reply_mode:'voice',say:'synthetic old reply'});
   return {root,storage,key,output};
 }
-for(const aged of [false,true])
-test(`a legacy glasses reply no channel can take ${aged?'is dropped with a timeline notice once the replay window has passed':'is still retried inside the replay window'}`,async t=>{
-  const f=await glasses(t,aged),errors:unknown[]=[],forbidden=async()=>{throw Error('NATIVE_FORBIDDEN');},native={create:forbidden,status:forbidden,cancel:forbidden};
+for(const state of ['retry','expired','silent'] as const)
+test(`a recovered glasses reply ${state==='retry'?'with say is retried inside the replay window':state==='expired'?'is dropped with a timeline notice after the window':'without say ends silently'}`,async t=>{
+  const f=await glasses(t,state==='expired',state!=='silent'),errors:unknown[]=[],forbidden=async()=>{throw Error('NATIVE_FORBIDDEN');},native={create:forbidden,status:forbidden,cancel:forbidden};
   const admission=new RunAdmission(f.storage,native,policy);
   const runtime=new PersonalAIOSRuntime({storage:f.storage,native,admission,output:f.output,archive:new RawArchive(f.storage,8192),
     devices:[{...device,capabilities:['display','chat_ui'] as const}],skill:'fixed',max_read_bytes:8192,automatic_output:{onError:error=>errors.push(error)}});
@@ -99,11 +99,14 @@ test(`a legacy glasses reply no channel can take ${aged?'is dropped with a timel
   // The phone and Mac are up but cannot take a reply that belongs to the glasses' voice session.
   let shown=0;t.after(await runtime.watchCare(await runtime.authenticate('fixture-token'),async()=>{shown++;return false;}));
   await admission.recover();
-  if(aged){
+  if(state==='expired'){
     await until(async()=>!(await f.storage.list('admission-inputs')).includes(f.key));
     const notices=runtime.timeline!.page('owner').items.filter(item=>item.kind==='notice');
     assert.equal(notices.length,1);assert.match(notices[0]!.text,/没能送达/);
     assert.deepEqual([shown,errors],[0,[]],'a reply past the window is no longer offered anywhere');
+  }else if(state==='silent'){
+    await until(async()=>!(await f.storage.list('admission-inputs')).includes(f.key));
+    assert.deepEqual([shown,errors],[0,[]]);assert.deepEqual(runtime.timeline!.page('owner').items.filter(item=>item.kind==='notice'),[]);
   }else{
     await until(async()=>errors.length>0);
     assert.match(String(errors[0]),/CARE_OUTREACH_UNAVAILABLE/);assert.ok(shown>0);

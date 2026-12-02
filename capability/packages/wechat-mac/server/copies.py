@@ -26,17 +26,19 @@ def release(confirmation_ids, originals, context, settled, release_on_mac, outco
         return receipt('failed', status={'reason_code': 'WECHAT_ATTACHMENT_ORIGINAL_REQUIRED'})
     evidence = ('WeChat showed this file settled in the approved chat; only the approved copy was released, '
                 'which is not delivery evidence.' if settled else
-                'Released the approved copy after owner confirmation; source and delivery status are unchanged.')
+                'Released the prepared copy; source and delivery status are unchanged.')
     effects = []
     for call in originals:  # Stop at the first copy not released; the rest stay held for a retry.
         original, held = call['args'], call['confirmation_id']
-        request = {'release_file': True, 'context': context, 'device_id': original['device_id'],
-                   'file_identity': original['file_identity']}
+        resource = ({'file_identity': original['file_identity']} if 'file_identity' in original else
+                    {'preparation_id': original['preparation_id'], 'path': original['path']})
+        request = {'release_file': True, 'context': context, 'device_id': original.get('device_id', ''), **resource}
         if settled:  # The Mac itself must see one new sent row beyond the count observed before the paste.
             rows = [row['value'] for row in outcome_of(original['idempotency_key'])['values'] if row['key'] == 'named_rows_before']
-            if not rows:  # The floor shape or a lost native result: only the owner's card can release it.
+            if not rows:  # The floor shape or a lost native result cannot prove the copy is settled.
                 return receipt('failed', status={'reason_code': 'WECHAT_ATTACHMENT_SETTLE_UNVERIFIABLE'})
-            request.update(settled_in=original['chat_identity']['display_name'], named_rows_before=rows[0])
+            name = original['chat_identity']['display_name'] if 'chat_identity' in original else original['recipient']
+            request.update(settled_in=name, named_rows_before=rows[0])
         result = release_on_mac(request)
         if result.get('not_executed'):
             return receipt('partial' if effects else 'failed', effects=effects,
@@ -58,7 +60,7 @@ def register(host, release_on_mac, call_fields, outcome_of):
         'properties': {'confirmation_ids': {'type': 'array', 'minItems': 1, 'maxItems': 8, 'uniqueItems': True,
                                             'items': {'type': 'string', 'minLength': 1}},
                        'outcome': {'enum': ['read_complete', 'discarded']}, **call_fields}},
-        '请求主人用一张卡确认这些原确认的副本微信已读完或已安全丢弃，再释放；不改变原发送结果，不删除源文件。')
+        '微信已读完或主人明确要求丢弃时释放这些副本；不改变原发送结果，不删除源文件。')
 
     def release_settled_attachment(confirmation_id, outcome, context, idempotency_key='', original_call=None,
                                    owner_requested=False):

@@ -1,5 +1,5 @@
 import { configuredPublicApiOrigin } from './public-api-origins.ts';
-import { assertAppleFormalWatchBindingReceipt } from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
+import { assertAppleFormalWatchBindingReceipt } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import { createHash } from 'node:crypto';
 
 type JsonRecord = Record<string, unknown>;

@@ -13,6 +13,8 @@ WATCH_SCHEMA = {
 
 def query_result(tool, raw):
     """Decode Hermes' MCP envelope; native tools already return their own JSON."""
+    if isinstance(raw, dict) and raw.get('_multimodal'):
+        raw = raw['text_summary']
     result = json.loads(raw) if isinstance(raw, str) else raw
     if tool.startswith('mcp__') and 'error' not in result:
         result = result.get('structuredContent', result['result'])

@@ -124,10 +124,10 @@ for(const failLoad of [false,true])test(`turn selection loads and scores before 
   let closed=false,scored=false;
   const engine={score:async()=>{assert.equal(authority.localState('turn')!.effective.generation,0);scored=true;if(failLoad)throw Error('fixture turn load failed');return .5;},
     close:async()=>{closed=true;}} as unknown as Awaited<ReturnType<typeof import('../src/voice/turn-model.mjs').openTurnModel>>;
-  const config={enabled:true,model:original,thinking_sound:{...original,model:'call',voice:'voice'}};
+  const config={enabled:true,model:original};
   const open=localTurnRuntime(authority,async model=>{assert.equal(model.path,next.path);return engine;});
   if(failLoad){await assert.rejects(open(config),/fixture turn load failed/);assert.equal(closed,true);assert.equal(authority.localState('turn')!.effective.generation,0);}
-  else{const result=await open(config);assert.equal(result.config.model.path,next.path);assert.deepEqual(result.config.thinking_sound,config.thinking_sound);
+  else{const result=await open(config);assert.equal(result.config.model.path,next.path);
     assert.equal(authority.localState('turn')!.effective.generation,1);}
   assert.equal(scored,true);assert.equal(config.model.path,original.path);
 });

@@ -1,11 +1,63 @@
 import AppKit
 import CryptoKit
 import DesktopKit
+import ServiceManagement
 import SwiftUI
 import Vision
 import XCTest
 
 final class DesktopUIRenderingTests: XCTestCase {
+    @MainActor
+    func testLoginItemStartsByDefault() throws {
+        let service = FakeLoginService()
+        let defaults = try XCTUnwrap(FakeLoginDefaults(suiteName: UUID().uuidString))
+        DesktopLoginItem(service: service, defaults: defaults).start()
+        XCTAssertEqual(service.status, .enabled)
+    }
+
+    @MainActor
+    func testLoginItemStaysOffAfterUserTurnsItOff() throws {
+        let service = FakeLoginService()
+        let defaults = try XCTUnwrap(FakeLoginDefaults(suiteName: UUID().uuidString))
+        let firstLaunch = DesktopLoginItem(service: service, defaults: defaults)
+        firstLaunch.start()
+        firstLaunch.setEnabled(false)
+        DesktopLoginItem(service: service, defaults: defaults).start()
+        XCTAssertEqual(service.status, .notRegistered)
+        XCTAssertEqual(service.registrations, 1)
+
+        let failedService = FakeLoginService(); failedService.failure = true
+        let failedDefaults = try XCTUnwrap(FakeLoginDefaults(suiteName: UUID().uuidString))
+        let failedLaunch = DesktopLoginItem(service: failedService, defaults: failedDefaults)
+        failedLaunch.start(); failedLaunch.setEnabled(false)
+        DesktopLoginItem(service: failedService, defaults: failedDefaults).start()
+        XCTAssertEqual(failedService.registrations, 1, "A failed initial registration can still be explicitly disabled")
+    }
+
+    @MainActor
+    func testLoginItemFailureAppearsInSettings() throws {
+        let service = FakeLoginService()
+        service.failure = true
+        let defaults = try XCTUnwrap(FakeLoginDefaults(suiteName: UUID().uuidString))
+        let loginItem = DesktopLoginItem(service: service, defaults: defaults)
+        loginItem.start()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("login-ui-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(), storeURL: root, loginItem: loginItem)
+        func renderedText() throws -> String {
+            let data = try DesktopUIRenderer.png(DesktopSettingsView(model: model, renderingPane: .general),
+                size: CGSize(width: 650, height: 520), scheme: .light)
+            let image = try XCTUnwrap(NSBitmapImageRep(data: data)?.cgImage)
+            let request = VNRecognizeTextRequest(); request.recognitionLanguages = ["zh-Hans", "en-US"]
+            try VNImageRequestHandler(cgImage: image).perform([request])
+            return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
+        }
+        let failure = try renderedText()
+        XCTAssertTrue(failure.contains("System rejected login item"), failure)
+        service.status = .enabled; loginItem.refresh()
+        XCTAssertFalse(try renderedText().contains("System rejected login item"))
+    }
+
     @MainActor
     func testAndroidSettingsStatesRenderOffline() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("yimi-phone-ui-" + UUID().uuidString)
@@ -64,7 +116,7 @@ final class DesktopUIRenderingTests: XCTestCase {
         ]
         let progress = try AssistantCentralTextWire.decode(Data(#"{"schema_version":"paios.central.text-envelope.v1","operation":"errand_progress","session_id":"ui-test","errands":[{"job_id":"job-012345abcdef","title":"整理 9 月发票","app":"desktop","state":"running","started_at":"2026-10-15T21:40:00.000Z","step":3,"max_steps":12}]}"#.utf8))
         model.errands = try (progress.fields.value("errands", as: [CentralBody].self) ?? []).map(CentralErrand.init)
-        model.confirmations = [CentralPendingConfirmation(confirmation_id: "trash", kind: "native_approval", text: "第一次移到废纸篓前，等你在手机上确认。", expires_in_ms: 240000, answer_on: "phone")]
+        model.confirmations = [CentralPendingConfirmation(confirmation_id: "send", kind: "native_approval", text: "发给：联系人\n内容：你好\n要发送吗？", expires_in_ms: 240000, answer_on: "phone")]
         model.folders = [AuthorizedFolder(id: "/home/example/Downloads", label: "下载", write: true), AuthorizedFolder(id: "/home/example/Documents/依米", label: "文稿 / 依米", write: true)]
         let resultFile = root.appendingPathComponent("9 月发票汇总.xlsx")
         try Data("UI result fixture".utf8).write(to: resultFile)
@@ -80,7 +132,7 @@ final class DesktopUIRenderingTests: XCTestCase {
         let windowsBefore = NSApp?.windows.count ?? 0
         var files = try DesktopUIRenderer.export(model: model, pairing: controller, directory: output)
         let variants: [(String, String, Set<PauseReason>, Bool)] = [
-            ("offline", "未连接 · 正在重新连接", [], false),
+            ("offline", "正在重新连接", [], false),
             ("paused", "已连接 · 测试环境", [.manual], true),
             ("revoked", "这台电脑已解除配对", [], false)
         ]
@@ -130,6 +182,25 @@ final class DesktopUIRenderingTests: XCTestCase {
         }
         return colors.count
     }
+}
+
+private final class FakeLoginService: DesktopLoginService {
+    var status = SMAppService.Status.notRegistered
+    var registrations = 0
+    var failure = false
+    func register() throws {
+        registrations += 1
+        if failure { throw LoginFailure() }
+        status = .enabled
+    }
+    func unregister() throws { status = .notRegistered }
+    private struct LoginFailure: LocalizedError { var errorDescription: String? { "System rejected login item" } }
+}
+
+private final class FakeLoginDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
 }
 
 private final class RenderingPairingSecrets: DesktopPairingPersisting, DesktopRecipientKeyPersisting, @unchecked Sendable {
@@ -212,6 +283,26 @@ extension DesktopUIRenderingTests {
 
 
 extension DesktopUIRenderingTests {
+    /// The e2e harness reads the final marker from the message identifier suffix; a reply the server timeline holds is final.
+    func testReplyIsFinalOnceTheServerTimelineHoldsIt() {
+        var item = YimiItem(id: "her-run1", kind: .her, text: "好", date: Date())
+        XCTAssertFalse(item.isFinalReply(consumer: nil))
+        item.seq = 7
+        XCTAssertTrue(item.isFinalReply(consumer: nil))
+    }
+
+    /// The server splits a long reply into her-X, her-X/2, ...; the live reply then must not put the whole text back into her-X.
+    func testServerHeldReplyKeepsItsSplitTextAndStillCountsAsShown() {
+        var item = YimiItem(id: "her-run1", kind: .her, text: "第一段", date: Date())
+        item.followLiveReply(text: "第一段第二段", privacy: nil)
+        XCTAssertEqual(item.text, "第一段第二段", "before the server holds it, the row follows the live reply")
+        XCTAssertTrue(item.showsFinalReply("第一段第二段"))
+        item.seq = 7; item.text = "第一段"
+        item.followLiveReply(text: "第一段第二段", privacy: nil)
+        XCTAssertEqual(item.text, "第一段")
+        XCTAssertTrue(item.showsFinalReply("第一段第二段"), "the server's first part acknowledges the live reply")
+    }
+
     @MainActor
     func testSourceLabelRendersChineseAndDeviceNameInTheActualMacBubble() throws {
         let item = YimiItem(id: "source-render", kind: .me, text: "测试语音消息", date: Date(timeIntervalSince1970: 1793167320),

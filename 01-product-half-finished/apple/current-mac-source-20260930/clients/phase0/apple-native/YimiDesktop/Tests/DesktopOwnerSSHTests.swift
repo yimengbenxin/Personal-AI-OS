@@ -13,6 +13,11 @@ final class DesktopOwnerSSHTests: XCTestCase {
         try ssh.stop()
     }
 
+    @MainActor func testFrpcEnvironmentDropsProxyVariablesOnly() {
+        let env = DesktopOwnerSSH.directEnvironment(["http_proxy": "x", "HTTPS_PROXY": "x", "all_proxy": "x", "PATH": "/bin", "NO_PROXY_HOST": "keep"])
+        XCTAssertEqual(env, ["PATH": "/bin", "NO_PROXY_HOST": "keep"])
+    }
+
     @MainActor func testRejectedCloudRevokeStillRemovesLocalAuthorization() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -163,4 +168,58 @@ extension DesktopOwnerSSHTests {
         XCTAssertTrue(store.intents.isEmpty)
         XCTAssertEqual(Ext13RevokeRequest.requests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer test-first", "Bearer test-second"])
     }
+}
+
+extension DesktopOwnerSSHTests {
+    /// 11-06: a Wi-Fi switch dropped one provision call and the owner saw a stale English error all evening.
+    /// A short drop must stay silent; a long one is shown in Chinese and cleared once provisioning succeeds.
+    @MainActor func testShortDropStaysSilentAndRecoveryClearsShownOutage() async throws {
+        let explained = UserDefaults.standard.object(forKey: "desktop.ownerSSHExplained")
+        UserDefaults.standard.set(true, forKey: "desktop.ownerSSHExplained")
+        defer { UserDefaults.standard.set(explained, forKey: "desktop.ownerSSHExplained") }
+        let outage = "电脑操作暂时连不上，依米正在自动重连。"
+        for (drops, expected) in [(1, [String?]([nil])), (DesktopOwnerSSH.visibleOutageFailures, [outage, nil])] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [DroppedProvisionRequest.self]
+            let session = URLSession(configuration: config)
+            DroppedProvisionRequest.drops = drops; DroppedProvisionRequest.calls = 0
+            defer { session.invalidateAndCancel() }
+            // The first steady 30 s wait ends the loop, after the success report.
+            let ssh = DesktopOwnerSSH(directory: root, session: session, revocations: MemoryDesktopRevocations(),
+                                      sleep: { if $0 == .seconds(30) { throw CancellationError() } })
+            var reports: [String?] = []
+            let settled = expectation(description: "provision succeeded after \(drops) drops")
+            ssh.update(pairing: DroppedProvisionRequest.pairing, paused: false) { message in
+                reports.append(message)
+                if message == nil { settled.fulfill() }
+            }
+            await fulfillment(of: [settled], timeout: 10)
+            XCTAssertEqual(reports, expected)
+            XCTAssertEqual(DroppedProvisionRequest.calls, drops + 1)
+            XCTAssertFalse(reports.compactMap { $0 }.contains { $0.contains("network") || $0.contains("Mac 账户") })
+        }
+    }
+}
+
+private final class DroppedProvisionRequest: URLProtocol {
+    static var drops = 0
+    static var calls = 0
+    static let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test",
+        deviceID: "01900000-0000-7000-8000-000000000001", userID: "01900000-0000-7000-8000-000000000001", token: "test-token",
+        governance: .init(purposeScopes: [], consentRecordRefs: [], policyDecisionRefs: [], purposeTokenRefs: [], capabilityGrantRefs: []),
+        media: ["data"], pairedAt: "2026-11-06T00:00:00Z", deviceType: "mac")
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.calls += 1
+        guard Self.calls > Self.drops else { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
+        // Paused provisioning keeps the test from launching sshd or frpc.
+        let body = #"{"schema":"paios.owner-mac-ssh.v1","device_id":"01900000-0000-7000-8000-000000000001","authorized_key":"ssh-ed25519 AAAAtest","paused":true,"relay":{"server_addr":"relay.test","token":"t","proxy_name":"p","secret_key":"s","server_port":7000}}"#
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

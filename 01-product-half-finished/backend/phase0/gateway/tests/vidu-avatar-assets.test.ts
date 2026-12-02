@@ -33,3 +33,13 @@ test('Vidu adapter distinguishes explicit rejection, malformed result, and misma
     await assert.rejects(api(Response.json({id:'wrong-id',status:'success'})).get('id'),/ID_MISMATCH/);
   }finally{rmSync(dir,{recursive:true});}
 });
+
+test('Vidu avatar listing is bounded and uses the read-only listing endpoint',async()=>{
+  let response=Response.json({items:[]}),requested='';
+  const api=createViduAvatarAssets({base_url:'https://api.vidu.cn',apiKey:()=>Buffer.alloc(24,1).toString('base64url'),
+    fetch:async(url,init)=>{requested=`${init?.method} ${url}`;return response;}});
+  await api.list();
+  assert.equal(requested,'GET https://api.vidu.cn/live/v1/avatars?pager.pagesz=1');
+  response=Response.json({items:'invalid'});await assert.rejects(api.list(),/AVATAR_VIDU_RESPONSE_INVALID/);
+  response=new Response(' '.repeat(262145));await assert.rejects(api.list(),/AVATAR_VIDU_RESPONSE_INVALID/);
+});

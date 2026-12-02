@@ -26,7 +26,7 @@ export class ModelSettingsControl {
     if(operation==='model_settings_watch')return modelSettingsState(authority);
     if(operation==='model_settings_key_challenge')return keys.challenge(source,'model_settings_publish_key');
     if(operation==='model_settings_publish_key'){
-      await keys.publishModelSettings(source,{...body.request as {public_x963_b64:string},statement_b64:body.statement_b64 as string,signature_b64:body.signature_b64 as string});
+      await keys.publishMacKey(source,{...body.request as {public_x963_b64:string},statement_b64:body.statement_b64 as string,signature_b64:body.signature_b64 as string});
       return {device_id:source.device_id,purpose:'model_settings',key_sha256:createHash('sha256').update(Buffer.from((body.request as {public_x963_b64:string}).public_x963_b64,'base64')).digest('hex')};
     }
     if(operation==='model_settings_pending_macs'){
@@ -56,9 +56,11 @@ export class ModelSettingsControl {
       return authority.draft(source,request as unknown as SettingsDraftRequest);
     }
     if(operation==='model_settings_catalog')return authority.catalog(source,request as {draft_id:string;provider_ref:string;offset?:number});
-    if(operation==='model_settings_test')return authority.testConnection(source,request as {draft_id:string;profile:string;role:string});
-    if(operation==='model_settings_set_key'&&request.key!==undefined)
-      return authority.keyDraft(source,request as {expected_revision:number;credential_ref:string;key:string});
+    if(operation==='model_settings_test')return authority.testConnection(source,request as {draft_id:string;profile?:string;role?:string});
+    if(operation==='model_settings_set_key'&&request.key!==undefined){
+      check(request.probe,'MODEL_SETTINGS_PROBE_REQUIRED');
+      return authority.keyDraft(source,request as unknown as Parameters<ModelSettingsAuthority['keyDraft']>[1]);
+    }
     check(['commit','undo','authorize_mac','set_key','pause','resume','switch_local'].some(action=>operation===`model_settings_${action}`),'MODEL_SETTINGS_OPERATION_INVALID');
     const input:SignedInput={statement_b64:body.statement_b64 as string,signature_b64:body.signature_b64 as string};
     check(typeof input.statement_b64==='string'&&typeof input.signature_b64==='string','PAYMENT_SIGNATURE_REQUIRED',403);
@@ -76,6 +78,9 @@ export class ModelSettingsControl {
         const currentApproval=()=>{
           const approval=authority.latestMacAuthorization(source.principal_id,target.device_id);
           check(approval?.revision===cached.desired&&approval.public_x963_b64===draft.payload.public_x963_b64,
+            'MODEL_SETTINGS_MAC_AUTHORIZATION_SUPERSEDED',409);
+          const active=keys.registered(target,'model_settings'),published=keys.pendingModelSettings(target);
+          check(!active||active.public_x963_b64===draft.payload.public_x963_b64||active.public_x963_b64!==published?.public_x963_b64,
             'MODEL_SETTINGS_MAC_AUTHORIZATION_SUPERSEDED',409);
         };
         currentApproval();

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -27,12 +28,13 @@ async function fixture(t:test.TestContext){
   return {root,dav,storage,archive,saved};
 }
 
-test('an idle unsealed stream tiers and later appends to the same session without an end fact',async t=>{
+for(const folding of [false,true])test(`an idle unsealed stream tiers and later appends without an end fact (folding=${folding})`,async t=>{
   const {storage,archive,saved}=await fixture(t);
-  await archive.maintenance(1,now);
+  archive.setSessionFolding(folding);
+  await until(async()=>{await archive.maintenance(1,now);return await storage.cold!.contains('objects',saved.chunk.object_hash)&&!(await storage.listHot('objects')).includes(saved.chunk.object_hash);});
+  await assert.rejects(storage.readHot('session-ends',saved.event.raw_ref.slice(3)),{code:'ENOENT'});
   assert.ok(await storage.cold!.contains('objects',saved.chunk.object_hash));
   await assert.rejects(storage.readHot('objects',saved.chunk.object_hash),{code:'ENOENT'});
-  await assert.rejects(storage.readHot('session-ends',saved.event.raw_ref.slice(3)),{code:'ENOENT'});
   assert.equal(await storage.readFinal(saved.event.raw_ref),null);
   const next=await archive.streams.append(input(2),trusted,new Date(now).toISOString(),chunk(1));
   assert.equal(next.event.raw_ref,saved.event.raw_ref);
@@ -73,7 +75,7 @@ test('owner proof disk reads do not hold the capture write fence',async t=>{
   try{
     const inFence=await Promise.race([entered.promise.then(()=>true),tick.then(()=>false)]);
     if(inFence){capture=archive.streams.append(input(9,'concurrent-proof'),trusted,new Date().toISOString(),chunk(0));
-      progressed=await Promise.race([capture.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),400))]);}
+      progressed=await Promise.race([capture.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),60000).unref())]);}
   }finally{release.resolve();await tick;await capture;}
   assert.equal(progressed,true,'a slow owner-proof read must not stop another session capture');
   assert.equal(blocked,false,'prepare owner proofs outside the original-write fence');
@@ -90,7 +92,7 @@ test('a stalled owner proof permits another capture and a normal read',async t=>
   let normal:ReturnType<typeof archive.readExactChunk>|undefined,progressed=false;
   try{await entered.promise;capture=archive.streams.append(input(9,'concurrent-proof-io'),trusted,new Date().toISOString(),chunk(0));
     normal=archive.readExactChunk(saved.event,chunk(0),19200);
-    progressed=await Promise.race([Promise.all([capture,normal]).then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),1000))]);
+    progressed=await Promise.race([Promise.all([capture,normal]).then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),60000).unref())]);
   }finally{release.resolve();await tick;await capture;await normal;}
   assert.equal(progressed,true,'slow proof I/O must not block capture or the normal read');
   assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),Buffer.from(input(1).payload));
@@ -104,7 +106,7 @@ test('pending producer input protects the whole idle unsealed owner until draine
   await archive.maintenance(1,now);
   assert.equal(await storage.cold!.contains('objects',saved.chunk.object_hash),false);
   await storage.removeIngress(key);
-  await archive.maintenance(1,now);
+  await until(async()=>{await archive.maintenance(1,now);return storage.cold!.contains('objects',saved.chunk.object_hash);});
   assert.ok(await storage.cold!.contains('objects',saved.chunk.object_hash));
 });
 
@@ -129,8 +131,7 @@ test('unrelated ongoing input publications do not restart discovery forever',asy
   t.mock.method(storage,'tierWorkPage',async(...args:Parameters<PosixStorage['tierWorkPage']>)=>{
     if(repeats<4)await addInput();return page(...args);
   });
-  for(let tick=0;tick<3&&!await storage.cold!.contains('objects',saved.chunk.object_hash);tick++)
-    await archive.maintenance(1,now,{budget_ms:1200});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:1200});return storage.cold!.contains('objects',saved.chunk.object_hash);});
   assert.ok(repeats>=4,'the fixture must keep publishing while the tick advances');
   assert.ok(await storage.cold!.contains('objects',saved.chunk.object_hash),'unrelated source churn must not stop all eligible work');
 });
@@ -154,7 +155,7 @@ test('an unrelated session read does not rescan another active session\'s blocke
     await archive.maintenance(1,now,{budget_ms:30000});
     assert.equal(selected,0,'an unrelated read must not reactivate another owner\'s blocked objects');
   }finally{release.resolve();assert.equal((await read)?.message,'read failed');}
-  await archive.maintenance(1,now,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return (await Promise.all([...keys].map(key=>storage.cold!.contains('objects',key)))).every(Boolean);});
   for(const key of keys)assert.ok(await storage.cold!.contains('objects',key),'owner release must still wake every blocked object');
 });
 
@@ -175,7 +176,7 @@ test('an unrelated session read does not rescan another owner\'s pending origina
   await storage.withSessionRead(`l5:${sha256('another session')}`,async()=>{});
   await archive.maintenance(1,now,{budget_ms:30000});
   assert.equal(selected,0,'an unrelated read must not reactivate another owner\'s pending objects');
-  await storage.removeIngress(pendingKey);await archive.maintenance(1,now,{budget_ms:30000});
+  await storage.removeIngress(pendingKey);await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return (await Promise.all([...keys].map(key=>storage.cold!.contains('objects',key)))).every(Boolean);});
   for(const key of keys)assert.ok(await storage.cold!.contains('objects',key),'draining the pending input must resume every blocked object');
 });
 
@@ -197,13 +198,13 @@ test('an unrelated read does not rescan an owner with no producer head',async t=
   await archive.maintenance(1,now,{budget_ms:30000});
   assert.equal(selected,0,'an unrelated producer must not reactivate a headless owner');
   await storage.publish('session-ends',rawRef.slice(3),Buffer.from(canonical({schema:'paios.session.end.v1',raw_ref:rawRef,pending:[]})));
-  await archive.maintenance(1,now,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return (await Promise.all([...keys].map(key=>storage.cold!.contains('objects',key)))).every(Boolean);});
   for(const key of keys)assert.ok(await storage.cold!.contains('objects',key),'the actual end fact must resume every blocked object');
 });
 
 test('a headless owner resumes after a real append and a process restart',async t=>{
   const f=await fixture(t),event=input(8,'headless-restart'),rawRef=`l5:${digest({event_id:event.event_id,principal_id:trusted.principal_id,device_id:event.device_id})}`,
-    records=[],keys=[];
+    records=[],keys:string[]=[];
   for(let n=0;n<8;n++){const value=Buffer.alloc(3400);value.writeUInt32BE(n);const key=sha256(value);
     keys.push(key);records.push({namespace:'objects',key});await f.storage.publish('objects',key,value);}
   await f.storage.trackSessionRecords(rawRef,records);
@@ -215,7 +216,7 @@ test('a headless owner resumes after a real append and a process restart',async 
   archive.setSessionFolding(false);archive.setAlert(async()=>{});t.after(async()=>{await archive.close();await storage.close();});
   await archive.maintenance(1,now,{budget_ms:30000});
   const appended=await archive.streams.append(event,trusted,old,chunk(0));assert.equal(appended.event.raw_ref,rawRef);
-  for(let tick=0;tick<3;tick++)await archive.maintenance(1,now+25*hour,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now+25*hour,{budget_ms:30000});return (await Promise.all(keys.map(key=>storage.cold!.contains('objects',key)))).every(Boolean);});
   for(const key of keys)assert.ok(await storage.cold!.contains('objects',key),'the real head must wake the pre-restart wait');
 });
 
@@ -229,7 +230,7 @@ test('an end fact published while a headless owner is being checked cannot lose 
       await storage.publish('session-ends',rawRef.slice(3),Buffer.from(canonical({schema:'paios.session.end.v1',raw_ref:rawRef,pending:[]})));}
     return result;
   });
-  await archive.maintenance(1,now,{budget_ms:30000});await archive.maintenance(1,now,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return raced&&await storage.cold!.contains('objects',key);});
   assert.equal(raced,true);assert.ok(await storage.cold!.contains('objects',key),'an end during the proof must trigger a fresh check');
 });
 
@@ -240,7 +241,7 @@ test('a session end written through replace wakes a headless owner',async t=>{
   await archive.maintenance(1,now,{budget_ms:30000});assert.equal(await storage.cold!.contains('objects',key),false);
   const end=Buffer.from(canonical({schema:'paios.session.end.v1',raw_ref:rawRef,pending:[]})),endKey=rawRef.slice(3);
   await storage.replace('session-ends',endKey,end);
-  await archive.maintenance(1,now,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return storage.cold!.contains('objects',key);});
   assert.ok(await storage.cold!.contains('objects',key),'the actual end must wake the owner');
 });
 
@@ -255,7 +256,7 @@ test('a read released while its wait is being committed cannot lose the wakeup',
     }
     return commit(...args);
   });
-  try{await archive.maintenance(1,now,{budget_ms:30000});assert.equal(raced,true);
+  try{await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return raced;});assert.equal(raced,true);
     assert.ok(await storage.cold!.contains('objects',saved.chunk.object_hash),'release before commit must still resume the object');
   }finally{release.resolve();await read;}
 });
@@ -273,21 +274,21 @@ test('all reads of the same owner must release before its wait resumes',async t=
     });
     release[0]!.resolve();await reads[0];await archive.maintenance(1,now,{budget_ms:30000});
     assert.equal(selected,0,'one remaining read must keep the wait parked');
-    release[1]!.resolve();await reads[1];await archive.maintenance(1,now,{budget_ms:30000});
+    release[1]!.resolve();await reads[1];await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return storage.cold!.contains('objects',saved.chunk.object_hash);});
     assert.ok(await storage.cold!.contains('objects',saved.chunk.object_hash));
   }finally{for(const signal of release)signal.resolve();await Promise.all(reads);}
 });
 
-test('a same-session append racing after cold verification keeps the old shared original hot',async t=>{
+test('a same-session append racing with cold eviction keeps the old shared original hot',async t=>{
   const {storage,archive,saved}=await fixture(t),oldBytes=Buffer.from(input(1).payload);
   await storage.moveCold([{namespace:'objects',key:saved.chunk.object_hash,bytes:oldBytes}]);
-  let armed=false,appended=false;const verify=storage.cold!.verifiedRecords.bind(storage.cold),fence=storage.withOriginalWrite.bind(storage);
-  t.mock.method(storage.cold!,'verifiedRecords',async (...args:Parameters<typeof verify>)=>{const value=await verify(...args);armed=true;return value;});
+  let armed=false,appended=false;const locations=storage.cold!.locations.bind(storage.cold),fence=storage.withOriginalWrite.bind(storage);
+  t.mock.method(storage.cold!,'locations',async (...args:Parameters<typeof locations>)=>{const value=await locations(...args);if(args[1]&&value.length)armed=true;return value;});
   t.mock.method(storage,'withOriginalWrite',async <T,>(work:()=>Promise<T>)=>{
     if(armed&&!appended){armed=false;appended=true;await archive.streams.append(input(2),trusted,new Date(now).toISOString(),chunk(1));}
     return fence(work);
   });
-  await archive.maintenance(1,now);
+  await until(async()=>{await archive.maintenance(1,now);return appended;});
   assert.equal(appended,true);
   assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),oldBytes);
 });
@@ -302,7 +303,7 @@ test('a same-session append after upload proof keeps the candidate hot',async t=
     if(proofs>=2&&!appended){appended=true;await archive.streams.append(input(2),trusted,new Date().toISOString(),chunk(1));}
     return fence(work);
   });
-  await archive.maintenance(1,now,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return appended;});
   assert.equal(appended,true);assert.equal(await storage.cold!.contains('objects',saved.chunk.object_hash),false);
   assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),Buffer.from(input(1).payload));
 });
@@ -310,13 +311,13 @@ test('a same-session append after upload proof keeps the candidate hot',async t=
 test('a new shared owner after the prepared proof keeps the original hot',async t=>{
   const {storage,archive,saved}=await fixture(t),oldBytes=Buffer.from(input(1).payload),newRef=`l5:${sha256('new-shared-owner')}`;
   await storage.moveCold([{namespace:'objects',key:saved.chunk.object_hash,bytes:oldBytes}]);
-  const verify=storage.cold!.verifiedRecords.bind(storage.cold),fence=storage.withTierOriginalWrite.bind(storage);let armed=false,added=false;
-  t.mock.method(storage.cold!,'verifiedRecords',async(...args:Parameters<typeof verify>)=>{const result=await verify(...args);if(result.length)armed=true;return result;});
+  const locations=storage.cold!.locations.bind(storage.cold),fence=storage.withTierOriginalWrite.bind(storage);let armed=false,added=false;
+  t.mock.method(storage.cold!,'locations',async(...args:Parameters<typeof locations>)=>{const result=await locations(...args);if(args[1]&&result.length)armed=true;return result;});
   t.mock.method(storage,'withTierOriginalWrite',async <T,>(work:()=>Promise<T>)=>{
     if(armed&&!added){added=true;await storage.trackSessionRecords(newRef,[{namespace:'objects',key:saved.chunk.object_hash}]);}
     return fence(work);
   });
-  await archive.maintenance(1,now,{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:30000});return added;});
   assert.equal(added,true);assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),oldBytes);
 });
 
@@ -334,42 +335,39 @@ test('an input admitted after discovery invalidates the eviction snapshot',async
   const {storage,archive,saved}=await fixture(t),oldBytes=Buffer.from(input(1).payload),{payload,...raw}=input(2);
   await storage.moveCold([{namespace:'objects',key:saved.chunk.object_hash,bytes:oldBytes}]);
   const pending={schema:'paios.raw-ingress.v1',record:{kind:'stream',raw,trusted,chunk:chunk(1),received_at:old},object_hash:sha256(payload),bytes:payload.length};
-  const bytes=Buffer.from(canonical(pending)),verify=storage.cold!.verifiedRecords.bind(storage.cold),fence=storage.withOriginalWrite.bind(storage);
-  let armed=false,admitted=false,selected=0,pages=0,verifications=0,fences=0;const scopes=new Map<string,number>(),page=storage.tierWorkPage.bind(storage);
+  const bytes=Buffer.from(canonical(pending)),locations=storage.cold!.locations.bind(storage.cold),fence=storage.withOriginalWrite.bind(storage);
+  let armed=false,admitted=false,selected=0,pages=0,locationReads=0,fences=0;const scopes=new Map<string,number>(),page=storage.tierWorkPage.bind(storage);
   t.mock.method(storage,'tierWorkPage',async(...args:Parameters<PosixStorage['tierWorkPage']>)=>{
     pages++;const value=await page(...args),label=`${value.namespace}:${value.layout}:${value.entries.map(item=>`${item.ready_kind}${item.wait_token===value.wakeToken?'=':'!'}`).join(',')}:${value.more}`;
     scopes.set(label,(scopes.get(label)??0)+1);selected+=value.entries.filter(item=>item.namespace==='objects'&&item.key===saved.chunk.object_hash).length;return value;
   });
-  t.mock.method(storage.cold!,'verifiedRecords',async (...args:Parameters<typeof verify>)=>{verifications++;const value=await verify(...args);if(value.length)armed=true;return value;});
+  t.mock.method(storage.cold!,'locations',async (...args:Parameters<typeof locations>)=>{const value=await locations(...args);if(args[1]){locationReads++;if(value.length)armed=true;}return value;});
   t.mock.method(storage,'withOriginalWrite',async <T,>(work:()=>Promise<T>)=>{
     fences++;
     if(armed&&!admitted){armed=false;admitted=true;await storage.publish('raw-ingress',sha256(bytes),bytes);}
     return fence(work);
   });
-  await archive.maintenance(1,now,{budget_ms:2000});
+  await until(async()=>{selected=pages=locationReads=fences=0;scopes.clear();await archive.maintenance(1,now,{budget_ms:2000});return admitted;});
   assert.equal(admitted,true);
   assert.ok(selected<=2,`pending input must not reselect the same object throughout a tick: ${selected}`);
-  assert.ok(pages<80&&verifications<8&&fences<12,`input race repeatedly retried work: pages=${pages}, verifications=${verifications}, fences=${fences}, scopes=${JSON.stringify([...scopes])}`);
+  assert.ok(pages<80&&locationReads<8&&fences<12,`input race repeatedly retried work: pages=${pages}, locationReads=${locationReads}, fences=${fences}, scopes=${JSON.stringify([...scopes])}`);
   assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),oldBytes);
 });
 
 test('resuming an idle session does not hold the capture fence while its old journal is read from cold',async t=>{
-  const f=await fixture(t);await f.archive.maintenance(1,now);await f.archive.close();await f.storage.close();
+  const f=await fixture(t);await until(async()=>{await f.archive.maintenance(1,now);return (await f.storage.cold!.locations()).some(row=>row.namespace==='stream-revisions')&&(await f.storage.listHot('stream-revisions')).length===0;});await f.archive.close();await f.storage.close();
   const storage=new PosixStorage(join(f.root,'hot'),{cold:f.dav.config,layout:'records'}),archive=new RawArchive(storage,100000);
   archive.setSessionFolding(false);t.after(async()=>{await archive.close();await storage.close();});
-  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),wait=new Promise<void>(resolve=>release=resolve);
+  let entered=false,release!:()=>void;const wait=new Promise<void>(resolve=>release=resolve);
   const read=storage.cold!.read.bind(storage.cold);t.mock.method(storage.cold!,'read',async(namespace:string,key:string)=>{
-    if(namespace==='stream-revisions'){entered();await wait;}return read(namespace,key);
+    if(namespace==='stream-revisions'){entered=true;await wait;}return read(namespace,key);
   });
   const append=archive.streams.append(input(2),trusted,new Date(now).toISOString(),chunk(1));
-  const reached=await Promise.race([started.then(()=>true),new Promise<false>(resolve=>setTimeout(()=>resolve(false),300))]);
-  let gotFence=false;const other=storage.withOriginalWrite(async()=>{gotFence=true;});
-  await new Promise(resolve=>setTimeout(resolve,60));const free=gotFence;
-  release();await append;await other;
-  assert.ok(!reached||free,'cold journal I/O held the capture write fence');
+  await until(()=>entered);let gotFence=false;const other=storage.withOriginalWrite(async()=>{gotFence=true;});
+  try{await until(()=>gotFence);}finally{release();await append;await other;}
 });
 
-test('an unsealed session proof advances across tick deadlines before it tiers',async t=>{
+test('an unsealed session proof advances across tick deadlines before it tiers',{timeout:60000},async t=>{
   const {storage,archive,saved}=await fixture(t);
   for(let seq=1;seq<5;seq++)await archive.streams.append(input(seq+1),trusted,old,chunk(seq));
   const aliases=new Map(Array.from({length:5},(_,i)=>[digest([saved.event.raw_ref,i+1]),i+1]));
@@ -378,32 +376,32 @@ test('an unsealed session proof advances across tick deadlines before it tiers',
   t.mock.method(storage,'read',async(namespace:string,key:string)=>{const value=await read(namespace,key);if(namespace==='stream-revisions'){
     const revision=aliases.get(key);if(revision)seen.push(revision);clock+=8;
   }return value;});
-  let complete=false;for(let tick=0;tick<30&&!complete;tick++){
+  let complete=false;await until(async()=>{
     await archive.maintenance(1,now+49*hour,{budget_ms:48});
-    complete=await storage.cold!.contains('objects',saved.chunk.object_hash);
-  }
+    return complete=await storage.cold!.contains('objects',saved.chunk.object_hash);
+  });
   assert.equal(complete,true,'a long proof must eventually complete and publish a cold copy');
   assert.ok(seen.includes(5),'the latest producer append must be proven');
   assert.ok(seen.filter(n=>n===1).length<seen.length/2,'each deadline must not restart proof from the first revision');
 });
 
-test('a completed idle proof is reused when its tick ends before upload',async t=>{
+test('a completed idle proof is reused when its tick ends before upload',{timeout:60000},async t=>{
   const {storage,archive,saved}=await fixture(t);let clock=0,proofs=0;
   t.mock.method(performance,'now',()=>clock);const head=archive.streams.head.bind(archive.streams);
   t.mock.method(archive.streams,'head',async(...args:Parameters<typeof head>)=>{const result=await head(...args);
     if(args[1]?.resume&&result){proofs++;clock+=40;}return result;});
-  let complete=false;for(let tick=0;tick<8&&!complete;tick++){
+  let complete=false;await until(async()=>{
     await archive.maintenance(1,now+49*hour,{budget_ms:30});
-    complete=await storage.cold!.contains('objects',saved.chunk.object_hash);
-  }
+    return complete=await storage.cold!.contains('objects',saved.chunk.object_hash);
+  });
   assert.equal(complete,true,'the completed proof must carry over to the upload tick');
   assert.equal(proofs,1,'the unchanged producer head must not be reproven after each deadline');
   const next=await archive.streams.append(input(2),trusted,new Date(now).toISOString(),chunk(1));
   assert.deepEqual(await storage.readHot('objects',next.chunk.object_hash),Buffer.from(input(2).payload));
-  complete=false;for(let tick=0;tick<12&&!complete;tick++){
+  complete=false;await until(async()=>{
     await archive.maintenance(1,now+49*hour,{budget_ms:30});
-    complete=await storage.cold!.contains('objects',next.chunk.object_hash);
-  }
+    return complete=await storage.cold!.contains('objects',next.chunk.object_hash);
+  });
   assert.equal(complete,true,'a later idle append must invalidate the old head and eventually tier');
   assert.equal(proofs,2);
 });

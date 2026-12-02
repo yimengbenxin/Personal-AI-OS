@@ -6,23 +6,27 @@ export interface KeynoteTarget extends ScopeTarget {
   kind:'keynote-local';app_bundle_id:'com.apple.iWork.Keynote';
   document_id:string;file_identity:string;file_url:string;display_name:string;
 }
-export interface PresentationImage extends ScopeTarget {
+interface PresentationImageBase extends ScopeTarget {
   image_ref:string;sha256:string;mime:'image/jpeg';width:number;height:number;
-  window_id:number;captured_at:string;expires_at:string;
+  captured_at:string;expires_at:string;
 }
+export type PresentationImage = PresentationImageBase & (
+  {window_id:number;source?:never} |
+  {window_id?:never;source:{kind:'keynote_review_copy_export';file_sha256:string;slide_id:string;slide_number:number;deck_revision:string;observed_at:string}}
+);
 export interface SlideElement {
   element_id:string;kind:'text'|'table_cell';text:string;text_sha256:string;
   bbox:[number,number,number,number];text_style_ref:string;
 }
 export interface SlideSnapshot {
-  version:1;target:KeynoteTarget;deck_revision:string;captured_at:string;clock_uncertainty_ms:number;
+  version:1;target:KeynoteTarget;deck_revision:string;observed_at:string;
   presentation_id:string;mode:'editing'|'slideshow';slide_id:string;slide_number:number;
   page_source:'slideshow_state'|'document_selection';
   cross_check:'matched'|'unavailable'|'ambiguous';image:PresentationImage|null;elements:SlideElement[];
 }
 /** All-page text from the exact native document. Does not assert that any page is currently displayed. */
 export interface PresentationOutline {
-  version:1;target:KeynoteTarget;deck_revision:string;captured_at:string;source:'document_tree';
+  version:1;target:KeynoteTarget;deck_revision:string;observed_at:string;source:'document_tree';
   slides:{slide_id:string;slide_number:number;elements:SlideElement[]}[];
 }
 export interface TextEdit {

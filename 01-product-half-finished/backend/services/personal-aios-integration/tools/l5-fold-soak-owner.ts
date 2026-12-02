@@ -1,15 +1,15 @@
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {PosixStorage} from '../src/storage.ts';
-import {RawArchive} from '../src/archive.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
 import {createPersonalAIOSAssembly} from '../src/assembly.ts';
 import {MediaProcessor} from '../src/media/processing.ts';
 import {MediaService} from '../src/media/service.ts';
 import {AmbientJournal} from '../src/ambient/journal.ts';
 import {sourceClient} from '../tests/native-source-fixture.ts';
 import {digest,sha256,EVENT_SCHEMA} from '../src/contracts.ts';
-import type {ColdConfig} from '../src/cold-storage.ts';
+import type {ColdConfig} from '../src/memory/cold-entry.ts';
 import {fixtureChunk,pcm,trusted} from './l5-fold-proof-seed.ts';
 import {PRODUCTION_RESERVE} from './l5-fold-soak-scale.ts';
 

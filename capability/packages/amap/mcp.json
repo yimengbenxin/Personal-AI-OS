@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "amap": {
+      "type": "stdio",
+      "command": "python3",
+      "args": [
+        "server/server.py"
+      ],
+      "env": {
+        "AMAP_WEB_SERVICE_KEY": "${AMAP_WEB_SERVICE_KEY}"
+      }
+    }
+  }
+}

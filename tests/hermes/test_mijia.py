@@ -10,6 +10,7 @@ import time
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
 import pytest
+import jsonschema
 import requests
 
 ROOT = Path(__file__).parents[2]
@@ -61,17 +62,18 @@ def test_fake_stdio_contract_and_call_journal(tmp_path):
             assert (await invoke(client, 'control_device', device='窗帘', service='curtain', property='motor-control', value=1))['status'] == 'succeeded'
             curtain = await invoke(client, 'read_device', device='窗帘')
             assert curtain['properties'] == [{'service': 'curtain', 'property': 'motor-control', 'unit': 'none', 'code': 0, 'value': 1}]
-            assert (await invoke(client, 'run_scene', name='到家', steps=[{**step, 'owner_requested': True}], owner_requested=True))['status'] == 'succeeded'
-            rejected = await client.call_tool('run_scene', {'name': '不透明', 'steps': [{'scene_id': 'opaque'}]})
-            assert rejected.is_error
+            curtain_step = {'device': '窗帘', 'service': 'curtain', 'property': 'motor-control', 'value': 0}
+            assert (await invoke(client, 'run_scene', name='到家', steps=[{**step, 'owner_requested': True}, curtain_step], owner_requested=True))['status'] == 'succeeded'
+            assert (await invoke(client, 'run_scene', name='不透明', steps=[{'scene_id': 'opaque'}])) == {
+                'status': 'rejected', 'error': 'invalid_scene_step'}
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         assert [entry['tool'] for entry in calls] == ['prepare_login', 'get_login_status', 'refresh_devices',
                                                    'read_device', 'control_device', 'control_device', 'read_device', 'run_scene', 'run_scene']
-        assert calls[-1]['result']['status'] == 'failed'
+        assert calls[-1]['result']['status'] == 'rejected'
         assert all(calls[4]['args'][k] == v for k, v in step.items())
         assert 'synthetic-session-secret' not in log.read_text()
         audit = [json.loads(line) for line in (tmp_path / 'mijia/actions.jsonl').read_text().splitlines()]
-        assert len(audit) == 3 and all(set(line) == {'device', 'action', 'result', 'ms'} for line in audit)
+        assert len(audit) == 4 and all(set(line) == {'device', 'action', 'result', 'ms'} for line in audit)
     asyncio.run(run())
 
 
@@ -88,13 +90,39 @@ def test_fake_property_writes_are_visible_to_reads(tmp_path):
     asyncio.run(run())
 
 
+def test_public_purifier_discovery_control_and_same_device_readback(tmp_path):
+    fixture = json.loads((Path(__file__).parent / 'fixtures/mijia-public-specs.json').read_text())
+    schema = json.loads((ROOT / 'capability/contracts/receipt.v1.schema.json').read_text())
+    api = fake.FakeAPI()
+    api.devices = fixture['devices'][:1]
+    device = api.devices[0]
+    server = create_server(api, lambda urn: fixture['specs'][urn], tmp_path)
+    async def run():
+        discovery = await server.call_tool('refresh_devices', {})
+        found = discovery.structured_content['legacy']['devices'][0]
+        assert found['device'] == device['name'] and found['type'] == 'air-purifier'
+        for enabled in (True, False):
+            write = await server.call_tool('control_device', {'device': found['device'], 'service': 'air-purifier',
+                                            'property': 'on', 'value': enabled, 'idempotency_key': str(enabled)})
+            read = await server.call_tool('read_device', {'device': found['device'], 'check_for': str(enabled)})
+            for response in (discovery, write, read):
+                assert not response.is_error
+                jsonschema.validate(response.structured_content, schema)
+            assert write.structured_content['status']['state'] == 'succeeded'
+            assert write.structured_content['effects'][0]['target'] == 'mijia:' + device['did']
+            assert read.structured_content['effects'][0]['target'] == 'mijia:' + device['did']
+            props = read.structured_content['legacy']['properties']
+            assert next(p['value'] for p in props if p['service'] == 'air-purifier' and p['property'] == 'on') is enabled
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('restricted_type', ['door-lock', 'dlock', 'ulock', 'door', 'gate', 'garage-door', 'door-opener', 'garage-door-controller'])
 @pytest.mark.parametrize('as_device', [True, False])
 def test_all_mutations_deny_entrance_device_or_service_before_network(tmp_path, monkeypatch, restricted_type, as_device):
     api = fake.FakeAPI()
     device_type, lock_service = (restricted_type, 'switch') if as_device else ('light', restricted_type)
-    api.devices = [{'did': 'lock', 'name': '任意名称', 'home_id': '1', 'spec_type': fake.urn('device', device_type)},
-                   {'did': 'lamp', 'name': '灯', 'home_id': '1', 'spec_type': fake.urn('device', 'switch')}]
+    api.devices = [{'did': 'lock', 'name': '任意名称', 'home_id': '1', 'isOnline': True, 'spec_type': fake.urn('device', device_type)},
+                   {'did': 'lamp', 'name': '灯', 'home_id': '1', 'isOnline': True, 'spec_type': fake.urn('device', 'switch')}]
     def spec(urn):
         value = fake.load_spec(urn)
         if urn.split(':')[3] != 'switch':
@@ -117,6 +145,19 @@ def test_all_mutations_deny_entrance_device_or_service_before_network(tmp_path, 
         assert (await invoke(server, 'read_device', device='任意名称'))['properties'][0]['code'] == 0
         audit = [json.loads(line) for line in (tmp_path / 'actions.jsonl').read_text().splitlines()]
         assert len(audit) == 3 and all(line['result'] == 'rejected' for line in audit)
+    asyncio.run(run())
+
+
+def test_unlock_action_or_property_is_denied_even_on_a_generic_device(tmp_path, monkeypatch):
+    api, dispatched = fake.FakeAPI(), []
+    monkeypatch.setattr(api, 'run_action', lambda params: dispatched.append(params))
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        await invoke(server, 'refresh_devices')
+        for operation in ({'action': 'unlock'}, {'property': 'unlock', 'value': True}, {'action': 'UNLOCK'}):
+            result = await invoke(server, 'control_device', device='客厅灯', service='light', **operation)
+            assert result == {'status': 'rejected', 'error': 'entrance_control_denied'}
+        assert not dispatched
     asyncio.run(run())
 
 
@@ -239,7 +280,7 @@ def test_refresh_caches_specs_per_urn_but_refreshes_devices(tmp_path):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('mutation', ['property', 'action', 'scene'])
+@pytest.mark.parametrize('mutation', ['property', 'action'])
 @pytest.mark.parametrize('code', [0, 1, -1, 'timeout', 'malformed'])
 @pytest.mark.parametrize('successor', ['read', 'property', 'action'])
 def test_cancelled_mutation_keeps_lock_until_sdk_settles(tmp_path, monkeypatch, mutation, code, successor):
@@ -278,8 +319,6 @@ def test_cancelled_mutation_keeps_lock_until_sdk_settles(tmp_path, monkeypatch, 
         tool, args = 'control_device', step
         if mutation == 'action':
             args = {'device': '客厅灯', 'service': 'light', 'action': 'toggle'}
-        elif mutation == 'scene':
-            tool, args = 'run_scene', {'name': '取消场景', 'steps': [step, step]}
         first = asyncio.create_task(invoke(server, tool, **args))
         await asyncio.wait_for(started, 5)
         second = None
@@ -341,6 +380,42 @@ def test_scene_stops_after_uncertain_write_and_does_not_retry(tmp_path, monkeypa
             {'status': 'outcome_unknown', 'error': 'mijia_request_failed', 'device_id': '0'}], 'status': 'incomplete'}
         assert len(dispatched) == 1
         assert json.loads((tmp_path / 'actions.jsonl').read_text())['result'] == 'outcome_unknown'
+    asyncio.run(run())
+
+
+def test_invalid_later_scene_step_rejects_before_any_write(tmp_path, monkeypatch):
+    api, dispatched = fake.FakeAPI(), []
+    monkeypatch.setattr(api, 'set_devices_prop', lambda params: dispatched.append(params))
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        await invoke(server, 'refresh_devices')
+        step = {'device': '客厅灯', 'service': 'light', 'property': 'on', 'value': True}
+        for invalid in [{**step, 'property': []}, {**step, 'unexpected': True}]:
+            result = await invoke(server, 'run_scene', name='无效步骤', steps=[step, invalid])
+            assert result == {'status': 'rejected', 'error': 'invalid_scene_step'}
+        assert not dispatched
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind', ['api', 'login'])
+def test_scene_preserves_prior_effects_when_a_later_api_call_raises(tmp_path, monkeypatch, kind):
+    api, dispatched = fake.FakeAPI(), []
+    def write(params):
+        dispatched.append(params)
+        if len(dispatched) == 2:
+            raise (APIError(-2, 'fixture') if kind == 'api' else LoginError(-1, 'fixture'))
+        return {'code': 0}
+    monkeypatch.setattr(api, 'set_devices_prop', write)
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        await invoke(server, 'refresh_devices')
+        lamp = {'device': '客厅灯', 'service': 'light', 'property': 'on', 'value': True}
+        air = {'device': '空调', 'service': 'air-conditioner', 'property': 'on', 'value': True}
+        reply = await server.call_tool('run_scene', {'name': '部分完成', 'steps': [lamp, air, lamp]})
+        result = reply.structured_content
+        assert result['status']['state'] == 'partial' and result['next']['retry'] == 'after_check'
+        assert [effect['verification'] for effect in result['effects']] == ['service_ack', 'unknown']
+        assert len(dispatched) == 2
     asyncio.run(run())
 
 
@@ -457,4 +532,28 @@ def test_duplicate_service_names_control_exact_iid_and_cache_is_raw(tmp_path, mo
         cached = list((tmp_path / 'specs').glob('*.json'))
         assert len(cached) == 1
         assert all('name' not in service for service in json.loads(cached[0].read_text())['services'])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('mutation', 'online'), [('property', False), ('action', None), ('scene', False)])
+def test_offline_device_rejects_entire_plan_before_any_write(tmp_path, monkeypatch, mutation, online):
+    api, dispatched = fake.FakeAPI(), []
+    monkeypatch.setattr(api, 'set_devices_prop', lambda params: dispatched.append(params))
+    monkeypatch.setattr(api, 'run_action', lambda params: dispatched.append(params))
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        await invoke(server, 'refresh_devices')
+        api.devices[2]['isOnline'] = online
+        step = {'device': '空调', 'service': 'air-conditioner', 'property': 'on', 'value': True}
+        if mutation == 'scene':
+            result = await invoke(server, 'run_scene', name='旁观建议', steps=[
+                {'device': '客厅灯', 'service': 'light', 'property': 'on', 'value': True}, step])
+        elif mutation == 'action':
+            result = await invoke(server, 'control_device', device='空调', service='air-conditioner', action='toggle')
+        else:
+            result = await invoke(server, 'control_device', **step)
+        error = 'device_offline' if online is False else 'device_status_unknown'
+        assert result == {'status': 'rejected', 'error': error}
+        assert not dispatched
+        assert (await invoke(server, 'read_device', device='空调'))['properties'][0]['code'] == 0
     asyncio.run(run())

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -14,7 +15,8 @@ test('unchanged over-limit originals are not rechecked on an unrelated read',asy
   archive.setSessionFolding(false);archive.setAlert(async()=>{});t.mock.method(console,'info',()=>{});
   t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
   const bytes=Buffer.alloc(64*1024*1024+1,11),key=sha256(bytes),now=Date.now()+49*3600000;
-  await storage.publish('objects',key,bytes);await archive.maintenance(1,now,{budget_ms:10000});
+  await storage.publish('objects',key,bytes);
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:10000});return archive.packingSnapshot().tiering.backlog.oversized_records===1;});
   assert.equal(archive.packingSnapshot().tiering.backlog.oversized_records,1);
   assert.equal(await storage.hotSize('objects',key),bytes.length);assert.equal(await storage.cold!.contains('objects',key),false);
   let selected=0;const page=storage.tierWorkPage.bind(storage);

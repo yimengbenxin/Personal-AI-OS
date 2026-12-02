@@ -106,7 +106,10 @@ final class DesktopSessionTransport: DesktopTransport, @unchecked Sendable {
         }
         for task in tasks { _ = await task.result }
         for file in paths where FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
-        if ended { try FileManager.default.removeItem(at: temporary) }
+        if ended {
+            do { try FileManager.default.removeItem(at: temporary) }
+            catch CocoaError.fileNoSuchFile { }
+        }
     }
     func finish() { rotate(reopen: false) }
     func retireHistoryFiles() async throws {

@@ -51,7 +51,8 @@ def test_effect_failure_still_collects_current_recursive_trace_and_approvals(tmp
     monkeypatch.setattr(effects, 'EFFECTS', ('message',))
     monkeypatch.setattr(turns, 'client', submit)
     monkeypatch.setattr(turns, 'persisted', lambda *a, **k: {
-        'verified': [{'session_id': 'conversation'}], 'approvals': [] if failure == 'approval' else [{}]})
+        'verified': [{'session_id': 'conversation', 'principal_id': 'fixture-owner'}],
+        'approvals': [] if failure == 'approval' else [{}]})
     effects.run(stack, {'effects': {'script': '/stage-kit/regression_effects.py'}}, tmp_path, record)
     assert next(row for row in rows if row[0] == 'effects.message')[1] == 'failed'
     assert next(row for row in rows if row[0] == 'effects.message.trace')[1] == 'passed'

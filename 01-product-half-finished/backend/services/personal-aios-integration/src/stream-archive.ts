@@ -79,9 +79,12 @@ export function withRawPublication<T>(storage:StoragePort,rawRef:string,work:()=
   const publish=async()=>{await requireRawAvailable(storage,rawRef);return work();};
   return storage.withOriginalWrite?storage.withOriginalWrite(publish):publish();
 }
-export function publishRawRecord(storage:StoragePort,rawRef:string,namespace:string,key:string,bytes:Uint8Array):Promise<Uint8Array>{
-  return withRawPublication(storage,rawRef,async()=>{
-    await storage.trackSessionRecords?.(rawRef,[{namespace,key}]);
+export function publishRawRecord(storage:StoragePort,rawRef:string|readonly [string,...string[]],namespace:string,key:string,bytes:Uint8Array):Promise<Uint8Array>{
+  // The first source owns the record; every source shares its deletion fence.
+  const refs=typeof rawRef==='string'?[rawRef]:rawRef;
+  return withRawPublication(storage,refs[0]!,async()=>{
+    for(const ref of refs.slice(1))await requireRawAvailable(storage,ref);
+    await storage.trackSessionRecords?.(refs[0]!,[{namespace,key}]);
     return storage.publish(namespace,key,bytes);
   });
 }

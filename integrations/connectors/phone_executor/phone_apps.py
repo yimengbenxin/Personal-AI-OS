@@ -62,18 +62,22 @@ def contexts(client, check, packages=APP_PACKAGES):
     return syncs
 
 
+def installed_versions(shell):
+    return dict(re.findall(r"^package:(\S+) versionCode:(\d+)$",
+                          shell("pm list packages --show-versioncode"), re.M))
+
+
 def install(serial, adb, session, packages=APP_PACKAGES, progress=None):
     start = time.monotonic()
     installed = []
     cache_changed = False
     manifest = [entry for entry in _manifest()
                 if entry["package"] in packages or entry["package"] not in APP_PACKAGES]
-    installed_versions = dict(re.findall(r"^package:(\S+) versionCode:(\d+)$",
-                    adb("-s", serial, "shell", "pm list packages --show-versioncode"), re.M))
+    versions = installed_versions(lambda command: adb("-s", serial, "shell", command))
     adb("-s", serial, "shell", f"mkdir -p {APK_ROOT}")
     for entry in manifest:
         package = entry["package"]
-        if package in installed_versions and int(installed_versions[package]) >= entry["version_code"]:
+        if package in versions and int(versions[package]) >= entry["version_code"]:
             continue
         if progress:
             progress("install", "started", app=package)

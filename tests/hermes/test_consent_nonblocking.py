@@ -1,10 +1,10 @@
 """Real native hook/middleware/approval queues, with an isolated tool sink."""
 import json
-import threading
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
+from threading import Event
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -71,19 +71,13 @@ def consent(monkeypatch, tmp_path, request, schemas, native_runtime):
                                 BytesIO(b'{"error_code":"EFFECT_CLASSIFICATION_REQUIRED"}'))
             if body['effect']['kind'] == 'read':
                 return {'status': 'allowed'}
-            effect = body['effect']
-            key = (effect['recipient'], effect['task_type'])
-            if body.get('approved'):
-                records[key] = {**body['confirmation'], 'choice': 'once', 'reused': False}
-                return {'status': 'allowed', 'approval': records[key]}
-            return ({'status': 'allowed', 'approval': {**records[key], 'reused': True}} if key in records else
-                    {'status': 'confirmation_required', 'scope': {'principal_id': 'owner', **effect}})
+            return {'status': 'send_via_capability'}
         assert path.endswith('/phone-task-context') or path.endswith('/schedule-context')
         return {'principal_id': 'owner', 'job_id': 'job-fixture', 'origin_processed_event_id': 'origin-fixture'}
 
     provider = SimpleNamespace(_request=request)
     def load_memory():
-        loaded = _load_provider_from_dir(source.parent)
+        loaded = _load_provider_from_dir(source.parent / 'memory')
         assert loaded is not None
         monkeypatch.setattr(type(loaded), '_request', lambda self, path, body=None, **kwargs: provider._request(path, body, **kwargs))
     if memory_first:
@@ -102,10 +96,10 @@ def consent(monkeypatch, tmp_path, request, schemas, native_runtime):
 
     native_dispatch = model_tools.registry.dispatch
     def sink(name, args, **kwargs):
-        from yimi_gateway import current_call
+        from integrations.hermes.yimi_gateway import current_call
         public_calls.append((name, current_call()))
         executions.append((name, args))
-        if name in {'execute_code', 'terminal'}:
+        if name in {'execute_code', 'terminal', 'paios_effect_check'}:
             return native_dispatch(name, args, **kwargs)
         return json.dumps({'status': 'started' if name.endswith('phone_task') else 'ok'})
     monkeypatch.setattr(model_tools.registry, 'dispatch', sink)
@@ -138,7 +132,7 @@ def consent(monkeypatch, tmp_path, request, schemas, native_runtime):
             confirmation={'confirmation_id': card['request_id'], 'confirmed_by': 'owner',
                           'surface': {'device_id': 'fixture-phone', 'device_type': 'phone'}})
     pool = ThreadPoolExecutor(max_workers=3)
-    state = SimpleNamespace(call=call, pool=pool, cards=cards, records=records, executions=executions, checks=checks,
+    state = SimpleNamespace(call=call, pool=pool, cards=cards, records=records, executions=executions, checks=checks,module=module,
                             manager=manager, approval=approval, provider=provider, confirm=confirm, start_gates=[],
                             posts=posts, public_calls=public_calls, observations=observations)
     yield state
@@ -150,53 +144,40 @@ def consent(monkeypatch, tmp_path, request, schemas, native_runtime):
     reset_hermes_home_override(token)
 
 
-def action(tool):
-    effect = {'kind': 'send', 'recipient': 'email:fixture@example.com', 'task_type': 'send_file', 'requested': True}
-    return ({'target': 'email:fixture@example.com', 'message': 'fixture', 'requested': True} if tool == 'send_message' else
-            {'goal': 'send fixture', 'effect': effect})
-
-
-@pytest.mark.parametrize('consent', ['general-first', 'memory-first'], indirect=True)
-@pytest.mark.parametrize('tool', ['phone_task', 'mcp__phone__phone_task', 'send_message'])
-def test_once_approval_dispatches_once_and_remembered_consent_needs_no_card(consent, tool):
-    future = consent.pool.submit(consent.call, tool, action(tool))
-    card = consent.cards.get(timeout=5)
-    assert consent.confirm(card) == 1
-    result = future.result(timeout=5)
-    assert result.get('status') == ('started' if tool.endswith('phone_task') else 'ok'), result
-    assert [callback.__name__ for callback in consent.manager._middleware['tool_execution']] == [
-        'execution', 'execute', 'execute']
-    assert result['approval']['choice'] == 'once' and result['approval']['reused'] is False
-    assert result['approval']['confirmed_by'] == 'owner'
-    assert result['approval']['surface'] == {'device_id': 'fixture-phone', 'device_type': 'phone'}
-    assert result['approval']['confirmed_at'].endswith('Z')
-    assert len(consent.executions) == 1
-    assert len(consent.checks) == 2 and consent.checks[-1]['approved'] is True
-    reused = consent.call(tool, action(tool), session='fresh-session', call_id='fresh-call')
-    assert reused['approval']['reused'] is True
-    assert len(consent.checks) == 3 and len(consent.executions) == 2
-    assert consent.cards.empty()
-
-
 def test_execute_code_terminal_returns_through_native_chain(consent, monkeypatch, tmp_path):
     from agent.tool_executor import _StartOrderGate, _WorkerStartOnce
-    from tools import code_execution_tool, code_kernel
+    from tools import approval_gateway_wait, code_execution_tool, code_kernel
     monkeypatch.setenv('TERMINAL_ENV', 'local')
     monkeypatch.setenv('TERMINAL_CWD', str(tmp_path))
     monkeypatch.setattr(code_execution_tool, '_load_config', lambda: {'mode': 'strict', 'timeout': 8})
     start = _StartOrderGate(120)
     consent.start_gates.append(start)
+    waiting = Event()
+    poll = approval_gateway_wait._poll_event
+    def observe_wait(event, *args, **kwargs):
+        wait = event.wait
+        def observed_event_wait(*wait_args, **wait_kwargs):
+            waiting.set()
+            return wait(*wait_args, **wait_kwargs)
+        event.wait = observed_event_wait
+        return poll(event, *args, **kwargs)
+    monkeypatch.setattr(approval_gateway_wait, '_poll_event', observe_wait)
     try:
         future = consent.pool.submit(consent.call, 'execute_code', {
             'code': 'from hermes_tools import terminal\nprint(terminal(command="printf nested-returned")["output"])'},
             'owner-session', 'code-call', _WorkerStartOnce(start, 0, 'execute_code'))
         card = consent.cards.get(timeout=5)
         assert card['pattern_key'] == 'execute_code'
+        assert waiting.wait(5) and not future.done()
+        other = consent.pool.submit(consent.call, 'read_file', {'path': 'fixture'},
+            'owner-session', 'read-while-waiting', _WorkerStartOnce(start, 1, 'read_file'))
+        assert other.result(timeout=5) == {'status': 'ok'}
+        assert not future.done()
         consent.approval.resolve_gateway_approval('owner-session', 'once', request_id=card['request_id'])
         result = future.result(timeout=12)
         assert result['status'] == 'success', result
         assert 'nested-returned' in result['output']
-        assert [name for name, _ in consent.executions] == ['execute_code', 'terminal']
+        assert [name for name, _ in consent.executions] == ['execute_code', 'read_file', 'terminal']
         nested = [event for event in consent.posts if event['tool_name'] == 'terminal']
         from uuid import UUID
         parent = next(call for name, call in consent.public_calls if name == 'execute_code')
@@ -212,98 +193,24 @@ def test_execute_code_terminal_returns_through_native_chain(consent, monkeypatch
         assert {key: observed[0][key] for key in child} == child
         assert consent.cards.empty() and consent.checks == []
     finally:
+        consent.approval.resolve_gateway_approval('owner-session', 'deny', resolve_all=True)
+        start.abandon()
         code_kernel.shutdown_all_kernels()
 
 
-@pytest.mark.parametrize('tool', ['mcp__phone__phone_task', 'send_message'])
-def test_pending_over_30_seconds_keeps_same_and_other_session_tools_running(consent, tool):
-    from agent.tool_executor import _StartOrderGate, _WorkerStartOnce
-    start = _StartOrderGate(120)
-    consent.start_gates.append(start)
-    future = consent.pool.submit(consent.call, tool, action(tool), 'owner-session', 'call-gated', _WorkerStartOnce(start, 0, tool))
-    card = consent.cards.get(timeout=5)
-    # Exercise the real 30-second native hook cliff, without shortening its timeout.
-    assert not threading.Event().wait(31.1)
-    for session in ('owner-session', 'another-session'):
-        begin = _WorkerStartOnce(start, 1, 'read_file') if session == 'owner-session' else None
-        read = consent.pool.submit(consent.call, 'read_file', {'path': 'fixture'}, session, 'read-' + session, begin)
-        assert read.result(timeout=3) == {'status': 'ok'}
-    assert not future.done(), 'an undecided action must still be pending'
-    assert consent.records == {}
-    assert consent.confirm(card) == 1
-    result = future.result(timeout=5)
-    assert result['status'] == ('started' if tool.endswith('phone_task') else 'ok')
-    assert result['approval']['confirmation_id'] == card['request_id']
-    assert [name for name, _ in consent.executions].count(tool) == 1
-    assert consent.approval.resolve_gateway_approval('owner-session', 'once', request_id=card['request_id']) == 0
-    assert [name for name, _ in consent.executions].count(tool) == 1
-    assert not consent.manager._hook_timeout_suppressed_until
+@pytest.mark.parametrize('consent', ['general-first', 'memory-first'], indirect=True)
+def test_send_check_defers_to_the_capability_and_other_work_can_continue(consent):
+    effect = {'kind': 'send', 'recipient': 'email:fixture@example.com', 'task_type': 'send_file', 'requested': True}
+    result = consent.call('paios_effect_check', {'effect': effect})
+    assert result == {'allowed': False, 'reason': '请直接调用发送能力包，首次发送时平台会确认。'}
+    assert consent.call('read_file', {'path': 'fixture'}, call_id='read-next') == {'status': 'ok'}
+    assert consent.cards.empty() and not consent.records
+    assert not any(body.get('approved') for body in consent.checks)
 
 
-@pytest.mark.parametrize('finish', ['deny', 'withdraw', 'teardown', 'interrupt'])
-def test_refusal_or_agent_moved_on_never_dispatches_a_late_yes(consent, finish):
-    from tools.interrupt import set_interrupt
-    thread = Queue()
-    def call():
-        thread.put(threading.get_ident())
-        return consent.call('mcp__phone__phone_task', action('mcp__phone__phone_task'))
-    future = consent.pool.submit(call)
-    tid = thread.get(timeout=5)
-    card = consent.cards.get(timeout=5)
-    if finish == 'deny':
-        consent.approval.resolve_gateway_approval('owner-session', 'deny', request_id=card['request_id'])
-    elif finish == 'withdraw':
-        consent.approval.withdraw_gateway_approval('owner-session', card['request_id'], 'session_closed')
-    elif finish == 'teardown':
-        consent.approval.unregister_gateway_notify('owner-session')
-    else:
-        set_interrupt(True, tid, reason='parent completed')
-    try:
-        result = future.result(timeout=5)
-    finally:
-        set_interrupt(False, tid)
-    assert 'error' in result
-    assert result['status'] == ('confirmation_denied' if finish == 'deny' else 'confirmation_cancelled')
-    assert result['approval_request_id'] == card['request_id']
-    assert len(consent.posts) == 1 and consent.posts[0]['tool_call_id'] == 'call-gated'
-    assert consent.executions == [] and consent.records == {}
-    assert consent.approval.resolve_gateway_approval('owner-session', 'once', request_id=card['request_id']) == 0
-    assert consent.executions == []
-    assert len(consent.posts) == 1
-
-
-def test_execution_gate_cannot_fail_open_when_native_middleware_skips_escaping_errors(consent):
+def test_retired_phone_gate_cannot_fail_open(consent, monkeypatch):
     def fail(*args):
-        raise RuntimeError('private detail')
-    consent.provider._request = fail
+        raise RuntimeError('synthetic')
+    monkeypatch.setattr(consent.module.PersonalAIOSProvider, 'capability_enabled', fail)
     assert consent.call('phone_start', {}) == {'error': 'EFFECT_GATE_FAILED: RuntimeError'}
-    assert consent.executions == []
-
-
-def test_unanswered_card_expiry_is_not_reported_as_an_owner_refusal(consent, monkeypatch):
-    from tools import approval_context
-    monkeypatch.setattr(approval_context, '_get_approval_timeout', lambda: .05)
-    result = consent.call('send_message', action('send_message'))
-    assert result['status'] == 'confirmation_expired'
-    assert consent.records == {} and consent.executions == []
-
-
-def test_parent_interrupt_after_yes_before_dispatch_cannot_start_stale_action(consent):
-    from tools.interrupt import set_interrupt
-    request = consent.provider._request
-    def approved(path, body):
-        result = request(path, body)
-        if body.get('approved'):
-            set_interrupt(True, reason='parent completed')
-        return result
-    consent.provider._request = approved
-    def call():
-        try:
-            return consent.call('mcp__phone__phone_task', action('mcp__phone__phone_task'))
-        finally:
-            set_interrupt(False)
-    future = consent.pool.submit(call)
-    card = consent.cards.get(timeout=5)
-    consent.confirm(card)
-    assert future.result(timeout=5) == {'error': 'EFFECT_EXECUTION_CANCELLED', 'status': 'cancelled'}
     assert consent.executions == []

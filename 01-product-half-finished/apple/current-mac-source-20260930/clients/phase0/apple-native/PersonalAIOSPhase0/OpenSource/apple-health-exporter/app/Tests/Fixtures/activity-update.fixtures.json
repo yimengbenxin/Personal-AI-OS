@@ -2,7 +2,7 @@
   "note": "Phase-1 activity_update examples (synthetic data, not production logs). Binding wire shape for activity-server / activity-apple / activity-glasses.",
   "fixtures": {
     "single_running": {
-      "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-1",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-1",
       "card": {
         "id": "a:fixture-single", "revision": 3, "state": "running",
         "summary": "正在打开云手机", "step_summary": "正在恢复千问的数据", "summary_source": "agent_intent",
@@ -17,7 +17,7 @@
       }
     },
     "single_slow": {
-      "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-1",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-1",
       "card": {
         "id": "a:fixture-single", "revision": 4, "state": "running",
         "summary": "正在打开云手机", "step_summary": "等待云手机返回画面", "summary_source": "agent_intent",
@@ -32,7 +32,7 @@
       }
     },
     "parallel_six": {
-      "operation": "activity_update", "session_id": "session-fixture-2", "processed_event_id": "processed-fixture-2",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-2", "processed_event_id": "processed-fixture-2",
       "card": {
         "id": "a:fixture-six", "revision": 9, "state": "running",
         "summary": "6 件事一起办", "step_summary": "云手机等待画面", "summary_source": "subagent_goal",
@@ -51,7 +51,7 @@
       }
     },
     "failed_timeout": {
-      "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-3",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-3",
       "card": {
         "id": "a:fixture-failed", "revision": 6, "state": "failed",
         "summary": "正在打开云手机", "summary_source": "agent_intent",
@@ -67,7 +67,7 @@
       }
     },
     "partial_done": {
-      "operation": "activity_update", "session_id": "session-fixture-2", "processed_event_id": "processed-fixture-2",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-2", "processed_event_id": "processed-fixture-2",
       "card": {
         "id": "a:fixture-six", "revision": 15, "state": "partial",
         "summary": "6 件事一起办", "summary_source": "subagent_goal",
@@ -87,7 +87,7 @@
       }
     },
     "succeeded": {
-      "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-1",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-1", "processed_event_id": "processed-fixture-1",
       "card": {
         "id": "a:fixture-single", "revision": 7, "state": "succeeded",
         "summary": "云手机已打开", "summary_source": "tool_status",
@@ -101,7 +101,7 @@
       }
     },
     "partial_child": {
-      "operation": "activity_update", "session_id": "session-fixture-3", "processed_event_id": "processed-fixture-4",
+      "schema_version": "paios.central.text-envelope.v1", "operation": "activity_update", "session_id": "session-fixture-3", "processed_event_id": "processed-fixture-4",
       "card": {
         "id": "a:fixture-partial-child", "revision": 1, "state": "partial",
         "summary": "生成报表并发送", "summary_source": "subagent_goal",

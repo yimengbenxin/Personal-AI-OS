@@ -27,9 +27,9 @@ import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {PersonalAIOSRuntime,RunAdmission} from 'NATIVE';
+import {OutputAuthority} from 'OUTPUT';
 import {PosixStorage} from 'STORAGE';
 import {RawArchive} from 'ARCHIVE';
-import {OutputAuthority} from 'OUTPUT';
 import {sha256} from 'CONTRACTS';
 import {paymentFixture,signed} from 'FIXTURE';
 import {PaymentAuthority} from 'AUTHORITY';
@@ -80,7 +80,7 @@ const server=createServer((req,res)=>{void(async()=>{
  // Structural executor cases need a real intent, not an unrelated durable native/output turn.
  else if(req.url==='/fixture/section-request')result=await authority.request({principal_id:'owner',run_id:'section-'+(++serial),tool_call_id:'request',session_id:'session',processed_event_id:'section-'+serial,initiating:f.initiating('text'),initiating_text:'帮我买午饭',purpose:'午饭',app:'千问',budget_fen:1660},true);
  else if(req.url==='/fixture/phrase'){await f.advance(3001);await authority.observePayUtterance('owner',f.utterance());result={ignored:authority.store.events().filter(e=>e.kind==='voice_ignored').at(-1)};}
- else if(req.url==='/fixture/confirm'){const p=authority.store.getPayment(input.payment_id)!;await runtime.paymentInput(source,{operation:'payment_decide',control_id:'confirm-'+input.payment_id,payment_id:input.payment_id,decision:'pay',...signed(f.dev,{purpose:'payment_decide',device_id:'phone',payment_id:input.payment_id,decision:'pay',amount_fen:p.amount_fen,payee_key:p.payee_key,nonce:p.decision_nonce})});result={state:authority.store.getPayment(input.payment_id)?.state};}
+ else if(req.url==='/fixture/confirm'){const p=authority.store.getPayment(input.payment_id)!;await runtime.paymentInput(source,{operation:'payment_decide',control_id:'confirm-'+input.payment_id,payment_id:input.payment_id,decision:'pay',...signed(f.user,{purpose:'payment_decide',device_id:'phone',payment_id:input.payment_id,decision:'pay',amount_fen:p.amount_fen,payee_key:p.payee_key,nonce:p.decision_nonce})});result={state:authority.store.getPayment(input.payment_id)?.state};}
  else result={cards:cards(),intents:cards().map(p=>authority.store.getIntent(p.intent_id)),grants:cards().map(p=>authority.store.getGrant(p.payment_id))};
  res.end(JSON.stringify(result));
  })().catch(e=>{res.statusCode=500;res.end(JSON.stringify({error:String(e)}));});});
@@ -100,8 +100,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         content = BRIDGE.replace('FIXTURE', (INT / 'tests/payment-fixture.ts').as_uri()).replace(
             'EXECUTOR', (INT / 'src/payment/executor-api.ts').as_uri()).replace('SKILL',
             str(STAGING.parent / 'skills/personal-aios-main/SKILL.md'))
-        for token, filename in {'NATIVE':'tests/native-source-fixture.ts', 'STORAGE':'src/storage.ts',
-                'ARCHIVE':'src/archive.ts', 'OUTPUT':'src/output.ts', 'CONTRACTS':'src/contracts.ts', 'AUTHORITY':'src/payment/authority.ts'}.items():
+        for token, filename in {'NATIVE':'tests/native-source-fixture.ts', 'OUTPUT':'src/output.ts', 'STORAGE':'src/storage.ts',
+                'ARCHIVE':'src/archive.ts', 'CONTRACTS':'src/contracts.ts', 'AUTHORITY':'src/payment/authority.ts'}.items():
             content = content.replace(token, (INT / filename).as_uri())
         bridge.write_text(content)
         node = os.environ.get('PAIOS_TEST_NODE') or shutil.which('node')

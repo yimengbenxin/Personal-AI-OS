@@ -307,15 +307,13 @@ struct CentralQuestion: Equatable, Sendable, Identifiable {
     }
 }
 
-/// Captured source identity and option IDs survive awaits; the source revalidates before sending.
+/// The selected option and its source card travel together to central.
 struct AssistantQuestionSelection: Equatable, Sendable {
-    let identity: String
     let cardID: String
     let optionID: String
 
-    func text(for card: CentralQuestion, now: Date) throws -> String {
-        guard card.id == cardID, card.deadline > now,
-              let index = card.options.firstIndex(where: { $0.id == optionID }) else { throw CentralTextError.contextChanged() }
+    func text(for card: CentralQuestion) throws -> String {
+        guard let index = card.options.firstIndex(where: { $0.id == optionID }) else { throw CentralTextError.contextChanged() }
         return "就选第\(index + 1)项：\(card.options[index].label)（仅选择，不授权付款、身份或记忆写入）"
     }
 }
@@ -384,6 +382,7 @@ struct CentralOwnerVoice: Equatable, Sendable {
             guard let id = try fields.value("confirmation_id", as: String.self) else { throw CentralTextError.invalidPacket }
             confirming.removeValue(forKey: id)
             confirmations.removeAll { $0.id == id }
+            confirmationError = nil
         case "care_checkin":
             guard let id = try fields.value("care_id", as: String.self), let text = try fields.value("text", as: String.self) else { throw CentralTextError.invalidPacket }
             if !careCheckins.contains(where: { $0.id == id }) {
@@ -412,15 +411,13 @@ struct CentralOwnerVoice: Equatable, Sendable {
         }
         return []
     }
-    /// The prompt a tap may confirm: pending, not past its deadline, not already in flight.
-    func confirmable(_ id: String, now: Date = Date()) -> CentralVoiceConfirmation? {
-        confirmations.first { $0.id == id && $0.deadline > now && confirming[id] == nil }
+    /// Central removes decided prompts; keep an in-flight tap from being sent twice.
+    func confirmable(_ id: String) -> CentralVoiceConfirmation? {
+        confirmations.first { $0.id == id && confirming[id] == nil }
     }
-    mutating func confirm(_ id: String, choice: CentralVoiceConfirmationChoice? = nil, auth: String? = nil, now: Date = Date()) throws -> Data {
-        guard let item = confirmable(id, now: now) else { throw CentralTextError.unavailable }
-        guard item.isNativeApproval == (choice != nil) else { throw CentralTextError.unavailable }
-        let bytes = try AssistantCentralTextWire.voiceConfirm(confirmationID: id, choice: choice, auth: auth)
-        confirming[id] = item.eventID; confirmationError = nil
+    mutating func confirm(_ item: CentralVoiceConfirmation, choice: CentralVoiceConfirmationChoice? = nil, auth: String? = nil) throws -> Data {
+        let bytes = try AssistantCentralTextWire.voiceConfirm(confirmationID: item.id, choice: choice, auth: auth)
+        confirming[item.id] = item.eventID; confirmationError = nil
         return bytes
     }
     /// No answer in time: the tap is no longer shown as in flight (the prompt stays while central still lists it).

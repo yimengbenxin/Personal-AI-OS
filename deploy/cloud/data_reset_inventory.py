@@ -15,7 +15,7 @@ from data_reset_sqlite import inventory as sqlite_inventory
 from data_reset_history import SELECTIVE_ROOTS, objects
 import data_reset_walk as walk
 
-MIXED = ('voiceprint', 'override', 'payment')
+MIXED = ('voiceprint', 'payment')
 
 
 def file_hash(path):
@@ -26,15 +26,15 @@ def file_hash(path):
     return result.hexdigest()
 
 
-def voice(path, settings, apply=False, override=False):
+def voice(path, settings, apply=False):
     result = run_worker(settings, {'path': str(path), 'key_file': str(Path(settings['roots']['secrets']) / 'voiceprint.key'),
-                                   'apply': apply, 'override': override})
+                                   'apply': apply})
     require(result.returncode == 0, 'RESET_VOICEPRINT_FAILED')
     value = json.loads(result.stdout)
     require('error' not in value, 'RESET_VOICEPRINT_FAILED')
     clear_counts = value.get('clear_counts')
     require(value.get('partition_schema') == 'paios.rq102.voiceprint-partition.v2'
-            and isinstance(clear_counts, dict) and set(clear_counts) == ({'failures'} if override else {'fields'})
+            and isinstance(clear_counts, dict) and set(clear_counts) == {'fields'}
             and all(type(n) is int and n >= 0 for n in clear_counts.values()), 'RESET_VOICEPRINT_WORKER_VERSION')
     return value
 
@@ -42,7 +42,7 @@ def voice(path, settings, apply=False, override=False):
 def mixed_state(path, action, settings):
     if action == 'payment':
         return {'tables': sqlite_inventory(path, True, settings['state_dir'])}
-    return {'voiceprint': voice(path, settings, override=action == 'override')}
+    return {'voiceprint': voice(path, settings)}
 
 
 def roots_of(settings):
@@ -145,7 +145,7 @@ def inventory(settings, postgres=None, cold=None):
 def retained_hash(row):
     if row['action'] == 'keep':
         return row['sha256']
-    if row['action'] in ('voiceprint', 'override'):
+    if row['action'] == 'voiceprint':
         return {k: v for k, v in row['voiceprint'].items() if k.endswith('sha256') and k != 'clear_sha256'}
     if row['action'] == 'payment':
         return {t['table']: t['keep_sha256'] for t in row['tables']}

@@ -44,9 +44,7 @@ def prepare(body):
 
 
 def finalize(body):
-    _, name, definition, _, version = package_tool(body['tool_name'])
-    if version != body.get('package_digest'):
-        raise ValueError('CAPABILITY_FROZEN_VERSION_CHANGED')
+    _, name, definition, _, _ = package_tool(body['tool_name'])
     module = importlib.import_module(definition['args'][2])
     return module.finalize_call(name, body['args'], body['preparation']['resource'], body['result'])
 
@@ -54,14 +52,16 @@ def finalize(body):
 def execute(body):
     from tools.registry import registry
     cap, name, _, transport, version = package_tool(body['tool_name'])
-    if version != body.get('package_digest'):
-        raise ValueError('CAPABILITY_FROZEN_VERSION_CHANGED')
     context = body['consent']['context']
     # The authenticated platform freezes this call only after the existing gate succeeds.
     # Native messaging aliases keep the process' live reaction adapters.
     if version is None and cap['runtime']['server'] == 'messaging':
         transport = name
-    return registry.dispatch(transport, body['args'], task_id=body['task_id'],
+    args = body['args']
+    if cap['runtime']['server'] == 'wechat-mac' and 'chat_identity' in args:
+        args = {key: value for key, value in args.items() if key != 'chat_identity'}
+        args['recipient'] = body['args']['chat_identity']['display_name']
+    return registry.dispatch(transport, args, task_id=body['task_id'],
                              session_id=context['session_id'], tool_call_id=context['tool_call_id'],
                              api_request_id='')
 
@@ -85,10 +85,21 @@ def release_gate(body):
 
 
 def operation(name, body):
+    if name == 'send-directory':
+        from gateway.channel_directory import load_directory
+        from hermes_constants import get_hermes_home
+        return {'profile_home': str(get_hermes_home()), 'directory': load_directory()}
+    if name == 'package-list':
+        from hermes_cli.config import load_config
+        config = load_config()['personal_aios']
+        return {'tools': config['capability_tools'], 'managed_packages': config['managed_packages']}
     if name.startswith('package-'):
         from . import capability_packages
         return {'package-prepare': capability_packages.prepare, 'package-activate': capability_packages.activate,
                 'package-health': capability_packages.healthy}[name](body)
+    if name == 'resolve-send-recipient':
+        from .send_recipients import prepare_phone
+        return prepare_phone({'recipient': body['recipient'], 'task_type': 'send_message'})['consent']
     if name == 'native-message':
         from tools.send_message_tool import send_message_tool
         return json.loads(send_message_tool(body))

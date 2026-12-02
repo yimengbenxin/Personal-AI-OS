@@ -99,15 +99,31 @@ test('I5 speaker-evidence clause: owner check uses voiced carrier, pinned L5 ran
   assert.equal((await f.verifier.verifyInitiating('owner', initiating)).verdict, 'pass');
 });
 
-test('payment voice confirmation becomes stricter with its enrolled channel verified line',async t=>{
+test('payment voice confirmation respects its configured verified line',async t=>{
+  const f=await fixture(t,{policy:{thresholds:{owner_verified:.68}}}),engine=await f.options.engine(),probe=vector(0);
+  probe[0]=.66;probe[3]=Math.sqrt(1-.66**2);
+  const verifier=new VoiceprintPaymentVerifier({...f.options,engine:async()=>({...engine,embed:async()=>probe})});
+  const initiating=await f.record(pcm(1000,2400)),pay=await f.record(pcm(1000,640));
+  assert.equal((await verifier.verifyPay('owner',initiating,pay)).verdict,'uncertain');
+  probe[0]=.70;probe[3]=Math.sqrt(1-.70**2);
+  assert.equal((await verifier.verifyPay('owner',initiating,pay)).verdict,'pass');
+});
+
+test('confirmed call learning changes neither payment verification nor its threshold',async t=>{
   const f=await fixture(t),engine=await f.options.engine(),probe=vector(0);
   probe[0]=.66;probe[3]=Math.sqrt(1-.66**2);
   const verifier=new VoiceprintPaymentVerifier({...f.options,engine:async()=>({...engine,embed:async()=>probe})});
   const initiating=await f.record(pcm(1000,2400)),pay=await f.record(pcm(1000,640));
-  assert.equal((await verifier.verifyPay('owner',initiating,pay)).verdict,'pass');
-  await f.registry.enrollOwner({speaker_model:MODEL,channel:'glasses',mode:'add',
-    samples:Array.from({length:15},()=>({embedding:vector(0),speech_ms:2000})),at:AT});
-  assert.equal((await verifier.verifyPay('owner',initiating,pay)).verdict,'uncertain');
+  const before=await verifier.verifyPay('owner',initiating,pay);assert.equal(before.verdict,'pass');
+  for(let n=0;n<15;n++){
+    const sample=vector(0);sample[1+n%14]=.01+n*.0001;
+    const call=`confirmed-${n}`;
+    await f.registry.confirmDeviceOwner(sample,{speaker_model:MODEL,channel:'glasses',speech_ms:1500,
+      observed_at:new Date(T0+2000*n).toISOString(),trust_scope:{principal_id:'owner',device_id:'glasses'},learning_call_id:call});
+    await f.registry.sealCallLearning(call);
+  }
+  assert.deepEqual(await verifier.verifyPay('owner',initiating,pay),before);
+  assert.equal((await f.verifier.verifyInitiating('owner',await f.record(pcm(4000,2400)))).verdict,'uncertain');
 });
 
 for (const stage of ['initiating', 'combined'] as const) test(`payment rejects learned call-only identity at ${stage} verification`, async t => {
@@ -352,26 +368,6 @@ test('payment long initiating speech uses shared bounded windows without losing 
   assert.deepEqual(f.embedded.map(s => s.length), [48000, 48000, 48000, 32192, 32192, 10240, 34240]);
   assert.equal(f.embedded.slice(0, 5).reduce((n, s) => n + s.length, 0), 13024 * 16);
   assert.ok(f.embedded.every(s => s.length <= SPEAKER_WINDOW_SAMPLES));
-});
-
-test('owner override makes payment voice verification unavailable, including activation during verification', async t => {
-  const f = await fixture(t), initiating = await f.record(pcm(1000, 3200)), pay = await f.record(pcm(1000, 640));
-  let active = true;
-  const options = {...f.options, owner_override_active: async () => active};
-  const verifier = new VoiceprintPaymentVerifier(options);
-  assert.equal((await verifier.verifyInitiating('owner', initiating)).verdict, 'unavailable');
-  assert.equal((await verifier.verifyPay('owner', initiating, pay)).verdict, 'unavailable');
-  assert.equal(f.reads.length, 0);
-  active = false;
-  let resume!: () => void, entered!: () => void;
-  const began = new Promise<void>(r => {entered = r;});
-  const pending = new Promise<void>(r => {resume = r;});
-  const racing = new VoiceprintPaymentVerifier({...options, engine: async () => {
-    entered(); await pending; return f.options.engine();
-  }});
-  const result = racing.verifyPay('owner', initiating, pay);await began;
-  active = true;resume();
-  assert.equal((await result).verdict, 'unavailable');
 });
 
 test('retired model activation drops in-flight payment scores', async t => {

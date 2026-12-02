@@ -52,7 +52,6 @@ actor FakeDesktopControl: DesktopControl {
         if reason != .screenShare { state.reasons.removeAll() }
     }
     func pauseState() async -> PauseState { state }
-    func resetTrashConsent() async throws {}
     func audit(before: Date?, limit: Int) async throws -> [AuditEntry] { [] }
     func undo(_ entry: AuditEntry.ID) async throws {}
     nonisolated func subscribe() -> AsyncStream<DesktopEvent> { AsyncStream { $0.finish() } }

@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import CoreGraphics
@@ -115,6 +116,36 @@ final class NativeToolsTests: XCTestCase {
             }
             do { _ = try await extraction.value; XCTFail("Expected extract read cancellation") } catch is CancellationError { }
             XCTAssertEqual(lseek(fd, 0, SEEK_CUR), 3)
+        }
+    }
+
+    func testScreenshotOCRThroughAuthorizedDesktopTool() async throws {
+        try await TestDesktop.fixture { desktop, _, root in
+            let folder = root.appendingPathComponent("screens")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let grant = try await desktop.authorize(folder: folder, write: false)
+            for (phase, label) in [("before", "DRAFT"), ("after", "SENT")] {
+                let file = folder.appendingPathComponent(phase + ".png")
+                let image = try XCTUnwrap(CGContext(data: nil, width: 1200, height: 420, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                image.setFillColor(CGColor(gray: 1, alpha: 1)); image.fill(CGRect(x: 0, y: 0, width: 1200, height: 420))
+                image.setFillColor(CGColor(gray: 0, alpha: 1))
+                for (index, text) in ["CHAT SAMPLE 8246", label + " 7392"].enumerated() {
+                    image.textPosition = CGPoint(x: 60, y: 290 - index * 150)
+                    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                        NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 72, nil)]))
+                    CTLineDraw(line, image)
+                }
+                let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(image.makeImage()))
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: file)
+                let result = try await desktop.call(id: .string(phase), name: "extract_text", arguments: ["path": .string(file.path)])
+                let recognized = try XCTUnwrap(result.objectValue?["structuredContent"]?.objectValue?["text"]?.stringValue)
+                XCTAssertTrue(recognized.contains("8246")); XCTAssertTrue(recognized.contains("7392"))
+                XCTAssertTrue(recognized.contains(label))
+            }
+            try await desktop.remove(folder: grant.id)
+            let refused = try await desktop.call(id: "revoked", name: "extract_text", arguments: ["path": .string(folder.appendingPathComponent("before.png").path)])
+            XCTAssertEqual(TestDesktop.code(refused), "GUARD_PATH_NOT_AUTHORIZED")
         }
     }
 

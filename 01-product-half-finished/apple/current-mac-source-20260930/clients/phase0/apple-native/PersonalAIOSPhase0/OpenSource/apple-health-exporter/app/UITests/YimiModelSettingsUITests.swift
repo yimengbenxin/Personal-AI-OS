@@ -15,51 +15,47 @@ final class YimiModelSettingsUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["模型与密钥"].waitForExistence(timeout: 10))
     }
 
-    func testReadUsageAndFrozenBudgetReviewWithoutMutation() {
-        XCTAssertTrue(app.staticTexts["已保存版本"].waitForExistence(timeout: 20))
+    func testHomeShowsFiveSectionsWithoutTechnicalDetails() {
+        for title in ["主脑", "通话", "子代理", "服务商", "用量"] {
+            let label = app.staticTexts[title].firstMatch
+            if !label.isHittable { app.swipeUp() }
+            XCTAssertTrue(label.waitForExistence(timeout: 10))
+        }
+        XCTAssertFalse(app.staticTexts["已保存版本"].exists)
         shot("settings-loaded")
-        app.staticTexts["用量与提醒"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["已知费用"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["估算费用"].exists)
-        let review = app.buttons["查看策略更改"].firstMatch
-        if !review.isHittable { app.swipeUp() }
-        XCTAssertTrue(review.isEnabled); review.tap()
-        XCTAssertTrue(app.navigationBars["确认更改"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.staticTexts["已读取分页"].exists)
-        let payload = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "pause_on_limit")).firstMatch
-        if !payload.isHittable { app.swipeUp() }
-        XCTAssertTrue(payload.exists)
-        shot("frozen-budget")
-        app.buttons["modelSettings.review.cancel"].tap()
-        XCTAssertFalse(app.navigationBars["确认更改"].exists)
     }
 
-    func testKeyInputClearsAfterPrepareAndNeverCommitsTheProbeKey() throws {
-        try XCTSkipUnless(environment["YIMI_MODEL_SETTINGS_PROVIDER_ID"] != nil, "Choose the exact provider to inspect")
-        let provider = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_PROVIDER_ID"])
-        let entry = app.descendants(matching: .any)["modelSettings.provider." + provider].firstMatch
-        if !entry.isHittable { app.swipeUp() }
-        XCTAssertTrue(entry.waitForExistence(timeout: 10)); entry.tap()
-        let field = app.secureTextFields["model-settings-key"]
-        if !field.isHittable { app.swipeUp() }
-        XCTAssertTrue(field.exists)
-        field.tap(); field.typeText("ui-probe-not-a-real-api-key")
-        let prepare = app.buttons["查看密钥更改"].firstMatch
-        if !prepare.isHittable { app.swipeUp() }
-        prepare.tap()
-        XCTAssertTrue(app.navigationBars["确认更改"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ui-probe-not-a-real-api-key")).firstMatch.exists)
-        app.buttons["modelSettings.review.cancel"].tap()
-        XCTAssertNotEqual(field.value as? String, "ui-probe-not-a-real-api-key")
-        XCTAssertTrue((field.value as? String ?? "").isEmpty || field.value as? String == "填写新密钥")
-        shot("key-cleared-after-cancel")
+    func testThreePickersReachReviewWithoutSaving() throws {
+        try XCTSkipUnless(environment["YIMI_MODEL_SETTINGS_PICKERS"] == "1", "Lead runs picker acceptance only")
+        let textProvider = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_TEXT_PROVIDER"])
+        let textModel = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_TEXT_MODEL"])
+        let effort = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_EFFORT"])
+        let callProvider = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_CALL_PROVIDER"])
+        let callModel = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_CALL_MODEL"])
+        let voice = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_VOICE"])
+        for role in ["brain", "call", "delegation"] {
+            let prefix = "modelSettings.route." + role
+            for (field, choice) in [("provider", role == "call" ? callProvider : textProvider),
+                                    ("model", role == "call" ? callModel : textModel),
+                                    ("option", role == "call" ? voice : effort)] {
+                let picker = app.descendants(matching: .any)[prefix + "." + field].firstMatch
+                for _ in 0..<5 where !picker.isHittable { app.swipeUp() }
+                XCTAssertTrue(picker.waitForExistence(timeout: 20)); XCTAssertTrue(picker.isEnabled); picker.tap()
+                let button = app.buttons[choice].firstMatch
+                let item = button.waitForExistence(timeout: 3) ? button : app.staticTexts[choice].firstMatch
+                XCTAssertTrue(item.waitForExistence(timeout: 10)); item.tap()
+            }
+            let review = app.navigationBars["确认更改"]
+            XCTAssertTrue(review.waitForExistence(timeout: 20)); shot(role + "-picker-review")
+            app.buttons["modelSettings.review.cancel"].tap()
+            XCTAssertTrue(review.waitForNonExistence(timeout: 10))
+        }
     }
 
     func testResumeWithUnavailableBrain() throws {
         try XCTSkipUnless(environment["YIMI_MODEL_SETTINGS_MUTATE"] == "1" && environment["YIMI_MODEL_SETTINGS_BRAIN_UNAVAILABLE"] == "1",
                           "Prepare paused work and an unavailable brain to verify a signed resume")
-        app.staticTexts["用量与提醒"].firstMatch.tap()
-        let resume = app.buttons["model-settings-resume"]
+        let resume = app.buttons["modelSettings.usage.resume"]
         if !resume.isHittable { app.swipeUp() }
         XCTAssertTrue(resume.waitForExistence(timeout: 10)); XCTAssertTrue(resume.isEnabled)
         shot("brain-unavailable-resume-available")
@@ -67,8 +63,7 @@ final class YimiModelSettingsUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["确认更改"].waitForExistence(timeout: 15))
         app.buttons["modelSettings.review.confirm"].tap()
         // The owner completes real Face ID; the test never injects a biometric result.
-        let receipt = app.staticTexts["已恢复，暂停的工作会自动继续"]
-        XCTAssertTrue(receipt.waitForExistence(timeout: 60))
+        XCTAssertTrue(app.navigationBars["确认更改"].waitForNonExistence(timeout: 60))
         shot("resume-receipt")
     }
 
@@ -76,7 +71,8 @@ final class YimiModelSettingsUITests: XCTestCase {
         try XCTSkipUnless(environment["YIMI_MODEL_SETTINGS_MUTATE"] == "1", "Explicit lead mutation run only")
         let deviceID = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_MAC_ID"])
         let fingerprint = try XCTUnwrap(environment["YIMI_MODEL_SETTINGS_MAC_FINGERPRINT"])
-        app.staticTexts["授权 Mac"].firstMatch.tap()
+        app.buttons["更多设置"].tap()
+        app.buttons["授权 Mac"].firstMatch.tap()
         let authorize = app.buttons["modelSettings.authorize." + deviceID]
         if !authorize.isHittable { app.swipeUp() }
         XCTAssertTrue(authorize.waitForExistence(timeout: 20))

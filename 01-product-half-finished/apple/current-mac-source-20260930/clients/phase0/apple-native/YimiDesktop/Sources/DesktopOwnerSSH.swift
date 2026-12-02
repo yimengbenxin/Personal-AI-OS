@@ -12,6 +12,8 @@ import Security
         struct Relay: Decodable { let server_addr: String, token: String, proxy_name: String, secret_key: String; let server_port: Int }
     }
     let directory: URL
+    /// Six failed calls span about half a minute of backoff (0.5+1+2+4+8 s minimum before the sixth).
+    static let visibleOutageFailures = 6
     var auditURL: URL { directory.appendingPathComponent("commands.jsonl") }
     func acceptTrustedHistoryEpoch(_ epoch: String) async throws {
         let marker = directory.appendingPathComponent("history-epoch")
@@ -40,9 +42,10 @@ import Security
         self.directory = directory; self.session = session; self.revocations = revocations; self.sleep = sleep
         embedded = EmbeddedCUA(directory: directory)
     }
-    func update(pairing: RealtimeDevicePairing?, paused: Bool, report: @escaping (String) -> Void) {
+    /// Reports nil once provisioning succeeds, so the owner's screen drops a message that no longer holds.
+    func update(pairing: RealtimeDevicePairing?, paused: Bool, report: @escaping (String?) -> Void) {
         lease?.cancel()
-        do { try stop() } catch { report(error.localizedDescription); return }
+        do { try stop() } catch { report(DesktopUserFacingError.message(error)); return }
         guard let pairing else { return }
         do { if try hasPendingRevocation(pairing) { return } }
         catch { report(DesktopUserFacingError.message(error)); return }
@@ -63,24 +66,39 @@ import Security
                 }
                 let host = try String(contentsOf: key.appendingPathExtension("pub"), encoding: .utf8)
                     .split(whereSeparator: \.isWhitespace).prefix(2).joined(separator: " ")
+                let scopeFile = directory.appendingPathComponent("exec-scope-" + pairing.deviceID)
+                if !FileManager.default.fileExists(atPath: scopeFile.path) {
+                    let value = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    try Data(value.utf8).write(to: scopeFile, options: .atomic)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scopeFile.path)
+                }
+                let scopeIdentity = try String(contentsOf: scopeFile, encoding: .utf8)
+                guard scopeIdentity.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                // A network switch drops a call or two; retry on the shared backoff and show only an outage that
+                // outlasts about half a minute of retries (the owner reads a passing blip as a bug).
+                var failures = 0
                 while !Task.isCancelled {
                     do {
-                        let data = try await request(pairing, action: "provision", body: ["ssh_user": NSUserName(), "home": FileManager.default.homeDirectoryForCurrentUser.path, "host_public_key": host])
+                        let data = try await request(pairing, action: "provision", body: ["ssh_user": NSUserName(), "home": FileManager.default.homeDirectoryForCurrentUser.path, "host_public_key": host, "exec_scope_identity": scopeIdentity])
                         try Task.checkCancellation()
                         let provision = try JSONDecoder().decode(Provision.self, from: data)
                         guard provision.schema == "paios.owner-mac-ssh.v1", provision.device_id == pairing.deviceID,
                               provision.authorized_key.hasPrefix("ssh-ed25519 "), !provision.authorized_key.contains("\n") else { throw CocoaError(.fileReadCorruptFile) }
                         if provision.paused { try stop() }
-                        else if children.isEmpty { try start(provision) }
+                        else if children.isEmpty { try start(provision, scopeIdentity: scopeIdentity) }
                         else if children.contains(where: { !$0.isRunning }) || embedded.failed { throw CocoaError(.executableRuntimeMismatch) }
-                    } catch let error as URLError where error.code != .cancelled { report("Mac 账户连接：" + error.localizedDescription) }
-                    catch let error as NSError where error.domain == "OwnerMacSSH" && [502, 503, 504].contains(error.code) { report("Mac 账户连接：" + error.localizedDescription) }
-                    try await Task.sleep(for: .seconds(30))
+                        failures = 0; report(nil)
+                    } catch let error as URLError where error.code != .cancelled { failures += 1 }
+                    catch let error as NSError where error.domain == "OwnerMacSSH" && [502, 503, 504].contains(error.code) { failures += 1 }
+                    if failures >= Self.visibleOutageFailures { report("电脑操作暂时连不上，依米正在自动重连。") }
+                    try await self.sleep(failures == 0 ? .seconds(30) : AssistantReconnectBackoff.delay(attempt: failures - 1))
                 }
             } catch is CancellationError {} catch let error as URLError where error.code == .cancelled {} catch {
                 guard !Task.isCancelled else { return }
-                do { try stop() } catch { report(error.localizedDescription) }
-                report("Mac 账户连接不可用：" + error.localizedDescription)
+                do { try stop() } catch { report(DesktopUserFacingError.message(error)) }
+                report("电脑操作不可用：" + DesktopUserFacingError.message(error))
             }
         }
     }
@@ -151,7 +169,7 @@ import Security
         guard response.statusCode == 200 else { throw NSError(domain: "OwnerMacSSH", code: response.statusCode, userInfo: [NSLocalizedDescriptionKey: "账户连接请求失败（HTTP \(response.statusCode)）"]) }
         return data
     }
-    private func start(_ config: Provision) throws {
+    private func start(_ config: Provision, scopeIdentity: String) throws {
         if UserDefaults.standard.bool(forKey: "desktop.embeddedCUAEnabled") { try embedded.start() }
         var socketFD = socket(AF_INET, SOCK_STREAM, 0); defer { if socketFD >= 0 { close(socketFD) } }
         var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET)
@@ -177,7 +195,7 @@ import Security
             "PidFile none", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
             "UsePAM no", "StrictModes yes", "AllowUsers \(NSUserName())",
             "AllowTcpForwarding local", "PermitOpen 127.0.0.1:\(AndroidVirtualDevice.adbPort)", "GatewayPorts no", "AllowStreamLocalForwarding no", "PermitTTY no",
-            "ForceCommand '\(helper.replacingOccurrences(of: "'", with: "'\"'\"'"))' '\(auditURL.path.replacingOccurrences(of: "'", with: "'\"'\"'"))'"
+            "ForceCommand '\(helper.replacingOccurrences(of: "'", with: "'\"'\"'"))' '\(auditURL.path.replacingOccurrences(of: "'", with: "'\"'\"'"))' '\(scopeIdentity)'"
         ].joined(separator: "\n") + "\n")
         let relay = config.relay
         let frp: [String: Any] = [
@@ -190,15 +208,20 @@ import Security
         try write("frpc.json", String(decoding: JSONSerialization.data(withJSONObject: frp), as: UTF8.self))
         close(socketFD); socketFD = -1
         children.append(try supervise("/usr/sbin/sshd", ["-D", "-e", "-f", directory.appendingPathComponent("sshd_config").path]))
-        children.append(try supervise(Bundle.main.resourceURL!.appendingPathComponent("frpc").path, ["-c", directory.appendingPathComponent("frpc.json").path]))
+        children.append(try supervise(Bundle.main.resourceURL!.appendingPathComponent("frpc").path, ["-c", directory.appendingPathComponent("frpc.json").path], environment: Self.directEnvironment()))
     }
-    private func supervise(_ path: String, _ arguments: [String]) throws -> Process {
+    // frpc reaches the relay in Beijing; the system proxy it would inherit detours the tunnel abroad.
+    static func directEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        environment.filter { !$0.key.lowercased().hasSuffix("_proxy") }
+    }
+    private func supervise(_ path: String, _ arguments: [String], environment: [String: String]? = nil) throws -> Process {
         let process = Process(), pipe = Pipe()
         guard fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) != -1 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno)!)
         }
         process.executableURL = Bundle.main.resourceURL!.appendingPathComponent("owner-ssh-audit")
         process.arguments = ["--supervise", path] + arguments
+        process.environment = environment
         process.standardInput = pipe; process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.standardError
         try process.run()

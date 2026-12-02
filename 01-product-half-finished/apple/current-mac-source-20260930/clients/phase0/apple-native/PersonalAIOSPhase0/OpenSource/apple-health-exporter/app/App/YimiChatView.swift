@@ -16,22 +16,12 @@ struct YimiChatView: View {
     @State private var decidingRecovery = false
     @State private var recoveringEventID: String?
     @State private var expandedCalls: Set<String> = []
-    @State private var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+    @State private var scroll = YimiChatScrollState()
     @State private var window = YimiChatWindow()
-    @State private var dragging = false
-    @State private var historyDragBegan = false
-    @State private var lastMetrics: YimiChatScrollState.Metrics?
     @State private var contentHeight: CGFloat = 0
     @FocusState private var focused: Bool
 
     private func updateScroll(_ metrics: YimiChatScrollState.Metrics) {
-        if dragging, let previous = lastMetrics, metrics.top != previous.top,
-           abs(metrics.height - previous.height) < 1, metrics.viewport == previous.viewport {
-            let older = scroll.drag(towardHistory: metrics.top > previous.top, began: !historyDragBegan)
-            historyDragBegan = true
-            if older { loadOlder() }
-        }
-        lastMetrics = metrics
         if scroll.update(metrics) { loadOlder() }
         contentHeight = metrics.height
 #if DEBUG
@@ -39,28 +29,17 @@ struct YimiChatView: View {
 #endif
     }
 
-    private func updateScrollPhase(_ interacting: Bool) {
-        if interacting {
-            if !dragging { historyDragBegan = false }
-            dragging = true
-        } else if dragging {
-            dragging = false
-            if historyDragBegan { scroll.endDrag() }
-        }
-    }
-
     var body: some View {
         let all = conversation.chatItems
-        let items = window.rows(all)
-        let rows = YimiChatRow.build(items)
-        let activityLayout = YimiActivityLayout(items: all, activities: vm.activities, consumer: vm.centralSnapshot)
+        let rows = conversation.chatRows(window)
+        let activityLayout = conversation.activityLayout
         GeometryReader { geometry in
             ScrollViewReader { proxy in
             let viewport = geometry.size.height
             ScrollView {
                 // Historical replies can contain tens of thousands of characters. Keep them out of eager layout.
                 LazyVStack(spacing: 10, pinnedViews: .sectionHeaders) {
-                    if items.isEmpty {
+                    if all.isEmpty {
                         Text("和依米说点什么吧")
                             .font(.system(size: 14)).foregroundStyle(Yimi.ink3)
                             .padding(.top, 40)
@@ -114,6 +93,7 @@ struct YimiChatView: View {
                         ForEach(vm.payment.approvals) { approval in YimiPaymentApprovalCard(payment: vm.payment, approval: approval) }
                         if let error = vm.payment.error { Text(error).font(.system(size: 13)).foregroundStyle(Yimi.danger) }
                     }
+                    ForEach(vm.payment.externalCheckouts) { YimiExternalCheckoutCard(card: $0) }
                     ForEach(vm.voiceConfirmations) { item in
                         YimiConfirmCard(item: item, confirming: vm.confirmingVoice.contains(item.id) || vm.authenticatingVoice.contains(item.id)) { choice in
                             Task { if !(await vm.confirmVoice(item.id, choice: choice)) { ui.show(vm.lastError ?? "没确认上") } }
@@ -121,38 +101,33 @@ struct YimiChatView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     if let card = vm.questionCard {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            if card.deadline > context.date {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    Text(card.question ?? "请选择").font(.system(size: 16, weight: .semibold)).foregroundStyle(Yimi.ink)
-                                    ForEach(card.options) { option in
-                                        Button {
-                                            guard !sending, card.deadline > Date() else { return }
-                                            sending = true
-                                            Task {
-                                                if await vm.answerQuestion(cardID: card.id, optionID: option.id) { selectedCardID = card.id }
-                                                sending = false
-                                            }
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(option.label + (option.recommended ? " · 推荐" : "")).font(.system(size: 15, weight: .semibold))
-                                                ForEach(option.lines.indices, id: \.self) { Text(option.lines[$0]).font(.system(size: 14)).foregroundStyle(Yimi.ink2) }
-                                            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                        }
-                                        .buttonStyle(.plain).foregroundStyle(Yimi.klein)
-                                        .disabled(sending || selectedCardID == card.id || !vm.canAcceptPrompt)
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(card.question ?? "请选择").font(.system(size: 16, weight: .semibold)).foregroundStyle(Yimi.ink)
+                            ForEach(card.options) { option in
+                                Button {
+                                    sending = true
+                                    Task {
+                                        if await vm.answerQuestion(cardID: card.id, optionID: option.id) { selectedCardID = card.id }
+                                        sending = false
                                     }
-                                    Button("去千问里自己看") { showQwenInstructions.toggle() }.tint(Yimi.klein)
-                                    if showQwenInstructions {
-                                        Text("请手动打开千问，登录执行手机的同一账号，进入「生活帮手」的同一对话查看店铺卡片。")
-                                            .font(.system(size: 14)).foregroundStyle(Yimi.ink2)
-                                    }
-                                    if selectedCardID == card.id { Text("已告诉依米你的选择").font(.system(size: 13)).foregroundStyle(Yimi.ink2) }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(option.label + (option.recommended ? " · 推荐" : "")).font(.system(size: 15, weight: .semibold))
+                                        ForEach(option.lines.indices, id: \.self) { Text(option.lines[$0]).font(.system(size: 14)).foregroundStyle(Yimi.ink2) }
+                                    }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 }
-                                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.card))
+                                .buttonStyle(.plain).foregroundStyle(Yimi.klein)
+                                .disabled(sending || selectedCardID == card.id || !vm.canAcceptPrompt)
                             }
+                            Button("去千问里自己看") { showQwenInstructions.toggle() }.tint(Yimi.klein)
+                            if showQwenInstructions {
+                                Text("请手动打开千问，登录执行手机的同一账号，进入「生活帮手」的同一对话查看店铺卡片。")
+                                    .font(.system(size: 14)).foregroundStyle(Yimi.ink2)
+                            }
+                            if selectedCardID == card.id { Text("已告诉依米你的选择").font(.system(size: 13)).foregroundStyle(Yimi.ink2) }
                         }
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.card))
                         .id(card.id)
                     }
                     if vm.promptState == .submitting || vm.promptState == .partial, conversation.last?.kind == .me {
@@ -176,18 +151,16 @@ struct YimiChatView: View {
             .accessibilityValue(ui.chatOpenLayoutSeconds.map { String($0) } ?? "")
 #endif
             // Observe the scroll view's own pan; another DragGesture competes with native swipe-back.
-            .modifier(YimiHistoryTracking(phaseChanged: updateScrollPhase, dragged: { towardHistory, began in
-                if scroll.drag(towardHistory: towardHistory, began: began) { loadOlder() }
-            }, ended: { scroll.endDrag() }))
+            .modifier(YimiHistoryTracking { if $0 { scroll.beginInteraction() } else { scroll.endInteraction() } })
             .onAppear { scrollToRequest(proxy) }
             .onChange(of: vm.notificationOpenRevision) { _, _ in scrollToRequest(proxy) }
             .onChange(of: ui.chatScrollRequest) { _, _ in scrollToRequest(proxy) }
             // A sliding history window can append equal-height rows. Follow both identity and size changes
-            // while pinned; reading older history keeps its position.
+            // while pinned; the owner's scrolling (keyboard dismissal included) and reading older history are never pinned.
             .onChange(of: contentHeight) { _, _ in followLatest(proxy) }
             .onChange(of: viewport) { _, _ in followLatest(proxy) }
             .onChange(of: focused) { _, _ in followLatest(proxy) }
-            .onChange(of: items.last?.id) { _, _ in followLatest(proxy) }
+            .onChange(of: all.last?.id) { _, _ in followLatest(proxy) }
             .onChange(of: conversation.sendRevision) { _, _ in showLatest(proxy) }
             }
         }
@@ -279,7 +252,7 @@ struct YimiChatView: View {
            let id = String(path.dropFirst()).removingPercentEncoding {
             scroll.readingHistory()
             let target = url.host == "care" ? "her-" + id : id
-            let section = YimiChatRow.build(window.rows(conversation.chatItems)).compactMap { row -> YimiCallSection? in
+            let section = conversation.chatRows(window).compactMap { row -> YimiCallSection? in
                 if case .call(let section) = row, section.members.contains(where: { $0.id == target }) { return section }
                 return nil
             }.first
@@ -315,6 +288,7 @@ struct YimiChatView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     if item.isVoiceInput { Image(systemName: "mic.fill").font(.system(size: 12)).accessibilityLabel("语音") }
                     YimiBoundedText(text: item.text) { fullText = YimiFullText(id: item.id, text: item.text) }
+                        .accessibilityIdentifier("yimi.message.me#\(item.activityProcessedEventID(consumer: vm.centralSnapshot) ?? "unknown")#\(item.id)")
                 }
                     .font(.system(size: 16)).foregroundStyle(Yimi.ground)
                     .padding(.horizontal, 14).padding(.vertical, 10)
@@ -352,7 +326,7 @@ struct YimiChatView: View {
 
     @ViewBuilder
     private func assistantContent(_ item: YimiItem) -> some View {
-        let content = item.replyContent
+        let content = conversation.replyContent(item)
         VStack(alignment: .leading, spacing: 10) {
             if let qr = content.qr {
                 let image = UIImage(cgImage: qr)
@@ -364,6 +338,7 @@ struct YimiChatView: View {
             }
             if !content.text.isEmpty {
                 YimiBoundedText(text: content.text) { fullText = YimiFullText(id: item.id, text: content.text) }
+                    .accessibilityIdentifier("yimi.message.her#\(item.processedEventID ?? "unknown")#\(item.id)#\(item.isFinalReply(consumer: vm.centralSnapshot) ? "final" : "partial")")
             }
         }
     }
@@ -549,59 +524,57 @@ struct TypingDots: View {
     }
 }
 
-/// One pending "确认是我": what was heard, how long it can still be answered, and the tap. It disappears when it
-/// expires (and when central's next snapshot no longer lists it).
+/// One pending confirmation; central removes it after the decision.
 struct YimiConfirmCard: View {
     let item: CentralVoiceConfirmation
     let confirming: Bool
     let confirm: (CentralVoiceConfirmationChoice?) -> Void
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let left = Int(item.deadline.timeIntervalSince(context.date).rounded(.up))
-            if left > 0 {
-                HStack(spacing: 12) {
-                    Image(systemName: item.isNativeApproval ? "hand.raised" : "person.wave.2").font(.system(size: 19, weight: .medium)).foregroundStyle(Yimi.klein)
-                        .frame(width: 40, height: 40).background(Yimi.surface, in: Circle())
-                    VStack(alignment: .leading, spacing: 3) {
-                        if item.isNativeApproval {
-                            Text(item.text ?? "").font(.system(size: 15, weight: .semibold)).foregroundStyle(Yimi.ink)
-                        } else {
-                            Text("刚才这句不太确定是你说的").font(.system(size: 15, weight: .semibold)).foregroundStyle(Yimi.ink)
-                            Text("确认时需要 Face ID").font(.system(size: 12)).foregroundStyle(Yimi.ink3)
-                        }
-                        if !item.isNativeApproval, let text = item.text, !text.isEmpty {
-                            Text("「" + text + "」").font(.system(size: 13)).foregroundStyle(Yimi.ink2).lineLimit(2)
-                        }
-                        Text("\(left) 秒内可确认").font(.system(size: 12).monospacedDigit()).foregroundStyle(Yimi.ink3)
-                    }
-                    Spacer(minLength: 0)
-                    if item.isNativeApproval {
-                        VStack(spacing: 8) {
-                            Button("同意") { confirm(.approve) }
-                            Button("不允许") { confirm(.deny) }
-                        }
-                        .buttonStyle(.bordered).disabled(confirming)
+        HStack(spacing: 12) {
+            Image(systemName: item.isNativeApproval ? "hand.raised" : "person.wave.2").font(.system(size: 19, weight: .medium)).foregroundStyle(Yimi.klein)
+                .frame(width: 40, height: 40).background(Yimi.surface, in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                if item.isNativeApproval {
+                    Text(item.text ?? "").font(.system(size: 15, weight: .semibold)).foregroundStyle(Yimi.ink)
+                } else {
+                    Text("刚才这句不太确定是你说的").font(.system(size: 15, weight: .semibold)).foregroundStyle(Yimi.ink)
+                    Text("确认时需要 Face ID").font(.system(size: 12)).foregroundStyle(Yimi.ink3)
+                }
+                if !item.isNativeApproval, let text = item.text, !text.isEmpty {
+                    Text("「" + text + "」").font(.system(size: 13)).foregroundStyle(Yimi.ink2).lineLimit(2)
+                }
+            }
+            Spacer(minLength: 0)
+            if item.isNativeApproval {
+                VStack(spacing: 8) {
+                    if confirming {
+                        ProgressView("正在处理").font(.system(size: 12))
                     } else {
-                        Button { confirm(nil) } label: {
-                            ZStack {
-                                Text("确认是我").opacity(confirming ? 0 : 1)
-                                if confirming { ProgressView().tint(.white) }
-                            }
-                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 14).frame(height: 34)
-                            .background(Yimi.klein, in: Capsule())
-                        }
-                        .buttonStyle(PressScale())
-                        .disabled(confirming)
-                        .accessibilityLabel("确认是我说的")
-                        .accessibilityIdentifier("voice-identity-confirm-" + item.id)
+                        Button("同意") { confirm(.approve) }
+                        Button("不允许") { confirm(.deny) }
                     }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 12)
-                .background(Yimi.tint, in: RoundedRectangle(cornerRadius: Yimi.Radius.card, style: .continuous))
+                .buttonStyle(.bordered)
+            } else {
+                Button { confirm(nil) } label: {
+                    ZStack {
+                        Text("确认是我").opacity(confirming ? 0 : 1)
+                        if confirming { ProgressView().tint(.white) }
+                    }
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 14).frame(height: 34)
+                    .background(Yimi.klein, in: Capsule())
+                }
+                .buttonStyle(PressScale())
+                .disabled(confirming)
+                .accessibilityLabel("确认是我说的")
+                .accessibilityIdentifier("voice-identity-confirm-" + item.id)
             }
         }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Yimi.tint, in: RoundedRectangle(cornerRadius: Yimi.Radius.card, style: .continuous))
+        .accessibilityIdentifier("yimi.confirmation.\(item.id)")
     }
 }
 
@@ -617,25 +590,23 @@ struct YimiCareCard: View {
     }
 }
 
-/// iOS 18 reports scrolling directly. Earlier releases need the existing gesture observation.
+/// Reports whether the owner is scrolling the list. iOS 18 reports the scroll phase, including the momentum a flick
+/// starts; earlier releases observe the finger only.
 private struct YimiHistoryTracking: ViewModifier {
-    let phaseChanged: (Bool) -> Void
-    let dragged: (Bool, Bool) -> Void
-    let ended: () -> Void
+    let scrolling: (Bool) -> Void
     @State private var dragging = false
 
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.onScrollPhaseChange { _, phase in
-                phaseChanged(phase == .interacting)
+                scrolling(phase == .interacting || phase == .decelerating)
             }
         } else {
-            content.simultaneousGesture(DragGesture().onChanged { value in
-                dragged(value.translation.height > abs(value.translation.width), !dragging)
-                dragging = true
+            content.simultaneousGesture(DragGesture().onChanged { _ in
+                if !dragging { dragging = true; scrolling(true) }
             }.onEnded { _ in
                 dragging = false
-                ended()
+                scrolling(false)
             })
         }
     }

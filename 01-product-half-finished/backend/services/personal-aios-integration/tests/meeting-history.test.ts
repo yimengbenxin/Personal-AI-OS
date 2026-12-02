@@ -20,7 +20,7 @@ test('meeting history discovery happens once, then live reads stay within their 
 
 test('idle meeting ticks do not publish timestamp-only snapshots or duplicate deck pages',async t=>{
   const f=await meetingFixture(t);
-  for(let n=0;n<4;n++){f.advance(100);f.snapshot.captured_at=new Date(f.now()).toISOString();await f.service.tick();}
+  for(let n=0;n<4;n++){f.advance(100);f.snapshot.observed_at=new Date(f.now()).toISOString();await f.service.tick();}
   assert.equal(f.actions.filter(action=>action==='presentation_snapshot').length,0);
   assert.deepEqual(await f.storage.list('meeting-snapshots'),[]);
   const read=await f.call('read_deck',{});
@@ -34,12 +34,12 @@ for(const root of ['plan','unknown operation'] as const)test(`ended meeting recl
   f.snapshot.slide_id='slide:1';f.snapshot.slide_number=1;
   f.ports.invoke=async(binding,action,args,signal)=>action==='presentation_snapshot'?{
     ...to_mcp_result(succeeded({content:[{key:'slide_snapshot',text:canonical(f.snapshot),provenance:'observed'},
-      {key:'deck_outline',text:canonical({version:1,target:f.target,deck_revision:f.snapshot.deck_revision,captured_at:f.snapshot.captured_at,
+      {key:'deck_outline',text:canonical({version:1,target:f.target,deck_revision:f.snapshot.deck_revision,observed_at:f.snapshot.observed_at,
         source:'document_tree',slides:[{slide_id:f.snapshot.slide_id,slide_number:1,elements:f.snapshot.elements}]}),provenance:'observed'}]})),
     content:[{type:'image',mimeType:'image/jpeg',data:f.image.toString('base64')}]} as any:invoke(binding,action,args,signal);
   const plan=await f.plan(),snapshots=await f.storage.list('meeting-snapshots'),pages=await f.storage.list('meeting-pages');
   assert.equal(snapshots.length,1);assert.equal(pages.length,1);
-  for(let n=0;n<3;n++){f.advance(100);f.snapshot.captured_at=new Date(f.now()).toISOString();await f.call('read_deck',{});}
+  for(let n=0;n<3;n++){f.advance(100);f.snapshot.observed_at=new Date(f.now()).toISOString();await f.call('read_deck',{});}
   assert.equal((await f.storage.list('meeting-snapshots')).length,4);
   if(root==='unknown operation'){
     await f.approve();f.disconnectDuringWrite();

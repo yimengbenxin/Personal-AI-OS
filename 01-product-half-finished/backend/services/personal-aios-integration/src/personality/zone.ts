@@ -2,7 +2,7 @@ import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {canonical, check, ContractError, digest} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import {receipt, to_mcp_result} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {PERSONALITY_LIMIT, preferenceHeading, preferenceFrame, validatePreferences} from './preferences.ts';
 

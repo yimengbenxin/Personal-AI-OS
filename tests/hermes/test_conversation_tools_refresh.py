@@ -48,7 +48,7 @@ def test_resume_preserves_conversation_tools_and_keeps_execution_refresh(monkeyp
             assert operation == 'model'
             assert body['api_mode'] == 'chat_completions'
             return {'tools': conversation_tools if conversation_only else body['tools'],
-                    'report': {'model_view': '', 'deferred_count': 0}}
+                    'report': {'model_view': '', 'deferred_count': 0}, 'append': None}
         native_runtime.gateway.rpc = admitted_catalog
         before = json.dumps({'tools': agent.tools}, ensure_ascii=False, separators=(',', ':')).encode()
         assert before_names == {'clarify'}

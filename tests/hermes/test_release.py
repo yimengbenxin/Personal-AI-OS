@@ -28,6 +28,60 @@ from watchdog_platform import point
 IMAGE = {role: 'sha256:' + c * 64 for role, c in zip(('gateway', 'hermes', 'front', 'workshop', 'watchdog'), 'abcde')}
 
 
+@pytest.mark.parametrize('state', ['existing', 'create', 'failure'])
+def test_ensure_builder_reuses_or_creates_and_propagates_creation_failure(monkeypatch, state):
+    env = {'HTTP_PROXY': 'http://proxy.invalid:8080', 'HTTPS_PROXY': 'http://tls-proxy.invalid:8080',
+           'NO_PROXY': 'fixture.invalid'}
+    calls = []
+    failure = subprocess.CalledProcessError(1, ['docker', 'buildx', 'create'])
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[2] == 'inspect':
+            return SimpleNamespace(returncode=0 if state == 'existing' else 1)
+        if state == 'failure' and kwargs.get('check'):
+            raise failure
+        return SimpleNamespace(returncode=state == 'failure')
+    monkeypatch.setattr(release_build.subprocess, 'run', run)
+    if state == 'failure':
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            release_build.ensure_builder('fixture-builder', env)
+        assert caught.value is failure
+    else:
+        release_build.ensure_builder('fixture-builder', env)
+    assert calls[0] == ['docker', 'buildx', 'inspect', 'fixture-builder']
+    assert len(calls) == (1 if state == 'existing' else 2)
+    if state != 'existing':
+        assert calls[1][:3] == ['docker', 'buildx', 'create']
+        assert calls[1][calls[1].index('--name') + 1] == 'fixture-builder'
+        assert all('env.' + key + '=' + value in calls[1] for key, value in env.items())
+
+
+def test_start_surfaces_migration_failure_with_non_json_output(tmp_path, monkeypatch):
+    build = tmp_path / 'deploy/cloud/.build'
+    build.mkdir(parents=True)
+    (build / 'production.json').write_text('{}')
+    monkeypatch.setattr(release.release_data_reset, 'guard_start', lambda host: None)
+    failure = subprocess.CalledProcessError(1, ['migrate'], output=b'configuration error')
+    def run(command, **kwargs):
+        if command[0] == 'run':
+            raise failure
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        release.start(SimpleNamespace(suffix=''), tmp_path, run, {})
+    assert caught.value is failure
+
+
+def test_release_import_does_not_shadow_native_cron(tmp_path):
+    package = tmp_path / 'cron'
+    package.mkdir()
+    (package / '__init__.py').write_text('')
+    (package / 'jobs.py').write_text('fixture = True\n')
+    code = ('import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); '
+            'import release; from cron import jobs; assert jobs.fixture')
+    result = subprocess.run([sys.executable, '-B', '-c', code, str(tmp_path), str(ROOT / 'deploy/cloud')],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.fixture
 def prune_stack(tmp_path, monkeypatch):
     systemd, settings = tmp_path / 'etc/systemd/system', tmp_path / 'etc/paios'
@@ -499,6 +553,31 @@ def test_failed_pytest_cache_install_is_removed_so_the_next_run_retries(tmp_path
     assert attempts == 3 and len(existing - first) == 1
 
 
+def test_release_suites_come_from_the_list_and_keep_their_commands():
+    backend = '/opt/paios/01-product-half-finished/backend'
+    node = 'node --test --test-concurrency=1 --test-reporter=spec'
+    care = '^legacy care run tools retain native isolation across provider HTTP$'
+    assert release_build.SUITES == {
+        'gateway': ('gateway', backend + '/phase0/gateway', node + ' tests/!(mac-product-provision-config|self-mcp).test.ts'),
+        'integration': ('gateway', backend + '/services/personal-aios-integration',
+                        node + " --test-skip-pattern='" + care + "' tests/!(cron-lineage|native-producer-contract|standing-watch|voiceprint-authority).test.ts"),
+        'platform-data': ('gateway', backend + '/services/platform-data',
+                          node + ' --experimental-strip-types tests/!(*integration).test.ts'),
+        'native-gateway': ('hermes', backend + '/phase0/gateway',
+                           node + ' tests/mac-product-provision-config.test.ts tests/self-mcp.test.ts'),
+        'native-integration': ('hermes', backend + '/services/personal-aios-integration',
+                               'status=0; ' + node + ' tests/cron-lineage.test.ts tests/native-producer-contract.test.ts '
+                               'tests/standing-watch.test.ts tests/voiceprint-authority.test.ts || status=$?; '
+                               + node + " --test-name-pattern='" + care + "' tests/server.test.ts || status=$?; exit \"$status\""),
+        'hermes': ('hermes', '/opt/paios', 'PYTHONPATH=/opt/release-pytest:/opt/hermes /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider tests/hermes/'),
+        'executor': ('hermes', '/opt/paios/integrations/connectors/phone_executor',
+                     '/opt/paios-phone/bin/python -m unittest discover -p "test_*.py"'),
+    }
+    # A suite the list holds either runs in her suite stage or says why it does not.
+    listed = release_build.LISTED
+    assert [n for n, spec in listed.items() if n not in release_build.SUITES and 'not_in_release' not in spec] == []
+
+
 def test_native_suite_file_ownership_is_complete_and_disjoint():
     import re
     for name in ('gateway', 'integration'):
@@ -558,8 +637,9 @@ def test_drain_asks_the_gateway_call_authority_and_ignores_presence_rooms_and_pe
         calls.append(args)
         if args[0] == 'exec' and 'resources' in args[-1]:
             return SimpleNamespace(stdout=json.dumps(resources))
-        if args[0] == 'exec' and args[2].startswith('hermes'):
-            return SimpleNamespace(stdout=json.dumps({'session_turn_leases': 0, 'compression_locks': 0, 'active_api_runs': 0, 'active_delegations': 0}))
+        if args[0] == 'exec' and 'hermes' in args:
+            return SimpleNamespace(stdout=json.dumps({'session_turn_leases': 0, 'compression_locks': 0, 'active_api_runs': 0,
+                                                      'active_delegations': 0, 'unknown_native_runs': [], 'unknown_native_child_sessions': []}))
         if args[0] == 'exec':
             return SimpleNamespace(stdout='{"running_errands": 0}')
         if args[0] == 'ps':
@@ -576,18 +656,20 @@ def test_drain_asks_the_gateway_call_authority_and_ignores_presence_rooms_and_pe
 
 class Stack:
     """Two release dirs under one pointer root and a recorded fake service lifecycle."""
-    def __init__(self, tmp_path, monkeypatch, fail_start=False, loaded=True):
+    def __init__(self, tmp_path, monkeypatch, fail_start=False, loaded=True, *, existing=False):
         self.root = tmp_path / 'paios'
         self.events, self.started = [], []
-        for name in ('old', 'cand'):
-            state = self.root / 'releases' / name / '.release'
-            state.mkdir(parents=True)
-            (state / 'env').write_text('PAIOS_SECRETS_DIR=/s\nPAIOS_GATEWAY_IMAGE=old\n')
-        point(self.root, 'current', self.root / 'releases/old')
-        release_build.write(self.root / 'releases/cand/.release/accepted.json', {'commit': 'c' * 40, 'images': IMAGE})
+        if not existing:
+            for name in ('old', 'cand'):
+                state = self.root / 'releases' / name / '.release'
+                state.mkdir(parents=True)
+                (state / 'env').write_text('PAIOS_SECRETS_DIR=/s\nPAIOS_GATEWAY_IMAGE=old\n')
+            point(self.root, 'current', self.root / 'releases/old')
+            release_build.write(self.root / 'releases/cand/.release/accepted.json', {'commit': 'c' * 40, 'images': IMAGE})
         self.host = release.Host({'stage': 'production', 'root': str(self.root), 'project': 'paios', 'profiles': ['production']})
         self.host.state = tmp_path / 'state'
-        self.host.state.mkdir()
+        if not existing:
+            self.host.state.mkdir()
         def start(host, rel, run, receipt):
             self.started.append(rel.name)
             if fail_start and rel.name == 'cand':
@@ -597,7 +679,7 @@ class Stack:
         monkeypatch.setattr(release, 'render', lambda host, rel: None)
         monkeypatch.setattr(release, 'front', lambda host, rel, sha, attempt: {'changed': False})
         monkeypatch.setattr(release, 'watchdog_record', lambda host, lock, mode, *a: self.events.append(mode) or mode)
-        monkeypatch.setattr(release_checks, 'drain', lambda run, suffix='': {'passed': True})
+        monkeypatch.setattr(release_checks, 'drain', lambda run, suffix='', **kwargs: {'passed': True})
         monkeypatch.setattr(release_checks, 'postcheck', lambda *a, **k: {'passed': True})
         monkeypatch.setattr(release_build, 'image_id', lambda ref: ref if loaded else 'sha256:' + '0' * 64)
         definition = {'services': {'postgres': {'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}}
@@ -647,6 +729,7 @@ def test_model_settings_apply_is_after_writer_stop_and_before_release_pointer_fl
         def apply():
             stack.events.append('apply')
         apply.verify_before_stop = lambda: stack.events.append('verify-before-stop')
+        apply.cleanup = lambda: stack.events.append('cleanup')
         return apply
     monkeypatch.setattr(release_model_settings, 'prepare', prepare)
     with open(tmp_path / 'lock', 'a') as lock:
@@ -655,7 +738,7 @@ def test_model_settings_apply_is_after_writer_stop_and_before_release_pointer_fl
     assert stack.events.index('capture') < stack.events.index('front') < stack.events.index('prepare')
     assert stack.events.index('exec') < stack.events.index('verify-before-stop') < stack.events.index('stop')
     assert stack.events.index('prepare') < stack.events.index('stop') < stack.events.index('apply')
-    assert stack.events.index('apply') < stack.events.index('flip') < stack.events.index('arm')
+    assert stack.events.index('apply') < stack.events.index('flip') < stack.events.index('arm') < stack.events.index('cleanup')
 
 
 def test_readopted_differences_reach_the_owner_in_words_that_do_not_promise_a_restore(tmp_path, monkeypatch):
@@ -673,6 +756,7 @@ def test_readopted_differences_reach_the_owner_in_words_that_do_not_promise_a_re
         def apply():
             receipt['model_settings_migration'] = {'applied': True, 'differences': differences}
         apply.verify_before_stop = lambda: None
+        apply.cleanup = lambda: None
         return apply
     monkeypatch.setattr(release_model_settings, 'prepare', prepare)
     with open(tmp_path / 'lock', 'a') as lock:
@@ -699,6 +783,7 @@ def test_quarantined_history_is_reported_to_the_owner_and_does_not_block_the_swi
         def apply():
             receipt['model_settings_migration'] = {'applied': True, 'integrity': objects}
         apply.verify_before_stop = lambda: None
+        apply.cleanup = lambda: None
         return apply
     monkeypatch.setattr(release_model_settings, 'prepare', prepare)
     with open(tmp_path / 'lock', 'a') as lock:
@@ -729,6 +814,7 @@ def test_model_settings_rechecks_running_source_after_dump_and_before_stopping_w
                 raise RuntimeError('MODEL_SETTINGS_RUNNING_SOURCE_CHANGED')
 
         apply.verify_before_stop = verify_before_stop
+        apply.cleanup = lambda: stack.events.append('cleanup')
         return apply
 
     monkeypatch.setattr(release_model_settings, 'prepare', prepare)
@@ -746,11 +832,69 @@ def test_model_settings_rechecks_running_source_after_dump_and_before_stopping_w
     monkeypatch.setattr(release.Host, 'runner', runner)
     with open(tmp_path / 'lock', 'a') as lock, pytest.raises(RuntimeError, match='MODEL_SETTINGS_RUNNING_SOURCE_CHANGED'):
         release.switch(stack.host, stack.root / 'releases/cand', lock)
-    assert stack.events == ['capture', 'front', 'prepare', 'pg_dump', 'verify-before-stop']
+    assert stack.events == ['capture', 'front', 'prepare', 'pg_dump', 'verify-before-stop', 'cleanup']
     assert stack.pointers() == ('old', None) and stack.started == []
 
 
-def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds_candidate_commit(tmp_path):
+@pytest.mark.parametrize('fail_preflight', [False, True])
+def test_model_settings_uses_running_release_dependencies_until_switch_finishes(tmp_path, monkeypatch, fail_preflight):
+    current, candidate = tmp_path / 'old', tmp_path / 'candidate'
+    source = candidate / 'deploy/cloud'
+    source.mkdir(parents=True)
+    (current / 'deploy/cloud').mkdir(parents=True)
+    for name in ('model-settings-migrate.ts', 'model-settings-observe.ts'):
+        (source / name).write_text('fixture')
+    (current / 'deploy/cloud/model-settings-migrate.ts').write_text('fixture')
+    integration = '01-product-half-finished/backend/services/personal-aios-integration'
+    previous = current / integration
+    previous.mkdir(parents=True)
+    (previous / 'probe.mjs').write_text("import 'fixture-dependency';\n")
+    dependency = tmp_path / 'running/node_modules/fixture-dependency'
+    dependency.mkdir(parents=True)
+    (dependency / 'package.json').write_text('{"name":"fixture-dependency","main":"index.js"}')
+    (dependency / 'index.js').write_text('module.exports = true;\n')
+    process = subprocess.run
+    viewed = []
+
+    def old_run(args, **options):
+        if args[0] == 'ps':
+            return SimpleNamespace(stdout='running-gateway\n')
+        return SimpleNamespace(stdout='{"config":{}}')
+
+    def docker(command, **options):
+        assert command[:2] == ['docker', 'cp'] and command[2].startswith('running-gateway:')
+        import shutil
+        shutil.copytree(dependency.parent, command[3])
+        return SimpleNamespace(returncode=0)
+
+    def candidate_run(args, **options):
+        target = '/opt/paios-previous/' + integration + ':ro'
+        mount = next((value[:-len(':' + target)] for value in args if value.endswith(':' + target)), str(previous))
+        viewed.append(Path(mount))
+        process(['node', str(Path(mount) / 'probe.mjs')], check=True, capture_output=True, text=True)
+        if fail_preflight:
+            raise subprocess.CalledProcessError(1, args, stderr='synthetic preflight failure')
+        return SimpleNamespace(stdout='{"applied":false}')
+
+    monkeypatch.setattr(release_model_settings.subprocess, 'run', docker)
+    host = SimpleNamespace(suffix='', runner=lambda value: old_run if value == current else candidate_run,
+                           commit=lambda value: 'c' * 40,
+                           definition=lambda value: {'services': {'gateway': {'volumes': []}, 'hermes': {'volumes': []}}})
+    if fail_preflight:
+        with pytest.raises(RuntimeError, match='MODEL_SETTINGS_PREFLIGHT_FAILED'):
+            release_model_settings.prepare(host, current, candidate, {})
+    else:
+        action = release_model_settings.prepare(host, current, candidate, {})
+        try:
+            action.verify_before_stop()
+            action()
+            assert len(viewed) == 3 and all(path == viewed[0] for path in viewed)
+        finally:
+            action.cleanup()
+    assert not viewed[0].exists()
+
+
+def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds_candidate_commit(tmp_path, monkeypatch):
     current, candidate = tmp_path / 'old', tmp_path / 'candidate'
     source = candidate / 'deploy/cloud'
     state = candidate / '.release'
@@ -758,6 +902,10 @@ def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds
     state.mkdir()
     for name in ('model-settings-migrate.ts', 'model-settings-observe.ts', 'model-settings-observe.py'):
         (source / name).write_text('fixture source')
+    integration = current / '01-product-half-finished/backend/services/personal-aios-integration'
+    integration.mkdir(parents=True)
+    monkeypatch.setattr(release_model_settings.subprocess, 'run',
+                        lambda command, **options: Path(command[-1]).mkdir())
     # A stale self-declared installed-client file is never an input (N16-DELTA-D-RR3-P0-01/P1-02).
     (state / 'model-settings-installed.json').write_text('{"roles": [{"model_id": "never-installed-fixture"}]}')
     secret_path = '/keys/fixture-secret-path-do-not-leak'
@@ -770,6 +918,8 @@ def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds
 
     def old_run(args, **options):
         nonlocal gateway_reads, hermes_reads
+        if args[0] == 'ps':
+            return SimpleNamespace(stdout='running-gateway\n')
         if 'gateway' in args:
             gateway_reads += 1
             return SimpleNamespace(stdout=json.dumps(gateway))
@@ -797,8 +947,11 @@ def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds
     assert 'installed' not in json.loads(preflight_inputs[0])
     record = json.loads(release_model_settings.consumers_record(candidate).read_text())
     assert record['previous_release'] == str(current) and record['phone'] == phone['phone']
-    with pytest.raises(RuntimeError) as changed:
-        action.verify_before_stop()
+    try:
+        with pytest.raises(RuntimeError) as changed:
+            action.verify_before_stop()
+    finally:
+        action.cleanup()
     assert str(changed.value) == 'MODEL_SETTINGS_RUNNING_SOURCE_CHANGED: ["/phone/profiles/manager/model"]'
     assert gateway_reads == hermes_reads == 2 and len(preflight_inputs) == 1
     assert secret_path not in str(changed.value)
@@ -847,6 +1000,58 @@ def test_owner_hold_on_a_healthy_switch_never_arms_the_watchdog(tmp_path, monkey
     assert 'prepare' not in stack.events and 'arm' not in stack.events
 
 
+@pytest.mark.parametrize('failure', [None, 'front', 'stop', 'rm'])
+def test_owner_hold_retires_old_watchdog_before_full_postcheck(tmp_path, monkeypatch, failure):
+    postcheck = release_checks.postcheck
+    stack = Stack(tmp_path, monkeypatch)
+    images = {'gateway': IMAGE['gateway'], 'hermes': IMAGE['hermes'], 'workshop': IMAGE['workshop'],
+              'workshop-link': IMAGE['workshop']}
+    rows = {name: {'Config': {'Labels': {'com.docker.compose.service': name}},
+                   'State': {'Running': True, 'OOMKilled': False}, 'Image': images.get(name, IMAGE['watchdog']),
+                   'RestartCount': 0}
+            for name in ('gateway', 'hermes', 'postgres', 'livekit', 'front', 'workshop', 'workshop-link', 'release-watchdog')}
+    definition = {'services': {'release-watchdog': {}, 'postgres': {
+        'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}}
+    (stack.host.state / 'release.json').write_text('{"armed": true}')
+    monkeypatch.setattr(release.Host, 'definition', lambda host, rel: definition)
+    def run(args, **kwargs):
+        if args[:3] == ['ps', '--status', 'running']:
+            return SimpleNamespace(stdout='release-watchdog\n')
+        if args == ['ps', '-a', '-q']:
+            return SimpleNamespace(stdout='\n'.join(rows))
+        if args == ['stop', 'release-watchdog']:
+            rows['release-watchdog']['State']['Running'] = False
+            if failure == 'stop':
+                raise subprocess.CalledProcessError(1, args)
+        if args == ['rm', '-f', 'release-watchdog']:
+            if failure == 'rm':
+                raise subprocess.CalledProcessError(1, args)
+            del rows['release-watchdog']
+        if args[:1] == ['up']:
+            rows['release-watchdog'] = {'State': {'Running': True}}
+        return SimpleNamespace(stdout='')
+    monkeypatch.setattr(release.Host, 'runner', lambda host, rel: run)
+    monkeypatch.setattr(release_checks.subprocess, 'run', lambda args, **kwargs:
+                        SimpleNamespace(stdout=json.dumps([rows[name] for name in args[2:]])))
+    monkeypatch.setattr(release_checks, 'postcheck', postcheck)
+    if failure == 'front':
+        def fail_front(*args):
+            raise RuntimeError('FRONT_FIXTURE_FAILURE')
+        monkeypatch.setattr(release, 'front', fail_front)
+    with open(tmp_path / 'lock', 'a') as lock:
+        if failure:
+            with pytest.raises(RuntimeError if failure == 'front' else subprocess.CalledProcessError):
+                release.switch(stack.host, stack.root / 'releases/cand', lock, owner_authorization=owner_hold_file(tmp_path))
+        else:
+            receipt = release.switch(stack.host, stack.root / 'releases/cand', lock, owner_authorization=owner_hold_file(tmp_path))
+    if failure:
+        assert stack.pointers() == ('old', None) and rows['release-watchdog']['State']['Running']
+        assert json.loads((stack.host.state / 'release.json').read_text()) == {'armed': True}
+    else:
+        assert receipt['postcheck']['passed'] and stack.pointers() == ('cand', 'old')
+        assert 'release-watchdog' not in rows
+
+
 @pytest.mark.parametrize('change, code', [
     ({'commit': 'd' * 40}, 'OWNER_HOLD_COMMIT_MISMATCH'),
     ({'authorized_at': '2026-10-01T00:00:00+08:00'}, 'OWNER_HOLD_AUTHORIZATION_STALE'),
@@ -854,7 +1059,7 @@ def test_owner_hold_on_a_healthy_switch_never_arms_the_watchdog(tmp_path, monkey
     ({'authorized_at': '2026-10-28T04:20:00'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
     ({'owner_words': '  '}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
     ({'scope': 'everything'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
-    ({'schema': 'paios.owner-override.v1'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
+    ({'schema': 'invalid.v1'}, 'OWNER_HOLD_AUTHORIZATION_INVALID'),
 ])
 def test_owner_hold_authorization_is_refused_before_any_change(tmp_path, monkeypatch, change, code):
     if change.get('authorized_at') == 'future':
@@ -1231,6 +1436,7 @@ def test_snapshot_preserves_same_name_local_skill_before_staging_volume_changes(
             raise RuntimeError('volume_boundary')
     def decrypt(snapshot, identity, work):
         snapshot_data.copy_tree(snapshot_home, work / 'data/hermes-home', hermes=True)
+        (work / 'data/core-profile').mkdir(parents=True)
         (work / 'manifest.json').write_text(json.dumps({'schema': 'paios.staging-snapshot.v1',
             'window_hours': 0, 'consistency': 'all-application-writers-stopped',
             'as_of': datetime.now(timezone.utc).isoformat()}))

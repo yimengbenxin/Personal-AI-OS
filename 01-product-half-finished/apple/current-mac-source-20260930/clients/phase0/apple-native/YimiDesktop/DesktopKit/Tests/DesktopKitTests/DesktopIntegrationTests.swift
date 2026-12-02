@@ -40,9 +40,12 @@ final class DesktopIntegrationTests: XCTestCase {
         let source = try Data(contentsOf: repository.appendingPathComponent("integrations/contracts/desktop-tools.v1.json"))
         let bundled = try Data(contentsOf: XCTUnwrap(Bundle.module.url(forResource: "desktop-tools.v1", withExtension: "json")))
         expectEqual(source, bundled)
-        let pin = "1e11cfdba142bee678fddb82a4ad8484f8274be408ef8221ed44ef35e9434d68"
+        let pin = "d92209beae1f8026c038e3c9239a3b01a2dd26f18a46ee56a6bc8fc135f4460b"
         expectEqual(SHA256.hash(data: bundled).map { String(format: "%02x", $0) }.joined(), pin)
-        expectEqual(try JSONDecoder().decode(Value.self, from: source).objectValue?["tools"], .array(try ToolContract().tools))
+        let presentation = try ToolContract.resource("presentation-tools.v1")
+        let desktopTools = try XCTUnwrap(JSONDecoder().decode(Value.self, from: source).objectValue?["tools"]?.arrayValue)
+        let presentationTools = try XCTUnwrap(presentation.objectValue?["tools"]?.arrayValue)
+        expectEqual(Value.array(desktopTools + presentationTools), .array(try ToolContract().tools))
     }
     func testI5ChangedAuthorizedRootsReplaceNativeScope() async throws {
         try await fixture { desktop, _, root in
@@ -386,44 +389,22 @@ final class DesktopIntegrationTests: XCTestCase {
             expectEqual(try String(contentsOf: source, encoding: .utf8), "writer gate released")
         }
     }
-    func testI8TrashConsentDeclineAcceptReuseResetAndUndo() async throws {
-        try await fixture { desktop, wire, root in
+    func testI8TrashReceiptAndUndo() async throws {
+        try await fixture { desktop, _, root in
             let folder = root.appendingPathComponent("work")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             _ = try await desktop.authorize(folder: folder, write: true)
-            let file = folder.appendingPathComponent("trash-" + UUID().uuidString + ".txt")
+            let file = folder.appendingPathComponent("trash.txt")
             try Data("synthetic trash fixture".utf8).write(to: file)
-            func submit(_ id: String) throws {
-                try wire.feed(["id": .string(id), "method": "tools/call", "params": ["name": "trash", "arguments": ["paths": [.string(file.path)]]]])
-            }
-            try submit("decline")
-            var approval = try await wire.next(method: "elicitation/create")
-            expectEqual(approval.objectValue?["params"]?.objectValue?["_meta"]?.objectValue?["paios/relatedRequestId"], "decline")
-            try wire.feed(["id": approval.objectValue!["id"]!, "result": ["action": "decline"]])
-            let declined = try await wire.next(id: "decline")
-            expectEqual(code(declined.objectValue!["result"]!), "GUARD_CONSENT_DENIED")
-            expectTrue(FileManager.default.fileExists(atPath: file.path))
-            try submit("accept")
-            approval = try await wire.next(method: "elicitation/create")
-            try wire.feed(["id": approval.objectValue!["id"]!, "result": ["action": "accept", "content": [:]]])
-            let accepted = try await wire.next(id: "accept"); ok(accepted.objectValue!["result"]!)
-            expectFalse(FileManager.default.fileExists(atPath: file.path))
-            var trash = try await latest(desktop, tool: "trash"); try await desktop.undo(trash.id)
-            expectEqual(try String(contentsOf: file, encoding: .utf8), "synthetic trash fixture")
-            try submit("reuse")
-            let reused = try await wire.next(id: "reuse"); ok(reused.objectValue!["result"]!)
-            trash = try await latest(desktop, tool: "trash"); try await desktop.undo(trash.id)
-            try await desktop.resetTrashConsent()
-            try submit("reset")
-            approval = try await wire.next(method: "elicitation/create")
-            try wire.feed(["id": approval.objectValue!["id"]!, "result": ["action": "cancel"]])
-            let reset = try await wire.next(id: "reset")
-            expectEqual(code(reset.objectValue!["result"]!), "GUARD_CONSENT_DENIED")
-            let config = try JSONDecoder().decode(GuardConfig.self, from: Data(contentsOf: root.appendingPathComponent("state/guard.json")))
-            XCTAssertNil(config.consents["trash"])
-            try wire.feed(["id": "consent-still-live", "method": "ping"])
-            _ = try await wire.next(id: "consent-still-live")
-            expectTrue(FileManager.default.fileExists(atPath: file.path))
+            let result = try await call(desktop, "trash", ["paths": [.string(file.path)]])
+            ok(result)
+            let item = try XCTUnwrap(result.objectValue?["structuredContent"]?.objectValue?["files"]?.arrayValue?.first?.objectValue)
+            let trashPath = try XCTUnwrap(item["trash_path"]?.stringValue)
+            XCTAssertEqual(item["recoverable"]?.boolValue, true)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertEqual(try String(contentsOfFile: trashPath, encoding: .utf8), "synthetic trash fixture")
+            let trash = try await latest(desktop, tool: "trash"); try await desktop.undo(trash.id)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "synthetic trash fixture")
         }
     }
     func testA64GrantedFileTrashUndoRestoresDataWithoutReactivatingGrant() async throws {
@@ -432,9 +413,6 @@ final class DesktopIntegrationTests: XCTestCase {
             try Data("handed-over data".utf8).write(to: file)
             let grant = try await desktop.grant(files: [file], via: .drag)[0]
             try wire.feed(["id": "granted-trash", "method": "tools/call", "params": ["name": "trash", "arguments": ["paths": [.string(file.path)]]]])
-            let approval = try await wire.next(method: "elicitation/create")
-            expectEqual(approval.objectValue?["params"]?.objectValue?["_meta"]?.objectValue?["paios/relatedRequestId"], "granted-trash")
-            try wire.feed(["id": approval.objectValue!["id"]!, "result": ["action": "accept", "content": [:]]])
             let trashed = try await wire.next(id: "granted-trash"); ok(trashed.objectValue!["result"]!)
             expectFalse(FileManager.default.fileExists(atPath: file.path))
             expectEqual(code(try await call(desktop, "read_text_file", ["path": .string(file.path)])), "GUARD_PATH_NOT_AUTHORIZED")

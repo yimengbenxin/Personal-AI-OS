@@ -1,10 +1,13 @@
 """Serial buildx image builds; optional exact, checked parent images retain release layers."""
 import argparse
 from datetime import datetime, timezone
+import fnmatch
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -79,26 +82,40 @@ def native_removals(parent, source):
     return sorted(set(old.split('\0')) - set(new.split('\0')) - {''})
 
 
-def overlay(role, refresh, native_remove=()):
+def overlay(role, refresh, native_remove=(), product_remove=()):
     source = instructions((CLOUD / ('Dockerfile.' + role)).read_text())
     if role == 'hermes':
         source = source[source.index('FROM paios-hermes-base:locked') + 1:]
     copies = [line for line in source if line.startswith('COPY ') and '--from=' not in line]
-    lines = ['FROM source_parent', 'USER root', 'ARG PAIOS_BUILD_MAINLAND_MIRRORS=0']
+    if role not in ('gateway', 'hermes', 'workshop'):
+        lines = ['FROM source_parent', 'USER root', 'ARG PAIOS_BUILD_MAINLAND_MIRRORS=0']
+        if product_remove:
+            lines += ['RUN ' + json.dumps(['rm', '-f', '--', *product_remove])]
+        lines += copies + [line for line in source if line.startswith(('ENV ', 'CMD ', 'ENTRYPOINT '))]
+        return '\n'.join(lines) + '\n'
+    lines = ['FROM scratch AS updates']
     if role == 'gateway':
         lines += ['WORKDIR /opt/paios']
     lines += copies
     if role == 'hermes':
         if any(Path(name).is_absolute() or '..' in Path(name).parts for name in native_remove):
             raise ValueError('BUILD_PARENT_NATIVE_PATH')
-        if native_remove:
-            lines += ['RUN ' + json.dumps(['rm', *['/opt/hermes/' + name for name in native_remove]])]
-        lines += ['COPY --from=hermes_native /hermes/ /opt/hermes/',
-                  'RUN node /opt/paios/integrations/hermes/verify-producer.mjs --check-running /opt/hermes']
-    if refresh and role == 'gateway':
-        lines += [line for line in source if line.startswith('RUN ') and 'pnpm install' in line]
+        lines += ['COPY --from=hermes_native /hermes/ /opt/hermes/']
     if refresh and role == 'workshop':
         lines += [line for line in source if line.startswith('COPY --from=gateway_runtime ') and 'node_modules' in line]
+    lines += ['FROM source_parent', 'USER root', 'ARG PAIOS_BUILD_MAINLAND_MIRRORS=0']
+    commands = []
+    if product_remove:
+        commands.append(shlex.join(['rm', '-f', '--', *product_remove]))
+    if native_remove:
+        commands.append(shlex.join(['rm', *['/opt/hermes/' + name for name in native_remove]]))
+    commands.append('tar -C /tmp/paios-updates -cf - . | tar -C / --no-overwrite-dir -xpf -')
+    if role == 'hermes':
+        commands.append('node /opt/paios/integrations/hermes/verify-producer.mjs --check-running /opt/hermes')
+    if refresh and role == 'gateway':
+        commands += [line[4:] for line in source if line.startswith('RUN ') and 'pnpm install' in line]
+    lines += ['RUN --mount=type=bind,from=updates,target=/tmp/paios-updates '
+              + 'bash -e -o pipefail -c ' + shlex.quote(' && '.join(commands))]
     # Runtime metadata is owned by the official Dockerfile, including newly added ENV values.
     lines += [line for line in source if line.startswith(('ENV ', 'CMD ', 'ENTRYPOINT '))]
     if role == 'gateway':
@@ -135,6 +152,7 @@ def main():
     parents = parent_contract(args.parents) if args.parents else None
     ensure_builder(args.builder)
     commit = os.environ.get('PAIOS_BUILD_COMMIT') or output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'])
+    git = ['git', '-c', 'safe.directory=' + str(ROOT), '-C', str(ROOT)]
     result = dict(schema='paios.image-build.v1', commit=commit, builder=args.builder,
                   parents=parents['images'] if parents else {}, started_at=datetime.now(timezone.utc).isoformat(), images={})
     mirror = os.environ.get('PAIOS_BUILD_MAINLAND_MIRRORS', '0')
@@ -142,8 +160,8 @@ def main():
             tempfile.TemporaryDirectory(prefix='hermes-context-') as native_context:
         work = Path(temporary)
         refresh = parents and blob(INTEGRATION + '/package-lock.json') != parents['integration_lock']
-        base_tag = 'paios-hermes-base:' + tags['hermes'].rsplit(':', 1)[1]
         if not parents:
+            base_tag = 'paios-hermes-base:' + tags['hermes'].rsplit(':', 1)[1]
             result['hermes_base'] = build(args.builder, CLOUD / '.build/hermes-base.Dockerfile', base_tag,
                                           context=(CLOUD / '.build/hermes').resolve(), mirror=mirror)
         for role in ROLES:
@@ -152,10 +170,33 @@ def main():
             dockerfile = CLOUD / ('Dockerfile.' + role)
             contexts = []
             if parents:
+                source_commit = parents['source_commit']
+                if isinstance(source_commit, dict):
+                    source_commit = source_commit[role]
+                deleted = output(git + ['diff', '--no-renames', '--diff-filter=D', '--name-only', '-z',
+                                        source_commit, commit]).split('\0')
                 contexts.append(('source_parent', layout(parents['images'][role], work / role)))
                 dockerfile = work / (role + '.Dockerfile')
                 removals = native_removals(parents['images'][role], CLOUD / '.build/hermes') if role == 'hermes' else ()
-                dockerfile.write_text(overlay(role, refresh, removals))
+                previous = instructions(output(git + ['show', source_commit + ':deploy/cloud/Dockerfile.' + role]))
+                if role == 'hermes':
+                    previous = previous[previous.index('FROM paios-hermes-base:locked') + 1:]
+                copied, working = set(), '/'
+                for line in previous:
+                    words = shlex.split(line)
+                    if words[0] == 'WORKDIR':
+                        working = posixpath.normpath(posixpath.join(working, words[1]))
+                    elif words[0] == 'COPY' and not any(word.startswith('--from=') for word in words):
+                        sources = [word for word in words[1:-1] if not word.startswith('--')]
+                        target = posixpath.normpath(posixpath.join(working, words[-1]))
+                        for source in sources:
+                            for path in deleted:
+                                if path.startswith(source.rstrip('/') + '/'):
+                                    copied.add(posixpath.join(target, path[len(source.rstrip('/')) + 1:]))
+                                elif path and fnmatch.fnmatchcase(path, source):
+                                    copied.add(posixpath.join(target, posixpath.basename(path))
+                                               if words[-1].endswith('/') or len(sources) > 1 else target)
+                dockerfile.write_text(overlay(role, refresh, removals, sorted(copied)))
                 if role == 'hermes':
                     # A wrapper root keeps upstream .dockerignore unchanged while including all tracked files and .git.
                     shutil.copytree((CLOUD / '.build/hermes').resolve(), Path(native_context) / 'hermes', symlinks=True)

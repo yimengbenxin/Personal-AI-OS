@@ -19,7 +19,7 @@ import XCTest
         fields["schema_version"] = "paios.central.text-envelope.v1"; fields["session_id"] = "delivery-test"
         return try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: fields))
     }
-    func testVoiceCardsRequirePairedOwnerUnlockAndClearWithTheirSession() async throws {
+    func testPairedMacReceivesSendConfirmationAndClearsItWithItsSession() async throws {
         let (model, root) = try model(); defer { try? FileManager.default.removeItem(at: root) }
         let id = "01900000-0000-7000-8000-000000000001"
         let confirmationID = String(repeating: "b", count: 64)
@@ -30,17 +30,56 @@ import XCTest
         model.pairing = pairing
         var state = try consumer()
         try state.accept(packet(["operation": "voice_confirmations", "confirmations": [
-            ["confirmation_id": confirmationID, "event_id": "d:" + String(repeating: "a", count: 64), "expires_in_ms": 60000, "text": "帮我整理文件"]]]))
+            ["confirmation_id": confirmationID, "event_id": "d:" + String(repeating: "a", count: 64), "expires_in_ms": 60000, "kind": "native_approval", "purpose": "send", "text": "发给小明：你好。要发送吗？"]]]))
         await model.accept(state)
-        XCTAssertFalse(model.canConfirmVoice); XCTAssertTrue(model.voiceConfirmations.isEmpty)
+        XCTAssertTrue(model.canConfirmVoice); XCTAssertEqual(model.voiceConfirmations.first?.purpose, "send")
+        XCTAssertEqual(model.voiceConfirmations.map(\.id), [confirmationID])
         pairing.capabilities?.append("owner_unlock"); model.pairing = pairing
         await model.accept(state)
-        XCTAssertTrue(model.canConfirmVoice); XCTAssertEqual(model.voiceConfirmations.map(\.id), [confirmationID])
+        XCTAssertTrue(model.canConfirmVoice); XCTAssertEqual(model.voiceConfirmations.first?.purpose, "send")
+        XCTAssertEqual(model.voiceConfirmations.map(\.id), [confirmationID])
+        try state.accept(packet(["operation": "rejected", "request_operation": "voice_confirm", "control_id": NSNull(),
+            "event_id": NSNull(), "processed_event_id": NSNull(), "error_code": "VOICE_CONFIRMATION_ALREADY_DECIDED"]))
+        await model.accept(state)
+        XCTAssertEqual(model.voiceConfirmationError, DesktopUserFacingError.code("VOICE_CONFIRMATION_ALREADY_DECIDED"), "the Mac shows the shared refusal")
         try state.accept(packet(["operation": "voice_confirmation_decided", "confirmation_id": confirmationID, "choice": "approve"]))
         await model.accept(state)
         XCTAssertTrue(model.voiceConfirmations.isEmpty)
+        XCTAssertNil(model.voiceConfirmationError, "a decided confirmation clears the refusal on the Mac too")
+        model.session = AssistantSessionCoordinator(bootstrapProvider: ReconnectBootstrap(), realtime: LiveKitSessionAdapter(roomOperator: ReconnectRoom()),
+            mediaPermissions: DesktopMediaPermissionProvider(), locationService: DesktopLocationProvider(), receipts: AppleReceiptStore(),
+            ownerDataPairing: { nil }, localWakeCapture: ({}, {}), careIdentity: { nil })
+        await model.confirmVoice(confirmationID)
+        let localFailure = try XCTUnwrap(model.voiceConfirmationError)
+        await model.accept(state)
+        XCTAssertEqual(model.voiceConfirmationError, localFailure, "an unchanged shared nil keeps the local send failure")
         model.beginCentralSession()
         XCTAssertTrue(model.voiceConfirmations.isEmpty); XCTAssertTrue(model.confirmingVoice.isEmpty)
+    }
+    func testMacPayButtonReturnsToTheSnapshotAfterAFailedReceiptALostReplyAndADetach() async throws {
+        let (app, root) = try model(); defer { try? FileManager.default.removeItem(at: root) }
+        let payment = app.payment
+        var outcome = "refused"
+        payment.send = { [self] _, id in
+            if outcome == "lost" { throw AssistantPaymentChannelError.timeout }
+            var reply: [String: Any] = ["operation": "payment_receipt", "control_id": id, "ok": outcome == "accepted"]
+            if outcome == "refused" { reply["error_code"] = "PAYMENT_TERMINAL_LOCKED" }
+            return try packet(reply)
+        }
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Tests/Fixtures/PaymentRound3/payment_cards.json")
+        var fields = try XCTUnwrap((JSONSerialization.jsonObject(with: Data(contentsOf: fixtures)) as? [String: Any])?["cards"] as? [[String: Any]])[0]
+        fields["state"] = "awaiting_owner"
+        let card = try JSONDecoder().decode(CentralPaymentCard.self, from: JSONSerialization.data(withJSONObject: fields))
+        payment.receive(.attached(CentralTransportBinding(sessionID: "delivery-test", deviceID: "mac-test", connectionEpoch: "1",
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12288)))
+        for (result, stillSubmitted) in [("refused", false), ("lost", false), ("accepted", true)] {
+            outcome = result
+            await payment.decide(card, pay: false)
+            XCTAssertEqual(payment.submitted.contains(card.id), stillSubmitted, result)
+        }
+        payment.receive(.detached)
+        XCTAssertTrue(payment.submitted.isEmpty, "A detach hands the buttons back to the next snapshot")
     }
     func testUnavailableTypedSendIsOnItsMessageAndKeepsLaterDraft() async throws {
         let (model, root) = try model(); defer { try? FileManager.default.removeItem(at: root) }
@@ -177,7 +216,7 @@ import XCTest
         await model.accept(expired)
         XCTAssertEqual(model.voiceFeedback, "这句语音没发出去，请按住再说一次", "a failure is not reported as 没听清")
     }
-    func testNewSessionSettlesOldRowsAndFollowsTheFreshSessionState() async throws {
+    func testNewSessionKeepsUnacknowledgedRowAndFollowsTheFreshSessionState() async throws {
         let (model, root) = try model(); defer { try? FileManager.default.removeItem(at: root) }
         model.composer.text = "旧会话里的话"; await model.send()
         let old = try XCTUnwrap(model.timeline.first)
@@ -187,8 +226,8 @@ import XCTest
         await model.accept(previous)
         XCTAssertEqual(model.timeline.first?.delivery, .sending)
         model.beginCentralSession()
-        let settled = try XCTUnwrap(model.timeline.first { $0.id == old.id })
-        XCTAssertEqual(settled.delivery, .unconfirmed); XCTAssertTrue(model.canRetry(settled))
+        let kept = try XCTUnwrap(model.timeline.first { $0.id == old.id })
+        XCTAssertEqual(kept.delivery, .sending, "unacknowledged, it waits in the outbox"); XCTAssertFalse(model.canRetry(kept))
         model.composer.text = "新会话里的话"; await model.send()
         let fresh = try XCTUnwrap(model.timeline.first { $0.text == "新会话里的话" })
         var next = try consumer()
@@ -196,7 +235,7 @@ import XCTest
         XCTAssertLessThan(next.revision, previous.revision)
         await model.accept(next)
         XCTAssertEqual(model.timeline.first { $0.id == fresh.id }?.delivery, .sending, "the new session's first updates are not dropped as stale")
-        XCTAssertEqual(model.timeline.first { $0.id == old.id }?.delivery, .unconfirmed, "the new session never claims the old request")
+        XCTAssertEqual(model.timeline.first { $0.id == old.id }?.delivery, .sending, "the new session never claims the old request")
     }
     func testTypedAndVoiceQueueAcknowledgementDoesNotOfferRetryAndSettlesOnDispatch() async throws {
         for voice in [false, true] {

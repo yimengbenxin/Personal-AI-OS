@@ -50,7 +50,10 @@ async function fixture(t:test.TestContext, worker=defaultWorker, override:Partia
   return {storage,archive,processor,service:new MediaService(config),config};
 }
 test('actual archived independent PCM/PNG produce open D with pinned revision; append continues while analysis waits',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
   let enter!:()=>void;const entered=new Promise<void>(r=>enter=r);let release!:()=>void;const wait=new Promise<void>(r=>release=r);
+  let pending:ReturnType<MediaService['process']>|undefined;
+  t.after(async()=>{release();await pending;});
   const worker:WorkerPort={analyze:async(request,signal)=>{enter();await wait;return defaultWorker.analyze(request,signal);}};
   let locked=false, admissions=0;
   const f=await fixture(t,worker,{withAppendAdmission:async(_raw,_trusted,_chunk,append)=>{
@@ -64,8 +67,9 @@ test('actual archived independent PCM/PNG produce open D with pinned revision; a
   };
   await f.service.append(raw(),trusted,chunk());
   const pinned=await f.service.append(raw(true),trusted,chunk(0,true));
-  const pending=f.service.process('owner',{raw_ref:pinned.event.raw_ref,archive_revision:pinned.event.archive_revision,
-    time_range:window,clock_maps:maps});await entered;
+  pending=f.service.process('owner',{raw_ref:pinned.event.raw_ref,archive_revision:pinned.event.archive_revision,
+    time_range:window,clock_maps:maps});
+  await Promise.race([entered,pending.then(()=>{throw new Error('worker did not start');})]);
   assert.equal(locked,false); // Mock model waits after the real durable append fence has released.
   const later=await f.service.append(raw(),trusted,chunk(1));assert.equal((await materialized(f.storage,later)).chunks.length,3);
   assert.equal(admissions,3);assert.equal(locked,false);
@@ -131,6 +135,7 @@ test('VAD cannot consume an unsealed filtered request and byte budgets apply bef
 
 
 test('runtime close aborts and joins actual media worker/storage lifetime',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let aborted=false;
   const worker:WorkerPort={analyze:async(request,signal)=>{
     entered.resolve();signal.addEventListener('abort',()=>{aborted=true;},{once:true});

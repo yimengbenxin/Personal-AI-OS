@@ -29,6 +29,15 @@ test('wrong target, image bytes, shared window or missing payload cannot claim s
   const result=presentationResult('presentation_snapshot',args,to_mcp_result(succeeded()) as unknown as CallToolResult);
   assert.equal((result.structuredContent as any).status.reason_code,'PRESENTATION_RECEIPT_BINDING_INVALID');
 });
+test('the document outline must have the same Mac observation as the snapshot',()=>{
+  const snapshot={...structuredClone(demo.snapshot),image:null},wire=native(snapshot);
+  const outline={version:1,target:snapshot.target,deck_revision:snapshot.deck_revision,observed_at:snapshot.observed_at,source:'document_tree',
+    slides:[{slide_id:snapshot.slide_id,slide_number:snapshot.slide_number,elements:snapshot.elements}]};
+  const content=(wire.structuredContent as any).content;content.push({key:'deck_outline',text:JSON.stringify(outline),provenance:'observed'});
+  assert.equal(presentationResult('presentation_snapshot',args,wire).structuredContent.status.state,'succeeded');
+  outline.observed_at='2026-10-27T00:00:00Z';content.at(-1).text=JSON.stringify(outline);
+  assert.equal(presentationResult('presentation_snapshot',args,wire).structuredContent.status.state,'unknown');
+});
 test('legacy transport failures become unknown receipts and never proof of a write',()=>{
   const result=presentationResult('presentation_snapshot',args,{isError:true,content:[],structuredContent:{error:{code:'DESKTOP_TIMEOUT'}}});
   assert.equal((result.structuredContent as any).status.state,'unknown');
@@ -37,7 +46,7 @@ test('legacy transport failures become unknown receipts and never proof of a wri
 });
 
 test('unknown with a saved page still requires a matching native audit; valid partial evidence survives',()=>{
-  const edit=demo.plan.edits[0],at=demo.snapshot.captured_at,ref='audit:demo';
+  const edit=demo.plan.edits[0],at=demo.snapshot.observed_at,ref='audit:demo';
   const item={id:edit.work_item_id,label:demo.plan.preview_items[0],state:'succeeded',effect_refs:[ref],slide_id:edit.slide_id,slide_number:edit.slide_number};
   const audit={version:1,operation_id:'op:demo',target:args.target,plan_sha256:demo.plan.plan_sha256,revision:1,items:[item],
     checks:[{work_item_id:item.id,before_text_sha256:edit.before_text_sha256,after_text_sha256:sha256(edit.after_text),saved_at:at,read_back_at:at,evidence_ref:ref}],
@@ -50,4 +59,18 @@ test('unknown with a saved page still requires a matching native audit; valid pa
   audit.target={...args.target,document_id:'foreign-doc'};body.content[0]!.text=JSON.stringify(audit);
   const denied=presentationResult(action,input,wire()).structuredContent;
   assert.equal(denied.status.reason_code,'PRESENTATION_RECEIPT_BINDING_INVALID');assert.deepEqual(denied.effects,[]);assert.equal(denied.work_items,undefined);
+});
+
+test('native review export carries verified image bytes with no shared window',()=>{
+  const jpeg=Buffer.from('native-export'),snapshot=structuredClone(demo.snapshot);
+  delete snapshot.image.window_id;snapshot.cross_check='unavailable';snapshot.image.sha256=sha256(jpeg);
+  snapshot.image.source={kind:'keynote_review_copy_export',file_sha256:'a'.repeat(64),slide_id:snapshot.slide_id,
+    slide_number:snapshot.slide_number,deck_revision:snapshot.deck_revision,observed_at:snapshot.image.captured_at};
+  const input={target:snapshot.target,shared_window_id:null};
+  assert.equal(presentationResult('presentation_snapshot',input,native(snapshot,jpeg)).structuredContent.status.state,'succeeded');
+  for(const change of [(v:any)=>{v.image.source.slide_number++;},(v:any)=>{v.cross_check='matched';},
+    (v:any)=>{v.image.sha256='0'.repeat(64);},(v:any)=>{v.image.window_id=42;}]){
+    const changed=structuredClone(snapshot);change(changed);
+    assert.equal(presentationResult('presentation_snapshot',input,native(changed,jpeg)).structuredContent.status.state,'unknown');
+  }
 });

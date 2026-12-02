@@ -1,4 +1,4 @@
-import type {DatabaseSync} from 'node:sqlite';
+import type {DatabaseSync,StatementSync} from 'node:sqlite';
 
 export type TierWorkLayout='files'|'records';
 export type TierWorkKind='time'|'age'|'wake'|'read'|'input'|'producer';
@@ -11,6 +11,8 @@ interface Source {from:string;key:string;modified:string;where:string;args:(stri
  *  Callers retain the owner's durability fence; this primitive never changes PRAGMA synchronous or owns the connection. */
 export class TierWork {
   private readonly db:DatabaseSync;
+  private readonly pendingWork:StatementSync;
+  private readonly pendingNames:StatementSync;
   private finalsReady=false;
   readonly runEpoch:number;
   private preferred=0;
@@ -24,6 +26,25 @@ export class TierWork {
         PRIMARY KEY(namespace,layout,kind)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS l5_tier_work_bootstrap(namespace TEXT NOT NULL,layout TEXT NOT NULL,after TEXT,high TEXT,
         done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(namespace,layout)) WITHOUT ROWID;`);
+    const migrating=!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='l5_tier_projection_state'").get();
+    if(!db.prepare('PRAGMA table_info(l5_names)').all().some(column=>column.name==='tier_pending')){
+      db.exec('ALTER TABLE l5_names ADD COLUMN tier_pending INTEGER NOT NULL DEFAULT 0; DROP TRIGGER IF EXISTS l5_work_name_insert');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS l5_names_tier_pending ON l5_names(namespace,key) WHERE tier_pending=1');
+    db.exec(`CREATE TABLE IF NOT EXISTS l5_tier_projection_state(id INTEGER PRIMARY KEY CHECK(id=1),replaying INTEGER NOT NULL);
+      INSERT OR IGNORE INTO l5_tier_projection_state(id,replaying) VALUES(1,0);`);
+    if(!db.prepare('PRAGMA table_info(l5_tier_wait_walk)').all().some(column=>column.name==='preferred'))
+      db.exec('ALTER TABLE l5_tier_wait_walk ADD COLUMN preferred INTEGER NOT NULL DEFAULT 0');
+    if(!db.prepare('PRAGMA table_info(l5_tier_work_bootstrap)').all().some(column=>column.name==='pending'))
+      db.exec('ALTER TABLE l5_tier_work_bootstrap ADD COLUMN pending TEXT');
+    if(migrating){
+      for(const name of ['name_insert','name_update','name_delete','blob_modified','file_insert','file_update','file_delete','final_insert','final_delete'])
+        db.exec(`DROP TRIGGER IF EXISTS l5_work_${name}`);
+      for(const name of ['name_insert','name_update','name_delete','blob_update','file_insert','file_update','file_delete'])
+        db.exec(`DROP TRIGGER IF EXISTS tier_inventory_${name}`);
+    }
+    if(!db.prepare('PRAGMA table_info(l5_tier_work)').all().some(column=>column.name==='projection_deleted'))
+      db.exec('ALTER TABLE l5_tier_work ADD COLUMN projection_deleted INTEGER NOT NULL DEFAULT 0');
     if(!db.prepare('PRAGMA table_info(l5_tier_work)').all().some(column=>column.name==='ready_kind')){
       db.exec("ALTER TABLE l5_tier_work ADD COLUMN ready_kind TEXT NOT NULL DEFAULT 'time'");
       for(const name of ['name_insert','name_update','name_delete','blob_modified','file_insert','file_update','file_delete','final_insert','final_delete'])
@@ -33,31 +54,40 @@ export class TierWork {
       db.exec("ALTER TABLE l5_tier_work ADD COLUMN wait_token TEXT NOT NULL DEFAULT ''");
     if(!db.prepare('PRAGMA table_info(l5_tier_work)').all().some(column=>column.name==='wait_subject'))
       db.exec("ALTER TABLE l5_tier_work ADD COLUMN wait_subject TEXT NOT NULL DEFAULT ''");
+    this.pendingWork=db.prepare("SELECT 1 FROM l5_tier_work WHERE namespace=? AND layout=? AND ready_kind='project' LIMIT 1");
+    this.pendingNames=db.prepare('SELECT 1 FROM l5_names WHERE namespace=? AND tier_pending=1 LIMIT 1');
     this.runEpoch=Number(db.prepare(`INSERT INTO l5_tier_work_run(id,epoch) VALUES(1,1)
       ON CONFLICT(id) DO UPDATE SET epoch=epoch+1 RETURNING epoch`).get()!.epoch);
     db.exec('CREATE INDEX IF NOT EXISTS l5_tier_work_due ON l5_tier_work(namespace,layout,ready_kind,ready_at,id)');
     db.exec("CREATE INDEX IF NOT EXISTS l5_tier_work_wake ON l5_tier_work(namespace,layout,ready_kind,wait_token,id) WHERE ready_kind='wake'");
     db.exec("CREATE INDEX IF NOT EXISTS l5_tier_work_read ON l5_tier_work(namespace,layout,ready_kind,wait_subject,id) WHERE ready_kind IN ('read','input','producer')");
-    const enqueue=(namespace:string,layout:string,key:string,ready:string)=>`INSERT INTO l5_tier_work(namespace,layout,key,version,ready_at)
-      SELECT ${namespace},'${layout}',${key},1,${ready} WHERE ${namespace}<>'raw-ingress'
-      ON CONFLICT(namespace,layout,key) DO UPDATE SET version=version+1,ready_at=excluded.ready_at,ready_kind='time';`;
-    const forget=(namespace:string,layout:string,key:string)=>`DELETE FROM l5_tier_work WHERE namespace=${namespace} AND layout='${layout}' AND key=${key};`;
-    const name=enqueue('NEW.namespace','records','NEW.key','(SELECT modified FROM l5_blobs WHERE id=NEW.blob)');
-    const file=enqueue('NEW.namespace','files','NEW.key','NEW.modified');
-    db.exec(`CREATE TRIGGER IF NOT EXISTS l5_work_name_insert AFTER INSERT ON l5_names BEGIN ${name} END;
-      CREATE TRIGGER IF NOT EXISTS l5_work_name_update AFTER UPDATE ON l5_names BEGIN
-        DELETE FROM l5_tier_work WHERE namespace=OLD.namespace AND layout='records' AND key=OLD.key
-          AND (OLD.namespace<>NEW.namespace OR OLD.key<>NEW.key); ${name} END;
-      CREATE TRIGGER IF NOT EXISTS l5_work_name_delete AFTER DELETE ON l5_names BEGIN ${forget('OLD.namespace','records','OLD.key')} END;
+    const replay="(SELECT replaying FROM l5_tier_projection_state WHERE id=1)=1";
+    const enqueue=(namespace:string,layout:string,key:string,ready:string,deleted=0,condition='1',kind="'project'")=>`INSERT INTO l5_tier_work(namespace,layout,key,version,ready_at,ready_kind,projection_deleted)
+      SELECT ${namespace},'${layout}',${key},1,${ready},${kind},${deleted}
+      WHERE ${namespace}<>'raw-ingress' AND (${condition})
+      ON CONFLICT(namespace,layout,key) DO UPDATE SET version=version+1,ready_at=excluded.ready_at,ready_kind=excluded.ready_kind,
+        projection_deleted=max(projection_deleted,excluded.projection_deleted);`;
+    const kind=`CASE WHEN ${replay} THEN 'time' ELSE 'project' END`;
+    const name="(SELECT modified FROM l5_blobs WHERE id=NEW.blob)";
+    // Pending names and project rows are refreshed from the latest blob before selection.
+    db.exec(`CREATE TRIGGER IF NOT EXISTS l5_work_name_update AFTER UPDATE ON l5_names BEGIN
+        ${enqueue('OLD.namespace','records','OLD.key','(SELECT modified FROM l5_blobs WHERE id=OLD.blob)',1,'OLD.namespace<>NEW.namespace OR OLD.key<>NEW.key')}
+        ${enqueue('NEW.namespace','records','NEW.key',name,0,'1',kind)} END;
+      CREATE TRIGGER IF NOT EXISTS l5_work_name_delete AFTER DELETE ON l5_names BEGIN
+        ${enqueue('OLD.namespace','records','OLD.key','(SELECT modified FROM l5_blobs WHERE id=OLD.blob)',1)} END;
       CREATE TRIGGER IF NOT EXISTS l5_work_blob_modified AFTER UPDATE OF modified ON l5_blobs BEGIN
-        INSERT INTO l5_tier_work(namespace,layout,key,version,ready_at)
-        SELECT namespace,'records',key,1,NEW.modified FROM l5_names WHERE blob=NEW.id AND namespace<>'raw-ingress'
-        ON CONFLICT(namespace,layout,key) DO UPDATE SET version=version+1,ready_at=excluded.ready_at,ready_kind='time'; END;
-      CREATE TRIGGER IF NOT EXISTS l5_work_file_insert AFTER INSERT ON l5_tier_files BEGIN ${file} END;
+        INSERT INTO l5_tier_work(namespace,layout,key,version,ready_at,ready_kind)
+        SELECT namespace,'records',key,1,NEW.modified,'project'
+          FROM l5_names WHERE blob=NEW.id AND namespace<>'raw-ingress' AND tier_pending=0
+        ON CONFLICT(namespace,layout,key) DO UPDATE SET version=version+1,ready_at=excluded.ready_at,ready_kind=excluded.ready_kind
+          WHERE l5_tier_work.ready_kind<>'project'; END;
+      CREATE TRIGGER IF NOT EXISTS l5_work_file_insert AFTER INSERT ON l5_tier_files BEGIN
+        ${enqueue('NEW.namespace','files','NEW.key','NEW.modified')} END;
       CREATE TRIGGER IF NOT EXISTS l5_work_file_update AFTER UPDATE ON l5_tier_files BEGIN
-        DELETE FROM l5_tier_work WHERE namespace=OLD.namespace AND layout='files' AND key=OLD.key
-          AND (OLD.namespace<>NEW.namespace OR OLD.key<>NEW.key); ${file} END;
-      CREATE TRIGGER IF NOT EXISTS l5_work_file_delete AFTER DELETE ON l5_tier_files BEGIN ${forget('OLD.namespace','files','OLD.key')} END;
+        ${enqueue('OLD.namespace','files','OLD.key','OLD.modified',1,'OLD.namespace<>NEW.namespace OR OLD.key<>NEW.key')}
+        ${enqueue('NEW.namespace','files','NEW.key','NEW.modified',0,'1',kind)} END;
+      CREATE TRIGGER IF NOT EXISTS l5_work_file_delete AFTER DELETE ON l5_tier_files BEGIN
+        ${enqueue('OLD.namespace','files','OLD.key','OLD.modified',1)} END;
       `);
     this.ensureFinals();
   }
@@ -65,27 +95,77 @@ export class TierWork {
   private ensureFinals():boolean{
     if(this.finalsReady)return true;
     if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").get())return false;
-    this.db.exec(`CREATE TRIGGER IF NOT EXISTS l5_work_final_insert AFTER INSERT ON sessions BEGIN
-      INSERT INTO l5_tier_work(namespace,layout,key,version,ready_at) VALUES('session-finals','records',NEW.id,1,NEW.created)
-      ON CONFLICT(namespace,layout,key) DO UPDATE SET version=version+1,ready_at=excluded.ready_at,ready_kind='time'; END;
-      CREATE TRIGGER IF NOT EXISTS l5_work_final_delete AFTER DELETE ON sessions BEGIN
-      DELETE FROM l5_tier_work WHERE namespace='session-finals' AND layout='records' AND key=OLD.id; END;`);
+    const replay="(SELECT replaying FROM l5_tier_projection_state WHERE id=1)=1";
+    const enqueue=(ref:string,deleted:number,kind="'project'")=>`INSERT INTO l5_tier_work(namespace,layout,key,version,ready_at,ready_kind,projection_deleted)
+      VALUES('session-finals','records',${ref}.id,1,${ref}.created,${kind},${deleted})
+      ON CONFLICT(namespace,layout,key) DO UPDATE SET version=version+1,ready_at=excluded.ready_at,ready_kind=excluded.ready_kind,
+        projection_deleted=max(projection_deleted,excluded.projection_deleted);`;
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS l5_work_final_insert AFTER INSERT ON sessions BEGIN ${enqueue('NEW',0)} END;
+      CREATE TRIGGER IF NOT EXISTS l5_work_final_update AFTER UPDATE OF created ON sessions WHEN ${replay} BEGIN ${enqueue('NEW',0,"'time'")} END;
+      CREATE TRIGGER IF NOT EXISTS l5_work_final_delete AFTER DELETE ON sessions BEGIN ${enqueue('OLD',1)} END;`);
     this.finalsReady=true;return true;
   }
-  private limit(limit:number){if(!Number.isSafeInteger(limit)||limit<1||limit>1024)throw new Error('TIER_WORK_LIMIT');}
+  limit(limit:number){if(!Number.isSafeInteger(limit)||limit<1||limit>1024)throw new Error('TIER_WORK_LIMIT');}
   private atomic<T>(action:()=>T):T{
     if(this.db.isTransaction)return action();
     this.db.exec('BEGIN IMMEDIATE');try{const result=action();this.db.exec('COMMIT');return result;}
     catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw error;}
   }
   private checkpoint<T>(action:()=>T):T{return this.db.isTransaction?action():this.commit?this.commit(action):this.atomic(action);}
+  private project(namespace:string,layout:TierWorkLayout,limit:number,gate:()=>void){
+    if(!this.hasIntents(namespace,layout))return;
+    let deferred:unknown;
+    this.checkpoint(()=>{
+      const names=layout==='records'&&namespace!=='session-finals'&&namespace!=='raw-ingress';
+      const pending=names&&!!this.pendingNames.get(namespace);
+      const get=this.db.prepare("SELECT after,high,preferred FROM l5_tier_wait_walk WHERE namespace=? AND layout='records' AND kind='project'"),
+        removeWalk=this.db.prepare("DELETE FROM l5_tier_wait_walk WHERE namespace=? AND layout='records' AND kind='project'"),
+        save=this.db.prepare(`INSERT INTO l5_tier_wait_walk(namespace,layout,kind,after,high,preferred) VALUES(?,'records','project',?,?,?)
+          ON CONFLICT(namespace,layout,kind) DO UPDATE SET after=excluded.after,high=excluded.high,preferred=excluded.preferred`),
+        high=this.db.prepare('SELECT key FROM l5_names WHERE namespace=? AND tier_pending=1 ORDER BY key DESC LIMIT 1');
+      let state=pending?get.get(namespace) as {after:string;high:string;preferred:number}|undefined:undefined;
+      if(pending&&!state)state={after:'',high:String(high.get(namespace)!.key),preferred:0};
+      const queueLimit=state?(limit===1?(state.preferred?0:1):Math.ceil(limit/2)):limit;
+      if(state)state.preferred=1-state.preferred;
+      const rows=this.db.prepare(`SELECT id,key,projection_deleted FROM l5_tier_work
+        WHERE namespace=? AND layout=? AND ready_kind='project' ORDER BY ready_at,id LIMIT ?`).all(namespace,layout,queueLimit) as unknown as
+        {id:number;key:string;projection_deleted:number}[];
+      const replay=this.db.prepare('UPDATE l5_tier_projection_state SET replaying=? WHERE id=1');replay.run(1);
+      const changed=namespace==='session-finals'&&layout==='records'?
+        this.db.prepare('UPDATE sessions SET created=created WHERE id=?'):
+        layout==='records'?this.db.prepare('UPDATE l5_names SET tier_pending=0 WHERE namespace=? AND key=?'):
+          this.db.prepare('UPDATE l5_tier_files SET modified=modified WHERE namespace=? AND key=?');
+      const remove=this.db.prepare('DELETE FROM l5_tier_work WHERE id=?');
+      let processed=0;
+      for(const row of rows){
+        try{gate();}catch(error){deferred=error;break;}
+        if(row.projection_deleted)remove.run(row.id);
+        if(namespace==='session-finals'&&layout==='records')changed.run(row.key);else changed.run(namespace,row.key);
+        processed++;
+      }
+      if(deferred===undefined&&state&&processed<limit&&this.pendingNames.get(namespace)){
+        const page=this.db.prepare('SELECT key FROM l5_names WHERE namespace=? AND tier_pending=1 AND key>? AND key<=? ORDER BY key LIMIT ?');
+        let selected=page.all(namespace,state.after,state.high,limit-processed);
+        if(!selected.length){state.after='';state.high=String(high.get(namespace)!.key);
+          selected=page.all(namespace,state.after,state.high,limit-processed);}
+        for(const row of selected){try{gate();}catch(error){deferred=error;break;}
+          changed.run(namespace,row.key!);state.after=String(row.key);}
+      }
+      if(state){if(this.pendingNames.get(namespace))
+        save.run(namespace,state.after,state.high,state.preferred);else removeWalk.run(namespace);}
+      replay.run(0);
+    });
+    if(deferred!==undefined)throw deferred;
+  }
+  hasIntents(namespace:string,layout:TierWorkLayout){return !!this.pendingWork.get(namespace,layout)||
+    layout==='records'&&namespace!=='session-finals'&&namespace!=='raw-ingress'&&!!this.pendingNames.get(namespace);}
   private source(namespace:string,layout:TierWorkLayout):Source{
     if(namespace==='session-finals'&&layout==='records')return {from:'sessions',key:'id',modified:'created',where:'1=?',args:[1]};
-    return layout==='records'?{from:'l5_names n JOIN l5_blobs b ON b.id=n.blob',key:'n.key',modified:'b.modified',where:'n.namespace=?',args:[namespace]}:
+    return layout==='records'?{from:'l5_names n JOIN l5_blobs b ON b.id=n.blob',key:'n.key',modified:'b.modified',where:'n.namespace=? AND n.tier_pending=0',args:[namespace]}:
       {from:'l5_tier_files',key:'key',modified:'modified',where:'namespace=?',args:[namespace]};
   }
   /** One durable bootstrap per scope. Its keyset/high-water progress commits atomically with INSERT OR IGNORE.
-   *  New writes are captured by triggers, including names inserted behind the bootstrap cursor. */
+   *  Source intents preserve names inserted behind the bootstrap cursor. */
   bootstrap(namespace:string,layout:TierWorkLayout,limit:number):{keys:string[];after:string|null;done:boolean}{
     this.limit(limit);if(namespace==='session-finals'&&layout==='records'&&!this.ensureFinals())return {keys:[],after:null,done:true};
     if(namespace==='raw-ingress')return {keys:[],after:null,done:true};
@@ -117,6 +197,7 @@ export class TierWork {
   }
   page(namespace:string,layout:TierWorkLayout,now:number,hotWindowMs:number,limit:number,wakeToken=this.wakeToken(),activeReads:readonly string[]=[],pendingInputs:readonly string[]=[],gate:()=>void=()=>{},blockedProducers:readonly string[]=[]):TierWorkItem[]{
     this.limit(limit);if(namespace==='session-finals'&&layout==='records'&&!this.ensureFinals())return [];
+    this.project(namespace,layout,limit,gate);
     const columns='id,namespace,layout,key,version,ready_at,ready_kind,wait_token,wait_subject';
     const query=this.db.prepare(`SELECT ${columns} FROM l5_tier_work
       WHERE namespace=? AND layout=? AND ready_kind=? AND ready_at<=? ORDER BY ready_at,id LIMIT ?`);
@@ -169,7 +250,7 @@ export class TierWork {
     }
     this.checkpoint(()=>save.run(namespace,layout,kind,after,state.high));return result;
   }
-  waitScanMore(namespace:string,layout:TierWorkLayout){return !!this.db.prepare('SELECT 1 FROM l5_tier_wait_walk WHERE namespace=? AND layout=? LIMIT 1').get(namespace,layout);}
+  waitScanMore(namespace:string,layout:TierWorkLayout){return !!this.db.prepare("SELECT 1 FROM l5_tier_wait_walk WHERE namespace=? AND layout=? AND kind<>'project' LIMIT 1").get(namespace,layout);}
   complete(item:TierWorkItem):boolean{
     const boot=this.db.prepare('SELECT done FROM l5_tier_work_bootstrap WHERE namespace=? AND layout=?').get(item.namespace,item.layout);
     // A completed source can still lie ahead of the one-time bootstrap cursor. Keep its identity until that

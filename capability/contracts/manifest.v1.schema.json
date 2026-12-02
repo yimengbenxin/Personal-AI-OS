@@ -48,6 +48,7 @@
           "minLength": 1,
           "pattern": "\\S"
         },
+        "owner_facts": {"type": "boolean"},
         "retry": {
           "type": "string",
           "enum": [
@@ -261,6 +262,11 @@
         "egress"
       ],
       "additionalProperties": false
+    },
+    "send_applications": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
+      "uniqueItems": true
     },
     "scopes": {
       "type": "array",

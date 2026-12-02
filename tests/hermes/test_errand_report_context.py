@@ -23,7 +23,9 @@ def test_model_context_uses_exact_admitted_receipt_membership_without_promoting_
 
     def rpc(operation, body):
         calls.append((operation, body))
-        return {'tools': [], 'report': report}
+        return {'tools': [], 'report': report, 'append': {'field': 'messages',
+            'message': {'role': 'system', 'content':
+                'Platform receipt facts (model summaries are claims):\n' + json.dumps(report, ensure_ascii=False)}}}
 
     monkeypatch.setattr(gateway, 'rpc', rpc)
     wire = gateway.model(request, api_mode='chat_completions', **IDS)['request']
@@ -41,7 +43,7 @@ def test_generic_model_context_without_receipts_keeps_native_messages_unchanged(
     gateway = Gateway({'capability_tools': []})
     request = {'messages': [{'role': 'assistant', 'content': 'Native completion claim.'}], 'tools': []}
     monkeypatch.setattr(gateway, 'rpc', lambda operation, body:
-                        {'tools': [], 'report': {'refs': [], 'deferred_count': 0, 'model_view': ''}})
+                        {'tools': [], 'report': {'refs': [], 'deferred_count': 0, 'model_view': ''}, 'append': None})
     assert gateway.model(request, api_mode='chat_completions', **IDS)['request'] == request
 
 

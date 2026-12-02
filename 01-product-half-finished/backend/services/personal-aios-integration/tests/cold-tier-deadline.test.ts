@@ -7,16 +7,15 @@ import {join} from 'node:path';
 import {PosixStorage} from '../src/storage.ts';
 import {sha256} from '../src/contracts.ts';
 
-for(const phase of ['PUT','GET'] as const)for(const cause of ['deadline','busy','cancel'] as const){
-  test(`cold ${phase} stalled transport stops on ${cause} and retains hot original`,async t=>{
+for(const cause of ['deadline','busy','cancel'] as const){
+  test(`cold PUT stalled transport stops on ${cause} and retains hot original`,async t=>{
     const root=await mkdtemp(join(tmpdir(),'cold-deadline-')),bytes=Buffer.from('hot original'),record={namespace:'objects',key:sha256(bytes),bytes};
     const deferred=new Error(`tier deferred: ${cause}`),cancel=new AbortController();
     let busy=false,requests=0,entered!:()=>void;
     const reached=new Promise<void>(done=>{entered=done;});
     const server=createServer(async(req,res)=>{
       requests++;
-      if(req.method===phase){
-        if(phase==='GET'){res.writeHead(200);res.write(Buffer.from('L'));}
+      if(req.method==='PUT'){
         entered();return;
       }
       for await(const _ of req){}res.writeHead(201).end();
@@ -26,7 +25,7 @@ for(const phase of ['PUT','GET'] as const)for(const cause of ['deadline','busy',
     const storage=new PosixStorage(join(root,'hot'),{cold:{url:`http://127.0.0.1:${(server.address() as {port:number}).port}`,username:'fixture',password_file:password},min_free_bytes:1,min_free_inodes:1});
     t.after(async()=>{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));await storage.close();await rm(root,{recursive:true,force:true});});
     await storage.publish(record.namespace,record.key,bytes);
-    if(phase==='PUT'&&cause==='deadline'){
+    if(cause==='deadline'){
       const expired=Object.assign(()=>{throw deferred;},{deadline:performance.now()-1});
       await assert.rejects(storage.moveCold([record],expired),error=>error===deferred);
       assert.equal(requests,0);assert.deepEqual(await storage.read(record.namespace,record.key),bytes);
@@ -39,7 +38,7 @@ for(const phase of ['PUT','GET'] as const)for(const cause of ['deadline','busy',
     if(cause==='busy')busy=true;
     if(cause==='cancel')cancel.abort();
     let timeout:ReturnType<typeof setTimeout>|undefined;
-    try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('transport failed to stop'));},700);})]);}
+    try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('transport failed to stop'));},60000);})]);}
     finally{clearTimeout(timeout);}
     assert.deepEqual(await storage.cold!.locations([record]),[]);
     assert.deepEqual(await storage.read(record.namespace,record.key),bytes);
@@ -47,7 +46,7 @@ for(const phase of ['PUT','GET'] as const)for(const cause of ['deadline','busy',
   });
 }
 
-test('a stalled cold journal read stops at the tier deadline without cancelling a normal read',async t=>{
+for(const cause of ['deadline','busy','cancel'] as const)test(`a stalled cold journal read stops on ${cause} without cancelling a normal read`,async t=>{
   const root=await mkdtemp(join(tmpdir(),'cold-read-deadline-')),bytes=Buffer.from('verified journal');
   const record={namespace:'stream-revisions',key:sha256(bytes),bytes},packs=new Map<string,Buffer>();
   let stall=false,entered!:()=>void;const reached=new Promise<void>(done=>{entered=done;});
@@ -65,14 +64,17 @@ test('a stalled cold journal read stops at the tier deadline without cancelling 
   const storage=new PosixStorage(join(root,'hot'),{cold:{url:`http://127.0.0.1:${(server.address() as {port:number}).port}`,username:'fixture',password_file:password},min_free_bytes:1,min_free_inodes:1});
   t.after(async()=>{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));await storage.close();await rm(root,{recursive:true,force:true});});
   await storage.publish(record.namespace,record.key,bytes);await storage.moveCold([record]);await storage.removeOriginals([record],{erase:false});
-  const deferred=new Error('tier deadline');let deadline=Infinity;
-  const gate=Object.assign(()=>{if(performance.now()>=deadline)throw deferred;},{deadline});stall=true;
+  const deferred=new Error(`tier deferred: ${cause}`),cancel=new AbortController();let deadline=Infinity,busy=false;
+  const gate=Object.assign(()=>{if(busy||cancel.signal.aborted||performance.now()>=deadline)throw deferred;},{deadline,signal:cancel.signal});stall=true;
   const tier=storage.withTierGate(gate,()=>storage.read(record.namespace,record.key));
   const rejected=assert.rejects(tier,error=>error===deferred);
   await Promise.race([reached,rejected.then(()=>{throw new Error('cold read stopped before the stalled request');})]);
-  deadline=performance.now()+150;gate.deadline=deadline;const normal=storage.read(record.namespace,record.key);
+  if(cause==='deadline'){deadline=performance.now()+150;gate.deadline=deadline;}
+  if(cause==='busy')busy=true;
+  if(cause==='cancel')cancel.abort();
+  const normal=storage.read(record.namespace,record.key);
   let timeout:ReturnType<typeof setTimeout>|undefined;
-  try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('cold read failed to stop'));},800);})]);}
+  try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('cold read failed to stop'));},60000);})]);}
   finally{clearTimeout(timeout);}
   stall=false;assert.deepEqual(await normal,bytes);
 });

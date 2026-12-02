@@ -26,7 +26,7 @@ export interface PaymentWireRuntime {
 /** Only framing and device-origin conversion. Payment decisions stay in the runtime authority. */
 export async function dispatchPayment(runtime:PaymentWireRuntime,device:RegisteredDevice,body:Record<string,unknown>,session_id?:string,origin?:PaymentInputBinding):Promise<Record<string,unknown>|undefined> {
   const glasses=['glasses_unlock_request','glasses_lock','voiceprint_enrol_request'].includes(String(body.operation));
-  check(device.device_type===(glasses?'glasses':'phone'),'PAYMENT_TERMINAL_NOT_ALLOWED',403);
+  check(glasses?device.device_type==='glasses':device.device_type==='phone'||device.device_type==='mac','PAYMENT_TERMINAL_NOT_ALLOWED',403);
   const result=await runtime.paymentInput(device,body,session_id,origin);
   return result??(typeof body.control_id==='string'?{operation:'payment_receipt',control_id:body.control_id,ok:true}:undefined);
 }

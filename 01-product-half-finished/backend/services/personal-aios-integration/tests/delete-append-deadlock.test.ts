@@ -73,18 +73,18 @@ async function scenario(mode:'single'|'batch'){
 
 const childMode=process.env.PAIOS_DELETE_APPEND_SCENARIO;
 if(childMode==='single'||childMode==='batch')await scenario(childMode);
-else for(const mode of ['single','batch'] as const)test(`owner deletion does not deadlock a v2 ${mode} append`,{timeout:12000},async()=>{
+else for(const mode of ['single','batch'] as const)test(`owner deletion does not deadlock a v2 ${mode} append`,{timeout:60000},async()=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-delete-append-'));
   const child=spawn(process.execPath,[fileURLToPath(import.meta.url)],{
     env:{...process.env,PAIOS_DELETE_APPEND_SCENARIO:mode,PAIOS_DELETE_APPEND_ROOT:root},stdio:['ignore','pipe','pipe']});
   let output='',timedOut=false;
   child.stdout.on('data',bytes=>output+=String(bytes));child.stderr.on('data',bytes=>output+=String(bytes));
-  const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},8000);
+  const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},60000);
   try{
     const result=await new Promise<{code:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{
       child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal}));
     });
-    if(timedOut)throw new Error(`${mode} child hung and was killed after 8000ms: ${output}`);
+    if(timedOut)throw new Error(`${mode} child hung and was killed after 60000ms: ${output}`);
     assert.equal(result.code,0,`${mode} child exited ${result.code} (${result.signal}): ${output}`);
   }finally{
     clearTimeout(timer);

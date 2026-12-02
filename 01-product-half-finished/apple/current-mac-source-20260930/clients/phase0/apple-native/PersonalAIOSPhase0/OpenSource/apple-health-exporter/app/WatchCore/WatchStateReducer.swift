@@ -89,6 +89,10 @@ struct WatchStateReducer {
         formatter.formatOptions = text.contains(".") ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
         return formatter.date(from: text)
     }
+    /// 手表消息里没有应用字段，所以 app 传 nil。
+    static func display(_ errand: WatchYimiErrand, now: Date) -> YimiErrandDisplay {
+        YimiErrandDisplay(app: nil, state: errand.state.rawValue, step: errand.step, startedAt: errand.started_at.flatMap(date), now: now)
+    }
     static func home(state: WatchYimiState?, now: Date = Date()) -> WatchHomeContent {
         guard let state else { return .empty }
         if let question = state.question, let expiry = date(question.expires_at), expiry > now { return .question(question) }

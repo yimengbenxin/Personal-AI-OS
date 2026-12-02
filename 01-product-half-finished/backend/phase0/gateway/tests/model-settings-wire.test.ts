@@ -28,6 +28,12 @@ test('model settings frozen examples cover every formal operation and reject unk
   const execute=modelSettingsWire.examples.model_settings_commit![0]!;
   assert.equal(inputs.model_settings_commit!({...execute,signature_b64:undefined}),false);
   assert.equal(inputs.model_settings_commit!({...execute,request:{draft_id:'draft:1',providers:[]}}),false);
+  const keyDraft=modelSettingsWire.examples.model_settings_set_key![1]!;
+  const {probe,...withoutProbe}=keyDraft.request as Record<string,unknown>;
+  assert.equal(inputs.model_settings_set_key!({...keyDraft,request:withoutProbe}),false);
+  const role={id:'call.voice',profile:'owner',provider_ref:'live',model_id:'gpt-live-1',parameters:{voice:'marin'},ordered_fallbacks:[],activation_boundary:'brain_idle'};
+  assert.equal(inputs.model_settings_set_key!({...keyDraft,request:{...keyDraft.request as object,role}}),true);
+  assert.equal(inputs.model_settings_test!({operation:'model_settings_test',control_id:'test',request:{draft_id:'draft-1'}}),true);
   const base:Parameters<typeof mergeModelSettingsWire>[0]={$defs:{},inputs:{},outputs:{}};mergeModelSettingsWire(base);
   assert.equal(base.inputs.model_settings_read,modelSettingsWire.inputs.model_settings_read);
   const receipt=modelSettingsWire.examples.model_settings_receipt!.find(value=>(value.result as {usage?:object}).usage)!;
@@ -65,6 +71,24 @@ test('key publication, pending Macs, catalog and budget policy are frozen in exa
  const draft=inputs.model_settings_draft!,message=(request:object)=>({operation:'model_settings_draft',control_id:'budget',request:{action:'pause',expected_revision:1,...request}});
  assert.equal(draft(message({pause_on_limit:true,owner_reserve_cny:1})),true);assert.equal(draft(message({pause_on_limit:false})),true);
  assert.equal(draft(message({pause_on_limit:true,owner_reserve_cny:0})),false);assert.equal(draft(message({enabled:true})),false);
+ const model={id:'configured-model',purpose:'text',reasoning_efforts:['low','high'],thinking_toggle:true,voices:['voice-a']};
+ const provider=(modelSettingsWire.examples.model_settings_draft![0]!.request as {providers:object[]}).providers[0]!;
+ const edit=modelSettingsWire.examples.model_settings_draft![0]!;
+ assert.equal(inputs.model_settings_draft!({...edit,request:{...edit.request as object,providers:[{...provider,models:[model]}]}}),true);
+ const add=modelSettingsWire.examples.model_settings_set_key![1]!;
+ assert.equal(inputs.model_settings_set_key!({...add,request:{...add.request as object,provider:{...provider,models:[model]}}}),true);
+ const receipt=modelSettingsWire.examples.model_settings_receipt!.find(value=>value.control_id==='settings:catalog')!;
+ const validateCatalog=ajv.compile({$defs:defs,...defs.ms_catalog_result as object});
+ const result={...receipt.result as object,source:'configured',models:[{...model,source:'configured'}]};
+ assert.equal(validateCatalog(result),true,JSON.stringify(validateCatalog.errors));
+ assert.equal(validateCatalog({...result,models:[{...model,source:'configured',reasoning_efforts:['low','low']}]}),false);
+ const realtime={...provider,wire_protocol:'dashscope_realtime',models:[{id:'voice-model',purpose:'realtime_voice',
+  dialect:'nested-audio',transcription_model:'asr-model',voices:['voice-a']}]};
+ assert.equal(draft(message({action:'commit',change_summary:'Configure models',roles:[],providers:[realtime]})),true,JSON.stringify(draft.errors));
+ assert.equal(draft(message({action:'commit',change_summary:'Configure models',roles:[],providers:[{...realtime,models:[{id:'voice-model',purpose:'realtime_voice'}]}]})),false);
+ assert.equal(draft(message({action:'commit',change_summary:'Configure models',roles:[],providers:[{...realtime,models:[{...realtime.models[0],voices:['bad voice']}]}]})),false);
+ const parameters=ajv.compile({$defs:defs,...defs.ms_parameters as object});
+ assert.equal(parameters({voice:'voice-a',extra_body:{dialect:'nested-audio'}}),false);
  for(const name of ['model-settings.v2.json','formal-message.v1.json']){
   const root=new URL('../../../../../',import.meta.url),canonical=readFileSync(new URL(`integrations/contracts/${name}`,root));
   for(const target of [`01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Contracts/${name}`,`01-product-half-finished/glasses-android/app/src/test/resources/${name}`])assert.deepEqual(readFileSync(new URL(target,root)),canonical);

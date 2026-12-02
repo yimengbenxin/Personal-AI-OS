@@ -226,6 +226,45 @@
       "expected": {
         "state": "succeeded"
       }
+    },
+    {
+      "id": "location-bounded-last-known",
+      "tool": "paios_senses",
+      "args": {
+        "sense": "phone_location"
+      },
+      "raw": {
+        "status": "last_known",
+        "location": {
+          "latitude": 30,
+          "longitude": 120,
+          "accuracy_m": 15,
+          "observed_at": "2026-10-24T11:59:00.000Z",
+          "datum": "wgs84"
+        },
+        "last_fix_age_ms": 60000,
+        "freshness_bound_ms": 120000
+      },
+      "expected": {
+        "state": "succeeded"
+      }
+    },
+    {
+      "id": "location-stale-fix",
+      "tool": "paios_senses",
+      "args": {
+        "sense": "phone_location"
+      },
+      "raw": {
+        "status": "unavailable",
+        "phone_reason": "stale_fix",
+        "last_fix_age_ms": 120001,
+        "freshness_bound_ms": 120000,
+        "error_code": "PHONE_LOCATION_NOT_RECEIVED"
+      },
+      "expected": {
+        "state": "unknown"
+      }
     }
   ]
 }

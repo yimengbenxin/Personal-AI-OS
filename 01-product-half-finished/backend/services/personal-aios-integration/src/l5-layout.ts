@@ -7,6 +7,7 @@ import {check} from './contracts.ts';
 import {TierWork,type TierWorkPage,type TierWorkOutcome,type TierWorkSignals} from './tier-work.ts';
 import {TierInventory} from './tier-inventory.ts';
 import {TierIngress} from './tier-ingress.ts';
+import {pendingIngress} from './capture-ref.ts';
 export type {TierWorkPage,TierWorkOutcome} from './tier-work.ts';
 
 // Immutable archive records. They keep their namespace/key through hot, folded and cold placement.
@@ -29,8 +30,8 @@ export interface TierScanEntry {key:string;size:number;modified:number}
 export interface TierScanPage {namespace:string;layout:StorageLayout;revision:number;after:string|null;entries:TierScanEntry[];idle?:true}
 interface TierCursor {revision:number;after:string|null;high:string|null;pending:string|null}
 
-import {SEGMENT_DIRECTORY} from './archive-snapshot.ts';
-export {SEGMENT_DIRECTORY} from './archive-snapshot.ts';
+import {SEGMENT_DIRECTORY} from './memory/snapshot-entry.ts';
+export {SEGMENT_DIRECTORY} from './memory/snapshot-entry.ts';
 /** One segment stays within the cold pack's 16 MiB batch target; a larger single original gets its own segment. */
 export const SEGMENT_TARGET_BYTES=16*1024*1024;
 export interface StorageCounts {created_records:number;created_names:number;created_inodes:number;created_bytes:number;
@@ -39,7 +40,7 @@ export const emptyCounts=():StorageCounts=>({created_records:0,created_names:0,c
 interface Located {blob:number;bytes:Uint8Array|null;segment:number|null;position:number|null;size:number;modified:number}
 /** Readers get the same Buffer type as a file read, viewing the row's bytes without a copy. */
 const view=(bytes:Uint8Array)=>Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-const DDL=`CREATE TABLE IF NOT EXISTS l5_tier_files(namespace TEXT NOT NULL,key TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,
+const DDL=`CREATE TABLE IF NOT EXISTS l5_tier_files(namespace TEXT NOT NULL,key TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,confirmed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(namespace,key)) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS l5_tier_discovered(namespace TEXT PRIMARY KEY) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS l5_tier_cursors(namespace TEXT NOT NULL,layout TEXT NOT NULL,revision INTEGER NOT NULL,
@@ -47,7 +48,7 @@ const DDL=`CREATE TABLE IF NOT EXISTS l5_tier_files(namespace TEXT NOT NULL,key 
   CREATE TABLE IF NOT EXISTS l5_tier_walk(id INTEGER PRIMARY KEY CHECK(id=1),namespace TEXT NOT NULL,layout TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS l5_blobs(id INTEGER PRIMARY KEY,bytes BLOB,segment INTEGER,position INTEGER,size INTEGER NOT NULL,modified INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS l5_blobs_segment ON l5_blobs(segment) WHERE segment IS NOT NULL;
-  CREATE TABLE IF NOT EXISTS l5_names(namespace TEXT NOT NULL,key TEXT NOT NULL,blob INTEGER NOT NULL,PRIMARY KEY(namespace,key)) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS l5_names(namespace TEXT NOT NULL,key TEXT NOT NULL,blob INTEGER NOT NULL,ingress_ref TEXT,ingress_object TEXT,PRIMARY KEY(namespace,key)) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS l5_names_blob ON l5_names(blob);
   CREATE TABLE IF NOT EXISTS l5_segments(id INTEGER PRIMARY KEY AUTOINCREMENT,size INTEGER NOT NULL,sealed INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS l5_erasures(segment INTEGER NOT NULL,position INTEGER NOT NULL,size INTEGER NOT NULL,PRIMARY KEY(segment,position)) WITHOUT ROWID;
@@ -84,8 +85,13 @@ export class L5Layout {
   private async open(create:boolean):Promise<DatabaseSync|undefined>{
     check(!create||!this.readOnly,'STORAGE_READ_ONLY');
     const db=await this.database(create);if(!db)return undefined;
-    if(create&&!this.writable.has(db)){db.exec(DDL);const work=new TierWork(db,<T>(action:()=>T)=>this.transaction(db,action));this.tierWork.set(db,work);
-      this.tierInventory.set(db,new TierInventory(db,TIER_NAMESPACES));this.tierIngress.set(db,new TierIngress(db));this.writable.add(db);this.ready.set(db,true);}
+    if(create&&!this.writable.has(db)){db.exec(DDL);let work!:TierWork,inventory!:TierInventory,ingress!:TierIngress;
+      this.transaction(db,()=>{
+        if(!db.prepare('PRAGMA table_info(l5_tier_files)').all().some(column=>column.name==='confirmed'))
+          db.exec('ALTER TABLE l5_tier_files ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0');
+        work=new TierWork(db,<T>(action:()=>T)=>this.transaction(db,action));inventory=new TierInventory(db,TIER_NAMESPACES);ingress=new TierIngress(db);
+      });
+      this.tierWork.set(db,work);this.tierInventory.set(db,inventory);this.tierIngress.set(db,ingress);this.writable.add(db);this.ready.set(db,true);}
     let ready=this.ready.get(db);
     if(ready===undefined){
       // Statistics are optional. Their absence must never make recovery discard committed record segments.
@@ -164,10 +170,10 @@ export class L5Layout {
    *  A bootstrap restarted mid-directory must rediscover its prefix. This API does not claim that discovery is complete. */
   async registerTierFile(namespace:string,key:string,size:number,modified:number,force=false,confirmed=false){
     const db=(await this.open(true))!;
-    this.transaction(db,()=>{this.statement(db,`INSERT INTO l5_tier_files(namespace,key,size,modified) VALUES(?,?,?,?)
-      ON CONFLICT(namespace,key) DO UPDATE SET size=excluded.size,modified=excluded.modified
-      WHERE ? OR size<>excluded.size OR modified<>excluded.modified`).run(namespace,key,size,modified,force?1:0);
-      if(confirmed)this.tierInventory.get(db)!.confirmFile(namespace,key,size,modified);});
+    this.transaction(db,()=>this.statement(db,`INSERT INTO l5_tier_files(namespace,key,size,modified,confirmed) VALUES(?,?,?,?,?)
+      ON CONFLICT(namespace,key) DO UPDATE SET size=excluded.size,modified=excluded.modified,confirmed=excluded.confirmed
+      WHERE ? OR size<>excluded.size OR modified<>excluded.modified OR confirmed<>excluded.confirmed`)
+      .run(namespace,key,size,modified,confirmed?1:0,force?1:0));
   }
   async tierFilesDiscovered(namespace:string){const db=(await this.open(true))!;
     return !!this.statement(db,'SELECT 1 FROM l5_tier_discovered WHERE namespace=?').get(namespace);}
@@ -252,15 +258,21 @@ export class L5Layout {
   }
   /** Bootstrap advances at most one old-source page. Trigger work is selected by current age policy. */
   async tierWorkPage(namespace:string,layout:StorageLayout,limit:number,now:number,hotWindowMs=0,signals?:TierWorkSignals,activeReads:readonly string[]=[],gate:()=>void=()=>{}):Promise<TierWorkPage>{
-    const db=(await this.open(true))!,work=this.tierWork.get(db)!;
-    const done=this.statement(db,'SELECT done FROM l5_tier_work_bootstrap WHERE namespace=? AND layout=?').get(namespace,layout)?.done;
+    const db=(await this.open(true))!,work=this.tierWork.get(db)!;work.limit(limit);
+    const state=this.statement(db,'SELECT done,pending FROM l5_tier_work_bootstrap WHERE namespace=? AND layout=?').get(namespace,layout);
+    if(state?.pending){const saved=JSON.parse(String(state.pending)) as {entries:ReturnType<TierWork['page']>;wakeToken:string};
+      await this.durable();return {namespace,layout,entries:saved.entries.slice(0,limit),wakeToken:saved.wakeToken,
+        more:saved.entries.length>limit||!state.done||work.hasDone(namespace,layout)||work.hasIntents(namespace,layout)||work.waitScanMore(namespace,layout)};}
+    const done=state?.done;
     const boot=done?{done:true}:this.transaction(db,()=>{const result=work.bootstrap(namespace,layout,limit);
       this.tierInventory.get(db)!.bootstrap(namespace,layout,result.keys);return result;});
     if(boot.done&&work.hasDone(namespace,layout))this.transaction(db,()=>work.purgeDone(namespace,layout,limit));
     const wakeToken=work.wakeToken(signals);let entries:ReturnType<TierWork['page']>;
-    try{entries=work.page(namespace,layout,now,hotWindowMs,limit,wakeToken,activeReads,signals?.pendingInputs,gate,signals?.blockedProducers);}
+    try{entries=work.page(namespace,layout,now,hotWindowMs,limit,wakeToken,activeReads,signals?.pendingInputs,gate,signals?.blockedProducers);
+      if(entries.length)this.transaction(db,()=>this.statement(db,'UPDATE l5_tier_work_bootstrap SET pending=? WHERE namespace=? AND layout=?')
+        .run(JSON.stringify({entries,wakeToken}),namespace,layout));}
     finally{await this.durable();}
-    return {namespace,layout,entries,more:!boot.done||work.hasDone(namespace,layout)||work.waitScanMore(namespace,layout),wakeToken};
+    return {namespace,layout,entries,more:!boot.done||work.hasDone(namespace,layout)||work.hasIntents(namespace,layout)||work.waitScanMore(namespace,layout),wakeToken};
   }
   /** Effects are durable before acknowledgement; stale source versions remain queued without raising an error. */
   async commitTierWorkPage(page:TierWorkPage,outcomes:TierWorkOutcome[],next?:TierScope):Promise<void>{
@@ -274,6 +286,13 @@ export class L5Layout {
         if(absent&&!this.tierInventory.get(db)!.confirmAbsent(item))continue;
         if(readyAt===null)work.complete(item);else work.defer(item,readyAt,kind,page.wakeToken,waitSubject);
       }
+      const pending=this.statement(db,'SELECT pending FROM l5_tier_work_bootstrap WHERE namespace=? AND layout=?').get(page.namespace,page.layout)?.pending;
+      if(pending){const saved=JSON.parse(String(pending)) as {entries:ReturnType<TierWork['page']>;wakeToken:string};
+        if(saved.wakeToken===page.wakeToken&&page.entries.every((item,index)=>saved.entries[index]?.id===item.id&&saved.entries[index]?.version===item.version)){
+          const finished=new Set(outcomes.map(({item})=>`${item.id}:${item.version}`)),remaining=saved.entries.filter(item=>!finished.has(`${item.id}:${item.version}`));
+          this.statement(db,'UPDATE l5_tier_work_bootstrap SET pending=? WHERE namespace=? AND layout=? AND pending=?')
+            .run(remaining.length?JSON.stringify({entries:remaining,wakeToken:saved.wakeToken}):null,page.namespace,page.layout,pending);
+        }}
       if(next)this.statement(db,`INSERT INTO l5_tier_walk(id,namespace,layout) VALUES(1,?,?)
         ON CONFLICT(id) DO UPDATE SET namespace=excluded.namespace,layout=excluded.layout`).run(next.namespace,next.layout);
     });await this.durable();
@@ -284,8 +303,9 @@ export class L5Layout {
   }
   async tierInventorySnapshot(){
     const db=(await this.open(true))!,complete=this.statement(db,'SELECT 1 FROM l5_tier_work_bootstrap WHERE namespace=? AND layout=? AND done=1'),
+      work=this.tierWork.get(db)!,
       discovered=this.statement(db,'SELECT 1 FROM l5_tier_discovered WHERE namespace=?');
-    const ready=TIER_SCOPES.every(scope=>!!complete.get(scope.namespace,scope.layout)&&
+    const ready=TIER_SCOPES.every(scope=>!work.hasIntents(scope.namespace,scope.layout)&&!!complete.get(scope.namespace,scope.layout)&&
       (scope.layout!=='files'||!!discovered.get(scope.namespace)));
     return this.tierInventory.get(db)!.snapshot(ready);
   }
@@ -313,10 +333,13 @@ export class L5Layout {
     const db=(await this.open(true))!,now=Date.now();let created=0,bytes=0;
     const winners=this.transaction(db,()=>records.map(record=>{
       const prior=this.locate(db,namespace,record.key);if(prior){const winner=view(prior.bytes!);
-        if(namespace==='raw-ingress')this.tierIngress.get(db)!.add('records',record.key,winner,true);return winner;}
+        if(namespace==='raw-ingress'){const value=pendingIngress(record.key,winner);
+          this.statement(db,"UPDATE l5_names SET ingress_ref=?,ingress_object=? WHERE namespace='raw-ingress' AND key=? AND ingress_ref IS NULL")
+            .run(value.ref,value.object,record.key);}return winner;}
       const blob=Number(this.statement(db,'INSERT INTO l5_blobs(bytes,size,modified) VALUES(?,?,?)').run(record.bytes,record.bytes.length,now).lastInsertRowid);
-      this.statement(db,'INSERT INTO l5_names(namespace,key,blob) VALUES(?,?,?)').run(namespace,record.key,blob);
-      if(namespace==='raw-ingress')this.tierIngress.get(db)!.add('records',record.key,record.bytes,true);
+      const value=namespace==='raw-ingress'?pendingIngress(record.key,record.bytes):undefined;
+      this.statement(db,'INSERT INTO l5_names(namespace,key,blob,ingress_ref,ingress_object,tier_pending) VALUES(?,?,?,?,?,?)')
+        .run(namespace,record.key,blob,value?.ref??null,value?.object??null,namespace==='raw-ingress'?0:1);
       created++;bytes+=record.bytes.length;return record.bytes;}));
     if(created)this.count(namespace,'records',{created_records:created,created_bytes:bytes});
     return winners;
@@ -326,8 +349,10 @@ export class L5Layout {
     check(namespace!=='objects','L5_ORIGINALS_USE_SEGMENTS');const db=(await this.open(true))!;
     this.transaction(db,()=>{const prior=this.locate(db,namespace,key),blob=Number(this.statement(db,
       'INSERT INTO l5_blobs(bytes,size,modified) VALUES(?,?,?)').run(bytes,bytes.length,Date.now()).lastInsertRowid);
-      this.statement(db,'INSERT INTO l5_names(namespace,key,blob) VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET blob=excluded.blob').run(namespace,key,blob);
-      if(namespace==='raw-ingress')this.tierIngress.get(db)!.add('records',key,bytes,true);
+      const value=namespace==='raw-ingress'?pendingIngress(key,bytes):undefined;
+      this.statement(db,`INSERT INTO l5_names(namespace,key,blob,ingress_ref,ingress_object,tier_pending) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(namespace,key) DO UPDATE SET blob=excluded.blob,ingress_ref=excluded.ingress_ref,ingress_object=excluded.ingress_object`)
+        .run(namespace,key,blob,value?.ref??null,value?.object??null,namespace==='raw-ingress'?0:1);
       if(prior&&!this.statement(db,'SELECT 1 FROM l5_names WHERE blob=? LIMIT 1').get(prior.blob))this.statement(db,'DELETE FROM l5_blobs WHERE id=?').run(prior.blob);
     });
     this.count(namespace,'records',{created_records:1,created_bytes:bytes.length});
@@ -339,7 +364,7 @@ export class L5Layout {
       const prior=this.locate(db,namespace,alias);if(prior)return prior.segment===null?view(prior.bytes!):undefined;
       const target=this.locate(db,namespace,key);created=true;
       const blob=target?.blob??Number(this.statement(db,'INSERT INTO l5_blobs(bytes,size,modified) VALUES(?,?,?)').run(bytes,bytes.length,now).lastInsertRowid);
-      this.statement(db,'INSERT INTO l5_names(namespace,key,blob) VALUES(?,?,?)').run(namespace,alias,blob);
+      this.statement(db,'INSERT INTO l5_names(namespace,key,blob,tier_pending) VALUES(?,?,?,?)').run(namespace,alias,blob,namespace==='raw-ingress'?0:1);
       return target?(target.segment===null?view(target.bytes!):undefined):bytes;});
     if(created)this.count(namespace,'records',{created_records:1});
     return winner??(await this.read(namespace,alias))!;
@@ -371,7 +396,7 @@ export class L5Layout {
           if(this.locate(db,'objects',key)){
             this.statement(db,'INSERT OR IGNORE INTO l5_erasures(segment,position,size) VALUES(?,?,?)').run(segment.id,position,bytes.length);this.erasing.add(segment.id);position+=bytes.length;continue;}
           const blob=Number(this.statement(db,'INSERT INTO l5_blobs(segment,position,size,modified) VALUES(?,?,?,?)').run(segment.id,position,bytes.length,now).lastInsertRowid);
-          this.statement(db,"INSERT INTO l5_names(namespace,key,blob) VALUES('objects',?,?)").run(key,blob);position+=bytes.length;adopted++;}
+          this.statement(db,"INSERT INTO l5_names(namespace,key,blob,tier_pending) VALUES('objects',?,?,1)").run(key,blob);position+=bytes.length;adopted++;}
         this.statement(db,'UPDATE l5_segments SET size=? WHERE id=?').run(position,segment.id);
       });
       segment.size=position;this.count('objects','records',{created_records:adopted,created_bytes:adopted===group.length?data.length:group.filter(([key])=>this.locate(db,'objects',key)?.segment===segment.id).reduce((n,[,b])=>n+b.length,0)});
@@ -386,7 +411,7 @@ export class L5Layout {
     }
     await commit(group);
   });}
-  private async segmentDirectory(){
+  async segmentDirectory(){
     const created=await fs.mkdir(this.segmentRoot,{recursive:true,mode:0o700});const stat=await fs.lstat(this.segmentRoot);
     if(created){const parent=await fs.open(dirname(this.segmentRoot),constants.O_RDONLY|constants.O_NOFOLLOW);try{await parent.sync();}finally{await parent.close();}}
     check(stat.isDirectory()&&!stat.isSymbolicLink(),'UNSAFE_STORAGE_NAMESPACE');return this.segmentRoot;
@@ -418,7 +443,7 @@ export class L5Layout {
     let adopted=false,oldSegment:number|null=null;
     this.transaction(db,()=>{const prior=this.locate(db,'objects',key);if(prior&&!replace)return;
       const blob=Number(this.statement(db,'INSERT INTO l5_blobs(segment,position,size,modified) VALUES(?,0,?,?)').run(id,bytes,Date.now()).lastInsertRowid);
-      this.statement(db,"INSERT INTO l5_names(namespace,key,blob) VALUES('objects',?,?) ON CONFLICT(namespace,key) DO UPDATE SET blob=excluded.blob").run(key,blob);adopted=true;
+      this.statement(db,"INSERT INTO l5_names(namespace,key,blob,tier_pending) VALUES('objects',?,?,1) ON CONFLICT(namespace,key) DO UPDATE SET blob=excluded.blob").run(key,blob);adopted=true;
       if(prior&&!this.statement(db,'SELECT 1 FROM l5_names WHERE blob=? LIMIT 1').get(prior.blob)){
         this.statement(db,'DELETE FROM l5_blobs WHERE id=?').run(prior.blob);oldSegment=prior.segment;
         if(oldSegment!==null){this.statement(db,'INSERT OR IGNORE INTO l5_erasures(segment,position,size) VALUES(?,?,?)').run(oldSegment,prior.position,prior.size);this.erasing.add(oldSegment);}}});

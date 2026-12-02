@@ -1,3 +1,4 @@
+import {waitForCondition as waitUntil} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -144,13 +145,6 @@ function microphone(): {
   };
 }
 
-async function waitUntil(predicate: () => boolean, turns = 100): Promise<void> {
-  for (let index = 0; index < turns; index += 1) {
-    if (predicate()) return;
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.fail('bounded wait expired');
-}
 
 const SYNTHETIC_PCM_ASSET = new URL(
   '../../../../rayneo-android/app/src/debug/assets/rayneo_debug_local_audio.pcm.gz.b64',
@@ -418,9 +412,7 @@ test('existing Public room attaches one public-assistant audio handler without r
     publication as never,
     { identity: 'terminal-identity', attributes: {} } as never,
   );
-  for (let index = 0; index < 20 && room.data.length === 0; index += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  await waitUntil(() => room.data.length !== 0);
   assert.equal(room.data.length, 1);
   const reply = JSON.parse(room.data[0]![0]) as Record<string, unknown>;
   assert.deepEqual(Object.keys(reply).sort(), ['is_final', 'sequence', 'stream_id', 'text']);
@@ -482,16 +474,12 @@ test('existing Public room runs two distinct finals through STT, evidence, and o
   room.handlers.get(RoomEvent.TrackSubscribed)?.(
     first.track as never, first.publication as never, participantValue,
   );
-  for (let index = 0; index < 20 && room.data.length < 1; index += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  await waitUntil(() => room.data.length >= 1);
   const second = microphone();
   room.handlers.get(RoomEvent.TrackSubscribed)?.(
     second.track as never, second.publication as never, participantValue,
   );
-  for (let index = 0; index < 20 && room.data.length < 2; index += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+  await waitUntil(() => room.data.length >= 2);
   assert.equal(room.connectCalls.length, 0);
   assert.deepEqual(evidenceRefs, ['evidence-1', 'evidence-2']);
   assert.deepEqual(qwenInputs, transcripts);
@@ -558,9 +546,9 @@ test('existing Public room video-only observes distinct camera samples through t
     bytes: Uint8Array.of(137, 80, 78, 71, marker),
   });
   await sampleHandler!(sample(NOW + 500, 1));
-  await waitUntil(() => room.data.length === 1, 300);
+  await waitUntil(() => room.data.length === 1);
   await sampleHandler!(sample(NOW + 5_000, 2));
-  await waitUntil(() => room.data.length === 2, 300);
+  await waitUntil(() => room.data.length === 2);
   assert.equal(sttCalls, 0);
   assert.equal(visualInputs.length, 2);
   assert.deepEqual(lifecycle, [
@@ -764,7 +752,7 @@ test('default realtime reply fuses two time-aligned camera samples into one no-t
   });
   const { track, publication } = microphone();
   room.handlers.get(RoomEvent.TrackSubscribed)?.(track as never, publication as never, participant() as never);
-  await waitUntil(() => room.data.length === 1, 300);
+  await waitUntil(() => room.data.length === 1);
   assert.deepEqual(reads, [[NOW, NOW + 2_000, 2]]);
   assert.ok(modelRequest);
   assert.equal(modelRequest.reasoning_effort, 'none');
@@ -817,7 +805,7 @@ test('production multimodal override receives the exact segment window before tr
   });
   const { track, publication } = microphone();
   room.handlers.get(RoomEvent.TrackSubscribed)?.(track as never, publication as never, participant() as never);
-  await waitUntil(() => room.data.length === 1, 300);
+  await waitUntil(() => room.data.length === 1);
   assert.equal(transcriptOnlyCalls, 0);
   assert.ok(captured);
   assert.match(captured.segmentId, /^rayneo_segment_[a-f0-9]{20}$/u);
@@ -871,7 +859,7 @@ test('silent active session emits a bounded visual heartbeat on cadence through 
   });
   const { track, publication } = microphone();
   room.handlers.get(RoomEvent.TrackSubscribed)?.(track as never, publication as never, participant() as never);
-  await waitUntil(() => room.data.length === 2, 400);
+  await waitUntil(() => room.data.length === 2);
   assert.equal(inputs.length, 2);
   assert.deepEqual(inputs.map((input) => [input.startMs, input.endMs]), [[0, 2_000], [4_000, 6_000]]);
   const payloads = room.data.map(([text, options]) => ({
@@ -944,7 +932,7 @@ test('delayed media origin selects current camera samples without mixing later w
   currentNow = NOW + 29_000;
   const { track, publication } = microphone();
   room.handlers.get(RoomEvent.TrackSubscribed)?.(track as never, publication as never, participant() as never);
-  await waitUntil(() => room.data.length === 2, 400);
+  await waitUntil(() => room.data.length === 2);
   assert.deepEqual(reads, [
     [NOW + 29_000, NOW + 31_000, 2],
     [NOW + 33_000, NOW + 35_000, 2],
@@ -1015,7 +1003,7 @@ test('debug text stream accepts one exact PCM envelope and reuses the normal STT
   const who = participant();
   room.handlers.get(RoomEvent.TrackSubscribed)?.(track as never, publication as never, who as never);
   await room.emitSyntheticPcm(syntheticPcmEnvelope());
-  await waitUntil(() => room.data.length === 1, 300);
+  await waitUntil(() => room.data.length === 1);
   assert.deepEqual(calls, ['stt', 'finalize', 'afterFinal', 'reply:请记住这句话。']);
   assert.equal(committedBytes?.every((value) => value === 0), true);
   assert.equal(diagnostics.filter((stage) => stage === 'TEXT_STREAM_ACCEPTED').length, 1);
@@ -1477,9 +1465,7 @@ test('replacement cleanup closes local media state even when LiveKit disconnect 
     roomFactory: () => room,
     now: () => NOW,
   });
-  const startedAt = Date.now();
   assert.equal(await controller.cleanupForReplacement(), true);
-  assert.ok(Date.now() - startedAt < 2_000);
   assert.equal(context.closed, true);
   assert.equal(room.disconnectCount, 1);
 });

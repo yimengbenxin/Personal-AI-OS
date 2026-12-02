@@ -19,7 +19,37 @@ final class YimiConversation: ObservableObject {
             .map { $0.latestAssistantItem(ownerIdentity: $1) }
             .removeDuplicates().map { _ in () }.eraseToAnyPublisher()
     }
-    var chatItems: [YimiItem] { timeline.chatItems }
+    // The chat page reads what it draws from here: each part is derived once per change of its inputs, not per frame.
+    private var chatCache: (revision: UUID, items: [YimiItem])?
+    private var rowsCache: (revision: UUID, window: YimiChatWindow, rows: [YimiChatRow])?
+    private var layoutCache: (revision: UUID, activities: [ActivityPresentation], central: [UInt64]?, layout: YimiActivityLayout)?
+    private var replyCache: [String: (source: String, content: (text: String, qr: CGImage?))] = [:]
+    var chatItems: [YimiItem] {
+        if chatCache?.revision != timeline.revision { chatCache = (timeline.revision, timeline.chatItems) }
+        return chatCache!.items
+    }
+    func chatRows(_ window: YimiChatWindow) -> [YimiChatRow] {
+        if rowsCache?.revision != timeline.revision || rowsCache?.window != window {
+            rowsCache = (timeline.revision, window, YimiChatRow.build(window.rows(chatItems)))
+        }
+        return rowsCache!.rows
+    }
+    var activityLayout: YimiActivityLayout {
+        let central = vm.centralSnapshot.map { [$0.generation, $0.revision] }
+        if let cache = layoutCache, cache.revision == timeline.revision, cache.activities == vm.activities, cache.central == central {
+            return cache.layout
+        }
+        let layout = YimiActivityLayout(items: chatItems, activities: vm.activities, consumer: vm.centralSnapshot)
+        layoutCache = (timeline.revision, vm.activities, central, layout)
+        return layout
+    }
+    /// A reply's text and QR image, made once per text of that reply.
+    func replyContent(_ item: YimiItem) -> (text: String, qr: CGImage?) {
+        if let cached = replyCache[item.id], cached.source == item.text { return cached.content }
+        let content = item.replyContent
+        replyCache[item.id] = (item.text, content)
+        return content
+    }
     func callLines(_ callID: String?) -> [YimiItem] { timeline.callLines(callID) }
     @Published private(set) var unread = 0
     /// Local sends return chat to the latest row; remote timeline updates preserve the reading position.
@@ -226,8 +256,7 @@ final class YimiConversation: ObservableObject {
         let id = "her-" + key
         let before = timeline.revision
         if var item = timeline.item(id: id) {
-            item.text = text
-            item.privacy = presentation.privacy ?? item.privacy
+            item.followLiveReply(text: text, privacy: presentation.privacy)
             item.ownerIdentity = identity
             if timeline.item(id: id) != item { timeline.upsert(item) }
         } else {

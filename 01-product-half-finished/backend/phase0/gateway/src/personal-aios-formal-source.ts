@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence.ts';
+import type { CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import { canonical, check, digest } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { WATCH_CAPABILITIES, terminalCapabilities, hasTerminalCapability, type TerminalCapability, sourceSnapshot, type RegisteredDevice, type SourceDeviceAuthority } from '../../../services/personal-aios-integration/src/source-authority.ts';
 import type { CurrentBindingLookup, RealtimeCurrentBindingProjection } from '../../../services/realtime-core/src/types.ts';
@@ -9,7 +9,7 @@ import type { T11bOwnerContext, T11bOwnerContextPort } from './realtime-public-c
 import type { AuthenticatedMediaSource } from './source-media-admission.ts';
 export interface FormalSourceOptions {
   credentialRegistry?: FormalTerminalSources;
-  watchCredentials?: Pick<import('../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts').AppleCompanionBindingPostgresPort,'resolveCredential'|'withCredentialAdmission'|'readWatchInAdmission'|'withWatchAdmission'>;
+  watchCredentials?: Pick<import('../../../services/platform-data/src/apple-device-binding-entry.ts').AppleCompanionBindingPostgresPort,'resolveCredential'|'withCredentialAdmission'|'readWatchInAdmission'|'withWatchAdmission'>;
   place?: import('./paired-device-authority.ts').PairedPlaceAuthority;
   scheduled?: {deviceId:string;read:()=>Promise<import('./paired-device-authority.ts').DeviceAuthorityProjection>};
   ownerContext: {resolve(input:Parameters<T11bOwnerContextPort['resolve']>[0],client?:CredentialFenceAdmissionClient):Promise<T11bOwnerContext>};
@@ -18,7 +18,7 @@ export interface FormalSourceOptions {
   sameRef: (left: unknown, right: unknown) => boolean;
   // Existing device/source owner supplies this projection; never copy wire/body identity or route fields.
   resolveSource: (owner: T11bOwnerContext, current: RealtimeCurrentBindingProjection, input: RealtimeBootstrapConnectedInput, client?:CredentialFenceAdmissionClient) => Promise<Omit<RegisteredDevice, 'principal_id' | 'device_id'>>;
-  readCurrentBindingInAdmission?: (client: import('../../../services/platform-data/src/realtime-credential-fence.ts').CredentialFenceAdmissionClient, lookup: CurrentBindingLookup) => Promise<RealtimeCurrentBindingProjection | undefined>;
+  readCurrentBindingInAdmission?: (client: import('../../../services/platform-data/src/realtime-credential-fence-entry.ts').CredentialFenceAdmissionClient, lookup: CurrentBindingLookup) => Promise<RealtimeCurrentBindingProjection | undefined>;
   watchSnapshot?: import('./apple-production-enrollment-owner.ts').AppleCurrentBindingSnapshotProvider;
   now?: () => number;
 }
@@ -84,7 +84,7 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     const credential = Object.freeze({});
     this.credentials.set(credential, {input, fingerprint: fingerprint(input)}); this.options.credentialRegistry?.bind(this, credential); return credential;
   }
-  private async read(provenance: Provenance, client?: import('../../../services/platform-data/src/realtime-credential-fence.ts').CredentialFenceAdmissionClient) {
+  private async read(provenance: Provenance, client?: import('../../../services/platform-data/src/realtime-credential-fence-entry.ts').CredentialFenceAdmissionClient) {
     const {input} = provenance; const expected = input.currentBinding;
     check(fingerprint(input) === provenance.fingerprint, 'SOURCE_HOST_CONTEXT_MUTATED', 403);
     // Established source: identity from the original Start, currentness from the live session/lease checks below.

@@ -3,7 +3,7 @@ import {canonical,check,sha256} from '../../../services/personal-aios-integratio
 import {admitReceipt} from '../../../services/personal-aios-integration/src/capability/receipt.ts';
 import {unknown,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
 import {validateSlideSnapshot,validateMacEditResult,validatePresentationOutline} from './presentation-validate.ts';
-import type {PresentationAction,PresentationInputs,PresentationResult} from '../../../../../capability/contracts/presentation.ts';
+import type {PresentationAction,PresentationInputs,PresentationResult} from '../../../../../capability/sdk/ts/receipt.ts';
 
 /** Native failures retain uncertainty. The ordinary desktop success wrapper must not qualify these. */
 export function presentationResult(action:PresentationAction,args:PresentationInputs[PresentationAction],result:CallToolResult):PresentationResult {
@@ -25,12 +25,12 @@ export function presentationResult(action:PresentationAction,args:PresentationIn
         const outline=body.content.find(row=>row.key==='deck_outline');
         if(outline){const tree=JSON.parse(outline.text);validatePresentationOutline(tree);
           check(canonical(tree.target)===canonical(value.target)&&tree.deck_revision===value.deck_revision&&
-            tree.captured_at===value.captured_at,'PRESENTATION_OUTLINE_BINDING_INVALID');}
+            tree.observed_at===value.observed_at,'PRESENTATION_OUTLINE_BINDING_INVALID');}
         if(value.image){
           const image=result.content.find(row=>row.type==='image');
           check(image?.type==='image'&&image.mimeType==='image/jpeg'&&sha256(Buffer.from(image.data,'base64'))===value.image.sha256,'PRESENTATION_IMAGE_INVALID');
           const shared=(args as PresentationInputs['presentation_snapshot']).shared_window_id;
-          if(value.cross_check==='matched')check(shared===value.image.window_id,'PRESENTATION_WINDOW_MISMATCH');
+          if(!value.image.source&&value.cross_check==='matched')check(shared===value.image.window_id,'PRESENTATION_WINDOW_MISMATCH');
         }
       }else{
         const value=JSON.parse(body.content.find(row=>row.key==='edit_result')!.text);validateMacEditResult(value);

@@ -3,15 +3,15 @@ import {join} from 'node:path';
 import {createRequire} from 'node:module';
 import {readActivePairedDevices} from './paired-device-authority.ts';
 import {parseConfiguredOwnerPolicy} from './rayneo-demo-owner-projection.ts';
-import {createPostgresPool, closePostgresPool} from '../../../services/platform-data/src/postgres-pool.ts';
+import {createPostgresPool, closePostgresPool} from '../../../services/platform-data/src/postgres-pool-entry.ts';
 import {loadHostConfiguration} from '../../../services/personal-aios-integration/src/host-configuration.ts';
 import {check, sha256} from '../../../services/personal-aios-integration/src/contracts.ts';
-import {PosixStorage} from '../../../services/personal-aios-integration/src/storage.ts';
-import {RawArchive} from '../../../services/personal-aios-integration/src/archive.ts';
-import {L3Service, isL3Namespace} from '../../../services/personal-aios-integration/src/memory/l3.ts';
-import {coreProfileMigration, migrateNativeMemory, CoreProfileMigrationError} from '../../../services/personal-aios-integration/src/memory/core-profile.ts';
-import {projectNativeMemoryForRollback} from '../../../services/personal-aios-integration/src/memory/core-profile-rollback.ts';
-import {CORE_PROFILE_FILES} from '../../../services/personal-aios-integration/src/memory/core-profile-state.ts';
+import {PosixStorage} from '../../../services/personal-aios-integration/src/memory/storage-entry.ts';
+import {RawArchive} from '../../../services/personal-aios-integration/src/memory/archive-entry.ts';
+import {L3Service, isL3Namespace} from '../../../services/personal-aios-integration/src/memory/l3-entry.ts';
+import {coreProfileMigration, migrateNativeMemory, CoreProfileMigrationError} from '../../../services/personal-aios-integration/src/memory/profile-entry.ts';
+import {projectNativeMemoryForRollback} from '../../../services/personal-aios-integration/src/memory/rollback-entry.ts';
+import {CORE_PROFILE_FILES} from '../../../services/personal-aios-integration/src/memory/profile-entry.ts';
 
 interface Configuration {
   core_profile?: {enabled: boolean; profile_home: string; native_profile_home?: string};
@@ -30,7 +30,7 @@ export async function boundCoreProfilePrincipal(policyFile: string, authority: P
 
 export function coreProfileReleaseFailure(error: unknown) {
   const code = (error as {code?: string}).code;
-  return {status: 'failed', code: typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/u.test(code) ? code : 'CORE_PROFILE_RELEASE_FAILED',
+  return {status: 'failed', code: typeof code === 'string' && /^[A-Z0-9][A-Z0-9_]*$/u.test(code) ? code : 'CORE_PROFILE_RELEASE_FAILED',
     ...(error instanceof CoreProfileMigrationError ? {partial_import: error.evidence} : {})};
 }
 

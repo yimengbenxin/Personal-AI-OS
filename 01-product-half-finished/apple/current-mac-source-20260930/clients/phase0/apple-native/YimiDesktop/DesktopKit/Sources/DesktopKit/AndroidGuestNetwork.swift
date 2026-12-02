@@ -32,8 +32,8 @@ struct AndroidGuestNetwork {
     }
 
     func prepare() async throws {
-        _ = try await processes.output(device.lima(["shell", device.instance, "--", "sudo", "modprobe", "-a", "ipt_REJECT", "ip6t_REJECT"]), timeout: .seconds(15))
-        _ = try await processes.output(device.lima(["shell", device.instance, "--", "sudo", "docker", "exec", "--user", "0", "redroid", "sh", "-c", Self.udpRules]), timeout: .seconds(15))
+        _ = try await processes.output(device.lima(["shell", device.instance, "--", "sudo", "modprobe", "-a", "ipt_REJECT", "ip6t_REJECT"]), timeout: .seconds(180))
+        _ = try await processes.output(device.lima(["shell", device.instance, "--", "sudo", "docker", "exec", "--user", "0", "redroid", "sh", "-c", Self.udpRules]), timeout: .seconds(180))
         _ = try await processes.output(device.adb(["shell", "set -e\nsettings put global http_proxy \(Self.guestProxy)\n" + Self.captivePortals]), timeout: .seconds(15))
         try await verify()
     }

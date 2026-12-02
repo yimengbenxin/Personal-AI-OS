@@ -1,15 +1,15 @@
 import {readFileSync} from 'node:fs';
 import {Ajv} from 'ajv';
-import type {PresentationAction,PresentationInputs,PresentationResult,KeynoteTarget,SlideSnapshot,PresentationOutline} from '../../../../../../capability/contracts/presentation.ts';
+import type {PresentationAction,PresentationInputs,PresentationResult,KeynoteTarget,SlideSnapshot,PresentationOutline} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {check} from '../contracts.ts';
 import type {MeetingFrame,MeetingWord} from './observations.ts';
 
 export type MeetingTool='read_deck'|'locate_region'|'plan_text'|'apply_text'|'edit_status';
 /** Product identities injected from admission. Public hook api_request_id is an opaque provider attempt. */
 export interface MeetingContext {run_id:string;session_id:string;tool_call_id:string}
-export interface MeetingSelection {target:KeynoteTarget;shared_window_id:number|null;origin_processed_event_id:string;session_id:string;attachment_grant_id:string}
+export interface MeetingSelection {target:KeynoteTarget;shared_window_id:number|null;origin_processed_event_id:string;session_id:string;attachment_grant_id?:string}
 export interface MeetingWorkspace extends MeetingSelection {principal_id:string;scope_session_id:string;glasses_device_id:string}
-export interface SnapshotRecord {ref:string;principal_id:string;scope_session_id:string;snapshot:SlideSnapshot}
+export interface SnapshotRecord {ref:string;principal_id:string;scope_session_id:string;requested_at:number;received_at:number;snapshot:SlideSnapshot}
 export interface PageRecord {ref:string;principal_id:string;scope_session_id:string;snapshot_ref:string;
   page:PresentationOutline['slides'][number]&Omit<PresentationOutline,'slides'|'version'>}
 export interface MeetingPorts {

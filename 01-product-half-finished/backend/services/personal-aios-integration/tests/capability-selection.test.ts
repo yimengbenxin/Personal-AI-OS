@@ -7,6 +7,8 @@ import {fileURLToPath} from 'node:url';
 import {PosixStorage} from '../src/storage.ts';
 import {CapabilityGateway} from '../src/capability/gateway.ts';
 import {EnabledPackages} from '../src/capability/registry/selection.ts';
+import {BundledPackages} from '../src/capability/registry/bundled.ts';
+import {packageCatalog} from '../src/capability/packages.ts';
 import {CapabilityRegistry,readPackage} from '../src/capability/registry/registry.ts';
 import type {PackageVersion,ContractEvidence} from '../src/capability/registry/interfaces.ts';
 import type {HermesClient} from '../src/hermes-client.ts';
@@ -20,6 +22,7 @@ async function fixture(t:test.TestContext){
   t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
   let host:PackageVersion[]=[],syncFails=false;
   const native={capability:async(operation:string,body:any)=>{
+    if(operation==='package-list')return {tools:[],managed_packages:[]};
     if(operation==='package-activate'){
       if(body.sync&&syncFails)throw Error('fixture host sync failed');
       host=body.sync?body.versions:[...host.filter(row=>row.name!==body.name),...(body.next?[body.next]:[])];
@@ -47,6 +50,52 @@ async function fixture(t:test.TestContext){
   return {owner,gateway,registry,next,disk,storage,native,host:()=>host,fail:(value:'once'|'persistent'|null)=>{mode=value;},
     failHost:(value:boolean)=>{syncFails=value;},tripped:()=>tripped,durable:()=>durable};
 }
+
+test('credentialed bundled packages follow the host selection after key changes and restart',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'bundled-selection-')),storage=new PosixStorage(root);
+  t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
+  const gateway=new CapabilityGateway(storage,async()=>({action:'block',message:'confirmation required'}),
+    packageCatalog({enabled:['didi'],gateway:['didi']}));
+  let active:string[]=[];
+  const native={capability:async()=>({tools:active,managed_packages:['didi','amap','luckin']})} as unknown as HermesClient;
+  const bundled=new BundledPackages(gateway,native),authority=new EnabledPackages(storage,gateway,native,bundled);
+  await bundled.ensure(['mcp__didi__didi_query']);
+  assert.equal(gateway.resolve('mcp__didi__didi_query'),undefined);
+  assert.deepEqual(await authority.installed('owner'),[]);
+  active=['mcp__didi__didi_query','mcp__amap__amap_query','mcp__amap__amap_personal_map','mcp__luckin__luckin_query'];
+  await bundled.ensure(['mcp__luckin__luckin_query']);
+  const decision=await gateway.decide({principal_id:'owner',run_id:'run',scope:'owner',invocation:'interactive'},
+    {tool_name:'mcp__luckin__luckin_query',args:{operation:'prepareOrder'},task_id:'task',session_id:'session',
+      tool_call_id:'call',turn_id:'turn',api_request_id:null});
+  assert.equal(decision.action,'block');
+  assert.deepEqual((await authority.installed('owner')).map(row=>row.name).sort(),['amap','didi','luckin']);
+  assert.equal(gateway.resolve('mcp__didi__didi_query')?.tool.effect,'observe');
+  active=['mcp__amap__amap_query','mcp__amap__amap_personal_map'];
+  await bundled.ensure(['mcp__didi__didi_query']);
+  assert.equal(gateway.resolve('mcp__didi__didi_query'),undefined);
+  assert.deepEqual((await authority.installed('owner')).map(row=>row.name),['amap']);
+  assert.equal(gateway.resolve('mcp__didi__didi_query'),undefined);
+});
+
+test('host-selected Mac phone enters the gateway when absent from the rendered selection',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'bundled-phone-')),storage=new PosixStorage(root);
+  t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());
+  const native={capability:async()=>({tools:['mcp__phone__phone_task','mcp__phone__phone_control_link'],
+    managed_packages:['phone']})} as unknown as HermesClient;
+  await new BundledPackages(gateway,native).ensure(['mcp__phone__phone_task','mcp__phone__phone_control_link']);
+  assert.equal(gateway.resolve('mcp__phone__phone_task')?.tool.package,'phone');
+  assert.equal(gateway.resolve('mcp__phone__phone_control_link')?.tool.package,'phone');
+});
+
+test('registry recovery does not require the package host to be running',async t=>{
+  const f=await fixture(t),capability=f.native.capability.bind(f.native);
+  f.native.capability=async(operation,body)=>{
+    if(operation==='package-list')throw Error('host not started');
+    return capability(operation,body);
+  };
+  await f.registry.recover();
+});
 
 test('post-rename fsync error reconciles selection, host and projection before unchanged publish retry',async t=>{
   const f=await fixture(t);f.fail('once');

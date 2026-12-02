@@ -16,18 +16,20 @@ public actor AndroidRedroidHost {
     private let installRuntime: @Sendable () async throws -> Void
     private let installApps: @Sendable () async throws -> Void
     private let installViewer: @Sendable () async throws -> Void
+    private let idle: Duration
     private var generation = 0
     private var enabled: Bool
     private var installation: Task<Void, Error>?, startup: Task<Void, Error>?, stopping: Task<Void, Error>?
+    private var loginIdle: Task<Void, Never>?
     private var guardian: (any AndroidChild)?, proxy: (any AndroidChild)?, adbServer: (any AndroidChild)?, viewer: (any AndroidChild)?
-    private var ready = false, ownsVM = false, errandActive = false
+    private var ready = false, ownsVM = false, errandActive = false, remoteActive = false
     private var lastError: String?, step = "安装"
     private var errandActivity: (any NSObjectProtocol)?
     public init(device: AndroidVirtualDevice, enabled: Bool = false, processes: any AndroidProcessRunning,
                 catalog: URL? = nil, installRuntime: (@Sendable () async throws -> Void)? = nil,
                 installApps: (@Sendable () async throws -> Void)? = nil,
-                installViewer: (@Sendable () async throws -> Void)? = nil) {
-        self.device = device; self.processes = processes; self.enabled = enabled
+                installViewer: (@Sendable () async throws -> Void)? = nil, idle: Duration = .seconds(300)) {
+        self.device = device; self.processes = processes; self.enabled = enabled; self.idle = idle
         let installer = AndroidRedroidInstaller(device: device, processes: processes)
         self.installViewer = installViewer ?? { try await installer.install(.scrcpy) }
         self.installRuntime = installRuntime ?? { try await installer.install() }
@@ -111,6 +113,37 @@ public actor AndroidRedroidHost {
         try validate(current)
         try await prepareStart(current)
         return await status()
+    }
+    public func acquireRemote() async throws -> AndroidHostStatus {
+        loginIdle?.cancel(); loginIdle = nil
+        remoteActive = true
+        do { return try await requestStart() }
+        catch { remoteActive = false; throw error }
+    }
+    public func startForLogin() async throws -> AndroidHostStatus {
+        let status = try await requestStart()
+        stopWhenIdle()
+        return status
+    }
+    /// The lease connection dropped without a release: keep the phone for the idle period so a reconnect can reuse it.
+    public func loseRemote() {
+        remoteActive = false
+        stopWhenIdle()
+    }
+    private func stopWhenIdle() {
+        loginIdle?.cancel()
+        loginIdle = Task {
+            do { if let startup { try await startup.value }; try await Task.sleep(for: idle) }
+            catch { return }
+            loginIdle = nil
+            if !remoteActive && viewer?.isRunning != true {
+                do { try await stop() } catch { lastError = error.localizedDescription }
+            }
+        }
+    }
+    public func releaseRemote() async throws {
+        remoteActive = false
+        if viewer?.isRunning != true { try await stop() }
     }
     public func start() async throws {
         let current = generation
@@ -198,6 +231,7 @@ public actor AndroidRedroidHost {
     }
     public func stop() async throws {
         if let stopping { try await stopping.value; return }
+        loginIdle?.cancel(); loginIdle = nil
         generation += 1
         installation?.cancel(); startup?.cancel()
         let task = Task { try await stopDevice() }; stopping = task
@@ -232,6 +266,7 @@ public actor AndroidRedroidHost {
         for child in children { _ = await child.wait() }
     }
     public func showPhone() async throws {
+        loginIdle?.cancel(); loginIdle = nil
         let current = generation
         try await start()
         guard await status().state == .running else { throw AndroidHostError.unavailable("请先启动安卓手机") }
@@ -243,9 +278,19 @@ public actor AndroidRedroidHost {
         var command = device.command("tools/scrcpy/scrcpy", ["-s", "127.0.0.1:\(AndroidVirtualDevice.adbPort)", "--window-title", "依米 · 手机", "--no-audio", "--max-fps=30"])
         command.environment["ADB"] = device.adbExecutable.path
         command.environment["SCRCPY_SERVER_PATH"] = device.file("tools/scrcpy/scrcpy-server").path
-        viewer = try processes.launch(command, log: device.file("logs/scrcpy.log"))
+        let child = try processes.launch(command, log: device.file("logs/scrcpy.log"))
+        viewer = child
+        Task {
+            _ = await child.wait()
+            guard viewer === child else { return }
+            viewer = nil
+            if !remoteActive {
+                do { try await stop() } catch { lastError = error.localizedDescription }
+            }
+        }
     }
     public func showLoginPhone(provision: @escaping @Sendable () async throws -> Void) async throws {
+        loginIdle?.cancel(); loginIdle = nil
         guard device.installed, enabled else { throw AndroidHostError.unavailable("请先开启安卓手机") }
         let current = generation
         try await start()

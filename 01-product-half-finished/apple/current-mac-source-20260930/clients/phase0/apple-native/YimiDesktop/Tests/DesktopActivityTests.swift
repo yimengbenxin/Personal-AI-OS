@@ -5,6 +5,18 @@ import SwiftUI
 import XCTest
 
 @MainActor final class DesktopActivityTests: XCTestCase {
+    func testBackgroundWindowURLDoesNotActivate() throws {
+        let delegate = DesktopApplicationDelegate()
+        var windows: [String] = []
+        var activations = 0
+        delegate.openWindow = { windows.append($0) }
+        delegate.activate = { activations += 1 }
+        XCTAssertTrue(delegate.openWindowURL(try XCTUnwrap(URL(string: "yimi-desktop://open/chat"))))
+        XCTAssertEqual(windows, ["chat"])
+        XCTAssertEqual(activations, 0)
+        delegate.open("chat")
+        XCTAssertEqual(activations, 1)
+    }
     private func model() throws -> (DesktopAppModel, URL) {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

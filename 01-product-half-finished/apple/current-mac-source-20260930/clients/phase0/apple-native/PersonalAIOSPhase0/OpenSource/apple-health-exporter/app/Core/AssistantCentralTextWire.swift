@@ -187,7 +187,7 @@ struct CentralTextPacket: Equatable, Sendable {
 private final class CentralWireBundle: NSObject {}
 
 enum AssistantCentralTextWire {
-    static let contractSHA256 = "58f09f1173ed6931018331c209d7083665f4ae581bee456851e7c30f46502681"
+    static let contractSHA256 = "b1e8d9ab4afed55351d8ccfebb8c91db6263dfc804226475aba02792610626f2"
     // Default JSONSerialization creates immutable containers and leaves.
     // This private value never escapes the schema owner and has no mutation API.
     private struct ImmutableContract: @unchecked Sendable {
@@ -237,8 +237,11 @@ enum AssistantCentralTextWire {
     private static func valid(_ value: Any, _ definition: [String: Any], source: ImmutableContract? = contract, open: Bool = false, displayEnums: Bool = false, relaxedFields: Set<String> = []) -> Bool {
         if definition.isEmpty { return true }
         if let reference = definition["$ref"] as? String {
-            guard reference.hasPrefix("#/$defs/"), let definitions = source?["$defs"] as? [String: [String: Any]],
-                  let target = definitions[String(reference.dropFirst(8))] else { return false }
+            guard reference.hasPrefix("#/$defs/"), var target = source?["$defs"] as? [String: Any] else { return false }
+            for component in reference.dropFirst(8).split(separator: "/") {
+                guard let next = target[String(component)] as? [String: Any] else { return false }
+                target = next
+            }
             return valid(value, target, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields)
         }
         if let excluded = definition["not"] as? [String: Any], valid(value, excluded, source: source, open: open, displayEnums: displayEnums, relaxedFields: relaxedFields) { return false }
@@ -391,6 +394,10 @@ enum AssistantCentralTextWire {
         return "watch:" + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
+    static func answerQuestion(eventID: String, cardID: String, optionID: String) throws -> Data {
+        try encode("card_answer", fields: ["event_id": eventID, "card_id": cardID, "option_id": optionID])
+    }
+
     static func submit(eventID: String, capturedAt: String, text: String,
                        location: AssistantLocationObservation? = nil, attachments: [CentralAttachment] = []) throws -> Data {
         guard attachments.count <= 10, attachments.allSatisfy({ $0.path.utf8.count <= 1024 && $0.name.utf8.count <= 255 }) else { throw CentralTextError.invalidPacket }
@@ -476,11 +483,13 @@ enum AssistantCentralTextWire {
     }
     static func callPcm(callID: String, sessionID: String, frame: WakePcmFrame) throws -> Data {
         guard (1...1600).contains(frame.samples.count) else { throw CentralTextError.invalidPacket }
-        return try encode("call_pcm", fields: [
+        var fields: [String: Any] = [
             "schema_version": "paios.central.text-envelope.v1", "session_id": sessionID,
             "call_id": callID, "seq": frame.sequence, "captured_at_ms": frame.capturedAtMs,
             "sample_rate": 16000, "pcm_s16le_base64": frame.littleEndianData.base64EncodedString()
-        ])
+        ]
+        if let microphoneID = frame.microphoneID { fields["microphone_id"] = microphoneID }
+        return try encode("call_pcm", fields: fields)
     }
     // The phone's position for central's per-device location authority (随身模式's feed and every new fix).
     // A missing fix says why (`unavailable_reason`), so central can tell the owner what to fix.

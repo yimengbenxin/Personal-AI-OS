@@ -1,3 +1,4 @@
+import {waitForCondition as until,waitForCondition} from './native-run-stream-fixture.ts';
 // The 24-hour ambient lane end to end through the actual continuous source, Processor, archive, Runtime and Admission:
 // ambient speech is journaled and never runs; a wake turn's request audio is analysed as one speaker turn and runs as
 // that turn D's request revision, with the conversation only for the verified owner; "确认是我" carries it for an
@@ -106,18 +107,17 @@ async function fixture(t:test.TestContext,lines:Line[],turns:Turn[]=[],options:{
   const hear=async(count=lines.length-next)=>{for(const line of lines.slice(next,next+=count)){if(line.gap_ms)await append(marker(samples(line.gap_ms),false));
     const length=samples(line.ms??1150);lineSpans.push({start_ms:T0+at/16,end_ms:T0+(at+length)/16,line});
     await append(marker(length,true));}await append(marker(samples(2000),false));await runtime.continuousMedia().drain();};
-  const runs=async(count:number)=>{for(let i=0;i<400&&bodies.length<count;i++)await new Promise(r=>setTimeout(r,5));assert.equal(bodies.length,count);
+  const runs=async(count:number)=>{await waitForCondition(()=>bodies.length>=count);assert.equal(bodies.length,count);
     return Promise.all(bodies.map(async body=>({...body,d:JSON.parse(body.input) as ProcessedEvent,
       native_binding:await admission.getNativeBinding('owner','continuity',(JSON.parse(body.input) as ProcessedEvent).processed_event_id)})));};
   const tool=async(name:string,run_id:string,args:Record<string,unknown>)=>{
-    for(let i=0;i<400;i++){const value=await runtime.tool(name,{context:{run_id,session_id:'continuity',tool_call_id:`tc-${i}`},args}) as {status?:string;error_code?:string};
-      if(value.error_code!=='RUN_BINDING_PENDING')return value;await new Promise(r=>setTimeout(r,5));}
-    assert.fail('run binding did not settle');
+    let i=0;
+    return waitForCondition(()=>runtime.tool(name,{context:{run_id,session_id:'continuity',tool_call_id:`tc-${i++}`},args}) as Promise<{status?:string;error_code?:string}>,value=>value.error_code!=='RUN_BINDING_PENDING');
   };
   const heard=()=>journal.search({principal_id:'owner',limit:20}).entries.reverse();
   /** The run answers `text` and its reply is delivered to the device that heard the turn (now, by the stream's clock). */
   const reply=async(run:{run_id:string;d:ProcessedEvent},text:string)=>{
-    await tool('paios_open_reply',run.run_id,{reply_mode:text?'text':'none'});finished.set(run.run_id,text);
+    await tool('paios_open_reply',run.run_id,{reply_mode:text?'text':'none',say:text});finished.set(run.run_id,text);
     const delivered=Promise.withResolvers<string>();
     await runtime.subscribeResult(glasses,'continuity',run.d.processed_event_id,async value=>{
       if(value.result.reply_mode==='none'||value.chunks.some(chunk=>chunk.final))delivered.resolve(value.chunks.map(chunk=>chunk.text).join(''));},delivered.reject);
@@ -127,7 +127,6 @@ async function fixture(t:test.TestContext,lines:Line[],turns:Turn[]=[],options:{
     analyses:()=>analyses,created:()=>bodies.length,finish:(run_id:string,text?:string)=>finished.set(run_id,text)};
 }
 const wakeOf=(d:ProcessedEvent)=>d.content.wake_request as unknown as WakeRequest;
-const until=async(done:()=>boolean)=>{for(let i=0;i<400&&!done();i++)await new Promise(r=>setTimeout(r,5));assert.ok(done());};
 
 test('conversation recap receives sourced owner, voice-cluster and unknown observations and can retrieve their L5 originals',async t=>{
   const f=await fixture(t,[
@@ -323,7 +322,7 @@ test('a wake turn that turns out to be 依米\'s own voice heard back never runs
   // The ambient pass could not tell (unlabelled); the turn's one identity over its speech is the assistant's voice.
   const f=await fixture(t,[{text:'依米在呢，灯已经关好了',wake:0.25,ms:2000}],[{text:'在呢，灯已经关好了',speaker:'assistant',score:0.62}]);
   await f.hear();assert.deepEqual(f.errors,[]);
-  for(let i=0;i<40&&f.turnWindows.length<1;i++)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(()=>f.turnWindows.length>=1);
   assert.equal(f.turnWindows.length,1,'the turn was analysed');await new Promise(r=>setTimeout(r,50));
   await f.runs(0);assert.deepEqual(await f.storage.list('processed-events'),[]);
 });
@@ -570,9 +569,9 @@ test('a half-second bare wake opens pending voice and its short request is ident
   assert.equal(wakeOf(run!.d).voice_session_id,wakes[0]!.id);assert.equal(wakeOf(run!.d).voice_turn,0);assert.equal(wakeOf(run!.d).text,'关灯');
 });
 
-test('active ambient voice bypasses manual call.heard exclusion and identifies later short speech using the same carrier',async t=>{
+test('frontless ambient voice identifies later short speech using the same carrier',async t=>{
   let live=false;const f=await fixture(t,[{text:'依米，帮我看明天天气',speaker:'owner',wake:0.25},
-    {text:'杭州',ms:500}], [{text:'帮我看明天天气',speaker:'owner'},{text:'杭州',speaker:'owner'}],{call_heard:()=>live,realtime_busy:()=>live});
+    {text:'杭州',ms:500}], [{text:'帮我看明天天气',speaker:'owner'},{text:'杭州',speaker:'owner'}],{realtime_busy:()=>live});
   let opened=0,wakeId='';const seen:ProcessedEvent[]=[],spoken:string[]=[];
   await f.runtime.watchAmbientVoice(f.glasses,'continuity',async wake=>{opened++;wakeId=wake.id;live=true;return true;},
     {active:()=>live,identified:async(_id,d)=>{seen.push(d);return true;}});
@@ -586,6 +585,25 @@ test('active ambient voice bypasses manual call.heard exclusion and identifies l
   assert.equal(later.kind,'ambient_voice');assert.equal(later.voice_turn,1);assert.equal(later.voice_session_id,wakeOf(first!.d).voice_session_id);
   assert.ok(f.turnWindows[1]!.carrier,'the existing speech carrier identifies a short continuation');
   assert.deepEqual(spoken,['你在哪个城市？']);
+});
+
+for(const intent of ['dial','automatic'] as const)test(`${intent} call owns microphone turns while ambient still identifies and records them`,async t=>{
+  let activeId:string|undefined;
+  const f=await fixture(t,[{text:'我回家了',speaker:'owner'},{text:'帮我查日程',speaker:'owner'},
+    {text:'依米，几点了',speaker:'owner',wake:0.25}],
+    [{text:'我回家了',speaker:'owner'},{text:'帮我查日程',speaker:'owner'},{text:'几点了',speaker:'owner'}],{call_heard:()=>activeId!==undefined});
+  const identified:string[]=[],requests:ProcessedEvent[]=[];let opens=0;
+  await f.runtime.watchAmbientVoice(f.glasses,'continuity',async wake=>{opens++;activeId=wake.id;return true;},{active:id=>activeId===id,
+    identified:async(_id,d)=>{identified.push(String(d.content.transcript));return true;},
+    request:async(_id,d)=>{requests.push(d);return true;}});
+  assert.equal(await f.runtime.openAmbientVoice(f.glasses,'continuity',{id:'manual-call',intent,text:'',
+    heard_at:new Date(T0).toISOString(),start_ms:T0,end_ms:T0}),true);
+  await f.hear(1);await f.hear(1);await f.runs(0);
+  assert.deepEqual(identified,['我回家了','帮我查日程']);assert.deepEqual(requests,[]);
+  assert.deepEqual(f.heard().map(entry=>entry.text),['我回家了','帮我查日程']);
+  activeId=undefined;await f.hear(1);await f.runs(0);await until(()=>identified.length===3);
+  assert.equal(opens,2);assert.deepEqual(identified,['我回家了','帮我查日程','几点了']);
+  assert.deepEqual(f.errors,[]);
 });
 
 test('a directed nonowner request stays restricted until later speech actually verifies as owner',async t=>{
@@ -752,6 +770,7 @@ test('named observations show only a name on worn active glasses without model r
 });
 
 for(const speaker of ['owner_uncertain','speaker:1',undefined])test(`directed wake ${speaker??'no usable identity'} asks only with owner-like uncertain evidence`,async t=>{
+ const clock=Date.now();t.mock.method(Date,'now',()=>clock);
  const f=await fixture(t,[{text:'私人的旁边聊天',speaker:'owner'},{text:'依米，帮我查询日程',...(speaker?{speaker,score:speaker==='owner_uncertain'?.52:.9}:{}),wake:.25,gap_ms:1500}],
   [{text:'帮我查询日程',...(speaker?{speaker,score:speaker==='owner_uncertain'?.52:.9}:{})}]);
  const prompts:import('../src/runtime.ts').PendingVoiceConfirmation[][]=[],identities:string[]=[];
@@ -794,7 +813,7 @@ test(`ambient follow-up carrier is armed before ${delivery} call delivery settle
   let live=false,wakeId='',entered=false;
   const release=Promise.withResolvers<void>(),f=await fixture(t,[{text:'依米，帮我看明天天气',speaker:'owner',wake:0.25},
     {text:'杭州',ms:500}],[{text:'帮我看明天天气',speaker:'owner'},{text:'杭州',speaker:'owner'}],
-    {call_heard:()=>live,realtime_busy:()=>live,notify:async()=>{throw new Error('CONTROLLED_DELIVERY_FAILED');}});
+    {realtime_busy:()=>live,notify:async()=>{throw new Error('CONTROLLED_DELIVERY_FAILED');}});
   await f.runtime.watchAmbientVoice(f.glasses,'continuity',async wake=>{wakeId=wake.id;live=true;return true;},
     {active:()=>live,identified:async()=>true});
   t.after(await f.runtime.watchCare(f.glasses,async()=>false,async(_text,origin)=>{
@@ -802,7 +821,7 @@ test(`ambient follow-up carrier is armed before ${delivery} call delivery settle
     if(delivery==='failed')return false;await release.promise;return true;
   }));
   await f.hear(1);const [first]=await f.runs(1);assert.ok(first);
-  await f.tool('paios_open_reply',first.run_id,{reply_mode:'text'});f.finish(first.run_id,'你在哪个城市？');
+  await f.tool('paios_open_reply',first.run_id,{reply_mode:'text',say:'你在哪个城市？'});f.finish(first.run_id,'你在哪个城市？');
   try{
     await until(()=>entered);await f.hear(1);
     assert.equal(f.turnWindows.length,2);assert.ok(f.turnWindows[1]!.carrier,'sealed source speech is the short follow-up carrier before delivery settles');
@@ -815,7 +834,7 @@ test(`ambient follow-up carrier is armed before ${delivery} call delivery settle
 
 for(const state of ['open','expired'] as const)
 test(`sealed directed voice result carries its ${state} confirmation fact from durable origin after the live binding retires`,async t=>{
- let clock=Date.now();if(state==='expired')t.mock.method(Date,'now',()=>clock);
+ let clock=Date.now();t.mock.method(Date,'now',()=>clock);
  const f=await fixture(t,[{text:'依米，帮我查日程',speaker:'owner_uncertain',score:.52,wake:.25}],[{text:'帮我查日程',speaker:'owner_uncertain',score:.52}]);
  const spoken:{text:string;origin:import('../src/runtime.ts').VoiceResultOrigin|undefined}[]=[];
  const stop=await f.runtime.watchAmbientVoice(f.glasses,'continuity',async()=>true,{active:()=>true,identified:async()=>true});
@@ -882,23 +901,23 @@ test('an automatic wake delayed at source validation cannot replace a pending or
 
 test('late scheduled care cannot replace a pending or live explicit dial binding',async t=>{
   for(const phase of ['pending','live']){
-    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let armed=false;const notices:string[]=[];
+    const notices:string[]=[];
     const f=await fixture(t,[{text:'环境里的普通话'},{text:'关灯',speaker:'owner'}],[{text:'关灯',speaker:'owner'}],
-      {notify:async notice=>{notices.push(notice.body);},revalidate:async()=>{if(armed){armed=false;entered.resolve();await release.promise;}}});await f.hear(1);
+      {notify:async notice=>{notices.push(notice.body);}});await f.hear(1);
     const dialEntered=Promise.withResolvers<void>(),dialRelease=Promise.withResolvers<void>(),requests:ProcessedEvent[]=[],identified:string[]=[],opened:string[]=[];
     let active:string|undefined;
     await f.runtime.watchAmbientVoice(f.glasses,'continuity',async wake=>{opened.push(wake.id);if(wake.id==='dial'){
       dialEntered.resolve();await dialRelease.promise;active='dial';return true;}active=wake.id;return true;},
       {active:id=>active===id,identified:async id=>{identified.push(id);return true;},request:async(_id,d)=>{requests.push(d);return true;}});
-    armed=true;const care=f.runtime.scheduledDelivery({principal_id:'owner',device_id:'glasses',id:'late-care',text:'休息一下',captured_at:new Date(T0).toISOString()});await entered.promise;
     const dialing=f.runtime.openAmbientVoice(f.glasses,'continuity',{id:'dial',intent:'dial',text:'',heard_at:new Date(T0).toISOString(),start_ms:T0,end_ms:T0});
     try {
       assert.equal(await Promise.race([dialEntered.promise.then(()=>true),dialing.then(()=>false)]),true);
       if(phase==='live'){dialRelease.resolve();assert.equal(await dialing,true);}
-      release.resolve();await care;assert.deepEqual(notices,['休息一下']);dialRelease.resolve();assert.equal(await dialing,true);
+      await f.runtime.scheduledDelivery({principal_id:'owner',device_id:'glasses',id:'late-care',text:'休息一下',captured_at:new Date(T0).toISOString()});
+      assert.deepEqual(notices,['休息一下']);assert.deepEqual(opened,['dial']);dialRelease.resolve();assert.equal(await dialing,true);
       await f.hear(1);assert.deepEqual(opened,['dial']);assert.deepEqual(identified,['dial']);
       assert.equal(requests.length,1);assert.equal(wakeOf(requests[0]!).voice_session_id,'dial');assert.equal(f.created(),0);assert.deepEqual(f.errors,[]);
-    } finally {release.resolve();dialRelease.resolve();await Promise.allSettled([care,dialing]);}
+    } finally {dialRelease.resolve();await Promise.allSettled([dialing]);}
   }
 });
 

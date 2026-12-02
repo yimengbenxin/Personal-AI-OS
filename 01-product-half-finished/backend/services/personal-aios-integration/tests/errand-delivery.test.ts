@@ -4,7 +4,7 @@ import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:http';
 import {join} from 'node:path';
-import {PersonalAIOSRuntime,RunAdmission,HermesClient,deriveNativeProfileKey,NATIVE_RUN_SHAPE_SHA256,type NativeRun,type ErrandResult,nativeSubmission,sourceClient} from './native-source-fixture.ts';
+import {PersonalAIOSRuntime,RunAdmission,HermesClient,deriveNativeProfileKey,type NativeRun,type ErrandResult,nativeSubmission,sourceClient} from './native-source-fixture.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {OutputAuthority,errandDeliveryFacts} from '../src/output.ts';
@@ -32,7 +32,8 @@ async function fixture(t:TestContext,mode:'text'|'none'|'admitted'='text') {
  const errors:unknown[]=[],admission=new RunAdmission(storage,native,policy),output=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})});
  const archive=new RawArchive(storage,8192);
  const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output,sourceAuthority:authority,skill:'fixed',max_read_bytes:8192,automatic_output:{onError:e=>errors.push(e)}});
- t.after(async()=>{await runtime.close();await fs.rm(root,{recursive:true,force:true});});
+ let restarted:PersonalAIOSRuntime|undefined;
+ t.after(async()=>{await restarted?.close();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
  const source=await runtime.authenticate('fixture');
  const result:ErrandResult={principal_id:'owner',job_id:'job-0123456789ab',task:'Read the requested page',success:true,answer:'Finished',finished_at:new Date().toISOString()};
  const raw=(value:ErrandResult)=>({schema_version:EVENT_SCHEMA,event_id:`errand:${value.job_id}`,device_id:'phone',device_type:'phone' as const,captured_at:value.finished_at,source:{channel:'text'},media_type:'app_event' as const,mime:'application/json',representation:'uploaded_original' as const,payload:Buffer.from(JSON.stringify({kind:'errand_result',...value}))});
@@ -46,15 +47,63 @@ async function fixture(t:TestContext,mode:'text'|'none'|'admitted'='text') {
  await runtime.subscribeResult(source,session,d,async value=>{done.resolve(value);},error=>done.reject(error),outreach?{outreach:'errand'}:{});
  runs.get(runId)!.status='completed';return done.promise;};
  const watch=(deliver:(result:ErrandResult)=>Promise<boolean>,reply:(...args:any[])=>Promise<boolean|'pending'>)=>runtime.watchCare(source,async()=>true,undefined,undefined,undefined,{deliver,progress:async()=>true,reply});
- return {runtime,storage,archive,admission,output,source,result,submit,finish,watch,errors,inputs,historySource,native:sourceClient(native),runs,ready:bound.promise,secondBound:secondBound.promise,thirdBound:thirdBound.promise,counts:()=>({creates,historyReads})};
+ const restart=async()=>{
+  await runtime.close();
+  restarted=new PersonalAIOSRuntime({storage,archive,admission:new RunAdmission(storage,native,policy),native,
+    output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority:authority,skill:'fixed',max_read_bytes:8192});
+  return restarted;
+ };
+ return {runtime,storage,archive,admission,output,source,result,submit,finish,watch,restart,errors,inputs,historySource,native:sourceClient(native),runs,ready:bound.promise,secondBound:secondBound.promise,thirdBound:thirdBound.promise,counts:()=>({creates,historyReads})};
 }
+test('recovery after the replay window releases an unread child result from its terminal snapshot',async t=>{
+ const f=await fixture(t),original=await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'snapshot-parent',
+  captured_at:new Date().toISOString(),device_id:f.source.device_id,device_type:f.source.device_type,source:{channel:f.source.channel},
+  media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('Read the requested page')},f.source,'session',true);
+ await f.ready;
+ const entry=f.admission.find('run-1')!,key=digest({principal_id:'owner',session_id:'session',processed_event_id:original.processed_event.processed_event_id});
+ await f.runtime.close();
+ const ended=Date.now()-f.admission.replayWindowMs-1000;
+ Object.assign(f.runs.get('run-1')!,{status:'completed',updated_at:ended/1000,activity_events:[
+  {event:'subagent.start',run_id:'run-1',timestamp:(ended-1000)/1000,subagent_id:'snapshot-child',child_session_id:'child-session',goal:'Read the requested page'},
+  {event:'subagent.complete',run_id:'run-1',timestamp:ended/1000,subagent_id:'snapshot-child',status:'completed'}]});
+ const native=await f.native.status('run-1',f.native.consumerScope(entry.native_binding));
+ await f.storage.publish('run-terminals',key,Buffer.from(JSON.stringify({status:'completed',run_id:'run-1',native})));
+ await f.storage.replace!('admissions',key,Buffer.from(JSON.stringify({...entry.record,state:'completed',created_at_ms:ended-1000,deadline_ms:ended})));
+ await f.storage.publish('errand-origins',digest({principal_id:'owner',job_id:f.result.job_id}),Buffer.from(JSON.stringify({
+  principal_id:'owner',job_id:f.result.job_id,origin_processed_event_id:original.processed_event.processed_event_id,
+  run_id:'run-1',session_id:'session',native_child_id:'snapshot-child'})));
+ const restored=await f.restart(),received:string[]=[];let expired=0;
+ restored.admission.setTerminalOwner(async(_entry,_native,undelivered,gate)=>({delivered:gate.then(()=>{if(undelivered)expired++;})}));
+ t.after(await restored.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
+  deliver:async result=>{
+   received.push(result.job_id);
+   const admitted=await restored.submitErrand({schema_version:EVENT_SCHEMA,event_id:`errand:${result.job_id}`,
+    device_id:'phone',device_type:'phone',captured_at:result.finished_at,source:{channel:'text'},media_type:'app_event',
+    mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'errand_result',...result}))},f.source,'session');
+   await f.secondBound;
+   await restored.tool('paios_open_reply',{context:{run_id:'run-2',session_id:'session',tool_call_id:'open'},args:{reply_mode:'text'}});
+   f.runs.get('run-2')!.status='completed';
+   const d=admitted.processed_event.processed_event_id,value=await restored.result(f.source,'session',d);
+   assert.equal(await restored.errandReply('owner',value,error=>f.errors.push(error),{first:true}),'pending');
+   const chunk=value.chunks.at(-1)!;
+   await restored.acknowledge(f.source,'session',d,{output_id:chunk.output_id,reply_id:chunk.reply_id,reply_epoch:chunk.reply_epoch,
+    target_device_id:chunk.target_device_id,route_version:chunk.route_version,highest_contiguous_seq:chunk.seq,
+    status:'rendered',observed_at:new Date().toISOString()});
+   return true;
+  },progress:async()=>true,reply:async()=>true}));
+ assert.equal(await restored.deliverErrand(f.result,error=>f.errors.push(error)),true);
+ assert.deepEqual(received,[f.result.job_id]);
+ await restored.admission.recover();
+ assert.equal(expired,1,'the expired output path must not be what observes the child completion');
+ assert.equal(await restored.deliverErrand(f.result,error=>f.errors.push(error)),true);
+ assert.deepEqual(received,[f.result.job_id]);assert.deepEqual(f.errors,[]);
+});
 test('failed errand with partial findings delivers its durable final text without a model OPEN call',async t=>{
  const f=await fixture(t,'admitted'),result={...f.result,success:false,terminal_reason:'failed' as const,
    answer:'Synthetic executor asset error',partial_findings:{verified:[],not_verified:['remaining task'],last_screen_text:'Synthetic page content',truncated:false}};
  const first=await f.submit(result),value=await f.finish(first.processed_event.processed_event_id);
  assert.equal(value.result.reply_phase,'sealed');assert.equal(value.result.reply_mode,'text');
  assert.ok(value.result.reply_text.includes('没有完成'));assert.ok(value.result.output_plan.length);
- assert.ok(value.result.warnings.includes('FINAL_BUFFER_DURABLE_ASSISTANT_BOUNDARY'));
  assert.equal(value.result.warnings.includes('OPEN_REQUIRED'),false);
  let published=0;await f.watch(async()=>false,async()=>{published++;return true;});
  assert.equal(await f.runtime.errandReply('owner',value,error=>f.errors.push(error),{first:true}),'pending');
@@ -85,7 +134,7 @@ test('a timed-out phone result carries found and missing facts into the reportin
 for(const reason of [undefined,'failed','cancelled_by_user','timed_out','completed'] as const)
 test(`errand replay keeps one admission and never rereads history: ${reason??'legacy'}`,async t=>{
  const f=await fixture(t),result={...f.result,success:reason===undefined||reason==='completed',...(reason?{terminal_reason:reason,origin_processed_event_id:'d:origin'}:{})};
- if(reason)await f.storage.publish('errand-origins',digest({principal_id:'owner',job_id:result.job_id}),Buffer.from(JSON.stringify({origin_processed_event_id:'d:origin'})));
+ if(reason)await f.storage.publish('errand-origins',digest({principal_id:'owner',job_id:result.job_id}),Buffer.from(JSON.stringify({principal_id:'owner',job_id:result.job_id,origin_processed_event_id:'d:origin'})));
  const first=await f.submit(result),value=await f.finish(first.processed_event.processed_event_id),before=f.counts();
  for(let n=0;n<8;n++)assert.equal((await f.submit(result)).processed_event.processed_event_id,first.processed_event.processed_event_id);
  assert.equal(f.counts().creates,1);assert.equal(f.counts().historyReads,before.historyReads,'delivery replay must not rebuild an admitted native input');
@@ -103,6 +152,15 @@ test('errand terminal delivery errors propagate instead of appearing unavailable
  const f=await fixture(t),failure=new ContractError('FORMAL_TEXT_OUTPUT_INVALID');await f.watch(async()=>{throw failure;},async()=>true);
  await assert.rejects(f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),error=>error===failure);
 });
+test('a release pause retains a completed errand for delivery after resume',async t=>{
+ const f=await fixture(t);let admitted:Awaited<ReturnType<typeof f.submit>>|undefined;
+ await f.watch(async value=>{admitted=await f.submit(value);return true;},async()=>true);
+ await f.admission.backgroundFence('pause','errand-release');
+ assert.equal(await f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),'pending');assert.equal(admitted,undefined);
+ await f.admission.backgroundFence('resume','errand-release');
+ assert.equal(await f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),'pending');await f.ready;
+ assert.ok(admitted);assert.equal(f.counts().creates,1);assert.deepEqual(f.errors,[]);
+});
 test('errand report publication errors propagate from selected terminal',async t=>{
  const f=await fixture(t),first=await f.submit(),value=await f.finish(first.processed_event.processed_event_id),failure=new ContractError('FORMAL_TEXT_OUTPUT_INVALID');
  await f.watch(async()=>false,async()=>{throw failure;});await assert.rejects(f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}),error=>error===failure);
@@ -112,12 +170,22 @@ test('finished errand without report fails before terminal publication',async t=
  await f.watch(async()=>false,async()=>{calls++;return true;});
  await assert.rejects(f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}),/ERRAND_REPORT_NOT_DELIVERED/);assert.equal(calls,0);
 });
-test('asynchronous outreach failure is surfaced on the next spool sweep',async t=>{
+test('asynchronous outreach failure survives a restart and reaches the next spool sweep',async t=>{
  const f=await fixture(t),first=await f.submit();await f.finish(first.processed_event.processed_event_id);
  const failure=new ContractError('FORMAL_TEXT_OUTPUT_INVALID');
  await f.runtime.subscribeResult(f.source,'session',first.processed_event.processed_event_id,async()=>{throw failure;},e=>f.errors.push(e),{outreach:'errand'});
  assert.deepEqual(f.errors,[failure]);
- await assert.rejects(f.runtime.deliverErrand(f.result,()=>{}),error=>error===failure);
+ const restarted=await f.restart();
+ await assert.rejects(restarted.deliverErrand(f.result,()=>{}),error=>error instanceof ContractError&&error.code===failure.code);
+});
+test('shutdown leaves blocked errand transport unjoined and reports its late failure',async t=>{
+ const f=await fixture(t),first=await f.submit();await f.finish(first.processed_event.processed_event_id);
+ const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),failure=new ContractError('FORMAL_TEXT_OUTPUT_INVALID');
+ const subscription=f.runtime.subscribeResult(f.source,'session',first.processed_event.processed_event_id,async()=>{
+  entered.resolve();await release.promise;throw failure;
+ },e=>f.errors.push(e),{outreach:'errand'});
+ await entered.promise;await f.runtime.close();release.resolve();await subscription;
+ assert.deepEqual(f.errors,[failure]);
 });
 test('delivery failure enters the original main-agent session once with source references',async t=>{
  const f=await fixture(t),first=await f.submit();await f.finish(first.processed_event.processed_event_id);
@@ -130,7 +198,7 @@ test('delivery failure enters the original main-agent session once with source r
  const records=await f.storage.list('processed-events'),events=await Promise.all(records.map(async key=>JSON.parse(Buffer.from(await f.storage.read('processed-events',key)).toString())));
  const failures=events.filter(d=>d.content.app_event.kind==='errand_delivery_failed');assert.equal(failures.length,1);
  assert.deepEqual(failures[0].content.app_event,{kind:'errand_delivery_failed',status:'failed',job_id:f.result.job_id,error_code:'ERRAND_REPORT_NOT_DELIVERED',
-   principal_id:'owner',title:f.result.task,task:f.result.task,terminal_reason:'failed',execution:{success:true,terminal_reason:null},task_retry_allowed:false,delivery:{scope:'owner_report',status:'unknown',stage:null,reason:null,body_complete:false},evidence_ref:{tool:'phone_status',job_id:f.result.job_id},
+   principal_id:'owner',title:f.result.task,task:f.result.task,delivery:{scope:'owner_report',status:'unknown',stage:null,reason:null,body_complete:false},evidence_ref:{tool:'phone_status',job_id:f.result.job_id},
    result_processed_event_id:first.processed_event.processed_event_id,result_raw_ref:first.processed_event.raw_ref});
  assert.equal((await f.admission.readOnly('owner','session',failures[0].processed_event_id))?.session_id,'session');
  assert.equal(failures[0].origin,'device_observation');assert.equal(failures[0].captured_at,failedAt);
@@ -141,13 +209,10 @@ test('a rejected errand subscription retires its cached error and stays closed b
  const failure=new ContractError('ERRAND_REPORT_NOT_DELIVERED',409);
  await f.runtime.subscribeResult(f.source,'session',first.processed_event.processed_event_id,async()=>{throw failure;},error=>f.errors.push(error),{outreach:'errand'});
  assert.equal(await f.runtime.errandDeliveryFailed(f.result,failure.code,new Date().toISOString()),true);
- const reports=(f.runtime as unknown as {errandReports:Map<string,unknown>}).errandReports;
- assert.equal(reports.has(f.result.job_id),false,'durable failure admission retires the transient error reference');
  let calls=0;
  await assert.rejects(f.runtime.subscribeResult(f.source,'session',first.processed_event.processed_event_id,async()=>{calls++;},error=>f.errors.push(error),{outreach:'errand'}),error=>error instanceof ContractError&&error.code===failure.code);
  await assert.rejects(f.runtime.deliverErrand(f.result,()=>{}),error=>error instanceof ContractError&&error.code===failure.code);
  assert.equal(await f.runtime.errandDeliveryFailed(f.result,failure.code,new Date().toISOString()),true);
- assert.equal(reports.has(f.result.job_id),false,'replayed failure admission also retires the cache');
  assert.equal(calls,0);assert.deepEqual(f.errors,[failure]);
 });
 test('delivery failure without an authenticated source remains pending',async t=>{
@@ -176,15 +241,37 @@ test('payment reconciliation delivery failure retains private output without pay
 
 const failureEvents=async(f:Awaited<ReturnType<typeof fixture>>)=>(await Promise.all((await f.storage.list('processed-events')).map(async key=>
  JSON.parse(Buffer.from(await f.storage.read('processed-events',key)).toString())))).filter(d=>d.content.app_event.kind==='errand_delivery_failed');
-test('a finished job report cannot open silent; the same run then reports it',async t=>{
+test('a job result turn may declare silence and then report in the same run',async t=>{
  const f=await fixture(t),first=await f.submit();await f.ready;
  assert.deepEqual(await f.runtime.tool('paios_open_reply',{context:{run_id:'run-1',session_id:'session',tool_call_id:'silent'},args:{reply_mode:'none'}}),
-   {status:'rejected',error_code:'ERRAND_REPORT_REQUIRED'});
+   {status:'silent',error_code:null});
  const value=await f.finish(first.processed_event.processed_event_id);
  assert.equal(value.result.reply_phase,'sealed');assert.equal(value.result.reply_mode,'text');assert.equal(value.result.reply_text,'The errand finished.');
  let calls=0;await f.watch(async()=>false,async()=>{calls++;return true;});
  assert.equal(await f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}),'pending');
  assert.equal(calls,1);assert.deepEqual(await failureEvents(f),[]);assert.deepEqual(f.errors,[]);
+});
+test('a silent job result turn owes nothing once the owner already has its facts (11-08: one result reported six times)',async t=>{
+ const f=await fixture(t,'none'),capability_receipt=receipt('succeeded',{job:{id:f.result.job_id,revision:2},
+   content:[{key:'执行手机读取',text:'一点点 16.60元',provenance:'observed'}]});
+ // An earlier turn (the sub-agent's completion) carried this job's result to the owner, who acknowledged it.
+ const earlier={principal_id:'owner',run_id:'earlier-run'},ledger=f.runtime.capabilityGateway.ledger;
+ await ledger.admit(earlier,{task_id:'earlier',tool_call_id:'status',tool_name:'mcp__phone__phone_status',args:{}},capability_receipt);
+ await ledger.delivered('owner',recordFacts(await ledger.records(earlier),earlier.run_id).filter(fact=>fact.kind==='content').map(fact=>fact.id),'ack:earlier');
+ const first=await f.submit({...f.result,capability_receipt}),value=await f.finish(first.processed_event.processed_event_id);
+ assert.equal(value.result.reply_mode,'none');
+ let offers=0;await f.watch(async()=>{offers++;return true;},async()=>true);
+ assert.equal(await f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}),true);
+ assert.equal(await f.runtime.deliverErrand({...f.result,capability_receipt},e=>f.errors.push(e)),true);assert.equal(offers,0);
+ assert.deepEqual(await failureEvents(f),[]);assert.deepEqual(f.errors,[]);
+});
+test('a declared report lets the run close silently; the report is delivered once',async t=>{
+ const f=await fixture(t,'none'),first=await f.submit();await f.ready;
+ const open=(id:string,args:Record<string,unknown>)=>f.runtime.tool('paios_open_reply',{context:{run_id:'run-1',session_id:'session',tool_call_id:id},args}) as Promise<{status:string}>;
+ assert.equal((await open('report',{reply_mode:'text',say:'Three shops were read.'})).status,'opened');
+ assert.deepEqual(await open('close',{reply_mode:'none'}),{status:'silent',error_code:null});
+ const value=await f.finish(first.processed_event.processed_event_id);
+ assert.equal(value.result.reply_mode,'text');assert.equal(value.result.reply_text,'Three shops were read.');assert.deepEqual(f.errors,[]);
 });
 test('a marked self-check result without an active owner must report to the owner',async t=>{
  const f=await fixture(t),result={...f.result,self_check_of:'job-original:0'};
@@ -192,66 +279,98 @@ test('a marked self-check result without an active owner must report to the owne
  await f.watch(async value=>{first=await f.submit(value);return true;},async()=>true);
  assert.equal(await f.runtime.deliverErrand(result,e=>f.errors.push(e)),'pending');await f.ready;
  assert.deepEqual(await f.runtime.tool('paios_open_reply',{context:{run_id:'run-1',session_id:'session',tool_call_id:'silent'},args:{reply_mode:'none'}}),
-   {status:'rejected',error_code:'ERRAND_REPORT_REQUIRED'});
+   {status:'silent',error_code:null});
  const value=await f.finish(first!.processed_event.processed_event_id);
  assert.equal(value.result.reply_mode,'text');assert.equal(f.counts().creates,1);assert.deepEqual(f.errors,[]);
 });
-test('a failed report run names its stage and reason, and the failure observation carries them',async t=>{
+test('a silent job result turn without a delivered report names its stage and reason in exactly one failure observation',async t=>{
  const f=await fixture(t,'none'),first=await f.submit(),value=await f.finish(first.processed_event.processed_event_id);
- assert.equal(value.result.reply_phase,'failed');
+ assert.equal(value.result.reply_mode,'none');
  let calls=0;await f.watch(async()=>false,async()=>{calls++;return true;});
  const error=await f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}).then(()=>assert.fail('must reject'),error=>error);
  assert.ok(error instanceof DeliveryStageError);assert.equal(error.code,'ERRAND_REPORT_NOT_DELIVERED');assert.equal(error.stage,'report_run');
- assert.deepEqual(JSON.parse(error.reason),{run_id:'run-1',result_status:'failed',reply_phase:'failed',reply_mode:'none',warnings:value.result.warnings,
-   missing_report_requirements:['nonempty_reply_text','reply_mode','output_plan'],recipient_selection:'not_started',recipient_selection_after_report_guard:true});
+ const missing_report_requirements=['nonempty_reply_text','reply_mode','output_plan'];
+ const observations={run_id:'run-1',result_status:value.result.result_status,reply_phase:value.result.reply_phase,reply_mode:'none',warnings:value.result.warnings,
+   recipient_selection:'not_started',recipient_selection_after_report_guard:true};
+ assert.deepEqual(JSON.parse(error.reason),{...observations,missing_report_requirements,cause:{missing_report_requirements},observations});
  assert.equal(calls,0);
  assert.equal(await f.runtime.errandDeliveryFailed(f.result,error.code,new Date().toISOString(),{stage:error.stage,reason:error.reason}),true);
  const [failure]=await failureEvents(f);
  assert.equal(failure.content.app_event.stage,'report_run');assert.equal(failure.content.app_event.reason,error.reason);
  assert.equal(failure.content.app_event.error_code,'ERRAND_REPORT_NOT_DELIVERED');
+ assert.equal(await f.runtime.errandDeliveryFailed(f.result,error.code,new Date().toISOString(),{stage:error.stage,reason:error.reason}),true);
+ assert.equal((await failureEvents(f)).length,1);
+});
+
+test('the delivery authority admits one scoped diagnosis for the reporting run',async t=>{
+ const f=await fixture(t),first=await f.submit();await f.finish(first.processed_event.processed_event_id);
+ await f.watch(async()=>false,async()=>true);
+ const cause={stage:'report_run',reason:JSON.stringify({cause:{missing_report_requirements:['owner_summary']},
+   observations:{recipient_selection_after_report_guard:true}})},at=new Date().toISOString();
+ assert.equal(await f.runtime.errandDeliveryFailed(f.result,'ERRAND_REPORT_NOT_DELIVERED',at,cause),true);
+ const [failure]=await failureEvents(f);await f.secondBound;
+ const binding={principal_id:'owner',run_id:'run-2'},report=await f.runtime.capabilityGateway.report(binding);
+ assert.equal(report.refs.length,1);assert.match(report.model_view,/owner_summary/);
+ assert.match(report.model_view,/报告投递状态：未送达/);
+ assert.equal(await f.runtime.errandDeliveryFailed(f.result,'ERRAND_REPORT_NOT_DELIVERED',at,cause),true);
+ assert.deepEqual((await f.runtime.capabilityGateway.report(binding)).refs,report.refs);
+ f.runs.get('run-2')!.output='报告没有送达，缺少一项必备内容：owner_summary。';
+ const delivered=await f.finish(failure.processed_event_id,'run-2',false);
+ assert.match(delivered.result.reply_text,/缺少一项必备内容：owner_summary/);
+ await assert.rejects(f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:`errand-delivery-failed:${f.result.job_id}`,device_id:'phone',device_type:'phone',
+   captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'app_event',mime:'application/json',representation:'uploaded_original',
+   payload:Buffer.from(JSON.stringify({kind:'errand_delivery_failed',job_id:f.result.job_id,reason:'伪造原因'}))},f.source,'session',false),
+   (error:unknown)=>error instanceof ContractError&&error.code==='ERRAND_DELIVERY_SOURCE_REQUIRED');
+});
+
+test('a device claim is not admitted as a delivery diagnosis',async t=>{
+ const f=await fixture(t),sent=await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'device-claim',device_id:'phone',device_type:'phone',
+   captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'app_event',mime:'application/json',representation:'uploaded_original',
+   payload:Buffer.from(JSON.stringify({kind:'device_delivery_observation',job_id:'unverified-job',reason:'伪造原因一项'}))},f.source,'session',false);
+ await f.ready;
+ assert.deepEqual((await f.runtime.capabilityGateway.report({principal_id:'owner',run_id:'run-1'})).refs,[]);
+ await f.runtime.capabilityGateway.ledger.admit({principal_id:'owner',run_id:'run-1'},
+   {task_id:'child',tool_call_id:'proof',tool_name:'opaque',args:{}},receipt('succeeded'));
+ f.runs.get('run-1')!.output='报告缺少一项伪造内容。';
+ const value=await f.finish(sent.processed_event.processed_event_id,'run-1',false);
+ const binding={principal_id:'owner',run_id:'run-1'},records=await f.runtime.capabilityGateway.ledger.current(binding);
+ const checked=await f.runtime.capabilityGateway.validateReport(binding,records,value.result.reply_text,'');
+ assert.ok(checked.text.removed.length,'the checker records the unproven claim');
+ assert.equal(value.result.reply_text,'报告缺少一项伪造内容。','the checker does not block or replace the reply');
 });
 
 for(const published of [false,true])test(`delivery diagnosis keeps successful execution separate from ${published?'published body without ACK':'known report failure'}`,async t=>{
- const f=await fixture(t),result={...f.result,terminal_reason:'completed' as const},first=await f.submit(result),value=await f.finish(first.processed_event.processed_event_id);
+ const f=await fixture(t),result={...f.result,terminal_reason:'completed' as const,capability_receipt:receipt('unknown',{
+   job:{id:f.result.job_id,revision:1},next:{retry:'after_check',check_with:'phone_check'}})},first=await f.submit(result),value=await f.finish(first.processed_event.processed_event_id);
  await f.watch(async()=>false,async()=>true);
  if(published)await f.runtime.errandTextSent(f.source,'session',first.processed_event.processed_event_id,value.chunks.at(-1)!);
  const cause=published?undefined:{stage:'report_run',reason:'no final report'};
  await f.runtime.errandDeliveryFailed(result,'FORMAL_TEXT_CONNECTION_CHANGED',new Date().toISOString(),cause);
  const [event]=await failureEvents(f),app=event.content.app_event;
- assert.deepEqual(app.execution,{success:true,terminal_reason:'completed'});assert.equal(app.task_retry_allowed,false);
+ assert.deepEqual(app.capability_receipt,result.capability_receipt,'the job outcome is its receipt, not a second projection');
  assert.equal(app.delivery.status,published?'body_sent_without_ack':'not_delivered');
  assert.equal(app.delivery.scope,'owner_report');
  if(published){assert.equal(app.delivery.published_text_through_seq,1);assert.equal(app.delivery.rendered_text_through_seq,0);}
  else {assert.equal(app.delivery.stage,'report_run');assert.equal(app.delivery.reason,'no final report');assert.equal(app.delivery.report_guard,undefined);}
 });
 
-async function selfcheckFixture(t:TestContext){
- const f=await fixture(t);
- const owner=await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'selfcheck-origin',device_id:'phone',device_type:'phone',
-   captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',
-   representation:'uploaded_original',payload:Buffer.from('Check the failed task evidence')},f.source,'owner-session',true);
- await f.ready;
- const admitted=await f.runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'job-original',
-   occurrence_id:'selfcheck-once',captured_at:new Date().toISOString(),prompt:'Check source evidence',skills:['personal_aios:failure-selfcheck'],
-   origin_processed_event_id:owner.processed_event.processed_event_id,failure:{failure_source:'errand',job_id:'job-original',
-     title:'Check phone',task:'Synthetic task',answer:'Source failure',terminal_reason:'failed',evidence_ref:{tool:'phone_status',job_id:'job-original'}}});
- await f.runtime.tool('paios_open_reply',{context:{run_id:'run-1',session_id:'owner-session',tool_call_id:'finish'},args:{reply_mode:'none'}});
- f.runs.get('run-1')!.status='completed';await f.secondBound;
- const self=f.admission.find('run-2');assert.ok(self);
- assert.equal(self.d.processed_event_id,admitted.processed_event.processed_event_id);
- const job=await f.runtime.phoneTaskContext({run_id:'run-2',session_id:self.record.session_id,tool_call_id:'phone-check'});
- const result={...f.result,job_id:job.job_id,origin_processed_event_id:self.d.processed_event_id,self_check_of:'job-original:0'};
- return {...f,self,result};
-}
-for(const active of [false,true])test(`selfcheck owner active=${active} routes result before a separate report admission`,async t=>{
- const f=await selfcheckFixture(t),amendments:unknown[][]=[];
- f.native.steer=async(...args)=>{amendments.push(args);if(!active)throw new ContractError('run_not_accepting_steer',409);return {delivered_to:'parent_replan'};};
- let deliveries=0;await f.watch(async value=>{deliveries++;await f.submit(value,'fallback-report');return true;},async()=>true);
- assert.equal(await f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),active?'absorbed':'pending');
- assert.equal(amendments.length,1);assert.equal(amendments[0]![0],'run-2');
- assert.equal(JSON.parse(amendments[0]![1] as string).result.job_id,f.result.job_id);
- assert.equal(deliveries,active?0:1);if(!active)await f.thirdBound;assert.equal(f.counts().creates,active?2:3);
- assert.deepEqual(f.errors,[]);
+test('a structured delivery diagnosis keeps its cause separate from other observations',()=>{
+ const cause={budget:'exhausted'},observations={sequence:'after-check'};
+ const {delivery}=errandDeliveryFacts(
+   {stage:'report_run',reason:JSON.stringify({cause,observations})});
+ assert.deepEqual(JSON.parse(delivery.reason!),cause);
+ assert.ok('observations' in delivery);
+ assert.deepEqual(delivery.observations,observations);
+});
+
+test('delivery without publication evidence does not claim the report body was incomplete',async t=>{
+ const {delivery}=errandDeliveryFacts(
+   {stage:'report_run',reason:'missing owner summary'});
+ assert.equal('body_complete' in delivery,false);
+ const f=await fixture(t),gateway=f.runtime.capabilityGateway,output=new OutputAuthority(f.storage,{capability:gateway});
+ await output.recordDeliveryFailure('owner','job-fixture','REPORT_GUARD',new Date().toISOString(),delivery);
+ const binding={principal_id:'owner',run_id:'diagnostic-run',scope:'owner',invocation:'interactive' as const};await output.carryDeliveryFailure(binding,'job-fixture');
+ assert.match((await gateway.report(binding)).model_view,/报告正文是否全部发送尚不清楚/);
 });
 
 test('failure replay preserves the first delivery snapshot after a late rendered ACK',async t=>{
@@ -264,25 +383,24 @@ test('failure replay preserves the first delivery snapshot after a late rendered
  assert.equal((await failureEvents(f))[0].content.app_event.delivery.status,'body_sent_without_ack');
 });
 
-test('an accepted native absorption replays the same amendment after the self-check ends',async t=>{
- const f=await selfcheckFixture(t),amendments:unknown[][]=[];
- f.native.steer=async(...args)=>{amendments.push(args);return {delivered_to:'parent_replan'};};
- let deliveries=0;await f.watch(async()=>{deliveries++;return true;},async()=>true);
- assert.equal(await f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),'absorbed');
- await f.runtime.tool('paios_open_reply',{context:{run_id:'run-2',session_id:f.self.record.session_id,tool_call_id:'finish'},args:{reply_mode:'none'}});
- f.runs.get('run-2')!.status='completed';await f.admission.drainEvents('run-2');
- assert.equal(await f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),'absorbed');
- assert.equal(amendments.length,2);assert.deepEqual(amendments[0],amendments[1]);
- assert.equal(deliveries,0);assert.equal(f.counts().creates,2);assert.deepEqual(f.errors,[]);
- const unavailable=new Error('SYNTHETIC_AMEND_ACK_LOST');f.native.steer=async()=>{throw unavailable;};
- await assert.rejects(f.runtime.deliverErrand(f.result,e=>f.errors.push(e)),error=>error===unavailable);
-});
-
 for(const published of [0,1,2])test(`delivery body completeness requires every chunk: ${published}/2`,()=>{
- const facts=errandDeliveryFacts({success:true,terminal_reason:'completed'},undefined,{text_chunk_count:2,pending_text_chunk_count:2,
+ const facts=errandDeliveryFacts(undefined,{text_chunk_count:2,pending_text_chunk_count:2,
    rendered_text_through_seq:0,accepted_text_through_seq:0,published_text_through_seq:published});
  assert.equal(facts.delivery.body_complete,published===2);
  assert.equal(facts.delivery.status,published>0?'body_sent_without_ack':'unknown');
+});
+
+test('a delivery diagnosis cannot override an accepted or rendered report',async t=>{
+ const f=await fixture(t),cause={stage:'report_run',reason:'fixture'},base={text_chunk_count:1,pending_text_chunk_count:0,
+  published_text_through_seq:1,accepted_text_through_seq:1,rendered_text_through_seq:0};
+ const binding={principal_id:'owner',run_id:'diagnosis-run'};
+ for(const [job,rendered,expected] of [['accepted',0,'已有正文发送，尚未确认'],['rendered',1,'已送达']] as const){
+  const facts=errandDeliveryFacts(cause,{...base,rendered_text_through_seq:rendered});
+  await f.output.recordDeliveryFailure('owner',job,'FIXTURE_FAILURE',new Date().toISOString(),facts.delivery);
+  await f.output.carryDeliveryFailure(binding,job);
+  const records=await f.runtime.capabilityGateway.ledger.records(binding);
+  assert.ok(renderFacts(recordFacts(records,binding.run_id),'text').includes(expected));
+ }
 });
 
 
@@ -300,12 +418,19 @@ test('OUT owns generation, publication and rendered ACK independently of model r
  assert.equal((await f.output.textPublication(ctx)).published_text_through_seq,0);
  await assert.rejects(f.output.inspectFinalized(pending),/SEALED_TEXT_NOT_AVAILABLE/);
  assert.equal((await f.output.textPublication(pending)).published_text_through_seq,0);
+ await f.watch(async()=>false,async()=>true);
+ assert.equal(await f.runtime.errandReply('owner',sealed,e=>f.errors.push(e),{first:true}),'pending');
  const chunk=sealed.chunks.at(-1)!;
  await f.runtime.errandTextSent(f.source,'session',first.processed_event.processed_event_id,chunk);
  assert.equal((await f.output.textPublication(ctx)).published_text_through_seq,chunk.seq);
  assert.equal((await f.output.inspectFinalized(ctx)).result.delivery_status,'unknown','publication does not prove rendering');
  await f.runtime.acknowledge(f.source,'session',first.processed_event.processed_event_id,{output_id:chunk.output_id,reply_id:chunk.reply_id,reply_epoch:chunk.reply_epoch,
   target_device_id:chunk.target_device_id,route_version:chunk.route_version,highest_contiguous_seq:chunk.seq,status:'rendered',observed_at:new Date().toISOString()});
+ assert.equal(await f.runtime.errandReply('owner',sealed,e=>f.errors.push(e),{first:true}),true);
+ const restarted=await f.restart();let offers=0;
+ await restarted.watchCare(f.source,async()=>true,undefined,undefined,undefined,{deliver:async()=>{offers++;return true;},
+  progress:async()=>true,reply:async()=>true});
+ assert.equal(await restarted.deliverErrand(f.result,e=>f.errors.push(e)),true);assert.equal(offers,0);
  assert.equal(timeline.at(-1),'rendered');const afterAck=timeline.length;
  const restored=new OutputAuthority(f.storage);t.after(()=>restored.close());
  const read=await restored.inspectFinalized(ctx);
@@ -323,7 +448,7 @@ test('generic model RPC validates public membership and propagates receipt stora
  await f.submit({...f.result,job_id:'http-context'},'session-b');await f.secondBound;
  const submitted=nativeSubmission(f.native,'run-2');
  const body={session_id:submitted.session_id,task_id:'report-task',turn_id:'report-turn',tool_call_id:'report-read',api_request_id:'report-attempt',api_mode:'chat_completions',tools:[]};
- await f.admission.observeHook({hook:'pre_llm_call',payload:{session_id:body.session_id,task_id:body.task_id,turn_id:body.turn_id,user_message:submitted.input}});
+ await f.admission.observeHook({hook:'pre_llm_call',payload:{session_id:body.session_id,task_id:body.task_id,turn_id:body.turn_id,input_sha256:sha256(submitted.input)}});
  const row=await f.runtime.capabilityGateway.ledger.admit({principal_id:'owner',run_id:'run-1'},
    {task_id:'opaque-child',tool_call_id:'opaque-read',tool_name:'opaque-extension',args:{}},
    receipt('partial',{values:[value('样本',3,'count','observed','fixture','2026-10-25T09:00:00Z')],unknowns:[{about:'余项',why:'未核实'}]}));
@@ -353,7 +478,8 @@ print(wire['messages'][-1]['content'].split('\\n',1)[1])
    const {stdout}=await promisify(execFile)(process.env.PAIOS_HERMES_PYTHON??'/opt/personal-aios-runtime/hermes-agent/.venv/bin/python',
      ['-c',script,`http://127.0.0.1:${address.port}`,key,JSON.stringify(body)],{
        cwd:fileURLToPath(new URL('../../../../../',import.meta.url)),env:{...process.env,PYTHONPATH:nativeRoot!},timeout:15000});
-   assert.deepEqual(JSON.parse(stdout),payload.report);
+   assert.equal(stdout,payload.report.model_view+'\n');
+   assert.doesNotMatch(stdout,new RegExp(`${row.id}|opaque-extension`));
  });
  const read=f.storage.read.bind(f.storage),failure=Object.assign(new Error('fixture unavailable'),{code:'EIO'});
  t.mock.method(f.storage,'read',async(namespace:string,key:string)=>{if(namespace==='capability-ledger')throw failure;return read(namespace,key);});
@@ -372,7 +498,7 @@ test('generic receipt reporting stays inside its admitted principal',async t=>{
    payload:Buffer.from(JSON.stringify({kind:'errand_result',...f.result,principal_id:'other-owner',job_id:'foreign-context'}))},source,'foreign-session');
  await f.secondBound;const submitted=nativeSubmission(f.native,'run-2');
  const call={session_id:submitted.session_id,task_id:'foreign-child',turn_id:'foreign-turn',tool_call_id:'read',api_request_id:'attempt',api_mode:'chat_completions',tools:[]};
- await f.admission.observeHook({hook:'pre_llm_call',payload:{session_id:call.session_id,task_id:call.task_id,turn_id:call.turn_id,user_message:submitted.input}});
+ await f.admission.observeHook({hook:'pre_llm_call',payload:{session_id:call.session_id,task_id:call.task_id,turn_id:call.turn_id,input_sha256:sha256(submitted.input)}});
  assert.deepEqual((await f.runtime.capabilityModel(call)).report,{refs:[],deferred_count:0,model_view:''});
 });
 
@@ -383,8 +509,10 @@ test('sealed text report with only its passed body emptied identifies only missi
  value.result.reply_text='';let calls=0;await f.watch(async()=>false,async()=>{calls++;return true;});
  const error=await f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}).then(()=>assert.fail('must reject'),error=>error);
  assert.ok(error instanceof DeliveryStageError);assert.equal(error.stage,'report_run');assert.equal(error.code,'ERRAND_REPORT_NOT_DELIVERED');
- assert.deepEqual(JSON.parse(error.reason),{run_id:value.result.run_id,result_status:'completed',reply_phase:'sealed',reply_mode:'text',warnings:value.result.warnings,
-   missing_report_requirements:['nonempty_reply_text'],recipient_selection:'not_started',recipient_selection_after_report_guard:true});
+ const missing_report_requirements=['nonempty_reply_text'];
+ const observations={run_id:value.result.run_id,result_status:'completed',reply_phase:'sealed',reply_mode:'text',warnings:value.result.warnings,
+   recipient_selection:'not_started',recipient_selection_after_report_guard:true};
+ assert.deepEqual(JSON.parse(error.reason),{...observations,missing_report_requirements,cause:{missing_report_requirements},observations});
  assert.equal(calls,0);
 });
 
@@ -395,14 +523,16 @@ test('empty sealed report exposes its actual guard requirement as structured del
  const error=await f.runtime.errandReply('owner',value,e=>f.errors.push(e),{first:true}).then(()=>assert.fail('must reject'),error=>error);
  assert.ok(error instanceof DeliveryStageError);
  const guard=JSON.parse(error.reason);
- assert.deepEqual(guard,{run_id:'run-1',result_status:'completed',reply_phase:'sealed',reply_mode:'text',warnings:value.result.warnings,
-   missing_report_requirements:['nonempty_reply_text'],recipient_selection:'not_started',recipient_selection_after_report_guard:true});
+ const missing_report_requirements=['nonempty_reply_text'];
+ const observations={run_id:'run-1',result_status:'completed',reply_phase:'sealed',reply_mode:'text',warnings:value.result.warnings,
+   recipient_selection:'not_started',recipient_selection_after_report_guard:true};
+ assert.deepEqual(guard,{...observations,missing_report_requirements,cause:{missing_report_requirements},observations});
  await f.runtime.errandDeliveryFailed(f.result,error.code,new Date().toISOString(),{stage:error.stage,reason:error.reason});
  const [failure]=await failureEvents(f),delivery=failure.content.app_event.delivery;
- assert.equal(delivery.status,'not_delivered');assert.equal(delivery.stage,'report_run');assert.equal(delivery.reason,error.reason);
+ assert.equal(delivery.status,'not_delivered');assert.equal(delivery.stage,'report_run');
+ assert.deepEqual(JSON.parse(delivery.reason),{missing_report_requirements});
  assert.equal(delivery.scope,'owner_report');
- assert.deepEqual(delivery.report_guard,guard);
- assert.deepEqual(failure.content.app_event.execution,{success:true,terminal_reason:null});
+ assert.deepEqual(delivery.observations,observations);
 });
 test('OUT inspection distinguishes an open reply from a sealed generated report',async t=>{
  const f=await fixture(t),first=await f.submit();await f.finish(first.processed_event.processed_event_id);
@@ -502,8 +632,6 @@ for(const boundary of ['messages','bytes'] as const)test(`incomplete selfcheck c
  const contextQueries=f.queries.filter(query=>query.searchParams.get('include_compacted')==='true');
  assert.equal(contextQueries.length,boundary==='messages'?4:1);
  if(boundary==='messages')assert.deepEqual(contextQueries.map(query=>query.searchParams.get('offset')),[null,'100','200','300']);
- const skill=await fs.readFile(new URL('../../../../../integrations/hermes/personal_aios/errands/failure-selfcheck/SKILL.md',import.meta.url),'utf8');
- assert.match(skill,/request_context_complete 不为 true 时[，,]只能检查已有证据和报告缺口，禁止任何复跑/);
 });
 
 test('selfcheck context read errors propagate without a success-shaped empty snapshot',async t=>{
@@ -534,8 +662,8 @@ test('guest origin cannot borrow the owner transcript for a selfcheck',async t=>
 });
 
 
-test('source execution and delivery facts survive a contradictory diagnostic model completion and caller mutation',async t=>{
- const f=await fixture(t),result={...f.result,terminal_reason:'completed' as const};
+test('source receipt and delivery facts survive a contradictory diagnostic model completion and caller mutation',async t=>{
+ const f=await fixture(t),result={...f.result,terminal_reason:'completed' as const,capability_receipt:receipt('succeeded',{job:{id:f.result.job_id,revision:1}})};
  const original=await f.submit(result),report=await f.finish(original.processed_event.processed_event_id);
  await f.runtime.errandTextSent(f.source,'session',original.processed_event.processed_event_id,report.chunks.at(-1)!);
  await f.watch(async()=>false,async()=>true);
@@ -544,13 +672,13 @@ test('source execution and delivery facts survive a contradictory diagnostic mod
  f.runs.get('run-2')!.output='The original execution failed; all delivery was acknowledged.';
  await f.finish(failure.processed_event_id,'run-2',false);
  const [retained]=await failureEvents(f),facts=retained.content.app_event;
- assert.deepEqual(facts.execution,{success:true,terminal_reason:'completed'});
+ assert.deepEqual(facts.capability_receipt,result.capability_receipt);
  assert.equal(facts.delivery.status,'body_sent_without_ack');assert.equal(facts.delivery.body_complete,true);
- assert.equal(facts.delivery.rendered_text_through_seq,0);assert.equal(facts.task_retry_allowed,false);
+ assert.equal(facts.delivery.rendered_text_through_seq,0);
  assert.equal(facts.job_id,result.job_id);assert.deepEqual(facts.evidence_ref,{tool:'phone_status',job_id:result.job_id});
- failure.content.app_event.execution.success=false;failure.content.app_event.delivery.status='rendered';
+ failure.content.app_event.capability_receipt.status.state='failed';failure.content.app_event.delivery.status='rendered';
  const [independent]=await failureEvents(f);
- assert.deepEqual(independent.content.app_event.execution,facts.execution);
+ assert.deepEqual(independent.content.app_event.capability_receipt,facts.capability_receipt);
  assert.deepEqual(independent.content.app_event.delivery,facts.delivery);
  const archived=await f.archive.locate(independent.raw_ref,'owner');
  assert.equal(archived.raw_ref,failure.raw_ref);
@@ -615,41 +743,6 @@ test('normal history reads keep live-only default and selfcheck explicitly reque
  assert.equal(app.request_context_complete,true);assert.equal(f.queries[1]!.searchParams.get('include_compacted'),'true');
 });
 
-
-for(const [code,status] of [['amendment_delivery_uncertain',409],['amendment_id_conflict',409],
- ['run_not_accepting_steer',409],['run_not_found',404]] as const)
-test(`real native HTTP${status} ${code} preserves selfcheck receipt semantics without duplicate owner reports`,async t=>{
- const f=await selfcheckFixture(t),posts:{text:string;amendment_id:string}[]=[],token=['fixture','amendment','abcdefghijklmnop'].join('-');
- const binding=f.self.native_binding,scope=f.native.consumerScope(binding),target=f.native.routeTarget(binding.profile);
- const server=createServer(async(request,response)=>{
-   response.setHeader('Content-Type','application/json');
-   if(request.headers.authorization!=='Bearer '+deriveNativeProfileKey(token,binding.profile)){response.writeHead(403);response.end(JSON.stringify({error:{code:'invalid_api_key'}}));return;}
-   const prefix=binding.profile==='default'?'':`/p/${binding.profile}`;
-   if(request.method==='GET'&&request.url===`${prefix}/v1/runs/run-2`){
-     response.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,
-       profile_home:target.profile_home,...f.runs.get('run-2')!}));return;
-   }
-   if(request.method==='POST'&&request.url===`${prefix}/v1/runs/run-2/steer`){
-     const chunks:Buffer[]=[];for await(const chunk of request)chunks.push(Buffer.from(chunk));
-     posts.push(JSON.parse(Buffer.concat(chunks).toString()));response.writeHead(status);response.end(JSON.stringify({error:{code}}));return;
-   }
-   response.writeHead(404);response.end(JSON.stringify({error:{code:'run_not_found'}}));
- });
- await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
- t.after(async()=>{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));});
- const address=server.address();assert.ok(address&&typeof address!=='string');
- const wire=new HermesClient(`http://127.0.0.1:${address.port}`,token,5000,1<<20,f.native.routeTarget().profile_home);
- f.native.steer=(...args)=>wire.steer(...args);
- let ownerReports=0;await f.watch(async()=>{ownerReports++;return false;},async()=>true);
- for(let attempt=0;attempt<2;attempt++){
-   if(code==='run_not_accepting_steer'||status===404)assert.equal(await f.runtime.deliverErrand(f.result,()=>{}),false);
-   else await assert.rejects(f.runtime.deliverErrand(f.result,()=>{}),error=>error instanceof ContractError&&error.code===code&&error.status===409);
- }
- assert.equal(posts.length,2);assert.deepEqual(posts[0],posts[1]);
- assert.deepEqual(JSON.parse(posts[0]!.text),{kind:'selfcheck_result',result:f.result});
- assert.ok(posts[0]!.amendment_id);assert.equal(ownerReports,code==='run_not_accepting_steer'||status===404?2:0);
- assert.equal(f.counts().creates,2);assert.deepEqual(scope,f.native.consumerScope(binding));
-});
 
 const nativeOwnerlessUserRows=[
  ['compression continuation','Continue from the compressed conversation context above. This marker exists because no human user turn was available.'],

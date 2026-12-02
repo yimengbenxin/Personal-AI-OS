@@ -1,4 +1,4 @@
-"""Stdio entry; imports are local to this package and the existing native source."""
+"""Stdio entry for the owner-mac capability package."""
 import asyncio
 import importlib.util
 import os
@@ -12,13 +12,8 @@ spec = importlib.util.spec_from_file_location('owner_mac_package', Path(__file__
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-from owner_mac_package.package_server import selected_server, OwnerMacPackage
-from integrations.hermes.personal_aios import PersonalAIOSProvider
+from owner_mac_package.package_server import OwnerMacPackage
 
 if __name__ == '__main__':
     os.environ.pop('HERMES_WRITE_SAFE_ROOT', None)
-    server = selected_server(PersonalAIOSProvider().capability_tools)
-    if isinstance(server, OwnerMacPackage):
-        asyncio.run(server.run())
-    else:
-        server.run('stdio')
+    asyncio.run(OwnerMacPackage().run())

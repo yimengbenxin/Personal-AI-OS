@@ -1,3 +1,4 @@
+import {succeeded} from '../../../../../capability/sdk/ts/receipt.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -21,7 +22,7 @@ import {DashScopeTts} from '../src/tts.ts';
 import {fakeQwenConfiguration,fakeTtsConfiguration} from './speech-fixture.ts';
 
 const root=new URL('../../../../../',import.meta.url).pathname;
-test('Full chain: actual package/loopback → frozen confirmation → exact relay fake → ledger/page card → next-run evidence',async t=>{
+test('Full chain: owner-selected package edit → exact relay fake → ledger/page card → next-run evidence',async t=>{
   const f=await meetingFixture(t);const invoke=f.ports.invoke;
   f.ports.invoke=async(binding,action,args,signal)=>{validatePresentationInput(action,args,binding,f.now());
     return presentationResult(action,args,JSON.parse(JSON.stringify(await invoke(binding,action,args,signal))));};
@@ -50,6 +51,7 @@ test('Full chain: actual package/loopback → frozen confirmation → exact rela
   const args={target_id:f.target.target_id,context:f.context,plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'chain:one'};
   const prepared=await f.service.prepare('owner',f.context,'apply_text',args),cards=new VoiceConfirmations(f.storage,{now:f.now});
   const admission={...f.bound,record:{...f.bound.record,run_id:f.context.run_id,session_id:f.context.session_id}};
+  const effectPorts={...f.effectPorts,admission:{find:()=>admission}};
   let frozen:FrozenCall,gateway:CapabilityGateway,service:CapabilityConfirmations;
   const binding:GatewayBinding={principal_id:'owner',run_id:f.context.run_id,scope:'owner',invocation:'background'};
   const call:GatewayCall={tool_name:'mcp__meeting_assistant__apply_text',args,task_id:'main',session_id:f.context.session_id,
@@ -60,27 +62,22 @@ test('Full chain: actual package/loopback → frozen confirmation → exact rela
         scope_allowed:true,consent_required:true,invocation:'background',scope:(await f.authority.prepare(f.context,target,'document.text.update','owner_data'))!,...prepared.consent}};
     return service.decide(frozen);
   },packageCatalog({enabled:['meeting-assistant'],gateway:['meeting-assistant']}));
-  service=new CapabilityConfirmations(f.storage,cards,{
-    gates:(saved,approved)=>({...f.gates,scopes:f.authority.forOwner(async()=>'owner'),effectConsent:(context,effect,_approved,ride,request,confirmation,force)=>approved?
-      confirmFrozenEffect(f.effectPorts,saved.admission,context,effect,ride===true,request!,confirmation!,force):effectConsent(f.effectPorts,context,effect,false,false,'',undefined,force)}),
-    execute:async saved=>(await mcp('apply_text',saved.args)).structuredContent,
+  service=new CapabilityConfirmations(f.storage,cards,{executionSlot:call=>JSON.stringify([call.admission.d.principal_id,'fixture-profile',call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async()=>succeeded(),physicalPreview:()=>null,
+    gates:(saved,approved)=>({...f.gates,scopes:f.authority.forOwner(async()=>'owner'),effectConsent:(context,effect,_approved,ride,request,confirmation)=>approved?
+      confirmFrozenEffect(effectPorts,saved.admission,context,effect,ride===true,request!,confirmation!):effectConsent(effectPorts,context,effect,false,false,'',undefined)}),
     receipt:async(saved,receipt,phase)=>{await gateway.ledger.admit(binding,{task_id:saved.task_id,tool_call_id:f.context.tool_call_id,tool_name:saved.tool_name,args:saved.args,phase},receipt);},
     followUp:async()=>{},error:assert.fail});
   t.after(async()=>{await service.close();cards.close();});
-  assert.equal((await gateway.decide(binding,call)).action,'block');assert.equal(f.writes(),0);
-  const waiting=await gateway.ledger.current(binding);assert.equal(waiting[0]!.receipt.work_items![0]!.state,'waiting');
-  const activity=new ActivityProjection('owner','session','processed',()=>{},f.now);t.after(()=>activity.close());activity.receipts(waiting);
-  assert.equal(activity.card!.state,'waiting');assert.deepEqual(activity.card!.progress,{version:1,value:0,total:1});
-  const card=cards.list('owner').find(c=>c.kind==='capability_call')!;assert.ok(card);
-  await assert.rejects(service.answer(card.confirmation_id,{principal_id:'other',device_id:'mac:other',device_type:'mac'},'approve'));
-  assert.equal(f.writes(),0);await service.answer(card.confirmation_id,{principal_id:'owner',device_id:'mac:demo',device_type:'mac'},'approve');
-  assert.equal((await f.storage.list('scope-grants')).length,1);const result=await service.settle(card);assert.equal(result.status.state,'succeeded');assert.equal(f.writes(),1);
+  assert.equal((await gateway.decide(binding,call)).action,'allow');assert.equal(f.writes(),0);
+  assert.equal(cards.list('owner').filter(c=>c.kind==='capability_call').length,0);
+  await gateway.receipt(binding,{...call,result:await mcp('apply_text',args)});assert.equal(f.writes(),1);
+  const activity=new ActivityProjection('owner','session','processed',()=>{},f.now);t.after(()=>activity.close());
   const receipts=await gateway.ledger.current(binding);activity.receipts(receipts);assert.deepEqual(activity.card!.progress,{version:1,value:1,total:1});
   await f.observations.bindRun('owner',f.workspace.scope_session_id,{run_id:'run:next',session_id:'session:next'});
   await carryMeetingReceipts(f.storage,gateway.ledger,'owner',f.workspace.scope_session_id,'run:next');
-  const next=await gateway.ledger.current({principal_id:'owner',run_id:'run:next'});assert.equal(next[0]!.id,receipts[0]!.id);
+  const next=await gateway.ledger.current({principal_id:'owner',run_id:'run:next'});assert.ok(next.some(row=>receipts.some(previous=>previous.id===row.id)));
   assert.ok(recordFacts(next,'run:next').some(fact=>fact.kind==='progress'&&fact.quantities?.some(q=>q.value===1)));
-  assert.equal((await gateway.decide(binding,call)).action,'block');assert.equal(f.writes(),1);
+  assert.equal((await gateway.decide(binding,call)).action,'allow');assert.equal(f.writes(),1);
   const at=new Date(f.now()).toISOString(),d=await new UnifiedIngress(new RawArchive(f.storage,4096,()=>at)).accept({schema_version:'paios.event.v1',event_id:'chain:stage',
     device_id:'glasses:demo',device_type:'glasses',captured_at:at,source:{channel:'fixture'},media_type:'app_event',mime:'application/json',representation:'uploaded_original',payload:Buffer.from('{"kind":"stage_result"}')},
     {principal_id:'owner',device_id:'glasses:demo',device_type:'glasses',channel:'fixture',consent_ref:'consent:demo',submission:'observation'});

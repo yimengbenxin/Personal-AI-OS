@@ -1,4 +1,4 @@
-import {readFileSync} from 'node:fs';
+import {existsSync,readFileSync,readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {resolve, sep} from 'node:path';
 import AjvModule from 'ajv/dist/2020.js';
@@ -8,8 +8,8 @@ import type {SendPolicy} from './send-identity.ts';
 const root = fileURLToPath(new URL('../../../../../../', import.meta.url));
 const schema = JSON.parse(readFileSync(resolve(root, 'capability/contracts/manifest.v1.schema.json'), 'utf8'));
 interface Extension {
-  runtime: {server: string}; scopes: string[];
-  tools: Record<string, Omit<PackageTool, 'package'|'server'|'name'|'scopes'>>;
+  runtime: {server: string; host:'shared'|'dedicated'}; scopes: string[]; network: {egress:string[]}; send_applications?:string[];
+  tools: Record<string, Omit<PackageTool, 'package'|'server'|'name'|'scopes'|'network'|'send_applications'>>;
 }
 const validate = new AjvModule.default({strict: true}).compile<Extension>(schema);
 /** Hermes' MCP wire encoding, including its provider name limit. Verified against the composed producer. */
@@ -22,9 +22,11 @@ export interface PackageSelection {enabled: string[]; gateway: string[]; single_
 export interface PackageTool {
   package: string; server: string; name: string; scopes: string[];
   effect?: string; effect_by_arg?: Record<string, Record<string, string>>; target?: string; task_type?: string;
-  retry: string; check_with?: string; context_inject?: string[];
-  aliases?:string[]; transport_name?:string; version_digest?:string;
-  principal_id?:string;
+  retry: string; check_with?: string; context_inject?: string[]; long_running?:boolean;
+  owner_facts?:boolean;
+  aliases?:string[]; transport_name?:string; version_digest?:string; package_version?:string;
+  principal_id?:string; runtime_host?:'shared'|'dedicated';
+  network?:{egress:string[]}; send_applications?:string[];
   send_consent?:SendPolicy;
   prepared_resource_release?:{reference:string;original_tool:string;outcomes:Record<string,string>};
 }
@@ -54,7 +56,8 @@ export function packageCatalog(selection:PackageSelection=packageSelection()): M
       const transport=mcpIdentity(shared?'yimi_shared':extension.runtime.server,shared?`${extension.runtime.server}__${tool}`:tool);
       check(!catalog.has(identity), 'CAPABILITY_TOOL_CONFLICT');
       catalog.set(identity, {package: name, server: extension.runtime.server, name: tool,
-        scopes: extension.scopes, ...policy,
+        scopes: extension.scopes, network:extension.network, package_version:manifest.version, runtime_host:extension.runtime.host,
+        ...(extension.send_applications?{send_applications:extension.send_applications}:{}), ...policy,
         transport_name:transport,
         aliases:[...(transport!==identity?[transport]:[]),
           ...(['messaging','platform_ts'].includes(extension.runtime.server)?[tool]:[])]});
@@ -62,3 +65,7 @@ export function packageCatalog(selection:PackageSelection=packageSelection()): M
   }
   return catalog;
 }
+// Bundled send surfaces remain restricted even when the corresponding package is disabled.
+const bundledNames=readdirSync(resolve(root,'capability/packages'),{withFileTypes:true}).filter(entry=>entry.isDirectory()&&
+  existsSync(resolve(root,'capability/packages',entry.name,'plugin.json'))).map(entry=>entry.name);
+export const bundledPackagePolicies=packageCatalog({enabled:bundledNames,gateway:bundledNames});

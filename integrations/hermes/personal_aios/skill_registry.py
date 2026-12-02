@@ -6,6 +6,7 @@ from pathlib import Path
 def dispatch(args, *, draft=None, **kwargs):
     from hermes_constants import get_hermes_home
     from tools import skill_manager_tool as smt
+    from tools.skill_manager_batch import _BATCH_MAX_OPS
     if __package__:
         from .skill_proposals import propose
     else:
@@ -13,7 +14,7 @@ def dispatch(args, *, draft=None, **kwargs):
     operations = args.get('operations')
     if operations is None:
         operations = [args]
-    if (isinstance(operations, list) and 0 < len(operations) <= smt._BATCH_MAX_OPS
+    if (isinstance(operations, list) and 0 < len(operations) <= _BATCH_MAX_OPS
             and all(isinstance(op, dict) and op.get('action') and
                     isinstance(op.get('name') or args.get('name'), str) for op in operations)):
         operations = [{**op, 'name': op.get('name') or args.get('name')} for op in operations]
@@ -37,9 +38,9 @@ def dispatch(args, *, draft=None, **kwargs):
                 return json.dumps(smt._err('Workshop skills use skills_hub build, test and promote.'))
         if draft is not None:
             if __package__:
-                from .tool_lifecycle import _apply
+                from .workshop_builder import _apply
             else:
-                from tool_lifecycle import _apply
+                from workshop_builder import _apply
             return json.dumps(_apply(args), ensure_ascii=False)
         if (result := propose(operations)) is not None:
             return json.dumps(result, ensure_ascii=False)

@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import {fakeQwenConfiguration,fakeTtsConfiguration} from './speech-fixture.ts';
 import {readFileSync} from 'node:fs';
 const nativeVersionFixtures=JSON.parse(readFileSync(new URL('./fixtures/native-final-response/native-run-version-fixtures.json',import.meta.url),'utf8'));
@@ -54,11 +55,7 @@ async function fixture(t:test.TestContext, enable=true) {
     captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',
     payload:Buffer.from('固定用户输入')},source,'fixture-session',true);
   // HTTP receipt arrival precedes durable admission binding; wait for the actual source record, not the request spy.
-  for(let n=0;n<200;n++){
-    const entry=await assembly.runtime.event(source,'fixture-session',submitted.processed_event.processed_event_id);
-    if(entry.admission.run_id==='fixture-run')break;
-    await new Promise(resolve=>setTimeout(resolve,5));
-  }
+  await waitForCondition(async()=>(await assembly.runtime.event(source,'fixture-session',submitted.processed_event.processed_event_id)).admission.run_id==='fixture-run');
   assert.equal((await assembly.runtime.event(source,'fixture-session',submitted.processed_event.processed_event_id)).admission.run_id,'fixture-run');
   assert.equal(creates,1);
   const context={schema:'hermes.run.v2',profile_home:join(root,'native-profile'),run_id:'fixture-run',session_id:'fixture-session',tool_call_id:'fixture-open'};

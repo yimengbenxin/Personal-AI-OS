@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "luckin": {
+      "command": "python3",
+      "args": [
+        "server/server.py"
+      ],
+      "type": "stdio",
+      "env": {
+        "LUCKIN_MCP_TOKEN": "${LUCKIN_MCP_TOKEN}",
+        "LUCKIN_MCP_EXPIRES_AT": "${LUCKIN_MCP_EXPIRES_AT}"
+      }
+    }
+  }
+}

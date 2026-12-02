@@ -74,10 +74,16 @@ class TraceRegression(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(server, "_errand_task", errand):
             task = dict(goal="read fixture", max_steps=4, payment_intent=None, app="千问", tier="fast")
             server._start("job-123456abcdef", task, "fixture title", "owner")
-            await entered.wait()
+            running = server._jobs["job-123456abcdef"]["task"]
+            entry = asyncio.create_task(entered.wait())
+            await asyncio.wait({entry, running}, return_when=asyncio.FIRST_COMPLETED)
+            if not entered.is_set():
+                entry.cancel()
+                self.fail("executor ended before reaching the model")
             marker = json.loads(Path(self.folder.name, "job-123456abcdef.running.json").read_text())
+            self.assertGreater(datetime.fromisoformat(marker["deadline_at"]), datetime.fromisoformat(marker["started_at"]))
             self.assertEqual(marker["trace"]["in_progress"]["waiting_for"], "model")
-            await server._jobs["job-123456abcdef"]["task"]
+            await running
         self.assertTrue(entered.is_set())
         path = Path(self.folder.name) / "job-123456abcdef.done.json"
         terminal = json.loads(path.read_text())

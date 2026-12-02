@@ -22,7 +22,6 @@ os.environ['PYTHONPATH'] = str(ROOT) + ':' + os.environ['PAIOS_NATIVE_SOURCE_TES
 from hermes_constants import set_hermes_home_override
 set_hermes_home_override(HOME)
 from integrations.hermes.personal_aios import capability_runtime, packaged_messaging, workshop
-from integrations.hermes.personal_aios.workshop_capability import registry_client
 from capability.packages.load import load_packages
 from tools.registry import registry
 
@@ -131,7 +130,7 @@ for name, server in servers.items():
 servers['phone']['command'] = '/opt/paios-runner/toolchains/executor-venv/bin/python'
 # Keep the real shared messaging implementation; replace only its final native sender.
 servers['yimi_shared']['args'] = ['-m', 'capability.hosts.python',
-    'messaging=capability.packages.messaging.server.server', 'registry=capability.hosts.registry']
+    'messaging=capability.packages.messaging.server.server', 'registry=integrations.hermes.personal_aios.package_host_registry']
 servers['yimi_shared']['env'].update(API_SERVER_PORT=str(native.server_port), API_SERVER_KEY=key)
 cashier = {'success': True, 'answer': '已到假收银台，合成订单金额16.60元，尚未付款。',
     'observed_values': [{'key': '订单金额', 'value': '16.60', 'unit': 'CNY', 'provenance': 'observed', 'source': 'fake_cashier'}],
@@ -173,7 +172,7 @@ class Provider:
 
 
 provider = Provider()
-workshop.register(Context(), provider, registry_factory=lambda kwargs: registry_client(provider, kwargs))
+workshop.register(Context(), provider, registry=workshop.registry_call)
 import tools.send_message_tool as native_messaging
 
 

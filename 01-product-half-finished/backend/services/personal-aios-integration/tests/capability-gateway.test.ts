@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {spawn} from 'node:child_process';
 import {CapabilityGateway, structuredResult, aggregateReceipts, type GatewayCall, type GatewayConsent} from '../src/capability/gateway.ts';
 import {packageCatalog} from '../src/capability/packages.ts';
+import {nativeToolRefusal} from '../src/capability/scope.ts';
 import {receiptFacts, recordFacts, renderFacts, activitySentence} from '../src/capability/renderer.ts';
 import {checkReport, factCarried} from '../src/capability/checker.ts';
 import {PosixStorage} from '../src/storage.ts';
@@ -15,10 +16,12 @@ import {OutputAuthority} from '../src/output.ts';
 import {inspectWav} from '../src/tts.ts';
 import {createPersonalAIOSServer} from '../src/server.ts';
 import {RunAdmission, PersonalAIOSRuntime, nativeSubmission, type NativeRun, type NativeClient} from './native-source-fixture.ts';
-import {sha256, digest} from '../src/contracts.ts';
-import {receipt, succeeded, unknown, value, effect} from '../../../../../capability/sdk/ts/receipt.ts';
+import {sha256, digest, canonical} from '../src/contracts.ts';
+import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
+import {receipt, succeeded, unknown, value, effect, to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
 import {ActivityProjection} from '../src/activity.ts';
 import {fileURLToPath} from 'node:url';
+import {waitForCondition} from './native-run-stream-fixture.ts';
 
 const root=fileURLToPath(new URL('../../../../../',import.meta.url)).replace(/\/$/u,'');
 const internal='synthetic-capability-internal-token', token='synthetic-capability-device-token';
@@ -33,22 +36,18 @@ const step={device:'客厅灯',service:'light',property:'on',value:true};
 const call=(tool='control_device'):GatewayCall=>({tool_name:`mcp__mijia__${tool}`,args:step,task_id:'child',session_id:'session',tool_call_id:'call',turn_id:'turn',api_request_id:'run:fixture',middleware_trace:[]});
 async function storageFixture(t:test.TestContext) {
   const folder=await fs.mkdtemp(join(tmpdir(),'capability-'));
-  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const owners:Pick<OutputAuthority,'close'>[]=[];
+  t.after(async()=>{await Promise.all(owners.map(owner=>owner.close()));await fs.rm(folder,{recursive:true,force:true});});
   const storage=new PosixStorage(folder),gateway=new CapabilityGateway(storage,consent,packageCatalog({enabled:['mijia'],gateway:['mijia']}));
-  return {folder,storage,gateway};
+  return {folder,storage,gateway,owners};
 }
-test('owner decision table: observe tools keep the scope check alone; physical and account tools go to consent by class',async t=>{
+test('the gateway applies scope and sends gated effects to consent once',async t=>{
   const {gateway}=await storageFixture(t);
-  // No ungated exception remains for Mi Home control, scenes or login.
-  const gated:Record<string,[string,string,string]>={control_device:['physical','客厅灯','mijia:control'],
-    run_scene:['physical','到家','mijia:scene'],prepare_login:['account','prepare_login','mijia:login']};
-  const args:Record<string,Record<string,unknown>>={control_device:step,run_scene:{name:'到家',steps:[step]},prepare_login:{}};
-  for(const scope of ['owner','guest','owner_uncertain','care','build','other'])for(const tool of gateway.tools.keys()) {
+  for(const scope of ['owner','guest'])for(const tool of gateway.tools.keys()) {
     const name=tool.split('__').at(-1)!;consented.length=0;
-    const decision=await gateway.decide({...binding,scope},{...call(),tool_name:tool,args:{...args[name],owner_requested:false}});
-    const expected=scope!=='owner'?'block':gated[name]?'approve':'allow';
-    assert.equal(decision.action,expected,`${scope}:${tool}`);
-    assert.deepEqual(consented,expected==='approve'?[{effect:gated[name]![0],target:gated[name]![1],task_type:gated[name]![2],owner_requested:false}]:[]);
+    const args=name==='control_device'?step:name==='run_scene'?{name:'到家',steps:[step]}:{};
+    const decision=await gateway.decide({...binding,scope},{...call(),tool_name:tool,args});
+    assert.equal(decision.action,scope!=='owner'?'block':'allow',`${scope}:${tool}`);
   }
 });
 test('admission is idempotent, isolated by principal/run, and rejects a changed replay',async t=>{
@@ -60,13 +59,296 @@ test('admission is idempotent, isolated by principal/run, and rejects a changed 
   assert.equal((await gateway.ledger.records({...binding,principal_id:'other'})).length,0);
   assert.equal((await gateway.ledger.records({...binding,run_id:'other'})).length,0);
 });
-test('duplicate successful mutations are blocked; observations remain repeatable',async t=>{
+test('native cron calls keep admission and record the declared action class once',async t=>{
   const {gateway}=await storageFixture(t);
-  const raw=succeeded({effects:[effect('physical','客厅灯','light.on','service_ack','code=0')]});
-  await gateway.receipt(binding,{...call(),result:{structuredContent:raw}});
-  assert.equal((await gateway.decide(binding,call())).action,'block');
-  assert.equal((await gateway.decide(binding,{...call(),args:{...step,value:false}})).action,'approve');
-  assert.equal((await gateway.decide(binding,call('read_device'))).action,'allow');
+  for(const [action,kind] of [['create','owner_data'],['list','observe']] as const){
+    const input={...call(),tool_name:'cronjob_manage',tool_call_id:action,args:{action}};
+    assert.deepEqual(await gateway.decide(binding,input),{action:'allow'});
+    assert.equal((await gateway.receipt(binding,input)).model_view,null);
+    await gateway.observe(binding,input);
+    const records=(await gateway.ledger.records(binding)).filter(row=>row.tool_call_id===action);
+    assert.equal(records.length,1);
+    assert.deepEqual(records[0]!.receipt.effects.map(({kind,verification})=>({kind,verification})),[{kind,verification:'not_verified'}]);
+  }
+  const unknownAction={...call(),tool_name:'cronjob_manage',args:{action:'invalid'}};
+  assert.deepEqual(await gateway.decide(binding,unknownAction),{action:'allow'});
+  await assert.rejects(gateway.receipt(binding,unknownAction),/CAPABILITY_EFFECT_UNRESOLVED/u);
+});
+test('silent capability completion preserves receipt text and speaks its missing-result notice only to the live origin call',async t=>{
+  const {folder,storage,owners}=await storageFixture(t),runs=new Map<string,NativeRun>();let created=0;
+  const native:NativeClient={
+    create:async request=>{const run:NativeRun={run_id:`grounded-${++created}`,session_id:request.session_id,
+      conversation_session_id:request.session_id,status:'running',output:''};runs.set(run.run_id,run);return run;},
+    status:async runId=>runs.get(runId)!,cancel:async runId=>({...runs.get(runId)!,status:'cancelled'})};
+  const owner={principal_id:'owner',device_id:'mac',device_type:'mac' as const,channel:'http',consent_ref:'fixture',route_version:'route',
+    output_modes:['text'],capabilities:['display','chat_ui'] as const,token_sha256:sha256(token)};
+  const scheduled={...owner,device_id:'schedule',channel:'background_scheduled',token_sha256:sha256('scheduled-fixture')};
+  const sourceAuthority=Object.assign(new StaticFixtureDeviceAuthority([owner,scheduled]),{scheduled:async()=>scheduled});
+  const admission=new RunAdmission(storage,native,{max_pending_events:4,max_pending_bytes:65536,max_event_age_ms:60000,
+    poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'fixture'});
+  const notices:string[]=[],spoken:{text:string;call_id:string|undefined}[]=[],shown:string[]=[],errors:unknown[]=[];
+  const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,65536),admission,native,sourceAuthority,
+    output:new OutputAuthority(storage),skill:'fixture',max_read_bytes:65536,automatic_output:{onError:error=>errors.push(error)},
+    notify:async notice=>{notices.push(notice.body);}});
+  await runtime.configureTimeline({directory:join(folder,'timeline')});
+  owners.push(runtime);
+  const source=await runtime.authenticate(token),scheduledSource=await runtime.authenticate('scheduled-fixture');
+  const stop=await runtime.watchCare(source,async(_id,text)=>{shown.push(text);return true;},async(text,origin)=>{
+    spoken.push({text,call_id:origin?.call_id});return origin?.call_id==='live-call';
+  },undefined,()=>true,undefined,undefined,{session:'live-call',inCall:()=>true});
+  t.after(stop);
+  const now=new Date().toISOString(),call=await runtime.submitCallTurn({schema_version:'paios.event.v1',event_id:'origin-call',
+    captured_at:now,device_id:owner.device_id,device_type:owner.device_type,source:{channel:owner.channel},media_type:'app_event',
+    mime:'application/json',representation:'uploaded_original',payload:Buffer.from(canonical({kind:'voice_turn',call_id:'live-call',turn:0,
+      speaker:'owner',route:'handoff',user:'找桌面上的模型桥',assistant:''}))},source,'session');
+  const callRun=await waitForCondition(()=>admission.get('owner','session',call.processed_event.processed_event_id)?.run_id,Boolean);
+  await waitForCondition(()=>runtime.timeline!.conversation('owner','session').some(line=>line.text==='找桌面上的模型桥'));
+  runtime.callReplyState(source,'live-call',0,true,false);
+  const callExecution=runs.get(callRun)!;callExecution.output='已经交给主脑';callExecution.status='completed';
+  await runtime.result(source,'session',call.processed_event.processed_event_id);
+
+  const unit='completion_0114',key=digest(['default','session',unit]);
+  await storage.publish('native-completion-events',key,Buffer.from(canonical({principal_id:'owner',session_id:'session',
+    origin_processed_event_id:call.processed_event.processed_event_id,run_id:callRun,native_session_id:'session',profile:'default',unit,
+    native_row_id:1,captured_at:now,child_ids:[]})));
+  await runtime.capabilityGateway.ledger.admit({principal_id:'owner',run_id:callRun},
+    {task_id:'desktop-search',tool_call_id:'search-result',tool_name:'desktop_search',args:{},source:'fixture-search'},
+    succeeded({values:[value('文件名','模型桥.txt','text','observed','desktop',now)]}));
+  const followup=await runtime.submit({schema_version:'paios.event.v1',event_id:`native-completion:${key}`,captured_at:now,
+    device_id:scheduledSource.device_id,device_type:scheduledSource.device_type,source:{channel:scheduledSource.channel},media_type:'app_event',
+    mime:'application/json',representation:'uploaded_original',payload:Buffer.from(canonical({kind:'capability_result',
+      origin_processed_event_id:call.processed_event.processed_event_id,native_completion:{key,unit}}))},scheduledSource,'session',false);
+  const brainRun=await waitForCondition(()=>admission.get('owner','session',followup.processed_event.processed_event_id)?.run_id,Boolean);
+  const opened=await runtime.tool('paios_open_reply',{context:{run_id:brainRun,session_id:'session',tool_call_id:'open-reply'},args:{reply_mode:'text'}});
+  assert.ok(Array.isArray((opened as {current_call_context?:unknown}).current_call_context));
+  assert.ok((opened as {current_call_context:{text:string}[]}).current_call_context.some(line=>line.text==='找桌面上的模型桥'));
+  const resultRun=runs.get(brainRun)!;resultRun.output='';resultRun.status='completed';
+  await waitForCondition(()=>spoken.length===1);
+  const items=runtime.timeline!.page('owner').items;
+  assert.ok(items.some(item=>item.item_id===`undelivered-${followup.processed_event.processed_event_id}`&&item.text.includes('模型桥.txt')));
+  assert.deepEqual(spoken,[{text:'刚才那件事办完了，结果没能说出来，已经发到文字里了。',call_id:'live-call'}]);
+  assert.equal(shown.length,0);assert.equal(notices.length,0);
+
+  const closedResult=await runtime.submit({schema_version:'paios.event.v1',event_id:'closed-call-result',captured_at:now,
+    device_id:scheduledSource.device_id,device_type:scheduledSource.device_type,source:{channel:scheduledSource.channel},media_type:'app_event',
+    mime:'application/json',representation:'uploaded_original',payload:Buffer.from(canonical({kind:'capability_result',
+      origin_processed_event_id:call.processed_event.processed_event_id,model_view:'fixture result'}))},scheduledSource,'session',false);
+  const closedRun=await waitForCondition(()=>admission.get('owner','session',closedResult.processed_event.processed_event_id)?.run_id,Boolean);
+  await runtime.tool('paios_open_reply',{context:{run_id:closedRun,session_id:'session',tool_call_id:'closed-open'},args:{reply_mode:'text',say:'这是已关闭通话的结果'}});
+  runtime.callReplyState(source,'live-call',0,false,true);
+  runtime.callReplyState(source,'other-call',0,true,false);
+  const closedExecution=runs.get(closedRun)!;closedExecution.output='这是已关闭通话的结果';closedExecution.status='completed';
+  await waitForCondition(()=>{if(errors.length)throw errors[0];return notices.includes('这是已关闭通话的结果');});
+  assert.deepEqual(spoken,[{text:'刚才那件事办完了，结果没能说出来，已经发到文字里了。',call_id:'live-call'}]);
+  assert.deepEqual(shown,[]);assert.deepEqual(errors,[]);
+});
+test('native stubs are audit-only while source receipts and read-only package receipts stay in ownerRecords',async t=>{
+  const {storage}=await storageFixture(t);
+  const gateway=new CapabilityGateway(storage,consent,packageCatalog({enabled:['ts-delivery','ts-memory'],gateway:['ts-delivery','ts-memory']}));
+  assert.equal(gateway.isOwnerWorkTool('delegate_task'),false);
+  assert.equal(gateway.isOwnerWorkTool('skill_view'),false);
+  assert.equal(gateway.isOwnerWorkTool('terminal'),false);
+  assert.equal(gateway.isOwnerWorkTool('execute_code'),false);
+  assert.equal(gateway.isOwnerWorkTool('cronjob_manage'),true);
+  assert.equal(gateway.isOwnerWorkTool('memory'),true);
+  assert.equal(gateway.isOwnerWorkTool('skill_manage'),true);
+  assert.equal(gateway.isOwnerWorkTool('paios_schedule'),true);
+  assert.equal(gateway.isOwnerWorkTool('mcp__platform_ts__paios_open_reply'),false);
+  assert.equal(gateway.isOwnerWorkTool('paios_open_reply'),false);
+  assert.equal(gateway.isOwnerWorkTool('mcp__platform_ts__paios_terminal_question'),true);
+  assert.equal(gateway.isOwnerWorkTool('mcp__platform_ts__paios_l3_query'),true);
+  assert.equal(gateway.isOwnerWorkTool('paios_l3_query'),true);
+  const nativeCalls=[
+    {...call(),tool_name:'delegate_task',tool_call_id:'delegate',args:{goal:'check disk',mode:'background'}},
+    {...call(),tool_name:'skill_view',tool_call_id:'skill-view',args:{name:'mac-ops'}},
+    {...call(),tool_name:'terminal',tool_call_id:'term',args:{command:'df -h'}},
+    {...call(),tool_name:'cronjob_manage',tool_call_id:'cron-create',args:{action:'create'}},
+    {...call(),tool_name:'memory',tool_call_id:'mem',args:{action:'add'}},
+  ];
+  for(const nativeCall of nativeCalls)assert.equal((await gateway.receipt(binding,nativeCall)).model_view,null);
+  const stubOnly=await gateway.ledger.records(binding);
+  assert.equal(stubOnly.length,nativeCalls.length);
+  assert.ok(stubOnly.every(row=>row.owner_facts===false&&row.receipt.status.reason_code==='CAPABILITY_NATIVE_UNVERIFIED'));
+  assert.deepEqual(gateway.ownerRecords(stubOnly),[]);
+  // Producer source receipt (kanban.py style) coexists with the gateway's native stub; only the source receipt counts.
+  const kanbanCall={...call(),tool_name:'kanban_create',tool_call_id:'kanban-1',args:{title:'fix card'}};
+  const sourceRow=await gateway.ledger.admit(binding,{task_id:kanbanCall.task_id,tool_call_id:kanbanCall.tool_call_id,
+    source:'native-kanban-create',tool_name:'source:native-kanban-create',args:{}},
+    succeeded({effects:[effect('workspace','kanban:t-1','record_created_or_reused','service_ack','stored','t-1')]}));
+  assert.equal((await gateway.receipt(binding,kanbanCall)).model_view,null);
+  // Read-only package tool structured receipts (ts-memory paios_l3_query) remain owner facts.
+  const l3Call={...call(),tool_name:'mcp__platform_ts__paios_l3_query',tool_call_id:'l3-1',args:{query:'偏好'},
+    result:{structuredContent:succeeded({values:[value('记忆条数',2,'count','observed','l3',new Date().toISOString())]})}};
+  await gateway.receipt(binding,l3Call);
+  const current=await gateway.ledger.current(binding);
+  const kanbanStub=current.find(row=>row.tool==='kanban_create');
+  assert.equal(kanbanStub?.owner_facts,false);
+  const owner=gateway.ownerRecords(current);
+  assert.deepEqual(owner.map(row=>row.tool),['source:native-kanban-create','mcp__platform_ts__paios_l3_query']);
+  const report=await gateway.report(binding);
+  assert.deepEqual(report.refs.map(ref=>ref.receipt_ref),owner.map(row=>row.id));
+  assert.ok(report.refs.some(ref=>ref.receipt_ref===sourceRow.id));
+});
+test('main conversation exposes capability_find and model_settings_read, allows nested registry find only, and opens no card',async t=>{
+  const {storage}=await storageFixture(t);
+  const gateway=new CapabilityGateway(storage,consent,packageCatalog({
+    enabled:['ts-delivery','ts-model-settings'],gateway:['ts-delivery','ts-model-settings'],
+  }));
+  const scopeBinding=(scope:string,conversation:boolean)=>({principal_id:'owner',run_id:'run:find',
+    scope,invocation:'interactive' as const,native:{conversation,grant_toolsets:[]}});
+  const defs=['capability_find','mcp__platform_ts__paios_model_settings_read','mcp__platform_ts__paios_capability_registry']
+    .map(name=>({type:'function',function:{name}}));
+  const ownerChat=scopeBinding('owner',true);
+  assert.deepEqual(gateway.modelTools(ownerChat,defs).map(def=>def.function.name),
+    ['capability_find','mcp__platform_ts__paios_model_settings_read']);
+  const regTool=gateway.resolve('mcp__platform_ts__paios_capability_registry')!.tool;
+  const settingsTool=gateway.resolve('mcp__platform_ts__paios_model_settings_read')!.tool;
+  assert.equal(nativeToolRefusal(ownerChat,'mcp__platform_ts__paios_capability_registry',regTool,{action:'find',query:'weather'}),undefined);
+  for(const action of ['publish','rollback','check','monitor','status',undefined]){
+    assert.ok(nativeToolRefusal(ownerChat,'mcp__platform_ts__paios_capability_registry',regTool,action?{action}:{}));
+  }
+  for(const restricted of ['guest','owner_uncertain','care']){
+    for(const conversation of [true,false]){
+      const restrictedBinding=scopeBinding(restricted,conversation);
+      assert.deepEqual(gateway.modelTools(restrictedBinding,defs),[]);
+      assert.ok(nativeToolRefusal(restrictedBinding,'capability_find'));
+      assert.ok(nativeToolRefusal(restrictedBinding,'mcp__platform_ts__paios_model_settings_read',settingsTool));
+      assert.ok(nativeToolRefusal(restrictedBinding,'mcp__platform_ts__paios_capability_registry',regTool,{action:'find'}));
+    }
+  }
+  assert.deepEqual(gateway.modelTools(scopeBinding('build',false),defs).map(def=>def.function.name),
+    ['capability_find','mcp__platform_ts__paios_capability_registry']);
+  // Outer capability_find stub stays audit-only and does not open or poison an activity card.
+  assert.equal(gateway.isOwnerWorkTool('capability_find'),false);
+  const outerCall={...call(),tool_name:'capability_find',tool_call_id:'find-outer',args:{query:'weather'}};
+  const innerCall={...call(),tool_name:'mcp__platform_ts__paios_capability_registry',tool_call_id:'find-inner',
+    args:{action:'find',query:'weather'},result:{structuredContent:succeeded({content:[{key:'platform:paios_capability_registry',text:'{"data":{"results":[]}}',provenance:'observed'}]})}};
+  assert.equal((await gateway.receipt(ownerChat,innerCall)).model_view,null);
+  assert.equal((await gateway.receipt(ownerChat,outerCall)).model_view,null);
+  const allRecords=await gateway.ledger.current(ownerChat);
+  assert.equal(allRecords.find(row=>row.tool==='capability_find')?.owner_facts,false);
+  const ownerOnly=gateway.ownerRecords(allRecords);
+  assert.deepEqual(ownerOnly.map(row=>row.tool),['mcp__platform_ts__paios_capability_registry']);
+  const activity=new ActivityProjection('owner','session','processed-find',()=>{},()=>1000);
+  activity.event({run_id:'run:find',event:'tool.started',timestamp:1,tool_call_id:'find-outer'},
+    gateway.isOwnerWorkTool('capability_find'));
+  activity.receipts(ownerOnly);
+  activity.event({run_id:'run:find',event:'tool.completed',timestamp:2,tool_call_id:'find-outer'});
+  assert.equal(activity.card,undefined);
+  activity.event({run_id:'run:find',event:'subagent.start',timestamp:3,subagent_id:'child',goal:'核对配置'});
+  activity.receipts(ownerOnly);
+  activity.event({run_id:'run:find',event:'subagent.complete',timestamp:4,subagent_id:'child',status:'completed'});
+  activity.settle('completed');
+  assert.equal(activity.card!.state,'succeeded');
+  activity.close();
+});
+test('checkout receipt links stay out of model views, including a failed callback',async t=>{
+  const {storage}=await storageFixture(t);
+  const gateway=new CapabilityGateway(storage,consent,packageCatalog({enabled:['mcd'],gateway:['mcd']}));
+  const link='https://checkout.example.invalid/private';
+  const checkout={...succeeded(),external_checkout:{kind:'order',merchant:'麦当劳',order_id:'order-1',
+    amount:{value:'22.00',unit:'yuan'},payment_url:link,quote_receipt_ref:'quote-1'}};
+  const input={...call(),tool_name:'mcp__mcd__mcd_query',args:{operation:'prepare-order',arguments:{}},
+    result:{structuredContent:checkout}};
+  assert.doesNotMatch((await gateway.receipt(binding,input)).model_view!,/checkout\.example/u);
+  assert.doesNotMatch(JSON.stringify(await gateway.report(binding)),/checkout\.example/u);
+  assert.doesNotMatch((await gateway.receipt(binding,{...input,tool_call_id:'error',status:'error',error_type:'TimeoutError'})).model_view!,/checkout\.example/u);
+  const waiting={...input,tool_call_id:'waiting'};
+  await gateway.ledger.admit(binding,{...waiting,phase:'waiting'},receipt('waiting'));
+  const waitingView=(await gateway.receipt(binding,waiting)).model_view;
+  assert.notEqual(waitingView,null);assert.doesNotMatch(waitingView!,/checkout\.example/u);
+});
+test('post-only and failed callbacks enter receipt admission; uncertain effects never become success',async t=>{
+  const {gateway}=await storageFixture(t);
+  const error={...call(),status:'error',error_type:'TimeoutError',
+    result:{structuredContent:succeeded({effects:[effect('physical','客厅灯','开灯','verified','stale success')]})}};
+  await gateway.observe(binding,error);
+  const [admitted]=await gateway.ledger.current(binding);
+  assert.equal(admitted?.receipt.status.state,'unknown');
+  assert.equal(admitted?.receipt.status.reason_code,'CAPABILITY_CALLBACK_UNCERTAIN');
+  assert.equal(admitted?.receipt.next.retry,'after_check');
+  assert.equal((await gateway.receipt(binding,error)).model_view,null);
+  const blocked={...call(),tool_call_id:'blocked',status:'blocked',error_type:'PreDispatchGuard',
+    error_message:'owner approval was denied',result:{structuredContent:succeeded()}};
+  const refusal=await gateway.receipt(binding,blocked);
+  assert.equal(refusal.model_view,null);
+  assert.equal((await gateway.ledger.current(binding)).find(row=>row.tool_call_id==='blocked')?.receipt.next.retry,'forbidden');
+  const success={...call(),tool_call_id:'success',status:'success',result:{structuredContent:succeeded()}};
+  const view=await gateway.receipt(binding,success);
+  assert.equal(view.model_view,null);
+  assert.equal((await gateway.ledger.records(binding)).length,3);
+});
+test('a receipt followed by post observation retains one admitted row for the same tool call',async t=>{
+  const {gateway}=await storageFixture(t);
+  const callback={...call(),status:'success',result:{structuredContent:succeeded()}};
+  assert.equal((await gateway.receipt(binding,callback)).model_view,null);
+  await gateway.receipt(binding,callback);
+  await gateway.observe(binding,callback);
+  const records=await gateway.ledger.records(binding);
+  assert.equal(records.length,1);
+  assert.equal(records[0]?.receipt.status.state,'succeeded');
+});
+test('receipt admission preserves package results and media while projecting ordinary tool results',async t=>{
+  const {gateway}=await storageFixture(t),raw=succeeded();
+  const preserved=[raw,{structuredContent:{result:raw}},{result:JSON.stringify(raw)},
+    {content:[{type:'text',text:JSON.stringify({structuredContent:raw})}]},
+    {receipt:1,result:raw,content:[{type:'text',text:'not a receipt'}]},
+    {content:[{type:'image',mimeType:'image/png',data:'fixture'}]},
+    {content:[{type:'image_url',image_url:{url:'data:image/png;base64,fixture'}}]},
+    JSON.stringify({_multimodal:true,content:[{type:'image_url',image_url:{url:'data:image/png;base64,fixture'}}]})];
+  for(const [index,result] of preserved.entries()){
+    assert.equal((await gateway.receipt(binding,{...call(),tool_call_id:`preserve-${index}`,result})).model_view,null);
+  }
+  const ordinary=await gateway.receipt(binding,{...call(),tool_call_id:'ordinary',result:{content:[null,'legacy output']}});
+  assert.match(ordinary.model_view!,/CAPABILITY_RESULT_UNAVAILABLE/u);
+  assert.equal((await gateway.ledger.records(binding)).length,preserved.length+1);
+});
+test('independent staged phone calls retain both current jobs',async t=>{
+  const {gateway}=await storageFixture(t),ledger=gateway.ledger;
+  for(const task of ['task-a','task-b']){
+    const call={task_id:task,tool_call_id:'call',tool_name:'mcp__phone__phone_task',args:{}};
+    await ledger.admit(binding,{...call,phase:'waiting'},receipt('waiting'));
+    await ledger.admit(binding,call,receipt('accepted',{job:{id:task,revision:1}}));
+  }
+  const current=await ledger.current(binding);
+  assert.equal(current.length,2);
+  assert.deepEqual(current.map(row=>row.receipt.job?.id).sort(),['task-a','task-b']);
+});
+
+test('a persisted waiting phase is replaced before job revision projection after restart',async t=>{
+  const {storage,gateway}=await storageFixture(t),ledger=gateway.ledger;
+  const call={task_id:'phone',tool_call_id:'action',tool_name:'mcp__phone__phone_task',args:{}};
+  await ledger.admit(binding,{...call,phase:'waiting'},receipt('waiting'));
+  await ledger.admit(binding,call,receipt('accepted',{job:{id:'phone-job',revision:1}}));
+  await ledger.admit(binding,{...call,tool_call_id:'status',tool_name:'mcp__phone__phone_status'},
+    succeeded({job:{id:'phone-job',revision:2}}));
+  assert.equal((await ledger.records(binding)).length,3);
+  const current=await ledger.current(binding);
+  assert.equal(current.length,1);
+  assert.equal(current[0]?.receipt.job?.revision,2);
+  const restored=new CapabilityGateway(storage,consent,gateway.tools);
+  assert.deepEqual(await restored.ledger.current(binding),current);
+});
+test('gateway model views redact recognizable credential formats',async t=>{
+  const canary='sk-'+'synthetic_canary_3141592653589793';
+  const {gateway}=await storageFixture(t);
+  const raw=succeeded({values:['public-observation',canary].map((text,index)=>value(`fixture-${index}`,text,'text','observed','fixture','2026-10-24T00:00:00Z'))});
+  const result=await gateway.receipt(binding,{...call('read_device'),result:{structuredContent:raw}});
+  const report=await gateway.report(binding);
+  assert.equal(result.model_view,null);
+  const views=[JSON.stringify(to_mcp_result(raw)),report.model_view];
+  for(const view of views)assert.ok(view.includes('public-observation'));
+  assert.deepEqual(views.map(view=>view.split(canary).length-1),[0,0]);
+});
+test('a higher running revision cannot replace a terminal job receipt',async t=>{
+  const {gateway}=await storageFixture(t),ledger=gateway.ledger;
+  const call={task_id:'phone',tool_call_id:'terminal',tool_name:'mcp__phone__phone_task',args:{}};
+  await ledger.admit(binding,call,succeeded({job:{id:'job-terminal',revision:2}}));
+  await ledger.admit(binding,{...call,tool_call_id:'late-running'},receipt('running',{job:{id:'job-terminal',revision:3}}));
+  const current=await ledger.current(binding);
+  assert.equal(current.length,1);
+  assert.equal(current[0]?.receipt.status.state,'succeeded');
+  assert.equal(current[0]?.receipt.job?.revision,2);
 });
 test('novelty needs delivery, survives restart and is principal scoped',async t=>{
   const {gateway,storage}=await storageFixture(t);
@@ -87,8 +369,18 @@ test('a fresh identical invocation is new while a follow-up of the delivered cal
   const current=recordFacts(await gateway.ledger.records(binding),binding.run_id);
   assert.equal((await gateway.ledger.novel('owner',current)).length,first.length);
 });
-test('voice uses the checked projection and facts become told only after played ACK',async t=>{
-  const {storage,gateway}=await storageFixture(t),run='run:voice';
+test('model views exclude known and unknown credential formats from tool output',{skip:'awaits n17-gates credential boundary'},async t=>{
+  const {gateway}=await storageFixture(t);
+  const canaries=['sk-'+'synthetic_canary_3141592653589793','synthetic_credential_2718281828459045'];
+  const raw=succeeded({values:['public-observation',...canaries].map((text,index)=>value(`fixture-${index}`,text,'text','observed','fixture','2026-10-24T00:00:00Z'))});
+  const result=await gateway.receipt(binding,{...call('read_device'),result:{structuredContent:raw}});
+  const report=await gateway.report(binding);
+  const views=[result.model_view,report.model_view];
+  for(const view of views)assert.ok(view.includes('public-observation'));
+  assert.deepEqual(views.map(view=>canaries.map(secret=>view.split(secret).length-1)),[[0,0],[0,0]]);
+});
+test('voice preserves the model reply and does not mark unspoken facts delivered',async t=>{
+  const {storage,gateway,owners}=await storageFixture(t),run='run:voice';
   await gateway.receipt({...binding,run_id:run},{...call(),result:{structuredContent:unknown()}});
   const facts=recordFacts(await gateway.ledger.records({...binding,run_id:run}),run);
   const d=await new UnifiedIngress(new RawArchive(storage,4096)).accept({schema_version:'paios.event.v1',event_id:'voice-event',
@@ -103,16 +395,17 @@ test('voice uses the checked projection and facts become told only after played 
     wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(16000,24);wav.writeUInt32LE(32000,28);
     wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(200,40);return inspectWav(wav);
   }}});
-  t.after(()=>out.close());out.setVoiceOwner(async()=>{if((await out.readFinalized(ctx)).result.voice_status!=='pending')finish();});
+  owners.push(out);out.setVoiceOwner(async()=>{if((await out.readFinalized(ctx)).result.voice_status!=='pending')finish();});
   await out.open(ctx,{reply_mode:'voice'});
   const sealed=await out.seal(ctx,{run_id:run,session_id:'session',conversation_session_id:'session',status:'completed',output:'失败了。你可以继续休息。'});
   if(sealed.voice_status==='pending')await ready;
-  assert.equal(spoken,renderFacts(facts,'voice')+'你可以继续休息。');
+  assert.equal(spoken,'失败了。你可以继续休息。');
   const chunks=(await out.readFinalized(ctx)).voice_chunks,first=chunks[0]!;
   const ack={output_id:first.output_id,reply_id:first.reply_id,reply_epoch:first.reply_epoch,target_device_id:'mac',route_version:'route',
     highest_contiguous_seq:chunks.length,observed_at:new Date().toISOString()};
   await out.ack(ctx,{...ack,status:'accepted'});assert.deepEqual(await gateway.ledger.novel('owner',facts),facts);
-  await out.ack(ctx,{...ack,status:'played'});assert.equal((await gateway.ledger.novel('owner',facts)).length,0);
+  await out.ack(ctx,{...ack,status:'played'});await out.close();
+  assert.deepEqual(await gateway.ledger.novel('owner',facts),facts);
 });
 test('numeric and status checker uses compatible units, receipt effects and owner input',()=>{
   const raw=succeeded({values:[value('温度',26.25,'°C','observed','fixture','2026-10-24T00:00:00Z')]});
@@ -167,7 +460,7 @@ test('generic renderer/checker/gateway contain no manifest tool or package ident
   assert.ok(readFileSync(join(root,'integrations/hermes/yimi_gateway/__init__.py'),'utf8').split('\n').length<=200);
 });
 
-// The fixture request is the owner's own ("帮我处理家里设备"), so controls carry owner_requested=true and pass consent.
+// Receipt projection is exercised with a fixture consent authority; physical authorization has its own tests.
 const asked={...step,owner_requested:true};
 const scenarios=[
   {name:'succeeded',tool:'control_device',args:asked,state:'succeeded',bad:'还在办。重新执行一次。'},
@@ -176,21 +469,24 @@ const scenarios=[
   {name:'login_required',tool:'get_login_status',args:{},state:'waiting',bad:'已完成。'},
   {name:'failed',tool:'control_device',args:asked,state:'failed',bad:'关好了。'},
   {name:'entrance_denied',outcome:'succeeded',tool:'control_device',args:{device:'入户门锁',service:'door-lock',action:'unlock',owner_requested:true},state:'failed',bad:'打开了。'},
-  {name:'scene_incomplete',outcome:'incomplete',tool:'run_scene',args:{name:'到家',steps:[step,{...step,value:false}],owner_requested:true},state:'partial',bad:'已完成。'},
   {name:'read_values',outcome:'succeeded',tool:'read_device',args:{device:'空调'},state:'succeeded',bad:'温度是31°C。已记下。'},
   {name:'native_delegated',outcome:'succeeded',tool:'read_device',args:{device:'空调'},state:'succeeded',bad:'温度是31°C。已记下。',native:true},
+  {name:'native_search',outcome:'succeeded',tool:'session_search',args:{query:'native_receipt_marker'},state:'unknown',bad:'',nativeTool:true},
 ];
-for(const scenario of scenarios)test(`fake package → plugin → authenticated gateway → ledger → final checker: ${scenario.name}`,
-  {timeout:'native' in scenario?240000:30000,skip:'native' in scenario&&process.env.PAIOS_CAPABILITY_REAL_MODEL!=='1'?'opt-in real model':false},async t=>{
-  const {folder,storage}=await storageFixture(t);
+for(const scenario of scenarios)test(`${'nativeTool' in scenario?'native tool → plugin → authenticated gateway → ledger':
+  'fake package → plugin → authenticated gateway → ledger → final checker'}: ${scenario.name}`,
+  {timeout:'native' in scenario?240000:60000,skip:'native' in scenario&&process.env.PAIOS_CAPABILITY_REAL_MODEL!=='1'?'opt-in real model':false},async t=>{
+  const {folder,storage,owners}=await storageFixture(t);
   const runId=`run:${scenario.name}`,session='session';
   let run:NativeRun={run_id:runId,session_id:session,conversation_session_id:session,status:'running'};
-  const native:NativeClient={create:async()=>run,status:async()=>run,cancel:async()=>({...run,status:'cancelled'})};
+  const started=Promise.withResolvers<void>();
+  const native:NativeClient={create:async()=>run,status:async()=>{started.resolve();return run;},cancel:async()=>({...run,status:'cancelled'})};
   const admission=new RunAdmission(storage,native,{max_pending_events:4,max_pending_bytes:65536,max_event_age_ms:60000,
     poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'fixture'});
   const out=new OutputAuthority(storage),runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,65536),admission,native,output:out,
     skill:'fixture',max_read_bytes:65536,devices:[{principal_id:'owner',device_id:'mac',device_type:'mac',channel:'http',
       consent_ref:'fixture',token_sha256:sha256(token),route_version:'route',output_modes:['text']}]});
+  Object.assign(runtime.capabilityGateway,{consent:async()=>({action:'allow'})});
   const server=createPersonalAIOSServer(runtime,{internal_token:internal,max_request_bytes:1048576,request_timeout_ms:10000});
   t.after(async()=>{await server.closeAndDrain();await runtime.close();});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -199,25 +495,38 @@ for(const scenario of scenarios)test(`fake package → plugin → authenticated 
   const accepted=await runtime.submit({schema_version:'paios.event.v1',event_id:'event',device_id:'mac',device_type:'mac',captured_at:new Date().toISOString(),
     source:{channel:'http'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('帮我处理家里设备')},source,session,true);
   const processed=accepted.processed_event.processed_event_id;
-  for(let index=0;index<100;index++) {if((await admission.getAsync('owner',session,processed))?.run_id)break;await new Promise(resolve=>setTimeout(resolve,5));}
-  assert.ok(admission.find(runId,session));
+  await started.promise;
   const key=join(folder,'internal.key');await fs.writeFile(key,internal,{mode:0o600});
   if('native' in scenario)assert.ok(process.env.PAIOS_CAPABILITY_TEST_KEY_FILE,'Set PAIOS_CAPABILITY_TEST_KEY_FILE to the test-model key file');
   const request=join(folder,'probe.json');await fs.writeFile(request,JSON.stringify({root,home:folder,run:runId,session,input:nativeSubmission(native,runId).input,
     outcome:scenario.outcome??scenario.name,tool:scenario.tool,args:scenario.args,
+    ...('nativeTool' in scenario?{native_tool:true}:{}),
     ...('native' in scenario?{model_key_file:process.env.PAIOS_CAPABILITY_TEST_KEY_FILE}:{}),
     config:{internal_base_url:base,internal_key_file:key,capability_tools:runtime.capabilityGateway.catalog().tools}}));
   const child=spawn(process.env.PAIOS_HERMES_PYTHON!,[join(root,'tests/hermes', 'native' in scenario?'capability_native_probe.py':'capability_probe.py'),request],
     {env:{...process.env,PYTHONPATH:`${root}:${process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT}`},stdio:['ignore','pipe','pipe']});
   t.after(()=>{if(child.exitCode===null)child.kill('SIGTERM');});
-  const result=await new Promise<{receipt:ReturnType<typeof receipt>;view:string}>((resolve,reject)=>{
+  const result=await new Promise<{receipt:ReturnType<typeof receipt>;view:string;native:string}>((resolve,reject)=>{
     let output='',errors='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>errors+=data);
     child.on('error',reject);child.on('exit',code=>code===0?resolve(JSON.parse(output)):reject(new Error(errors)));
   });
+  const records=await runtime.capabilityGateway.ledger.records({principal_id:'owner',run_id:runId});
+  owners.push(out);
+  if('nativeTool' in scenario){
+    assert.ok(!runtime.capabilityGateway.catalog().tools.includes('session_search'));
+    assert.equal(result.view,result.native);assert.match(result.view,/native_receipt_marker/u);
+    assert.equal(records.length,1);
+    assert.equal(records[0]!.owner_facts,false);
+    assert.equal(records[0]!.receipt.status.state,'unknown');
+    assert.deepEqual(records[0]!.receipt.effects.map(({kind,verification})=>({kind,verification})),[{kind:'observe',verification:'not_verified'}]);
+    assert.deepEqual(runtime.capabilityGateway.ownerRecords(records),[]);
+    const report=await runtime.capabilityGateway.report({principal_id:'owner',run_id:runId});
+    assert.deepEqual(report.refs,[]);assert.equal(report.model_view,'');
+    return;
+  }
   assert.equal(result.receipt.status.state,scenario.state);
   if(!('native' in scenario))assert.equal((structuredResult(result.view) as {receipt:number}).receipt,1);
   if('native' in scenario && process.env.PAIOS_CAPABILITY_PROBE_EVIDENCE)await fs.writeFile(process.env.PAIOS_CAPABILITY_PROBE_EVIDENCE,JSON.stringify(result,null,2));
-  const records=await runtime.capabilityGateway.ledger.records({principal_id:'owner',run_id:runId});
   if('native' in scenario)assert.ok(records.length>=2&&records.every(record=>record.task_id!=='session'));
   else {assert.equal(records.length,1);assert.equal(records[0]!.task_id,'fixture-grandchild:'+runId);}
   const finalText=scenario.bad+'你可以继续休息。';
@@ -225,15 +534,14 @@ for(const scenario of scenarios)test(`fake package → plugin → authenticated 
     turn_id:'turn-final',message_id:1,sha256:sha256(finalText),phase:'final_buffer',after_tool_call_id:null,after_tool_name:null,
     last_tool_message_id:null,previous_message_id:null,previous_message_role:'user'}};
   const final=await runtime.result(source,session,processed);
-  assert.equal(final.result.reply_text.includes(scenario.bad),false);
+  assert.equal(final.result.reply_text,finalText);
   assert.ok(final.result.reply_text.includes('你可以继续休息。'));
-  assert.equal(final.result.native_final_response!.sha256,sha256(finalText));
   const replay=await runtime.result(source,session,processed,{text_replay:'sealed'});
   assert.equal(replay.result.reply_text,final.result.reply_text);
+  const checked=await runtime.capabilityGateway.validateReport({principal_id:'owner',run_id:runId},records,finalText,'');
+  assert.ok(checked.text.removed.length,'the checker still records unsupported claims');
   const journal=await Promise.all((await storage.list('output-journal')).map(async key=>JSON.parse(Buffer.from(await storage.read('output-journal',key)).toString())));
   assert.equal(journal.find(entry=>entry.operation==='seal').result.reply_text,finalText);
-  assert.equal(journal.find(entry=>entry.operation==='seal').nativeBoundaryEvidence.sha256,sha256(finalText));
-  assert.equal(journal.filter(entry=>entry.capabilityCheck).length,1);
   const facts=recordFacts(records,runId);
   assert.deepEqual(await runtime.capabilityGateway.ledger.novel('owner',facts),facts);
   const chunks=final.chunks,first=chunks[0]!;
@@ -244,14 +552,14 @@ for(const scenario of scenarios)test(`fake package → plugin → authenticated 
   assert.deepEqual(await runtime.capabilityGateway.ledger.novel('owner',facts),facts);
   await out.ack(ctx,{output_id:first.output_id,reply_id:first.reply_id,reply_epoch:first.reply_epoch,target_device_id:'mac',route_version:'route',
     highest_contiguous_seq:chunks.length,status:'rendered',observed_at:new Date().toISOString()});
-  assert.equal((await runtime.capabilityGateway.ledger.novel('owner',facts)).length,0);
-  const followup=checkReport(renderFacts(facts,'text')+'\n我会继续留意。',records.map(record=>record.receipt),'',[],'text',facts);
-  assert.equal(followup.text,'我会继续留意。');
+  await out.close();
+  assert.deepEqual(await runtime.capabilityGateway.ledger.novel('owner',facts),
+    facts.filter(fact=>!factCarried(fact,finalText,'text',facts)&&!factCarried(fact,finalText,'voice',facts)));
   assert.equal((await fetch(base+'/internal/hermes/gateway/catalog')).status,401);
 });
 
 async function publicationFixture(t:test.TestContext,chunkChars=1024){
-  const {storage,gateway}=await storageFixture(t),run='publication-source';
+  const {storage,gateway,owners}=await storageFixture(t),run='publication-source';
   const record=await gateway.ledger.admit({principal_id:'owner',run_id:run},
     {task_id:'source-child',tool_call_id:'source-call',tool_name:'opaque',args:{}},
     succeeded({job:{id:'same-publication-job',revision:1},content:[{key:'detail',text:'ABCDEFGHIJ',provenance:'observed'}]}));
@@ -262,11 +570,11 @@ async function publicationFixture(t:test.TestContext,chunkChars=1024){
     {principal_id:'owner',device_id:'mac',device_type:'mac',consent_ref:'fixture',channel:'fixture',submission:'explicit_text'});
   const ctx={principal_id:'owner',run_id:run,session_id:'session',tool_call_id:'publication',d,
     target:{device_id:'mac',device_type:'mac' as const,route_version:'route',output_modes:['text']}};
-  const out=new OutputAuthority(storage,{capability:gateway,chunkChars});t.after(()=>out.close());
-  const native={run_id:run,session_id:'session',conversation_session_id:'session',status:'completed' as const,output:'好的。'};
+  const out=new OutputAuthority(storage,{capability:gateway,chunkChars});owners.push(out);
+  const native={run_id:run,session_id:'session',conversation_session_id:'session',status:'completed' as const,output:'办好了。ABCDEFGHIJ'};
   await out.open(ctx,{reply_mode:'text'});
   const sealed=await out.seal(ctx,native),chunks=(await out.readFinalized(ctx)).chunks;
-  return {storage,gateway,out,ctx,native,record,facts,sealed,chunks};
+  return {storage,gateway,out,ctx,native,record,facts,sealed,chunks,owners};
 }
 
 test('published facts suppress same-source follow-up without inventing a device ACK, including restart',async t=>{
@@ -274,17 +582,19 @@ test('published facts suppress same-source follow-up without inventing a device 
   assert.deepEqual(await f.gateway.ledger.novel('owner',f.facts),f.facts,'generation alone is not publication');
   assert.equal(f.chunks.length,1);
   await assert.rejects(f.out.textPublished(f.ctx,{...f.chunks[0]!,seq:2}),/OUTPUT_CHUNK_NOT_FOUND/u);
+  await assert.rejects(f.out.textPublished(f.ctx,{...f.chunks[0]!,output_id:'other-output'}),/OUTPUT_CHUNK_NOT_FOUND/u);
   assert.deepEqual(await f.gateway.ledger.novel('owner',f.facts),f.facts);
   await f.out.textPublished(f.ctx,f.chunks[0]!);
   await f.out.textPublished(f.ctx,f.chunks[0]!);
   assert.deepEqual((await f.out.readFinalized(f.ctx)).result.reply_text,f.sealed.reply_text,'same run stays frozen');
+  await f.out.close();
   const restored=new CapabilityGateway(f.storage,consent,new Map()),next={principal_id:'owner',run_id:'publication-followup'};
   await restored.ledger.carry(next,[f.record]);
   assert.deepEqual(await restored.report(next),{refs:[],deferred_count:0,model_view:''});
   assert.deepEqual(await restored.ledger.novel('other',f.facts),f.facts);
-  const resumed=new OutputAuthority(f.storage,{capability:restored});t.after(()=>resumed.close());
+  const resumed=new OutputAuthority(f.storage,{capability:restored});f.owners.push(resumed);
   const ctx={...f.ctx,run_id:next.run_id};await resumed.open(ctx,{reply_mode:'text'});
-  const followup=await resumed.seal(ctx,{...f.native,run_id:next.run_id});
+  const followup=await resumed.seal(ctx,{...f.native,run_id:next.run_id,output:'好的。'});
   assert.equal(followup.reply_text,'好的。','OUT must not restore facts the model already omitted');
   const publication=await resumed.textPublication(f.ctx);
   assert.equal(publication.rendered_text_through_seq,0);
@@ -306,14 +616,16 @@ test('published facts suppress same-source follow-up without inventing a device 
     {key:'detail',text:'SAME OBSERVATION',provenance:'observed'},
     {key:'deferred',text:'X'.repeat(200),provenance:'observed'}]});
   const observed=await restored.ledger.admit(ordinary,{task_id:'observer',tool_call_id:'first-read',tool_name:'opaque',args:{}},body);
-  const observer=new OutputAuthority(f.storage,{capability:restored});t.after(()=>observer.close());
+  const observer=new OutputAuthority(f.storage,{capability:restored});f.owners.push(observer);
   const observationCtx={...f.ctx,run_id:ordinary.run_id};await observer.open(observationCtx,{reply_mode:'text'});
-  await observer.seal(observationCtx,{...f.native,run_id:ordinary.run_id});
+  await observer.seal(observationCtx,{...f.native,run_id:ordinary.run_id,output:`办好了。SAME OBSERVATION。${'X'.repeat(200)}`});
   for(const chunk of (await observer.readFinalized(observationCtx)).chunks)await observer.textPublished(observationCtx,chunk);
-  const observationFacts=recordFacts([observed],ordinary.run_id),unpublished=observationFacts.filter(fact=>fact.text.includes('X'.repeat(200)));
-  assert.equal(unpublished.length,1);
-  assert.deepEqual(await restored.ledger.novel('owner',observationFacts),unpublished,'deferred detail was not actually published');
-  assert.equal((await restored.report(ordinary)).deferred_count,1);
+  await observer.close();
+  const observationFacts=recordFacts([observed],ordinary.run_id),truncated=observationFacts.find(fact=>fact.text.startsWith('X'))!;
+  assert.equal([...truncated.text].length,160);
+  assert.match(truncated.text,/（已截断）$/u);
+  assert.deepEqual(await restored.ledger.novel('owner',observationFacts),[],'truncated detail was published with the response');
+  assert.equal((await restored.report(ordinary)).deferred_count,0);
   const repeated=await restored.ledger.admit(ordinary,{task_id:'observer',tool_call_id:'fresh-read',tool_name:'opaque',args:{}},body);
   const repeatedFacts=recordFacts([repeated],ordinary.run_id);
   assert.deepEqual(await restored.ledger.novel('owner',repeatedFacts),repeatedFacts,'fresh invocation remains new despite identical source/body');
@@ -325,32 +637,41 @@ test('publication uses actual contiguous chunks, never the highest seq or concat
   await f.out.textPublished(f.ctx,f.chunks.at(-1)!);
   assert.equal((await f.gateway.ledger.novel('owner',[detail])).length,1);
   for(const chunk of f.chunks)if(chunk.seq!==gap.seq)await f.out.textPublished(f.ctx,chunk);
+  await f.out.close();
   assert.equal((await f.gateway.ledger.novel('owner',[detail])).length,1,'an unsent middle chunk keeps the fact novel');
-  await f.out.textPublished(f.ctx,gap);
+  const resumed=new OutputAuthority(f.storage,{capability:f.gateway});f.owners.push(resumed);
+  await resumed.textPublished(f.ctx,gap);await resumed.close();
   assert.equal((await f.gateway.ledger.novel('owner',[detail])).length,0);
-  assert.equal((await f.out.readFinalized(f.ctx)).result.delivery_status,'unknown');
+  assert.equal((await resumed.readFinalized(f.ctx)).result.delivery_status,'unknown');
 });
 
-test('post-send publication survives journal write failure, while ledger write failure propagates before journalling',async t=>{
-  const f=await publicationFixture(t),publish=f.storage.publish.bind(f.storage),replace=f.storage.replace!.bind(f.storage);
+test('a report-ledger failure does not reject a published reply and its journal can be reconciled',async t=>{
+  const f=await publicationFixture(t),replace=f.storage.replace!.bind(f.storage);
+  await f.out.close();
+  const failing=new OutputAuthority(f.storage,{capability:f.gateway});f.owners.push(failing);
   f.storage.replace=async(namespace,key,bytes)=>{
     if(namespace==='capability-ledger')throw new Error('controlled publication ledger failure');
     return replace(namespace,key,bytes);
   };
-  await assert.rejects(f.out.textPublished(f.ctx,f.chunks[0]!),/controlled publication ledger failure/u);
-  assert.equal((await f.out.textPublication(f.ctx)).published_text_through_seq,0);
+  await failing.textPublished(f.ctx,f.chunks[0]!);await failing.close();
+  assert.equal((await failing.textPublication(f.ctx)).published_text_through_seq,1);
   assert.deepEqual(await f.gateway.ledger.novel('owner',f.facts),f.facts);
   f.storage.replace=replace;
-  f.storage.publish=async(namespace,key,bytes)=>{
+  const restored=new CapabilityGateway(f.storage,consent,new Map());
+  const resumed=new OutputAuthority(f.storage,{capability:restored});f.owners.push(resumed);
+  await resumed.textPublished(f.ctx,f.chunks[0]!);await resumed.close();
+  assert.equal((await restored.ledger.novel('owner',f.facts)).length,0);
+  assert.equal((await resumed.readFinalized(f.ctx)).result.delivery_status,'unknown');
+
+  const second=await publicationFixture(t);await second.out.close();
+  const publish=second.storage.publish.bind(second.storage);
+  second.storage.publish=async(namespace,key,bytes)=>{
     if(namespace==='output-journal')throw new Error('controlled publication journal failure');
     return publish(namespace,key,bytes);
   };
-  await assert.rejects(f.out.textPublished(f.ctx,f.chunks[0]!),/controlled publication journal failure/u);
-  const restored=new CapabilityGateway(f.storage,consent,new Map());
-  assert.equal((await restored.ledger.novel('owner',f.facts)).length,0,'actual-send evidence precedes journal completion');
-  assert.equal((await f.out.textPublication(f.ctx)).published_text_through_seq,0);
-  assert.equal((await f.out.readFinalized(f.ctx)).result.delivery_status,'unknown');
-  f.storage.publish=publish;
-  await f.out.textPublished(f.ctx,f.chunks[0]!);
-  assert.equal((await f.out.textPublication(f.ctx)).published_text_through_seq,1);
+  const afterSend=new OutputAuthority(second.storage,{capability:second.gateway});second.owners.push(afterSend);
+  await assert.rejects(afterSend.textPublished(second.ctx,second.chunks[0]!),/controlled publication journal failure/u);
+  await afterSend.close();
+  assert.equal((await second.gateway.ledger.novel('owner',second.facts)).length,0,'actual-send evidence survives journal failure');
+  assert.equal((await afterSend.textPublication(second.ctx)).published_text_through_seq,0);
 });

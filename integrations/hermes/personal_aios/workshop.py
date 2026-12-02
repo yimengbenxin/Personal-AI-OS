@@ -24,10 +24,16 @@ def builder_body_limit(path):
     return 4194304 if path in {'/capability-build', '/capability-check', '/capability-invoke'} else 1048576
 
 
+def builder_config():
+    return {'builder_url': os.environ.get('PAIOS_BUILDER_URL'),
+            'builder_token_file': os.environ.get('PAIOS_BUILDER_TOKEN_FILE', '/run/secrets/workshop-builder.key'),
+            'builder_ca_file': os.environ.get('PAIOS_BUILDER_CA_FILE', '/run/secrets/workshop-builder.crt')}
+
+
 def builder_request(path, body, config=None, timeout=660):
     if __package__:
-        from .model_task_admission import require_new_task
-        from .model_usage import _context
+        from . import require_new_task
+        from . import _context
     else:
         from model_task_admission import require_new_task
         from model_usage import _context
@@ -39,8 +45,7 @@ def builder_request(path, body, config=None, timeout=660):
     payload = json.dumps(body).encode()
     if len(payload) > builder_body_limit(path):
         raise ValueError('Builder encoded body exceeds the route limit')
-    from hermes_cli.config import load_config
-    config = config if config is not None else load_config()['personal_aios']
+    config = config if config is not None else builder_config()
     if not config.get('builder_url'):
         raise ValueError('Remote builder is not configured')
     if urlsplit(config['builder_url']).scheme != 'https':
@@ -68,13 +73,17 @@ def builder_request(path, body, config=None, timeout=660):
 
 
 def local_hub(action, value):
+    if action == 'search':
+        if __package__:
+            from .workshop_capability import search_hermes_hub
+        else:
+            from workshop_capability import search_hermes_hub
+        return search_hermes_hub(value)
     from rich.console import Console
-    from hermes_cli.skills_hub import do_search, do_inspect, do_install
+    from hermes_cli.skills_hub import do_inspect, do_install
     output = io.StringIO()
     console = Console(file=output, force_terminal=False, width=100)
-    if action == 'search':
-        do_search(value, console=console)
-    elif action == 'inspect':
+    if action == 'inspect':
         do_inspect(value, console=console)
     elif action == 'install':
         do_install(value, category='workshop', console=console, skip_confirm=True)
@@ -83,25 +92,62 @@ def local_hub(action, value):
     return {'output': output.getvalue()}
 
 
-def register(ctx, provider=None, registry_factory=None):
+class RegistryCallError(ValueError):
+    def __init__(self, error_code, error):
+        super().__init__(error)
+        self.error_code = error_code
+        self.error = error
+
+
+def registry_call(action, body):
+    from .call_context import dispatch_nested_tool
+    from . import query_result
+    name = 'mcp__platform_ts__paios_capability_registry'
+    raw = dispatch_nested_tool(name, {'action': action, **body})
+    try:
+        receipt = query_result(name, raw)
+    except (ValueError, KeyError, TypeError):
+        raise RegistryCallError('registry_call_refused', str(raw))
+    if isinstance(receipt, dict) and 'error' in receipt:
+        raise RegistryCallError('registry_call_refused', str(receipt['error']))
+    status = receipt.get('status') if isinstance(receipt, dict) else None
+    state = status.get('state') if isinstance(status, dict) else None
+    if state != 'succeeded':
+        reason_code = (status.get('reason_code') if isinstance(status, dict) else None) or f'registry_{state or "unknown"}'
+        unknowns = receipt.get('unknowns') if isinstance(receipt, dict) else None
+        why = next((row.get('why') for row in unknowns if isinstance(row, dict) and row.get('why')), None) if isinstance(unknowns, list) else None
+        content = receipt.get('content') if isinstance(receipt, dict) else None
+        rejected_text = (content[0].get('text') if state == 'rejected' and isinstance(content, list)
+                         and content and isinstance(content[0], dict) else None)
+        message = str(why or rejected_text or (status.get('reason_code') if isinstance(status, dict) else None)
+                      or f'Capability registry did not complete: {state}')
+        raise RegistryCallError(str(reason_code), message)
+    return json.loads(receipt['content'][0]['text'])['data']
+
+
+def register(ctx, provider=None, registry=None):
     def find(args, **kwargs):
-        from .workshop_capability import registry_client, local_discovery
-        if provider is not None and registry_factory is None:
+        from . import local_discovery
+        if provider is not None and registry is None:
             raise ValueError('Capability registry is not bound; use the existing skills_hub search')
-        result = (registry_factory(kwargs)('find', {'query': args['query']}) if registry_factory
-                  else local_discovery(args['query']))
+        try:
+            result = (registry('find', {'query': args['query']}) if registry
+                      else local_discovery(args['query']))
+        except RegistryCallError as error:
+            result = {'success': False, 'error_code': error.error_code, 'error': error.error}
         return json.dumps(result, ensure_ascii=False)
 
-    if registry_factory is not None or provider is None:
+    if registry is not None or provider is None:
         ctx.register_tool('capability_find', 'skills_hub', {
-            'name': 'capability_find', 'description': 'Find reusable capabilities in installed packages, the Hermes skills hub, then the official MCP registry.',
-            'parameters': {'type': 'object', 'properties': {'query': {'type': 'string', 'minLength': 1}},
-                           'required': ['query'], 'additionalProperties': False}}, find)
+            'name': 'capability_find',
+            'description': 'Find reusable capabilities in installed packages, the Hermes skills hub, then the official MCP registry. Pass short English keywords in query (e.g. "weather forecast", "pdf merge") because the hub and official MCP registry match English terms.',
+            'parameters': {'type': 'object', 'properties': {
+                'query': {'type': 'string', 'minLength': 1, 'description': 'Short English keywords describing the capability.'}},
+                'required': ['query'], 'additionalProperties': False}}, find)
 
     def hub(args, **kwargs):
-        from hermes_cli.config import load_config
         action, value = args['action'], args['value']
-        service = load_config().get('personal_aios', {})
+        service = builder_config()
         if action == 'find':
             return find({'query': value}, **kwargs)
         if action in {'search', 'inspect', 'install'}:
@@ -112,14 +158,14 @@ def register(ctx, provider=None, registry_factory=None):
         if action == 'approve':
             from .tool_lifecycle import ToolLifecycle
             return json.dumps(ToolLifecycle(None).approve(value), ensure_ascii=False)
-        from .receipt_source import publish_receipt
+        from . import publish_receipt
         from .release_status import status_receipt
         spool = Path(os.environ['PAIOS_RELEASE_SPOOL']) if os.environ.get('PAIOS_RELEASE_SPOOL') else None
         if action == 'release_decide':
             from .release_consent import release_decide
             return json.dumps(release_decide(spool, value, provider, kwargs.get('session_id', '')), ensure_ascii=False)
         if action == 'release_status':
-            from .self_observe import scrub_value
+            from . import scrub_value
             from .release_status import read_status
             receipt = read_status(spool, value) if spool and (value == 'runtime' or re.fullmatch(r'(rollback-)?[0-9a-f]{12}', value)) else None
             if receipt is None:
@@ -141,18 +187,19 @@ def register(ctx, provider=None, registry_factory=None):
                 {'request_id': request_id, 'reason': words, 'requested_at': time.time()}, ensure_ascii=False), encoding='utf-8')
             publish_receipt(provider, 'release:rollback-request', status_receipt({'state': 'queued'}, 'rollback-' + request_id))
             return json.dumps({'request_id': 'rollback-' + request_id, 'status': 'queued'})
+        if action in {'repair', 'build'} and not service.get('builder_url'):
+            return json.dumps({'success': False, 'error_code': 'builder_not_configured', 'error': '还没有配置构建机'}, ensure_ascii=False)
         if action == 'repair':
             from .call_context import tool_context
-            origin = tool_context(provider)['origin']
+            origin = tool_context(provider).get('origin')
             if origin is None:
-                raise ValueError('Product repairs require an admitted build origin')
+                raise ValueError('Product repairs require an admitted build origin; create a build task with paios_schedule first')
             return json.dumps(builder_request('/repair', {'input': value, 'origin': origin}, service, timeout=3600), ensure_ascii=False)
         from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
         from .tool_lifecycle import ToolLifecycle, _files
-        if registry_factory is not None and action in {'build', 'test', 'promote', 'monitor', 'status', 'revert'} and (
+        if registry is not None and action in {'build', 'test', 'promote', 'monitor', 'status', 'revert'} and (
                 action not in {'test', 'promote'} or len(value) == 64):
-            client = registry_factory(kwargs)
-            lifecycle = ToolLifecycle(None, registry=client)
+            lifecycle = ToolLifecycle(None, registry=registry)
             if action == 'build':
                 existing = lifecycle.status(args['name'])
                 candidate = builder_request('/capability-build', {'input': value, 'name': args['name'],
@@ -192,9 +239,9 @@ def register(ctx, provider=None, registry_factory=None):
         return json.dumps(result, ensure_ascii=False)
 
     ctx.register_tool('skills_hub', 'skills_hub', {
-        'name': 'skills_hub', 'description': 'Discover reusable skills; build a standard capability package with the isolated builder, then test and promote the checked candidate. Package registration validates manifests, secrets, receipts, effects and offline egress before direct publication. status and monitor read platform package evidence; revert restores the most recent package version without restarting Hermes. Legacy skill candidates retain their existing budget approval path. repair, release_decide, release_status and release_rollback use the separate protected product release flow.',
+        'name': 'skills_hub', 'description': 'Discover reusable skills; build a standard capability package with the isolated builder, then test and promote the checked candidate. Package registration validates manifests, secrets, receipts, effects and offline egress before direct publication. status and monitor read platform package evidence; revert restores the most recent package version without restarting Hermes. Legacy skill candidates retain their budget measurements and test flow. repair, release_decide, release_status and release_rollback use the separate protected product release flow.',
         'parameters': {'type': 'object', 'properties': {
             'action': {'type': 'string', 'enum': ['find', 'search', 'inspect', 'install', 'build', 'approve', 'test', 'promote', 'monitor', 'status', 'revert', 'repair', 'release_status', 'release_decide', 'release_rollback']},
             'name': {'type': 'string', 'description': 'Bare reusable skill name for build.'},
-            'value': {'type': 'string', 'description': 'Search query, skill identifier, data-free build or repair request, pending_id for approve/test/promote, skill name for status/revert, request_id for release_status, or a summary for release_rollback (owner words come from the admitted run).'}},
+            'value': {'type': 'string', 'description': 'Search query, skill identifier, data-free build or repair request, pending_id for test/promote, skill name for status/revert, request_id for release_status, or a summary for release_rollback (owner words come from the admitted run).'}},
             'required': ['action', 'value'], 'additionalProperties': False}}, hub)

@@ -496,6 +496,7 @@ struct CentralCall: Equatable, Sendable {
     var rejoinDeadline: Date?
     var reason: String?
     var errorCode: String?
+    var activeMicrophoneMode: String?
     var failureMessage: String? {
         guard state == "failed" else { return nil }
         switch errorCode {
@@ -536,7 +537,7 @@ struct CentralCall: Equatable, Sendable {
             let nextMode = try fields.value("mode", as: String.self) ?? "manual"
             guard callID == id || (!isActive && nextMode == "ambient" && Self.activeStates.contains(nextState)) else { return }
             if callID == id, ["closing", "closed", "failed"].contains(state), Self.activeStates.contains(nextState) { return }
-            if id != callID { media = nil; videoFrameRendered = false; videoRevision = 0; avatar = nil; avatarRevision = 0 }
+            if id != callID { media = nil; videoFrameRendered = false; videoRevision = 0; avatar = nil; avatarRevision = 0; activeMicrophoneMode = nil }
             if let revision = try fields.value("video_revision", as: UInt64.self) {
                 guard revision >= videoRevision || !Self.activeStates.contains(nextState) else { return }
                 videoRevision = max(videoRevision, revision)
@@ -746,15 +747,11 @@ struct AssistantCentralTextConsumer: Sendable {
         ownerVoice.voiceprint.expireControl(controlID, code: code); revision &+= 1
     }
     /// Identity confirmation follows a new observation; native approval resumes its existing run.
-    mutating func confirmVoice(_ id: String, choice: CentralVoiceConfirmationChoice? = nil, auth: String? = nil, now: Date = Date()) throws -> Data {
-        guard binding != nil, let item = ownerVoice.confirmable(id, now: now) else { throw CentralTextError.unavailable }
-        guard item.isNativeApproval == (choice != nil) else { throw CentralTextError.unavailable }
-        guard item.isNativeApproval || auth == "face_id" || auth == "touch_id" else {
-            throw CentralVoiceprintFailure(code: "VOICE_CONFIRMATION_APP_UPDATE_REQUIRED")
-        }
+    mutating func confirmVoice(_ item: CentralVoiceConfirmation, choice: CentralVoiceConfirmationChoice? = nil, auth: String? = nil) throws -> Data {
+        guard binding != nil, ownerVoice.confirming[item.id] == nil else { throw CentralTextError.unavailable }
         if !item.isNativeApproval, item.purpose == nil { try beginObservation(eventID: item.eventID) }
         defer { revision &+= 1 }
-        return try ownerVoice.confirm(id, choice: choice, auth: auth, now: now)
+        return try ownerVoice.confirm(item, choice: choice, auth: auth)
     }
     mutating func careSafe(controlID: String) throws -> Data {
         defer { revision &+= 1 }
@@ -776,6 +773,10 @@ struct AssistantCentralTextConsumer: Sendable {
     }
     mutating func setCallRejoinDeadline(_ deadline: Date?) {
         call.rejoinDeadline = deadline
+    }
+
+    mutating func recordCallMicrophoneMode(_ mode: String) {
+        call.activeMicrophoneMode = mode; revision &+= 1
     }
 
     mutating func renderedCallFrame(_ id: String) {
@@ -1021,9 +1022,15 @@ struct AssistantCentralTextConsumer: Sendable {
     }
 
     mutating func beginSubmit(eventID: String, capturedAt: String, text: String,
-                              location: AssistantLocationObservation? = nil, attachments: [CentralAttachment] = []) throws -> Data {
+                              location: AssistantLocationObservation? = nil, attachments: [CentralAttachment] = [],
+                              question: AssistantQuestionSelection? = nil) throws -> Data {
         guard binding != nil, try (try canBeginSubmit) else { throw CentralTextError.unavailable }
-        let bytes = try AssistantCentralTextWire.submit(eventID: eventID, capturedAt: capturedAt, text: text, location: location, attachments: attachments)
+        let bytes: Data
+        if let question {
+            bytes = try AssistantCentralTextWire.answerQuestion(eventID: eventID, cardID: question.cardID, optionID: question.optionID)
+        } else {
+            bytes = try AssistantCentralTextWire.submit(eventID: eventID, capturedAt: capturedAt, text: text, location: location, attachments: attachments)
+        }
         if try !canStartForegroundSubmission {
             try beginObservation(eventID: eventID, localSubmission: true)
             pending[eventID]?.submission = bytes
@@ -1213,6 +1220,8 @@ struct AssistantCentralTextConsumer: Sendable {
     var canRetryTypedSubmission: Bool {
         binding != nil && !typedRecoveryRejected && submission != nil && accepted == nil
     }
+    /// A typed request of this session that the gateway has neither admitted nor refused yet.
+    var awaitsTypedAdmission: Bool { canRetryTypedSubmission || pending.values.contains { $0.canRetryTypedSubmission } }
     func retryTypedSubmission() throws -> Data {
         guard canRetryTypedSubmission, let submission else { throw CentralTextError.unavailable }
         return submission

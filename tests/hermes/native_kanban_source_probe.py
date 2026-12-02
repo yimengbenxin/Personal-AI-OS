@@ -23,7 +23,7 @@ def main():
     from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from integrations.hermes.personal_aios import PersonalAIOSProvider, kanban
-    import yimi_gateway
+    from integrations.hermes import yimi_gateway
 
     token = set_hermes_home_override(home)
     manager = PluginManager(scope_key=str(home))

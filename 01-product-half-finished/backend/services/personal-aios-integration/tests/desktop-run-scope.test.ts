@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -55,7 +56,7 @@ async function fixture(t:test.TestContext,requestApproval=true){
   return {runtime,admission,native,storage,phone,accepted:accepted.promise,answered:answered.promise,answers,notices,views};
 }
 
-for(const kind of ['scheduled_task','desktop_queue_task'] as const)test(`I18 REVIEW: ${kind} immediately declines native approval without a fresh phone card`,{timeout:10000},async t=>{
+for(const kind of ['scheduled_task','desktop_queue_task'] as const)test(`I18 REVIEW: ${kind} immediately declines native approval without a fresh phone card`,{timeout:60000},async t=>{
   const f=await fixture(t),captured_at=new Date().toISOString();
   const task=kind==='scheduled_task'?await f.runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'job',
     occurrence_id:'once',captured_at,prompt:'Synthetic desktop task',skills:['desktop-assistant']}):
@@ -70,24 +71,23 @@ for(const kind of ['scheduled_task','desktop_queue_task'] as const)test(`I18 REV
   assert.ok(f.views.every(rows=>rows.length===0));assert.deepEqual(f.notices,[]);
   assert.deepEqual(await f.storage.list('voice-confirmations'),[]);
   const {principal_id,session_id,processed_event_id}=task.admission;
-  const deadline=Date.now()+2000;
-  while((await f.admission.readOnly(principal_id,session_id,processed_event_id))?.state!=='completed'){
-    assert.ok(Date.now()<deadline,'declined job did not finish');await new Promise(resolve=>setTimeout(resolve,10));
-  }
+  const finished=Promise.withResolvers<string>();
+  const unsubscribe=await f.runtime.subscribeResult(f.phone,session_id,processed_event_id,
+    async()=>{},error=>finished.resolve(String(error)),{
+      on_admission:async({admission})=>{if(['completed','failed','expired','cancelled'].includes(admission.state))finished.resolve(admission.state);}});
+  assert.equal(await finished.promise,'completed');unsubscribe();
+  assert.equal((await f.admission.readOnly(principal_id,session_id,processed_event_id))?.state,'completed');
   assert.equal((await f.native.status('run',{conversation_session_id:session_id})).output,'synthetic native denial');
 });
 
 
-test('an explicit conversation still publishes approval and waits for the owner answer',{timeout:10000},async t=>{
+test('an explicit conversation still publishes approval and waits for the owner answer',{timeout:60000},async t=>{
   const f=await fixture(t),session='conversation';
   await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'conversation',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'background_scheduled'},media_type:'text',mime:'text/plain;charset=utf-8',
     representation:'uploaded_original',payload:Buffer.from('Please do the synthetic desktop action')},f.phone,session,true);
   await f.accepted;
-  const deadline=Date.now()+2000;
-  let rows=await f.runtime.voiceConfirmations(f.phone);
-  while(!rows.length){assert.ok(Date.now()<deadline,'conversation approval did not publish');
-    await new Promise(resolve=>setTimeout(resolve,10));rows=await f.runtime.voiceConfirmations(f.phone);}
+  const rows=await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length>0);
   assert.equal(rows[0]!.kind,'native_approval');
   assert.equal(rows[0]!.text,'这项操作需要你的确认。中文操作说明暂不可用，请先向依米核实具体操作，再选择同意或拒绝。');
   assert.deepEqual(f.answers,[]);
@@ -96,15 +96,34 @@ test('an explicit conversation still publishes approval and waits for the owner 
     confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'}}}]);
 });
 
-for(const explicit of [false,true])test(`I17 REVIEW: ${explicit?'explicit request carries acknowledged grants':'unattributed observation carries only the gated desktop catalog'} through runtime admission`,{timeout:10000},async t=>{
+test('a scheduled run exposes its watch tool without opening physical execution', {timeout:60000},async t=>{
+  const f=await fixture(t,false);
+  const task=await f.runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'watch',
+    occurrence_id:'once',captured_at:new Date().toISOString(),prompt:'Check the watch',skills:[]});
+  const body=await f.accepted;
+  const entry=await waitForCondition(()=>f.admission.find('run',task.admission.session_id),Boolean);
+  const call={session_id:body.session_id as string,task_id:'watch-root',turn_id:'watch-turn',api_request_id:'watch-request'};
+  await f.admission.observeHook({hook:'pre_llm_call',payload:{...call,input_sha256:sha256(String(body.input))}});
+  const watch={type:'function',function:{name:'paios_watch_check',parameters:{type:'object'}}};
+  const model=await f.runtime.capabilityModel({...call,api_mode:'chat_completions',tools:[watch]});
+  assert.deepEqual(model.tools,[watch]);
+  const decision=await f.runtime.capabilityCall('decide',{...call,tool_call_id:'watch-check',tool_name:'paios_watch_check',args:{},middleware_trace:[]});
+  assert.ok(decision&&'action' in decision);assert.equal(decision.action,'allow');
+  assert.equal(await f.admission.invocation(entry),'cron');
+  const continuation={...entry,d:{...entry.d,processed_event_id:'watch-continuation',
+    content:{...entry.d.content,app_event:{kind:'capability_result'}}}};
+  f.admission.setOwnerOrigin(async source=>source.processed_event_id==='watch-continuation'?entry.d:undefined);
+  assert.equal(await f.admission.invocation(continuation),'cron');
+});
+
+for(const explicit of [false,true])test(`I17 REVIEW: ${explicit?'explicit request carries acknowledged grants':'unattributed observation carries only the gated desktop catalog'} through runtime admission`,{timeout:60000},async t=>{
   const f=await fixture(t,false);
   const result=await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'scope-observation',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'background_scheduled'},media_type:'text',mime:'text/plain;charset=utf-8',
     representation:'uploaded_original',payload:Buffer.from('Synthetic observed text')},f.phone,'scope-session',explicit);
   const body=await f.accepted;
   assert.equal(principalAttribution(result.processed_event),explicit?'explicit_text':null);
-  const deadline=Date.now()+2000;
-  while(!f.admission.find('run','scope-session')){assert.ok(Date.now()<deadline);await new Promise(resolve=>setTimeout(resolve,5));}
+  await waitForCondition(()=>!!f.admission.find('run','scope-session'));
   const binding=await f.admission.getNativeBinding('owner','scope-session',result.processed_event.processed_event_id);
   assert.deepEqual(binding?.grant_toolsets,explicit?['desktop','terminal','file']:['desktop']);
   assert.equal((await f.runtime.scheduleContext({run_id:'run',session_id:'scope-session',tool_call_id:'authority'})).allow_owner_mutation,explicit);

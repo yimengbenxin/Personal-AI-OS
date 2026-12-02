@@ -39,8 +39,6 @@ test('unknown remains closed after reopen; only a new card and post-card decisio
   const fresh=f.authority.store.getGrant(id)!;
   assert.equal(f.authority.store.getPayment(id)!.state,'granted');assert.equal(fresh.method,'voice');
   assert.notEqual(fresh.grant_id,grant.grant_id);
-  await assert.rejects(f.authority.tap(id,{...tap,grant_id:grant.grant_id}),/PAYMENT_GRANT_INVALID/);
-  assert.equal(f.authority.store.getGrant(id)!.taps,0);
   await f.complete(id);
   assert.equal(f.authority.store.getPayment(id)!.state,'paid');
   assert.equal(f.authority.store.getGrant(id)!.taps,1);

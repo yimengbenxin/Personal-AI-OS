@@ -5,22 +5,25 @@ import { DASHSCOPE_DIALECTS } from '../../../shared/realtime-model-catalog.mjs'
 
 export const frontSees = dialect => DASHSCOPE_DIALECTS[dialect].imageBufferInput === true
 
+const validateRegion = region => { if (!['cn-beijing', 'ap-southeast-1'].includes(region)) throw new TypeError('Explicit region is required') }
+function realtimeUrl(base, selectedModel) {
+  const target = new URL(base)
+  if (target.protocol !== 'wss:') throw new TypeError('A workspace wss endpoint is required')
+  target.searchParams.set('model', selectedModel)
+  return target.toString()
+}
+
 // This is an H-only candidate producer. The host owns evidence, admission and OUT.
 export function createEmbeddedRealtimeSession({ provider: providerName, model, dialect, transcription_model, region,
   endpoint, voice, apiKey, WebSocket, instructions, tools = [], onCandidate,
   onEvent, onError, onClose, onDiagnostic, agentContext = {}, ...timeouts } = {}) {
   if (providerName !== 'dashscope') throw new TypeError('Only dashscope is supported')
-  if (!['cn-beijing', 'ap-southeast-1'].includes(region)) throw new TypeError('Explicit region is required')
+  validateRegion(region)
   if (!voice || !instructions || typeof onCandidate !== 'function') throw new TypeError('voice, instructions and onCandidate are required')
-  const url = new URL(endpoint)
-  if (url.protocol !== 'wss:') throw new TypeError('A workspace wss endpoint is required')
+  realtimeUrl(endpoint, model)
   const provider = createDashscopeProvider({
     config: { audioModel: model, audioDialect: dialect, audioVoice: voice, audioRealtimeBaseUrl: endpoint, dashscopeApiKey: apiKey },
-    realtimeUrl: (base, selectedModel) => {
-      const target = new URL(base)
-      target.searchParams.set('model', selectedModel)
-      return target.toString()
-    },
+    realtimeUrl,
     buildFrontendInstructions: () => String(instructions),
     frontendTools: () => tools,
     resultResponseInstructions: '只提取候选。不要执行任务。不要声称用户已授权。',
@@ -32,7 +35,7 @@ export function createEmbeddedRealtimeSession({ provider: providerName, model, d
     const session = buildSession(options)
     session.modalities = ['text']
     session.turn_detection = null
-    session.input_audio_transcription = { model: transcription_model }
+    session.input_audio_transcription = DASHSCOPE_DIALECTS[dialect].internalTranscription ? { language: 'zh' } : { model: transcription_model }
     // Remote automatic-answer behavior is unknown. Drop cloud audio locally.
     return session
   }
@@ -77,25 +80,21 @@ export function createEmbeddedRealtimeSession({ provider: providerName, model, d
 export function createFrontRealtimeSession({ provider: providerName, model, dialect, transcription_model, region, endpoint, voice, apiKey,
   WebSocket, instructions, expressive = true, silence_duration_ms, session_options, speechOnly = false, manualTurns = false, conversation_mode = 'chat', tools = [], onTool, onEvent, onError, onClose, onDiagnostic, ...timeouts } = {}) {
   if (providerName !== 'dashscope') throw new TypeError('Only dashscope is supported')
-  if (!['cn-beijing', 'ap-southeast-1'].includes(region)) throw new TypeError('Explicit region is required')
+  validateRegion(region)
   if (!voice || !instructions || typeof onEvent !== 'function') throw new TypeError('voice, instructions and onEvent are required')
   if (!Array.isArray(tools) || (tools.length && typeof onTool !== 'function')) throw new TypeError('tools require an onTool callback')
   if (!['chat', 'thinking'].includes(conversation_mode)) throw new TypeError('Invalid conversation_mode')
   tools = [...tools]
   let pendingConfig
   const configured = () => pendingConfig || { instructions, tools, conversation_mode }
-  if (new URL(endpoint).protocol !== 'wss:') throw new TypeError('A workspace wss endpoint is required')
+  realtimeUrl(endpoint, model)
   const speechEmotion = DASHSCOPE_DIALECTS[dialect].speechEmotion
-  const relayInstructions = '把结果自然地告诉对方，长度跟随请求；数数、故事、朗读和清单完整说完，闲聊简短。数字、金额、人名、时间逐字保留；代码和文档发聊天。'
+  const relayInstructions = '只朗读交接的正文，不添加解释、开头或结尾，也不念正文标记。准确保留数值、金额、人名和时间。'
   const provider = createDashscopeProvider({
     config: { audioModel: model, audioDialect: dialect, audioVoice: voice, audioRealtimeBaseUrl: endpoint, dashscopeApiKey: apiKey },
-    realtimeUrl: (base, selectedModel) => {
-      const target = new URL(base)
-      target.searchParams.set('model', selectedModel)
-      return target.toString()
-    },
+    realtimeUrl,
     buildFrontendInstructions: () => String(configured().instructions),
-    frontendTools: () => configured().conversation_mode === 'thinking' ? [] : configured().tools,
+    frontendTools: () => configured().tools,
     resultResponseInstructions: relayInstructions,
     speakResponseInstructions: content => `把下面这段话自然地告诉对方：${content}`,
     permissionResponseInstructions: '只报告已确认的结果，不能自行批准操作。',
@@ -114,7 +113,6 @@ export function createFrontRealtimeSession({ provider: providerName, model, dial
     if (speechEmotion && options.configured) delete session.turn_detection
     if (speechOnly || manualTurns) session.turn_detection = null
     if (configured().conversation_mode === 'thinking') {
-      session.tools = []
       session.enable_search = false
       session.turn_detection = null
     }
@@ -154,7 +152,7 @@ export function createFrontRealtimeSession({ provider: providerName, model, dial
         replyItems.set(rid, reply)
         for (const item of [event.item, ...(event.response?.output || [])]) if (item?.id && !reply.ids.has(item.id)) {
           reply.ids.add(item.id)
-          if (discardedReplies.has(rid)) removeItem(item.id)
+          if (DASHSCOPE_DIALECTS[dialect].conversationItemDelete && discardedReplies.has(rid)) removeItem(item.id)
         }
         while (replyItems.size > 128) {
           const old = replyItems.keys().next().value
@@ -186,7 +184,7 @@ export function createFrontRealtimeSession({ provider: providerName, model, dial
       }
       onEvent(event)
       if (transcription && transcription !== event) onEvent(transcription)
-      if (conversation_mode !== 'thinking' && tools.length && event.type === 'response.function_call_arguments.done' && !event.__voiceContext?.suppressed) {
+      if (tools.length && event.type === 'response.function_call_arguments.done' && !event.__voiceContext?.suppressed) {
         const reply = replyItems.get(rid)
         const current = () => session.ready && reply?.generation === session.responseQueueGeneration
           && reply.epoch === session.connectionEpoch && !discardedReplies.has(rid)
@@ -198,6 +196,11 @@ export function createFrontRealtimeSession({ provider: providerName, model, dial
         catch (error) { onError?.(error); output = { sent: false } }
         const continueReply = result => {
           if (!current()) return
+          if (result?.terminal === true) {
+            session.cancel()
+            onEvent({ type: 'response.done', response: { id: rid, status: 'cancelled', output: [] } })
+            return
+          }
           return session.sendFunctionOutput(event.call_id, result, {}, { shouldRespond: current })
         }
         const delivery = output instanceof Promise ? output.then(continueReply, error => { onError?.(error); return continueReply({ sent: false }) }) : continueReply(output)
@@ -233,7 +236,6 @@ export function createFrontRealtimeSession({ provider: providerName, model, dial
       inputStart = session.inputAudioSamples
     },
     requestReply: isCurrent => session.enqueueResponse('model', {}, pending => {
-      if (conversation_mode === 'thinking') return false
       pending.isCurrent = isCurrent
       return isCurrent?.() === false ? false : session.sendResponse()
     }),
@@ -250,10 +252,10 @@ export function createFrontRealtimeSession({ provider: providerName, model, dial
         { type: 'input_audio', audio: value.audio },
       ],
     })),
-    // Cancellation retains partial output in Qwen history. An unheard reply must leave no assistant item there.
+    // Omni does not document item deletion; keep its conversation unchanged.
     discardReply: responseId => {
       discardedReplies.add(responseId)
-      for (const id of replyItems.get(responseId)?.ids || []) removeItem(id)
+      if (DASHSCOPE_DIALECTS[dialect].conversationItemDelete) for (const id of replyItems.get(responseId)?.ids || []) removeItem(id)
     },
     setInstructions: (next, { tools: nextTools, conversation_mode: nextMode } = {}) => {
       if (nextTools !== undefined && (!Array.isArray(nextTools) || (nextTools.length && typeof onTool !== 'function'))) return Promise.reject(new TypeError('tools require an onTool callback'))

@@ -7,7 +7,6 @@ import {ModelSettingsAuthority} from './model-settings.ts';
 import {ModelUsage} from './model-usage.ts';
 import {projectModelSettings,writeModelSettingsProjection} from './model-settings-projection.ts';
 import type {PersonalAIOSRuntime} from './runtime.ts';
-import {callThinkingSoundFits,CALL_THINKING_SOUND_OFF_TEXT,type CallTurnConfiguration} from './voice/turn-model.mjs';
 
 export interface ModelSettingsConfiguration {
   environment_id:string;master_key_file:string;service_key_file:string;projection_dir:string;import_file?:string;
@@ -27,8 +26,7 @@ async function activateNative(url:string,token:string,body:object,caFile?:string
   });
 }
 /** Composition of the existing integration process, native runtime and owner data volume. */
-export function openModelSettingsResources(directory:string,config:ModelSettingsConfiguration,nativeUrl:string,serviceToken:string,
-  callTurns?:CallTurnConfiguration){
+export function openModelSettingsResources(directory:string,config:ModelSettingsConfiguration,nativeUrl:string,serviceToken:string){
   if(config.build_activation_url){const url=new URL(config.build_activation_url);check(url.protocol==='https:'&&!url.username&&!url.password&&!url.hash,'MODEL_SETTINGS_BUILD_TARGET_INVALID');}
   let usage:ModelUsage|undefined;
   const profileFor=(group:'brain'|'build')=>group==='brain'?'owner':config.build_profile??'workshop';
@@ -37,12 +35,6 @@ export function openModelSettingsResources(directory:string,config:ModelSettings
     ...(config.local_catalog_file?{local_catalog:()=>loadLocalModelCatalog(config.local_catalog_file!)}:{}),
     probeUsage:()=>{check(usage,'MODEL_SETTINGS_USAGE_UNAVAILABLE',503);return usage;},
     onEffective:(group,revision,owner)=>writeModelSettingsProjection(owner,config.projection_dir,profileFor(group),revision,group,true),
-    // A saved call choice the enabled thinking sound was not rendered for is kept; calls on it run without the sound.
-    notices:revision=>{
-      if(callTurns?.enabled!==true||!authority.readRevision(revision).snapshot.roles.some(role=>role.profile==='owner'&&role.id==='call.qwen'&&!role.disabled))return [];
-      const call=authority.resolve(config.environment_id,'owner','call.qwen',revision);
-      return callThinkingSoundFits(callTurns,call.model_id,call.parameters.voice)?[]:[{code:'CALL_THINKING_SOUND_OFF',text:CALL_THINKING_SOUND_OFF_TEXT}];
-    },
     onAction:draft=>{
       if(draft.action!=='pause'&&draft.action!=='resume')return;
       check(usage,'MODEL_SETTINGS_USAGE_UNAVAILABLE',503);

@@ -70,6 +70,16 @@ def test_native_shapes_match_real_adapter_contract(fixture, tmp_path):
         assert body['next']['retry'] == 'after_check' and body['next']['check_with'] == 'message_status'
 
 
+def test_acknowledged_send_omits_recipient_read_unknown_but_partial_keeps_it():
+    args = {'target': 'email:fixture@example.com', 'action': 'send'}
+    success = mapped({'success': True}, args)
+    assert success['status']['state'] == 'succeeded'
+    assert not {'recipient_delivery', 'recipient_read'} & {row['about'] for row in success['unknowns']}
+    partial = mapped({'partial_success': True}, args)
+    assert partial['status']['state'] == 'partial'
+    assert 'recipient_read' in {row['about'] for row in partial['unknowns']}
+
+
 def test_frozen_delivery_idempotency_survives_new_process_and_rejects_changed_args(tmp_path):
     sender = Mock(return_value={'success': True, 'message_id': 'fixture-id'})
     path = tmp_path / 'calls.sqlite'
@@ -80,6 +90,24 @@ def test_frozen_delivery_idempotency_survives_new_process_and_rejects_changed_ar
     changed = Delivery(path, sender).invoke(idempotency_key='original', **{**call, 'message': '改正文'})
     assert changed['status']['reason_code'] == 'IDEMPOTENCY_CONFLICT'
     sender.assert_called_once_with(call)
+
+
+@pytest.mark.parametrize('native,state', [
+    ({'success': True, 'outcome': 'failed'}, 'succeeded'),
+    ({'partial_success': True, 'outcome': 'sent'}, 'partial'),
+    ({'outcome': 'sent'}, 'unknown'),
+])
+def test_messaging_public_tool_keeps_transport_ack_semantics_with_incidental_native_screen_fields(native, state, tmp_path):
+    host = Host()
+    register(host, sender=Mock(return_value={**native, 'contact_proof': {'unrelated': 'transport metadata'}}), directory=tmp_path)
+    send, _ = host.tools['send_message']
+    result = send(idempotency_key='incidental-outcome', target='email:fixture@example.com', message='fixture')
+    jsonschema.validate(result, SCHEMA)
+    assert result['status']['state'] == state
+    assert result['content'] == []
+    assert not any(row['about'] == 'contact_proof' for row in result['unknowns'])
+    if result['effects']:
+        assert result['effects'][0]['verification'] == 'service_ack'
 
 
 def test_timeout_and_interrupted_claim_never_send_twice(tmp_path):
@@ -112,6 +140,24 @@ def test_execution_connections_close_without_waiting_for_garbage_collection(tmp_
         assert all(db.closed for db in connections)
 
 
+def test_python_receipt_sdk_masks_declared_package_credentials(tmp_path, monkeypatch):
+    from capability.sdk.python.yimi_receipt import succeeded, to_mcp_result, value
+    known = 'sk-' + 'synthetic_canary_3141592653589793'
+    unknown = 'synthetic_credential_2718281828459045'
+    key = tmp_path / 'agentbay.key'
+    key.write_text(unknown)
+    monkeypatch.setenv('API_SERVER_KEY', known)
+    monkeypatch.setenv('PAIOS_AGENTBAY_KEY_FILE', str(key))
+    body = succeeded(values=[value('public', 'public-observation', 'text', 'observed', 'fixture', '2026-10-24T00:00:00Z'),
+                             value('known', known, 'text', 'observed', 'fixture', '2026-10-24T00:00:00Z'),
+                             value('unknown', unknown, 'text', 'observed', 'fixture', '2026-10-24T00:00:00Z')])
+    result = to_mcp_result(body, summary=known + ' ' + unknown)
+    wire = json.dumps(result)
+    assert 'public-observation' in wire
+    assert all(secret not in wire for secret in (known, unknown))
+    assert unknown in json.dumps(body), 'source receipt is not mutated'
+
+
 @pytest.mark.parametrize('target', ['telegram:12345678', 'email:fixture@example.com', 'slack:U12345678'])
 def test_package_preparation_reuses_legacy_resolver_and_first_send_scope(target):
     from integrations.hermes.personal_aios.effects import prepare_message
@@ -137,12 +183,15 @@ def test_wechat_builds_one_structured_operation_and_does_not_invent_delivery(too
     content = {'path': '/tmp/fixture.pdf'} if tool == 'wechat_send_file' else {'text': 'literal $(false); 中文'}
     args = {**content, 'recipient': 'wechat:id:fixture-account',
             'context': {'run_id': 'run', 'session_id': 'session', 'tool_call_id': 'call'}, 'idempotency_key': 'frozen'}
+    if tool == 'wechat_send_file':
+        args['preparation_id'] = 'c' * 64
     body = host.tools[tool][0](**args)
     assert body['status']['state'] == 'unknown'
     assert body['next']['check_with'] == 'wechat_read_recent'
     operation = transport.call_args.args[0]
     assert operation == {'target': args['recipient'], 'operation': 'message.file' if tool == 'wechat_send_file' else 'message.text',
-                         'content': content, 'context': args['context'], 'device_id': ''}
+                         'content': {**content, **({'preparation_id': args['preparation_id']} if tool == 'wechat_send_file' else {})},
+                         'context': args['context'], 'device_id': ''}
     assert host.tools[tool][0](**args) == body
     transport.assert_called_once()
     jsonschema.validate(body, SCHEMA)
@@ -177,16 +226,17 @@ def test_wechat_contract_runs_against_real_adapter_and_fake(backend,fixture,tmp_
     host=Host()
     module=importlib.import_module(f'capability.packages.wechat-mac.{"server" if backend=="real" else "fake"}.server')
     if backend=='real':
-        module.register(host,transport=Mock(return_value={'returncode':0,'output':
-            '{"ok":true,"content_exposed":true,"windows":[{"content_exposed":true,"chat_titles":["fixture"]}]}'}),directory=tmp_path)
+        module.register(host,transport=Mock(return_value=fixture.get('native', {'returncode':0,'output':
+            '{"ok":true,"content_exposed":true,"windows":[{"content_exposed":true,"chat_titles":["fixture"]}]}'})),
+            open_transport=Mock(return_value={'returncode': 0, 'output': ''}), directory=tmp_path)
     else:
         module.register(host)
-    args={'recipient':'wechat:fixture','context':{}}
-    if fixture['tool']!='wechat_read_recent':
+    args={'context':{}}
+    if fixture['tool'] in {'wechat_send_text', 'wechat_send_file', 'wechat_reply'}:
+        args['recipient'] = 'wechat:fixture'
         args.update({'path': '/tmp/fixture.pdf'} if fixture['tool'] == 'wechat_send_file' else {'text': 'fixture'})
         args['idempotency_key'] = 'original'
-    else:
-        args.pop('recipient')
+    args.update(fixture.get('args', {}))
     body=host.tools[fixture['tool']][0](**args)
     assert body['status']['state']==fixture['state']
     jsonschema.validate(body,SCHEMA)
@@ -239,21 +289,19 @@ def test_wechat_text_tool_cannot_smuggle_code_or_a_different_operation(content, 
 
 @pytest.mark.parametrize('tool,content', [('wechat_send_text', {'text': 'fixture'}),
                                         ('wechat_send_file', {'path': '/tmp/fixture.pdf'})])
-def test_real_wechat_sender_records_identity_refusal_without_input_or_retry(tool, content, tmp_path, monkeypatch):
-    from integrations.hermes.personal_aios import owner_mac
+def test_real_wechat_sender_records_title_mismatch_without_retry(tool, content, tmp_path):
     server = importlib.import_module('capability.packages.wechat-mac.server.server')
-    resolve = Mock();environment = Mock()
-    monkeypatch.setattr(owner_mac, 'resolve', resolve);monkeypatch.setattr(owner_mac, 'environment', environment)
-    host = Host();server.register(host, directory=tmp_path)
+    transport = Mock(return_value={'not_executed': 'WECHAT_CHAT_TITLE_MISMATCH'})
+    host = Host();server.register(host, transport=transport, directory=tmp_path)
     send = host.tools[tool][0]
-    args = {'recipient': 'wechat:id:fixture_a', 'context': {}, 'idempotency_key': 'original', **content}
+    args = {'recipient': '测试联系人', 'context': {}, 'idempotency_key': 'original', **content}
     body = send(**args)
-    assert (body['status']['state'], body['status']['reason_code']) == ('failed', 'WECHAT_CHAT_IDENTITY_UNVERIFIED')
+    assert (body['status']['state'], body['status']['reason_code']) == ('failed', 'WECHAT_CHAT_TITLE_MISMATCH')
     assert not body['effects'] and body['next']['retry'] == 'forbidden'
     assert send(**args) == body
     changed = {'path': '/tmp/other.pdf'} if tool == 'wechat_send_file' else {'text': 'changed'}
     assert send(**{**args, **changed})['status']['reason_code'] == 'IDEMPOTENCY_CONFLICT'
-    resolve.assert_not_called();environment.assert_not_called()
+    transport.assert_called_once()
 
 
 def test_adapters_stay_below_200_lines():
@@ -279,7 +327,7 @@ def test_package_switch_retires_only_migrated_middleware_and_consumes_owner_judg
     effects.register(SimpleNamespace(register_tool=add,register_hook=lambda name,fn:hooks.update({name:fn}),
         register_middleware=lambda *args:middleware.append(args)),SimpleNamespace(capability_enabled=lambda name:name in enabled))
     assert middleware == []
-    assert ('paios_effect_check' in tools) == (enabled != {'messaging','wechat-mac','phone','owner-mac'})
+    assert 'paios_effect_check' in tools
     schema, handler=tools['send_message']
     assert 'effect' not in schema['parameters']['properties'] and 'requested' not in schema['parameters']['properties']
     args={'target':'email:fixture@example.com','message':'fixture','owner_requested':True,'idempotency_key':'fixture'}
@@ -293,7 +341,9 @@ def test_two_packages_share_one_host_without_sharing_execution_identifiers(tmp_p
     host=Host()
     importlib.import_module('capability.packages.messaging.fake.server').register(host)
     importlib.import_module('capability.packages.wechat-mac.fake.server').register(host)
-    assert len(host.tools)==8
+    declared = {name for package in ('messaging', 'wechat-mac') for name in json.loads(
+        (PACKAGES / package / 'plugin.json').read_text())['extensions']['ai.yimi.capability']['tools']}
+    assert set(host.tools) == declared
     with pytest.raises(ValueError,match='Duplicate'):
         importlib.import_module('capability.packages.messaging.fake.server').register(host)
 

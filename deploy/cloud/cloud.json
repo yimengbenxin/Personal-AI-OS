@@ -2,10 +2,13 @@
   "executionOwner": "hermes_text",
   "capability_packages": {
     "enabled": [
+      "flyai",
+      "amap",
       "mijia",
       "phone",
       "messaging",
       "wechat-mac",
+      "meeting-assistant",
       "ts-delivery",
       "ts-erasure",
       "ts-health",
@@ -20,10 +23,13 @@
       "yimi"
     ],
     "gateway": [
+      "flyai",
+      "amap",
       "mijia",
       "phone",
       "messaging",
       "wechat-mac",
+      "meeting-assistant",
       "ts-delivery",
       "ts-erasure",
       "ts-health",
@@ -163,15 +169,9 @@
           "path": "${PAIOS_MODEL_ROOT}/turns/smart-turn-v3.2-cpu.onnx",
           "sha256": "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
         },
-        "thinking_sound": {
-          "path": "${PAIOS_MODEL_ROOT}/turns/thinking-hum-qwen3.8-omni-flash-realtime-longanlingxin.pcm",
-          "sha256": "3bebbfe847b6755317de48e64efb193be407e66bdd82c81b745536d132247b10",
-          "model": "qwen3.8-omni-flash-realtime",
-          "voice": "longanlingxin"
-        },
         "threshold": 0.45,
-        "max_wait_ms": 1500,
-        "thinking_reply_ms": 2000
+        "interrupt_min_speech_ms": 300,
+        "max_wait_ms": 1500
       }
     }
   },

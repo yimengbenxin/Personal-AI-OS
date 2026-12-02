@@ -4,12 +4,12 @@ import https from 'node:https';
 import {isIP,type TcpNetConnectOpts} from 'node:net';
 import {Readable} from 'node:stream';
 import {check} from './contracts.ts';
-import {validateModelUrl,type ModelProvider} from './model-settings-contract.ts';
+import {modelTransportScheme,validateModelUrl,type ModelProvider} from './model-settings-contract.ts';
 import {HttpsProxyAgent} from 'https-proxy-agent';
 
 /** Resolve once at the destination boundary. Every connection, including catalog pages, uses this set. */
 export async function validateModelDestination(provider:ModelProvider,allow_private_hosts?:readonly string[]):Promise<LookupAddress[]>{
-  validateModelUrl(provider.base_url,allow_private_hosts);
+  validateModelUrl(provider.base_url,allow_private_hosts,modelTransportScheme(provider.wire_protocol));
   if(provider.egress_proxy)validateModelUrl(provider.egress_proxy,allow_private_hosts);
   const host=new URL(provider.egress_proxy??provider.base_url).hostname.replace(/^\[|\]$/gu,''),family=isIP(host);
   const addresses=family?[{address:host,family}]:await dns.lookup(host,{all:true});

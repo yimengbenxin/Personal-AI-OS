@@ -1,8 +1,8 @@
-import {publishRawRecord,withRawPublication} from '../stream-archive.ts';
+import {publishRawRecord,withRawPublication} from '../memory/stream-entry.ts';
 import {randomUUID} from 'node:crypto';
 import {canonical,ContractError,check,digest,sha256,type ArchivedEvent,type ProcessedEvent} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
-import type {SessionRecordRef} from '../session-records.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
+import type {SessionRecordRef} from '../memory/archive-entry.ts';
 import type {MediaProcessResult} from './service.ts';
 import {MediaCancelledWithoutEffectError,readReusedAudio,type MediaInputRecord,type WorkerRequest} from './processing.ts';
 import {selectedAudioTimeline} from './sample-timeline.ts';

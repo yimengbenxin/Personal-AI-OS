@@ -66,24 +66,22 @@ test('configured tiering reports failures, skips overlapping ticks, and close jo
   t.mock.timers.tick(60000);await turn();assert.equal(moves,2);
 });
 
-test('unconfigured notice uses Chinese text and persisted six-hour receipts across restart',async t=>{
+test('unconfigured archive status stays operational and persists across restart',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:12*60*60*1000});
   const f=await fixture(t),messages:string[]=[];
   const connect=async(assembly:typeof f.assembly)=>assembly.runtime.watchCare(await assembly.runtime.authenticate(token),
     async(_id,text)=>{messages.push(text);return 'pending';});
   const stop=await connect(f.assembly);
   await f.assembly.runtime.archiveAlert('L5_TIERING_NOT_CONFIGURED');
-  assert.equal(messages.length,1);assert.match(messages[0]!,/冷存储尚未配置/);assert.doesNotMatch(messages[0]!,/L5_/);
+  assert.equal(messages.length,0);
   stop();await f.assembly.close();
   t.mock.timers.tick(60*60*1000);
   const restarted=f.make(),stopAgain=await connect(restarted.assembly);
   await restarted.assembly.runtime.archiveAlert('L5_TIERING_NOT_CONFIGURED');
-  assert.equal(messages.length,1);assert.equal((await restarted.storage.list('archive-alerts')).length,1);
-  assert.equal((await restarted.storage.list('archive-alert-deliveries')).length,1);
+  assert.equal(messages.length,0);assert.equal((await restarted.storage.list('archive-alerts')).length,1);
   t.mock.timers.tick(5*60*60*1000);
   await restarted.assembly.runtime.archiveAlert('L5_TIERING_NOT_CONFIGURED');
-  assert.equal(messages.length,2);assert.equal((await restarted.storage.list('archive-alerts')).length,2);
-  assert.equal((await restarted.storage.list('archive-alert-deliveries')).length,2);stopAgain();
+  assert.equal(messages.length,0);assert.equal((await restarted.storage.list('archive-alerts')).length,2);stopAgain();
 });
 
 test('the same maintenance clock resumes immediately after a pack overruns its minute',async t=>{

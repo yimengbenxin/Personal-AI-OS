@@ -1,13 +1,13 @@
-import {DurableCaptureDetached} from '../../../services/personal-aios-integration/src/archive.ts';
+import {DurableCaptureDetached} from '../../../services/personal-aios-integration/src/memory/archive-entry.ts';
 import {SourceMediaAdmissionError} from './source-media-admission.ts';
 import {SourceClockUnavailableError,sourceStorageUnavailable,type SealedSourceSpan} from './source-media-clock.ts';
-import type {UnknownClockRaw,QuarantinedOriginal} from '../../../services/personal-aios-integration/src/unknown-clock.ts';
+import type {UnknownClockRaw,QuarantinedOriginal} from '../../../services/personal-aios-integration/src/archive-admission-entry.ts';
 import { AudioStream, RoomEvent, TrackKind, TrackSource, type RemoteTrack } from '@livekit/rtc-node';
 import { randomUUID } from 'node:crypto';
 import { ReadableStream, type ReadableStreamDefaultReader, type ReadableStreamDefaultController } from 'node:stream/web';
 import { canonical, check, digest, type ArchivedEvent, type RawEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
-import type { PersonalAIOSRuntime,MediaAppendResult } from '../../../services/personal-aios-integration/src/runtime.ts';
-import type { TrackChunk } from '../../../services/personal-aios-integration/src/stream-archive.ts';
+import type { PersonalAIOSRuntime,MediaAppendResult } from '../../../services/personal-aios-integration/src/runtime-entry.ts';
+import type { TrackChunk } from '../../../services/personal-aios-integration/src/memory/stream-entry.ts';
 import type { ArchivedSourceClock, SourceSpanDeclaration } from './source-media-clock.ts';
 import { mappedRange } from '../../../services/personal-aios-integration/src/media/align.ts';
 import type { AudioRoute } from '../../../services/personal-aios-integration/src/media/audio-consumption.ts';
@@ -21,6 +21,7 @@ const VOICE_SOURCE_WAIT_MS = 3000;
 type PcmCaptureContext={credential:object;capture:Awaited<ReturnType<FormalSourceAuthority['capture']>>;revision:number};
 export interface PcmFrame {
   source_context?:PcmCaptureContext;
+  microphone_id?:string;
   captured_at_ms?:number;received_at_ms?:number;
   data: Int16Array; sampleRate: number; channels: number; samplesPerChannel: number;
 }
@@ -39,7 +40,7 @@ export type VoiceWindowPurpose = 'request' | 'voiceprint';
  * clock basis and audio consumer route never mix with ambient capture. */
 // `archived`: the next archive seq of a joined ambient lane (one archived chunk per contiguous batch run, not per frame).
 type PcmCallTrack={call_id:string;track:'pre_call_ambient'|'microphone'};
-type PcmLane = {epoch: string; eventId: string; samples: number; seq: number; archived?: number; voice?: string; purpose?: VoiceWindowPurpose;context?:number;reported?:{captured_at_ms:number;received_at_ms:number};processingGap?:boolean;admissionGap?:boolean;captureGap?:boolean};
+type PcmLane = {epoch: string; eventId: string; samples: number; seq: number; archived?: number; voice?: string; purpose?: VoiceWindowPurpose;context?:number;microphone_id?:string|undefined;reported?:{captured_at_ms:number;received_at_ms:number};processingGap?:boolean;admissionGap?:boolean;captureGap?:boolean};
 type WakePcm={context?:PcmCaptureContext;ready:Promise<void>;release?:Promise<void>;closing:boolean;call:string;seq:number;samples:number;lastEnd?:number;controller:ReadableStreamDefaultController<PcmFrame>;stream:ReadableStream<PcmFrame>};
 type ActivePcm = {track?: RemoteTrack;wire?:WakePcm; reader?: ReadableStreamDefaultReader<PcmFrame>;
   admitted?:Promise<void>; stopped: boolean; cancellation?: Promise<void>; done?: Promise<void>;
@@ -91,13 +92,13 @@ export function createFormalPcmIngress(options: {
   // Only unpublished consumer choices stay in memory; settled choices belong to AudioConsumption.
   const voiceEvents = new Map<string, VoiceWindowPurpose>();
   // Live-call consumers read every validated frame, archived or not; they never own the reader or the archive.
-  const taps = new Set<(pcm: Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>) => void|Promise<void>>();
-  const hear=(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>)=>{
+  const taps = new Set<(pcm: Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string) => void|Promise<void>>();
+  const hear=(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string)=>{
     if(tapFrames>=options.budget.max_pending_frames||tapBytes+pcm.byteLength>options.budget.max_pending_bytes){
       if(tapDroppedFrames++===0)options.onError(new Error('FORMAL_PCM_TAP_BACKPRESSURE'));return Promise.resolve();
     }
     const work:Promise<void>[]=[];
-    for(const tap of taps)try{work.push(Promise.resolve(tap(pcm,archive)).catch(error=>options.onError(error)).catch(fail));}
+    for(const tap of taps)try{work.push(Promise.resolve(tap(pcm,archive,microphone_id)).catch(error=>options.onError(error)).catch(fail));}
       catch(error){options.onError(error);}
     if(!work.length)return Promise.resolve();
     tapBytes+=pcm.byteLength;tapFrames++;
@@ -216,7 +217,7 @@ export function createFormalPcmIngress(options: {
     const failSource=(error:unknown)=>{if(generation===expected)fail(error);else options.onError(error);};
     let attachments = 0; // every reader attachment (first, after a reconnect, after a republish) is its own capture epoch
     let pausing: Promise<void> | undefined;
-    const attachReader = (makeReader:()=>ReadableStreamDefaultReader<PcmFrame>,sourceId:string,track?:RemoteTrack) => {
+    const attachReader = (makeReader:()=>ReadableStreamDefaultReader<PcmFrame>,sourceId:string,track?:RemoteTrack,microphone_id?:string) => {
       const admission=options.participant.admission;
         check(!active,'FORMAL_PCM_TRACK_ACTIVE',409);
         const reader=makeReader();
@@ -322,10 +323,14 @@ export function createFormalPcmIngress(options: {
               if (next.done || current.stopped || closed || admission?.admitted === false) break;
               const frame = next.value;receivedFrames++;
               const context=wire?(frame.source_context??initialContext):initialContext;
+              const frameMicrophone=wire?frame.microphone_id:microphone_id;
               if(wire&&current.lane!.context!==context.revision){
                 if(current.lane!.samples>0)switchLane(current,'ambient',`capture:${context.revision}`);
                 current.lane!.context=context.revision;
               }
+              if(wire&&current.lane!.samples>0&&current.lane!.microphone_id!==frameMicrophone)
+                switchLane(current,'ambient',`microphone:${total}`,'request','microphone_changed');
+              if(wire)current.lane!.microphone_id=frameMicrophone;
               check(frame.data instanceof Int16Array && frame.sampleRate === 16000 && frame.channels === 1 &&
                 Number.isSafeInteger(frame.samplesPerChannel) && frame.samplesPerChannel === frame.data.length &&
                 frame.samplesPerChannel > 0 && frame.samplesPerChannel <= (wire?1600:options.budget.max_frame_samples),
@@ -351,7 +356,7 @@ export function createFormalPcmIngress(options: {
                   const notice=options.runtime.archiveAlert('FORMAL_PCM_APPEND_BACKLOG',capture.trusted.principal_id).catch(options.onError);
                   pending.add(notice);void notice.finally(()=>pending.delete(notice));}
                 // Archive backlog drops only the archived copy; live calls still hear every frame (no archive reference).
-                void hear(frame.data);
+                void hear(frame.data,undefined,frameMicrophone);
                 continue;
               }
               const gapBefore=!!lane.captureGap;lane.captureGap=false;
@@ -364,7 +369,7 @@ export function createFormalPcmIngress(options: {
               const ordinal=total;
               frames++; queuedBytes += bytes;if(voiceFrame){voiceFrames++;voiceBytes+=bytes;}
               const completion=Promise.withResolvers<PcmArchiveSnapshot|undefined>();
-              const heard=hear(frame.data,completion.promise);
+              const heard=hear(frame.data,completion.promise,frameMicrophone);
               const acknowledged=Promise.withResolvers<void>();let released=false,sourceRaw:RawEvent|undefined;
               const admitted=()=>{if(released)return;released=true;
                 payload.fill(0);payload=Buffer.alloc(0);if(sourceRaw)sourceRaw.payload=new Uint8Array();
@@ -397,12 +402,12 @@ export function createFormalPcmIngress(options: {
                   if(error.code==='MEDIA_CLOCK_BASIS_STORAGE_UNAVAILABLE')options.onError(error);
                   const isolated:UnknownClockRaw={schema_version:'paios.event.v1',event_id:eventId,
                     device_id:source.device_id,device_type:source.device_type,captured_at:null,capture_clock_status:'unknown',
-                    source:{channel:source.channel,...(source.relay_device_id?{relay_device_id:source.relay_device_id}:{})},
+                    source:{channel:source.channel,...(frameMicrophone?{microphone_id:frameMicrophone}:{}),...(source.relay_device_id?{relay_device_id:source.relay_device_id}:{})},
                     media_type:options.span?'livekit_tracks':'audio',mime:'audio/pcm',representation:'received_decoded_sample',payload};
                   return {source,isolated};
                 }
                 const raw:RawEvent={schema_version:'paios.event.v1',event_id:eventId,device_id:source.device_id,
-                  device_type:source.device_type,...timing.metadata,source:{channel:source.channel,capture_timing:timing.capture_timing,
+                  device_type:source.device_type,...timing.metadata,source:{channel:source.channel,capture_timing:timing.capture_timing,...(frameMicrophone?{microphone_id:frameMicrophone}:{}),
                     ...(source.relay_device_id?{relay_device_id:source.relay_device_id}:{})},media_type:span?.media_type??'audio',
                   mime:'audio/pcm',representation:'received_decoded_sample',payload};
                 return {source,raw,sealedChunk};
@@ -455,12 +460,13 @@ export function createFormalPcmIngress(options: {
         pending.add(current.done);void current.done.finally(()=>pending.delete(current.done!));
     };
     const subscribed=(...args:readonly unknown[])=>{
-      const [track,publication,participant]=args as [RemoteTrack,{kind:TrackKind;source:TrackSource;sid?:string},{identity:string}];
+      const [track,publication,participant]=args as [RemoteTrack,{kind:TrackKind;source:TrackSource;sid?:string;name?:string},{identity:string}];
       if(wire||closed||generation!==expected||participant?.identity!==identity||publication?.kind!==TrackKind.KIND_AUDIO||
         publication.source!==TrackSource.SOURCE_MICROPHONE||options.participant.admission?.admitted===false)return;
       if(pausing){void pausing.then(()=>subscribed(...args)).catch(failSource);return;}
       if(active?.track===track)return;
-      try{attachReader(()=>streamFactory(track).getReader(),publication.sid??'microphone',track);}catch(error){failSource(error);}
+      const microphone_id=publication.name?.startsWith('paios-mic:')?publication.name.slice('paios-mic:'.length):undefined;
+      try{attachReader(()=>streamFactory(track).getReader(),publication.sid??'microphone',track,microphone_id);}catch(error){failSource(error);}
     };
     const disconnected = () => {void stop('room_disconnected').catch(failSource);};
     // Transient interruptions (SDK reconnect, track republish) pause the reader but keep this registration, so the
@@ -600,7 +606,7 @@ export function createFormalPcmIngress(options: {
       });
       return selected.ready;
     },
-    append:async(call:string,frame:{seq:number;captured_at_ms:number;sample_rate:16000;pcm_s16le_base64:string})=>{
+    append:async(call:string,frame:{seq:number;captured_at_ms:number;sample_rate:16000;pcm_s16le_base64:string;microphone_id?:string})=>{
       const wire=wakeInput;check(wire?.call===call&&!wire.closing&&!closed&&
         !(active?.wire===wire&&active.stopped),'WAKE_PCM_CALL_REQUIRED',409);
       check(Number.isSafeInteger(frame.seq)&&frame.seq===wire.seq,'WAKE_PCM_SEQUENCE_INVALID',409);
@@ -612,7 +618,7 @@ export function createFormalPcmIngress(options: {
         (wire.lastEnd===undefined||frame.captured_at_ms>=wire.lastEnd-1),'WAKE_PCM_CAPTURE_TIME_INVALID',422);
       check(wire.samples*2+bytes.length<=options.budget.max_pending_bytes,'WAKE_PCM_BACKPRESSURE',429);
       const data=new Int16Array(samples);for(let n=0;n<samples;n++)data[n]=bytes.readInt16LE(n*2);
-      wire.controller.enqueue({data,sampleRate:16000,channels:1,samplesPerChannel:samples,captured_at_ms:frame.captured_at_ms,received_at_ms:Date.now(),...(wire.context?{source_context:wire.context}:{})});
+      wire.controller.enqueue({data,sampleRate:16000,channels:1,samplesPerChannel:samples,captured_at_ms:frame.captured_at_ms,received_at_ms:Date.now(),...(frame.microphone_id?{microphone_id:frame.microphone_id}:{}),...(wire.context?{source_context:wire.context}:{})});
       wire.samples+=samples;wire.seq++;wire.lastEnd=frame.captured_at_ms+samples/16;
       await wire.ready;if(failure!==undefined)throw failure;
       check(active?.wire===wire&&!active.stopped,'WAKE_PCM_CALL_REQUIRED',409);
@@ -633,7 +639,7 @@ export function createFormalPcmIngress(options: {
       })();
     },
   };
-  return {voice,wake,route,finishSession,capturing:()=>!!active&&!active.stopped,tap:(listener:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>)=>void|Promise<void>)=>{taps.add(listener);return()=>{taps.delete(listener);};},onBootstrapConnected:(input:RealtimeBootstrapConnectedInput)=>{
+  return {voice,wake,route,finishSession,capturing:()=>!!active&&!active.stopped,tap:(listener:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string)=>void|Promise<void>)=>{taps.add(listener);return()=>{taps.delete(listener);};},onBootstrapConnected:(input:RealtimeBootstrapConnectedInput)=>{
       lastInput=input;
       const work=setup(input).catch(error=>{throw error instanceof Error&&/^[A-Z][A-Z0-9_]*$/.test(error.message)?error:new Error('FORMAL_PCM_SOURCE_SETUP_FAILED',{cause:error});});pending.add(work);
       void work.then(()=>pending.delete(work),()=>pending.delete(work));return work;

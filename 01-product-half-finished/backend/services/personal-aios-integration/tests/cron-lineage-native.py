@@ -16,7 +16,7 @@ inputs = json.loads(sys.stdin.read())
 set_hermes_home_override(Path(inputs["home"]))
 sys.path.insert(0, str(Path(inputs["cron"]).parents[1]))
 from personal_aios import cron, PersonalAIOSProvider
-from yimi_gateway import Gateway
+from integrations.hermes.yimi_gateway import Gateway
 current = inputs["origins"]["owner"]
 deliveries = []
 provider = PersonalAIOSProvider()

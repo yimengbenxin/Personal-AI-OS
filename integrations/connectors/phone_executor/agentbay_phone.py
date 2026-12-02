@@ -94,16 +94,18 @@ def _forget(phone):
                 _adb("disconnect", phone.serial)
 
 
-def session_exists(phone):
+def session_exists(phone, *, cleanup=True):
     """Query the exact owned session, including deletion that succeeded despite a lost response."""
     result = _client.get(phone.session_id)
     if not result.success and result.code == "InvalidMcpSession.NotFound":
-        _forget(phone)
+        if cleanup:
+            _forget(phone)
         return False
     phone._session = _check(result).session
     status = phone._session.get_status()
     if (not status.success and status.code == "InvalidMcpSession.NotFound") or (status.success and status.status == "FINISH"):
-        _forget(phone)
+        if cleanup:
+            _forget(phone)
         return False
     _check(status)
     return True
@@ -141,7 +143,7 @@ def _connect(phone, ready=False):
     _adb("-s", phone.serial, "shell", 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done', timeout=60)
 
 
-def _recorded():
+def _recorded(*, cleanup=True):
     """The session a previous lease recorded (this or an earlier process), or None once AgentBay no longer has it."""
     global _client
     if _client is None:
@@ -151,7 +153,7 @@ def _recorded():
         return None
     record = json.loads(state.read_text())
     phone = CloudPhone(record["session_id"], record.get("serial", ""))
-    if not session_exists(phone):
+    if not session_exists(phone, cleanup=cleanup):
         return None
     phone._purpose = record.get("purpose", "errand")
     phone._created_at = record.get("created_at", 0)
@@ -159,6 +161,12 @@ def _recorded():
     phone._image = record.get("image_id", "")
     phone._partial = set(record.get("partial", []))
     return phone
+
+
+def control_link():
+    """Fetch a new control URL from the exact recorded session, including while Apps are installing."""
+    phone = _recorded(cleanup=False)
+    return phone.view_url() if phone is not None else None
 
 
 def _lease(purpose, extra_budget_s=0):

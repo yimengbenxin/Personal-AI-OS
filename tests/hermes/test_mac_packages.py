@@ -1,4 +1,5 @@
 """The Mac packages preserve public identities, transports and the receipt contract offline."""
+import ast
 import importlib.util
 import json
 import os
@@ -20,13 +21,12 @@ module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 from tested_mac_package.receipts import POLICIES, convert, exception_result, mcp_result
-from tested_mac_package.package_server import create_server, selected_server
+from tested_mac_package.package_server import create_server
 
 CASES = json.loads((PACKAGE / 'tests/contract.yaml').read_text())['cases']
 SCHEMA = json.loads((ROOT / 'capability/contracts/receipt.v1.schema.json').read_text())
 validate = jsonschema.Draft202012Validator(SCHEMA, format_checker=jsonschema.FormatChecker()).validate
-PUBLIC_IDS = {'session_id': 'native-session', 'task_id': 'native-task', 'turn_id': 'native-turn',
-              'tool_call_id': 'native-call', 'api_request_id': 'native-attempt'}
+EXCLUDED_VALUE_KEYS = {'cwd', 'cwd_observed', 'hermes_timed_out', 'environment_recreated', 'is_binary', 'not_found'}
 
 
 @pytest.mark.parametrize('item', CASES, ids=lambda item: item['id'])
@@ -39,25 +39,43 @@ def test_owner_mac_result_mapping(item):
         assert body['effects'][0]['verification'] == item['expect']['verification']
     if body['status']['state'] == 'unknown':
         assert body['next']['check_with']
+    assert not ({v['key'] for v in body['values']} & EXCLUDED_VALUE_KEYS)
+    assert all(v['unit'] != '1' for v in body['values'])
     result = mcp_result(item['tool'], item['args'], item['raw'])
     assert len(result['content']) == 1 and result['content'][0]['type'] == 'text'
 
 
-@pytest.mark.parametrize('error,state', [(TimeoutError('secret'), 'unknown'), (ConnectionError('secret'), 'unknown'),
-    (RuntimeError('secret'), 'unknown'), (PermissionError('secret'), 'failed'), (ValueError('secret'), 'failed')])
-def test_exception_does_not_claim_failure_or_expose_diagnostics(error, state):
-    result = exception_result('put', error)
-    validate(result['structuredContent'])
-    assert result['structuredContent']['status']['state'] == state
-    assert 'secret' not in json.dumps(result)
+def test_contract_covers_succeeded_failed_and_unknown_for_every_tool():
+    for tool in POLICIES:
+        states = {item['expect']['state'] for item in CASES if item['tool'] == tool}
+        assert {'succeeded', 'failed', 'unknown'} <= states, (tool, states)
+
+
+def test_exception_classes_and_no_diagnostic_leakage():
+    from integrations.hermes.personal_aios.owner_mac import OwnerMacUnbound
+    cases = [
+        (ValueError('secret'), 'failed', 'MAC_ARGUMENT_INVALID', 'forbidden'),
+        (OwnerMacUnbound('OWNER_MAC_UNAVAILABLE'), 'failed', 'OWNER_MAC_UNAVAILABLE', 'forbidden'),
+        (TimeoutError('secret'), 'unknown', 'MAC_TRANSPORT_UNKNOWN', 'after_check'),
+        (ConnectionError('secret'), 'unknown', 'MAC_TRANSPORT_UNKNOWN', 'after_check'),
+        (RuntimeError('secret'), 'unknown', 'MAC_TRANSPORT_UNKNOWN', 'after_check'),
+    ]
+    for error, state, code, retry in cases:
+        result = exception_result('put', error)
+        body = result['structuredContent']
+        validate(body)
+        assert body['status'] == {'state': state, 'reason_code': code}
+        assert body['next']['retry'] == retry
+        assert 'secret' not in json.dumps(result)
 
 
 @pytest.mark.asyncio
-async def test_real_package_wraps_original_mcp_server_without_network(monkeypatch):
+async def test_package_exposes_receipt_schemas_and_handles_all_error_classes(monkeypatch):
     from contextlib import contextmanager
     from integrations.hermes.personal_aios import owner_mac
     env = Mock()
-    env.execute.return_value = {'output': '/Users/owner', 'returncode': 0}
+    env.execute.return_value = {'output': '/Users/owner', 'returncode': 0, 'cwd': '/Granted', 'cwd_observed': True,
+                                'hermes_timed_out': False, 'environment_recreated': False}
     @contextmanager
     def environment(context, device):
         assert context == CASES[0]['args']['context'] and device == ''
@@ -69,17 +87,52 @@ async def test_real_package_wraps_original_mcp_server_without_network(monkeypatc
     for tool in tools:
         assert 'effect' not in tool.input_schema['properties']
         assert 'owner_requested' in tool.input_schema['properties']
+        assert tool.input_schema['additionalProperties'] is False
+        assert tool.output_schema['$id'] == 'urn:yimi:capability:receipt:1'
     result = await server.call_tool('exec', {**CASES[0]['args'], 'owner_requested': True})
     validate(result.structured_content)
     assert result.structured_content['status']['state'] == 'succeeded'
+    assert result.structured_content['effects'][0]['verification'] == 'verified'
+    assert not ({v['key'] for v in result.structured_content['values']} & EXCLUDED_VALUE_KEYS)
     env.execute.assert_called_once_with('pwd', cwd='', timeout=60, bounded_capture=True)
+
+    # Invalid argument -> failed / MAC_ARGUMENT_INVALID / forbidden
+    bad = await server.call_tool('exec', {**CASES[0]['args'], 'timeout': 0})
+    assert bad.structured_content['status'] == {'state': 'failed', 'reason_code': 'MAC_ARGUMENT_INVALID'}
+    assert bad.structured_content['next']['retry'] == 'forbidden'
+
+    # hermes_timed_out -> unknown / MAC_TRANSPORT_UNKNOWN / after_check
+    env.execute.return_value = {'output': 'partial', 'returncode': 0, 'hermes_timed_out': True}
+    timed = await server.call_tool('exec', CASES[0]['args'])
+    assert timed.structured_content['status'] == {'state': 'unknown', 'reason_code': 'MAC_TRANSPORT_UNKNOWN'}
+    assert timed.structured_content['next']['retry'] == 'after_check'
+    assert timed.structured_content['effects'][0]['verification'] == 'not_verified'
+
+    # OwnerMacUnbound -> failed / <code> / forbidden
+    @contextmanager
+    def unbound(context, device):
+        raise owner_mac.OwnerMacUnbound('OWNER_MAC_PAUSED')
+        yield
+    monkeypatch.setattr(owner_mac, 'environment', unbound)
+    refused = await server.call_tool('exec', CASES[0]['args'])
+    assert refused.structured_content['status'] == {'state': 'failed', 'reason_code': 'OWNER_MAC_PAUSED'}
+    assert refused.structured_content['next']['retry'] == 'forbidden'
+
+    # Transport connection failure -> unknown / MAC_TRANSPORT_UNKNOWN / after_check
+    @contextmanager
+    def disconnected(context, device):
+        raise ConnectionError('dropped')
+        yield
+    monkeypatch.setattr(owner_mac, 'environment', disconnected)
+    lost = await server.call_tool('exec', CASES[0]['args'])
+    assert lost.structured_content['status'] == {'state': 'unknown', 'reason_code': 'MAC_TRANSPORT_UNKNOWN'}
+    assert lost.structured_content['next']['retry'] == 'after_check'
 
 
 @pytest.mark.asyncio
 async def test_native_computer_transport_gets_bound_context_and_no_model_effect():
-    from integrations.hermes.personal_aios.owner_mac import create_server as legacy_server
     computer = Mock(return_value={'ok': True, 'verified': False})
-    server = create_server(legacy=legacy_server(), computer=computer)
+    server = create_server(computer=computer)
     args = {**CASES[5]['args'], 'action': 'click', 'owner_requested': True}
     result = await server.call_tool('computer_use', args)
     assert result.structured_content['status']['state'] == 'unknown'
@@ -87,7 +140,8 @@ async def test_native_computer_transport_gets_bound_context_and_no_model_effect(
     assert computer.call_args.kwargs == {'session_id': 'session', 'tool_call_id': 'call'}
     computer.reset_mock()
     denied = await server.call_tool('computer_use', {**args, 'effect': {'kind': 'payment'}})
-    assert denied.structured_content['status']['state'] == 'failed'
+    assert denied.structured_content['status'] == {'state': 'failed', 'reason_code': 'MAC_ARGUMENT_INVALID'}
+    assert denied.structured_content['next']['retry'] == 'forbidden'
     computer.assert_not_called()
 
 
@@ -106,55 +160,24 @@ def test_desktop_manifest_identities_match_the_public_wire_catalog():
     assert set(manifest['tools']) == {tool['name'] for tool in wire}
 
 
-@pytest.mark.parametrize('scope', ['owner', 'guest', 'care', 'build'])
-def test_owner_mac_binding_uses_the_platform_context_for_every_package_tool(scope):
-    from integrations.hermes.personal_aios import owner_mac_tools
-    context = {'run_id': 'admitted-run', 'session_id': PUBLIC_IDS['session_id'],
-               'tool_call_id': PUBLIC_IDS['tool_call_id']}
-    calls = []
-    provider = SimpleNamespace(capability_tools=(), owner_mac_enabled=False,
-        _gateway_request=lambda operation, body: calls.append((operation, body)) or {
-            'context': context, 'scope': scope, 'grant_toolsets': [], 'is_child': False})
-    ctx = SimpleNamespace(register_hook=Mock(), register_tool=Mock())
-    owner_mac_tools.register(ctx, provider)
-    bind = ctx.register_hook.call_args.args[1]
-    args = {'context': {'run_id': 'spoof'}}
-    for name in POLICIES:
-        old = 'computer_use' if name == 'computer_use' else 'mcp__owner_mac__' + name
-        new = 'mcp__owner_mac__' + name
-        before = bind(old, args, **PUBLIC_IDS)
-        after = bind(new, args, **PUBLIC_IDS)
-        assert after == before
-        assert after['action'] == 'modify'
-        assert after['args']['context'] == context
-    assert calls == [('tool-context', PUBLIC_IDS)] * (2 * len(POLICIES))
-
-
-def test_catalog_enabled_computer_package_closes_the_legacy_bypass():
-    from integrations.hermes.personal_aios import owner_mac_tools
-    ctx = Mock()
-    provider = SimpleNamespace(owner_mac_enabled=True, capability_tools={'mcp__owner_mac__computer_use'})
-    owner_mac_tools.register(ctx, provider)
-    assert not ctx.register_tool.called
-    hook = ctx.register_hook.call_args.args[1]
-    assert hook('computer_use', {})['action'] == 'block'
-
-
-@pytest.mark.asyncio
-async def test_owner_mac_catalog_off_keeps_the_original_five_tools_and_raw_result(monkeypatch):
-    from contextlib import contextmanager
-    from integrations.hermes.personal_aios import owner_mac
-    @contextmanager
-    def environment(context, device):
-        yield SimpleNamespace(execute=lambda *args, **kwargs: {'returncode': 0, 'output': '/Users/owner'})
-    monkeypatch.setattr(owner_mac, 'environment', environment)
-    old = selected_server(set())
-    assert {tool.name for tool in await old.list_tools()} == set(POLICIES) - {'computer_use'}
-    result = await old.call_tool('exec', CASES[0]['args'])
-    assert json.loads(result.content[0].text) == {'returncode': 0, 'output': '/Users/owner'}
-    current = selected_server({'mcp__owner_mac__computer_use'})
-    assert {tool.name for tool in await current.list_tools()} == set(POLICIES)
-    assert (await current.call_tool('exec', CASES[0]['args'])).structured_content['receipt'] == 1
+def test_owner_mac_package_server_imports_only_connection_module_public_interface():
+    allowed = {
+        'integrations.hermes.personal_aios.owner_mac': {'resolve', 'prepare_ssh', 'environment', 'SshTarget', 'OwnerMacUnbound'},
+        'integrations.hermes.personal_aios.owner_mac_computer': {'execute'},
+    }
+    for path in sorted((PACKAGE / 'server').glob('*.py')) + sorted((PACKAGE / 'fake').glob('*.py')):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith('integrations.hermes.personal_aios'), (path, alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('integrations.hermes.personal_aios'):
+                assert node.module in allowed, (path, node.module)
+                imported = {alias.name for alias in node.names}
+                assert imported <= allowed[node.module], (path, node.module, imported)
+    import tested_mac_package.package_server as package_server
+    assert not hasattr(package_server, 'selected_server')
+    assert not (ROOT / 'integrations/hermes/personal_aios/owner_mac_tools.py').exists()
 
 
 def test_package_imports_work_under_hermes_nonstandard_provider_namespace(monkeypatch):
@@ -198,6 +221,8 @@ def test_fake_stdio_package_has_the_same_tools_and_valid_receipts(name, command)
         child.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\n');child.stdin.flush()
         tools = request('tools/list', {}, 1)['tools']
         assert {tool['name'] for tool in tools} == {item['tool'] for item in cases}
+        if name == 'owner-mac':
+            assert all(tool['outputSchema']['$id'] == 'urn:yimi:capability:receipt:1' for tool in tools)
         for number, tool in enumerate(tools, 2):
             fixture = next(item for item in cases if item['tool'] == tool['name'])
             result = request('tools/call', {'name': tool['name'], 'arguments': fixture['args']}, number)

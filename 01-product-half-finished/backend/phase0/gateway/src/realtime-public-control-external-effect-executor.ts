@@ -5,7 +5,7 @@ import type {
   RealtimeExternalEffectExecutor,
   RealtimeMediaCleanupStage,
   RealtimeMediaStopIntent,
-} from "../../../services/platform-data/src/realtime-external-effect-coordinator.ts";
+} from "../../../services/platform-data/src/realtime-external-effect-entry.ts";
 
 const MEDIA_STAGES = [
   "tracks_unpublished",

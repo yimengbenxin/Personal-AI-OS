@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
@@ -41,19 +42,19 @@ async function fixture(t: test.TestContext, role = 'owner') {
     captured_at: new Date().toISOString(), source: {channel: source.channel}, media_type: role === 'owner' ? 'text' : 'app_event',
     mime: role === 'owner' ? 'text/plain;charset=utf-8' : 'application/json', representation: 'uploaded_original',
     payload: Buffer.from(request)}, source, 'session', role === 'owner');
-  for (let i = 0; !admission.find('run', 'session') && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  await waitForCondition(()=>Boolean(admission.find('run', 'session')));
   assert.ok(admission.find('run', 'session'));
   const entry=admission.find('run','session')!;const profile=entry.native_binding.profile;
   await admission.observeHook({hook:'pre_llm_call',payload:{session_id:run.session_id,task_id:'root',turn_id:'root-turn',
-    user_message:nativeSubmission(native,'run').input}},profile);
+    input_sha256:sha256(nativeSubmission(native,'run').input)}},profile);
   await admission.observeHook({hook:'subagent_start',payload:{parent_session_id:run.session_id,parent_turn_id:'root-turn',
     parent_subagent_id:'root',child_session_id:'execution-session',child_subagent_id:'child'}},profile);
   await admission.observeHook({hook:'pre_llm_call',payload:{session_id:'execution-session',task_id:'child',turn_id:'turn',
-    user_message:'Apply the admitted personality request'}},profile);
+    input_sha256:sha256('Apply the admitted personality request')}},profile);
   const host = createTSMcpHost(runtime, () => runtime.capabilityGateway.tools as ReadonlyMap<string, TSHostTool>, 262144);
   const wire = (args: Record<string, unknown>, id: string) => ({tool_name: 'mcp__platform_ts__paios_personality_zone',
     args, api_request_id: 'run', session_id: 'execution-session', task_id: 'child', tool_call_id: id, turn_id: 'turn', middleware_trace: []});
-  return {runtime, host, storage, root, wire, releaseChecks: () => releaseChecks,
+  return {runtime, host, storage, root, wire, entry, releaseChecks: () => releaseChecks,
     capabilityCall:(operation:'decide'|'receipt'|'observe',body:unknown)=>runtime.capabilityCall(operation,body,profile)};
 }
 
@@ -62,13 +63,16 @@ test('admitted self_change → existing authority → shared MCP → platform st
   const call = f.wire({action: 'apply', expected_version: 0, content, _context: {run_id: 'forged'}}, 'change');
   const decision = await f.capabilityCall('decide', call) as any;
   assert.equal(decision.action, 'modify');
-  assert.deepEqual(decision.args._context, {run_id: 'run', session_id: 'session', tool_call_id: 'change'});
+  const hook={session_id:'execution-session',task_id:'child',turn_id:'turn',profile:'default'};
+  assert.deepEqual(decision.args._context, {principal_id:'owner',profile:'default',run_id:'run',child_id:'child',task_id:'child',
+    tool_call_id:'change',tool_name:call.tool_name,lineage:['child'],source_lineage:[{processed_event_id:f.entry.d.processed_event_id,
+      raw_ref:f.entry.d.raw_ref}],session_id:'session',hook_call:hook,native_call:hook});
   const packet = await f.host.callTool('paios_personality_zone', decision.args);
   assert.equal(packet.structuredContent.status.state, 'succeeded');
   const {middleware_trace: _trace, ...resultCall} = call;
   const view = await f.capabilityCall('receipt', {...resultCall, args: decision.args, result: packet,
     duration_ms: 1, status: 'succeeded', error_type: null, error_message: null}) as any;
-  assert.match(view.model_view, /self_change|personality/);
+  assert.equal(view.model_view, null);
   const rows = await f.runtime.capabilityGateway.ledger.current({principal_id: 'owner', run_id: 'run'});
   assert.equal(rows[0]!.receipt.effects[0]!.kind, 'self_change');
   assert.equal(rows[0]!.receipt.content.find(row => row.key === 'personality.diff')!.provenance, 'computed');

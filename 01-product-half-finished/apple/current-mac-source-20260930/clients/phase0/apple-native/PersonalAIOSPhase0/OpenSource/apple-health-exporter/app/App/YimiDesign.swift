@@ -301,11 +301,6 @@ struct WaveBars: View {
     }
 }
 
-/// mm:ss for call and task clocks.
-func yimiClock(_ seconds: Int) -> String {
-    String(format: "%02d:%02d", max(0, seconds) / 60, max(0, seconds) % 60)
-}
-
 #if !os(watchOS)
 /// mm:ss since the call started, ticking once a second.
 struct CallClock: View {
@@ -326,7 +321,7 @@ struct YimiCallSectionHeader: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "phone.fill").foregroundStyle(Yimi.klein)
-            Text(live ? "通话中" : section.resumed ? "通话继续" : "语音通话")
+            Text(section.title(live: live))
                 .fontWeight(.semibold).foregroundStyle(Yimi.ink)
             Text(section.deviceName(localDevice: localDevice)).foregroundStyle(Yimi.ink2)
             Spacer(minLength: 4)

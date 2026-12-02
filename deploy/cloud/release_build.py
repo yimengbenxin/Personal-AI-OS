@@ -16,6 +16,7 @@ import sys
 import time
 
 import release_source
+import suite_list
 from watchdog_platform import atomic_write
 
 ROLES = ('gateway', 'hermes', 'front', 'workshop', 'watchdog')
@@ -32,20 +33,37 @@ NODE_TEST = 'node --test --test-concurrency=1 --test-reporter=spec'
 NATIVE_GATEWAY = ('mac-product-provision-config', 'self-mcp')
 NATIVE_INTEGRATION = ('cron-lineage', 'native-producer-contract', 'standing-watch', 'voiceprint-authority')
 CARE_NATIVE = '^legacy care run tools retain native isolation across provider HTTP$'
+LISTED = suite_list.load()['suites']
+
+
+def workdir(name):
+    return '/opt/paios/' + LISTED[name]['dir']
+
+
+def node_command(name, split=(), flags=''):
+    """The list's glob for a Node suite as one extglob, minus the files that run in the Hermes image instead."""
+    spec = LISTED[name]
+    stems = [Path(g).name.removesuffix('.test.ts') for g in spec.get('exclude', [])] + list(split)
+    files = spec['include'][0].replace('*', '!(' + '|'.join(stems) + ')', 1) if stems else spec['include'][0]
+    return ' '.join(filter(None, [NODE_TEST, *spec.get('node_args', []), flags, files]))
+
+
+# Which suites run in this release image, and how, is this file's; which tests a suite holds is the list's
+# (deploy/cloud/test-suites.json). A listed suite is either here or carries `not_in_release` with its reason.
 # Cross-native consumers run with Hermes Python and the exact gateway backend; ordinary JS keeps shipped Node 24.
 SUITES = {
-    'gateway': ('gateway', BACKEND + '/phase0/gateway', NODE_TEST + ' tests/!(' + '|'.join(NATIVE_GATEWAY) + ').test.ts'),
-    'integration': ('gateway', BACKEND + '/services/personal-aios-integration',
-                    NODE_TEST + " --test-skip-pattern='" + CARE_NATIVE + "' tests/!(" + '|'.join(NATIVE_INTEGRATION) + ').test.ts'),
-    'platform-data': ('gateway', BACKEND + '/services/platform-data',
-                      'node --test --test-concurrency=1 --test-reporter=spec --experimental-strip-types tests/!(*integration).test.ts'),
-    'native-gateway': ('hermes', BACKEND + '/phase0/gateway', NODE_TEST + ' ' + ' '.join('tests/' + name + '.test.ts' for name in NATIVE_GATEWAY)),
-    'native-integration': ('hermes', BACKEND + '/services/personal-aios-integration',
+    'gateway': ('gateway', workdir('gateway'), node_command('gateway', NATIVE_GATEWAY)),
+    'integration': ('gateway', workdir('integration'),
+                    node_command('integration', NATIVE_INTEGRATION, "--test-skip-pattern='" + CARE_NATIVE + "'")),
+    'platform-data': ('gateway', workdir('platform-data'), node_command('platform-data')),
+    'native-gateway': ('hermes', workdir('gateway'), NODE_TEST + ' ' + ' '.join('tests/' + name + '.test.ts' for name in NATIVE_GATEWAY)),
+    'native-integration': ('hermes', workdir('integration'),
                            'status=0; ' + NODE_TEST + ' ' + ' '.join('tests/' + name + '.test.ts' for name in NATIVE_INTEGRATION)
                            + ' || status=$?; ' + NODE_TEST + " --test-name-pattern='" + CARE_NATIVE
                            + "' tests/server.test.ts || status=$?; exit \"$status\""),
     'hermes': ('hermes', '/opt/paios', 'PYTHONPATH=/opt/release-pytest:/opt/hermes /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider tests/hermes/'),
-    'executor': ('hermes', '/opt/paios/integrations/connectors/phone_executor', '/opt/paios-phone/bin/python -m unittest discover -p "test_*.py"'),
+    'executor': ('hermes', workdir('executor'),
+                 '/opt/paios-phone/bin/python -m unittest discover -p "' + LISTED['executor']['include'][0] + '"'),
 }
 FAILURE_NAMES = [re.compile(p, re.M) for p in (r'^\s*✖ (.+?) \(\d[\d.]*m?s\)$', r'^(?:FAILED|ERROR) (\S+)', r'^(?:FAIL|ERROR): (\S+ \(\S+\))')]
 

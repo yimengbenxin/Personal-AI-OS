@@ -10,7 +10,10 @@ def recorded(run, args, receipt, field):
         result = run(args, capture_output=True)
     except subprocess.CalledProcessError as error:
         if error.stdout:
-            receipt[field] = json.loads(error.stdout)
+            try:
+                receipt[field] = json.loads(error.stdout)
+            except json.JSONDecodeError:
+                pass
         raise
     if result.stdout:
         receipt[field] = json.loads(result.stdout)
@@ -37,11 +40,47 @@ def project_rollback(host, source, target, receipt):
              receipt, 'memory_projection')
 
 
-def timeline_contract(release):
+def release_contract(release):
     path = Path(release) / 'deploy/cloud/release-contract.json'
-    if not path.is_file():
-        return None
-    contract = json.loads(path.read_text())
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def accepted_commit(release):
+    path = Path(release) / '.release/accepted.json'
+    return json.loads(path.read_text()).get('commit') if path.is_file() else None
+
+
+def boundary_transition(source, target, source_commit=None):
+    """One boundary authority for switch, manual rollback and the independent watchdog."""
+    before, after = release_contract(source), release_contract(target)
+    source_gen, target_gen = before.get('generation', 0), after.get('generation', 0)
+    first, second = (before, after) if source_gen <= target_gen else (after, before)
+    union = {}
+    for contract in (first, second):
+        for item in contract.get('boundaries', []):
+            union[item['id']] = item
+    boundaries = sorted(union.values(), key=lambda item: (item['at'], item['id']))
+    crossed = [item for item in boundaries if source_gen < item['at'] <= target_gen]
+    reverted = [item for item in boundaries if target_gen < item['at'] <= source_gen]
+    if any(item.get('blocks_direct_rollback') for item in reverted):
+        raise RuntimeError('DIRECT_ROLLBACK_REQUIRES_RECONCILIATION')
+    required_source_commit = None
+    for item in crossed:
+        expected = item.get('requires_source_commit')
+        if expected is not None:
+            if source_commit != expected:
+                raise RuntimeError('RELEASE_BOUNDARY_SOURCE_REQUIRED: ' + item['id'])
+            required_source_commit = expected
+    return {
+        'crossed': [item['id'] for item in crossed],
+        'reverted': [item['id'] for item in reverted],
+        'rollback_blocked': any(item.get('blocks_direct_rollback') for item in crossed),
+        'required_source_commit': required_source_commit,
+    }
+
+
+def timeline_contract(release):
+    contract = release_contract(release)
     if contract.get('forward_only'):
         return contract['store_backup']
     return None

@@ -2,9 +2,9 @@ import {DatabaseSync,type SQLInputValue} from 'node:sqlite';
 import {chmodSync,closeSync,existsSync,lstatSync,mkdirSync,openSync} from 'node:fs';
 import {isAbsolute,join} from 'node:path';
 import {check,digest,isIdentifier} from '../contracts.ts';
-import {configureSqlite} from '../owner-db.ts';
+import {configureSqlite} from '../memory/owner-db-entry.ts';
 import {SOUND_EVENTS,SPEECH_EMOTIONS,type SoundEvent,type SpeechEmotion,parseSpeakerLabel} from '../voiceprint/contracts.ts';
-import {resetOwnerDatabase,resetRowCounts} from '../owner-db.ts';
+import {resetOwnerDatabase,resetRowCounts} from '../memory/owner-db-entry.ts';
 
 /** Ambient lane policy. Conversations split at a silence gap. After a wake word the request is the same speaker's
  *  consecutive utterances (starting within `request_follow_ms` when the wake word was said alone) until a pause of

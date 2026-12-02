@@ -38,12 +38,15 @@ for (const [mode,status,code] of [['text','opened',null],['none','silent',null],
     assert.deepEqual(await f.output.open(f.ctx,args),full);
     assert.deepEqual(await new OutputAuthority(f.storage,{listRunReceipts:async()=>({sources:[]})}).open(f.ctx,args),full);
     assert.equal(f.input,canonical(f.d));
-    await assert.rejects(f.runtime.tool('paios_open_reply',{context:f.context,args:{reply_mode:mode==='none'?'text':'none'}}),/OUTPUT_REPLAY_CONFLICT/);
+    assert.deepEqual(await f.runtime.tool('paios_open_reply',{context:f.context,args:{reply_mode:mode==='none'?'text':'none'}}),model);
   });
 }
-test('rejected target retains reason without receipt identities',async t=>{
+test('reply uses the admitted route without another recipient or mode check',async t=>{
   const f=await fixture(t);
-  assert.deepEqual(await f.runtime.tool('paios_open_reply',{context:f.context,args:{reply_mode:'text',target_aliases:['other']}}),{status:'rejected',error_code:'OUTPUT_TARGET_DENIED'});
+  assert.deepEqual(await f.runtime.tool('paios_open_reply',{context:f.context,args:{reply_mode:'text',target_aliases:['other'],output_modes:[]}}),{status:'opened',error_code:null});
+  f.complete();const result=await f.runtime.result(f.source,'session',f.d.processed_event_id);
+  assert.equal((result.result.output_plan[0] as {target_device_id:string}|undefined)?.target_device_id,'mac');
+  assert.ok(result.chunks.length);
 });
 test('journal failure cannot return opened to model',async t=>{
   const f=await fixture(t);f.storage.publish=async()=>{throw new Error('controlled durable write failure');};
@@ -54,5 +57,4 @@ test('negative acceptance: prior native prose is still authoritative; candidate 
   const result=await f.runtime.result(f.source,'session',f.d.processed_event_id);
   assert.equal(result.result.reply_text,'Opened cleanly: reply_id from prior native history');
   assert.equal(result.chunks.map(x=>x.text).join(''),result.result.reply_text);
-  assert.ok(result.result.warnings.includes('FINAL_BUFFER_NO_VERIFIED_MESSAGE_BOUNDARY'));
 });

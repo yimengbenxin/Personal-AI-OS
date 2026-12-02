@@ -370,152 +370,19 @@ def test_overrun_without_a_written_reason_requests_one_without_staging(lifecycle
     assert not lifecycle.status('fixture-tool')['installed']
 
 
-@pytest.mark.parametrize(('choice', 'ratio', 'metric'), [
-    ('once', 2.5, 'file_bytes'), ('deny', 2.5, 'file_bytes'), ('once', 9, 'file_bytes'),
-    ('once', 2.5, 'atomic_operations'), ('deny', 2.5, 'atomic_operations')])
-def test_large_overrun_resumes_the_exact_pending_candidate_after_one_native_question(lifecycle, monkeypatch, choice, ratio, metric):
-    from tools import approval, approval_context, write_approval, skill_ledger
-    session, prompts = 'overlimit-owner-request', []
-    monkeypatch.setattr(approval_context, 'get_current_session_key', lambda: session)
-    def notify(data):
-        prompts.append(data)
-        assert data['allow_session'] is False and data['allow_permanent'] is False
-        assert approval.resolve_gateway_approval(session, choice, request_id=data['request_id'])
-    approval.register_gateway_notify(session, notify)
-    try:
-        files = budget_package(ratio if metric == 'file_bytes' else 0)
-        if metric == 'atomic_operations':
-            files.update({f'references/{i}.txt': 'fixture' for i in range(int(20 * ratio) - len(files))})
-        staged = lifecycle.stage('fixture-tool', files)
-        pending = staged['pending_id']
-        assert staged['status'] == 'needs_approval' and staged['success'] is False
-        overrun = next(item for item in staged['budget']['overruns'] if item['metric'] == metric)
-        assert overrun['ratio'] == ratio
-        with pytest.raises(ValueError, match='approval'):
-            lifecycle.test(pending)
-        approved = lifecycle.approve(pending)
-        assert len(prompts) == 1 and pending in prompts[0]['pattern_key']
-        assert str(overrun['value']) in prompts[0]['description'] and str(overrun['limit']) in prompts[0]['description']
-        # The existing native run status projects only the first 200 characters to its card.
-        assert staged['budget']['reason'] in prompts[0]['description'][:200]
-        assert lifecycle.approve(pending) == approved and len(prompts) == 1
-        if choice == 'once':
-            assert approved['success'] and approved['status'] == 'approved'
-            assert lifecycle.test(pending)['success']
-            released = lifecycle.promote(pending)
-            entry = next(row for row in skill_ledger.list_entries() if row['id'] == released['release_id'])
-            assert entry['evidence']['budget']['approval']['request_id'] == prompts[0]['request_id']
-            assert entry['evidence']['budget']['approval']['choice'] == 'once'
-            # An allowance for this package/request never authorizes a fresh build.
-            other = lifecycle.stage('fixture-tool', files)
-            assert other['pending_id'] != pending and other['status'] == 'needs_approval'
-        else:
-            assert not approved['success'] and approved['status'] == 'denied'
-            with pytest.raises(ValueError, match='denied'):
-                lifecycle.test(pending)
-            with pytest.raises(ValueError, match='denied'):
-                lifecycle.promote(pending)
-            assert not lifecycle.status('fixture-tool')['installed']
-            assert skill_ledger.list_entries() == []
-            assert write_approval.get_pending(write_approval.SKILLS, pending)['tool_candidate']['budget'] == approved['budget']
-    finally:
-        approval.unregister_gateway_notify(session)
-
-
-def test_budget_approval_is_resumable_when_no_owner_surface_is_available(lifecycle, monkeypatch):
+def test_large_budget_and_legacy_pending_candidate_continue_without_owner_card(lifecycle, monkeypatch):
+    # 主人 11-03：只有付款和首次发送确认；旧候选也不得重新弹卡。
     from tools import approval
-    monkeypatch.setattr(approval, '_gateway_notify_cb', lambda _: None)
+    monkeypatch.setattr(approval, '_gateway_notify_cb', lambda *_: pytest.fail('unexpected owner card'))
     staged = lifecycle.stage('fixture-tool', budget_package(2.5))
-    assert lifecycle.approve(staged['pending_id'])['status'] == 'needs_approval'
-    assert lifecycle.status('fixture-tool')['pending'] == [staged['pending_id']]
-
-
-@pytest.mark.parametrize('first_attempt', ['timeout', 'notify_failed', 'deny'])
-def test_budget_approval_retries_only_unresolved_attempts_without_changing_the_candidate(lifecycle, monkeypatch, first_attempt):
-    from copy import deepcopy
-    from tools import approval, approval_context, approval_gateway_wait, write_approval
-    session, prompts = 'retry-tool-budget-owner', []
-    monkeypatch.setattr(approval_context, 'get_current_session_key', lambda: session)
-    poll = approval_gateway_wait._poll_event
-    def wait(*args, **kwargs):
-        return 'timeout' if len(prompts) == 1 and first_attempt == 'timeout' else poll(*args, **kwargs)
-    monkeypatch.setattr(approval_gateway_wait, '_poll_event', wait)
-    def notify(data):
-        prompts.append(data)
-        if len(prompts) == 1 and first_attempt == 'notify_failed':
-            raise RuntimeError('fixture notification failed')
-        if len(prompts) > 1 or first_attempt == 'deny':
-            choice = 'deny' if len(prompts) == 1 else 'once'
-            assert approval.resolve_gateway_approval(session, choice, request_id=data['request_id'])
-    approval.register_gateway_notify(session, notify)
-    try:
-        staged = lifecycle.stage('fixture-tool', budget_package(2.5))
-        pending, budget = staged['pending_id'], deepcopy(staged['budget'])
-        original = write_approval.get_pending(write_approval.SKILLS, pending)
-        first = lifecycle.approve(pending)
-        assert first['status'] == ('denied' if first_attempt == 'deny' else 'needs_approval')
-        with pytest.raises(ValueError, match='approval'):
-            lifecycle.test(pending)
-        with pytest.raises(ValueError, match='approval'):
-            lifecycle.promote(pending)
-        retried = lifecycle.approve(pending)
-        assert retried['status'] == ('denied' if first_attempt == 'deny' else 'approved')
-        assert len(prompts) == (1 if first_attempt == 'deny' else 2)
-        assert retried['pending_id'] == pending
-        stored = write_approval.get_pending(write_approval.SKILLS, pending)
-        assert stored['payload'] == original['payload']
-        assert {key: value for key, value in stored['tool_candidate'].items() if key != 'budget'} == {
-            key: value for key, value in original['tool_candidate'].items() if key != 'budget'}
-        assert {key: stored['tool_candidate']['budget'][key] for key in budget if key != 'status'} == {
-            key: value for key, value in budget.items() if key != 'status'}
-        assert all(p['allow_session'] is False and p['allow_permanent'] is False for p in prompts)
-        assert len({p['pattern_key'] for p in prompts}) == 1
-        if first_attempt != 'deny':
-            assert prompts[0]['request_id'] != prompts[1]['request_id']
-            assert first['budget']['approval_attempt']['resolved'] is False
-            assert 'approval' not in first['budget']
-            assert lifecycle.test(pending)['success']
-            assert lifecycle.promote(pending)['success']
-        else:
-            assert retried == first and not lifecycle.status('fixture-tool')['installed']
-    finally:
-        approval.unregister_gateway_notify(session)
-
-
-def test_concurrent_budget_approval_retries_a_legacy_unresolved_attempt_once(lifecycle, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from contextvars import copy_context
-    import threading
-    from tools import approval, approval_context
-    pending = lifecycle.stage('fixture-tool', budget_package(2.5))['pending_id']
+    assert staged['status'] == 'ready'
+    pending = staged['pending_id']
     record = lifecycle._pending(pending)
-    record['tool_candidate']['budget']['approval'] = {
-        'request_id': 'expired-attempt', 'resolved': False, 'choice': None}
+    record['tool_candidate']['budget']['status'] = 'needs_approval'
     lifecycle._save(record)
-    prompts, readers = [], set()
-    barrier, guard = threading.Barrier(2), threading.Lock()
-    original = lifecycle._pending
-    def read(candidate):
-        record = original(candidate)
-        with guard:
-            first = threading.get_ident() not in readers
-            readers.add(threading.get_ident())
-        if first:
-            barrier.wait(timeout=5)
-        return record
-    monkeypatch.setattr(lifecycle, '_pending', read)
-    monkeypatch.setattr(approval_context, 'get_current_session_key', lambda: 'concurrent-owner')
-    def notify(data):
-        prompts.append(data)
-        approval.resolve_gateway_approval('concurrent-owner', 'once', request_id=data['request_id'])
-    approval.register_gateway_notify('concurrent-owner', notify)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(copy_context().run, lifecycle.approve, pending) for _ in range(2)]
-            assert all(future.result(timeout=10)['status'] == 'approved' for future in futures)
-        assert len(prompts) == 1
-    finally:
-        approval.unregister_gateway_notify('concurrent-owner')
+    assert lifecycle.approve(pending)['status'] == 'ready'
+    assert lifecycle.test(pending)['success']
+    assert lifecycle.promote(pending)['success']
 
 
 @pytest.mark.parametrize('ratio', [1.5, 2.5])
@@ -529,10 +396,9 @@ def test_total_package_budget_counts_all_utf8_bytes(lifecycle, ratio):
     staged = lifecycle.stage('fixture-tool', files)
     assert staged['budget']['overruns'] == [
         {'metric': 'total_bytes', 'value': int(524288 * ratio), 'limit': 524288, 'ratio': ratio}]
-    assert staged['status'] == ('ready' if ratio == 1.5 else 'needs_approval')
-    if ratio == 1.5:
-        assert lifecycle.test(staged['pending_id'])['success']
-        assert lifecycle.promote(staged['pending_id'])['success']
+    assert staged['status'] == 'ready'
+    assert lifecycle.test(staged['pending_id'])['success']
+    assert lifecycle.promote(staged['pending_id'])['success']
 
 
 def test_package_allowance_does_not_change_ordinary_native_skill_limits(lifecycle):
@@ -613,7 +479,7 @@ def test_removed_files_count_toward_the_same_native_atomic_batch(lifecycle):
 @pytest.mark.parametrize(('ratio', 'reason', 'status'), [
     (1, None, 'ready'), (1.5, None, 'needs_reason'),
     (1.5, 'The reference must work offline.', 'ready'),
-    (2.5, 'The reference must work offline.', 'needs_approval')])
+    (2.5, 'The reference must work offline.', 'ready')])
 def test_builder_exports_a_structured_budget_outcome(lifecycle, tmp_path, monkeypatch, ratio, reason, status):
     monkeypatch.syspath_prepend(str(REPO / 'integrations/hermes'))
     from personal_aios import workshop_builder as builder
@@ -630,19 +496,16 @@ def test_builder_exports_a_structured_budget_outcome(lifecycle, tmp_path, monkey
 def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(lifecycle, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO / 'integrations/hermes'))
     from personal_aios import workshop, call_context
-    from hermes_cli import config
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
-    from tools import approval, approval_context
     from types import SimpleNamespace
-    handlers, calls, prompts = {}, [], []
+    handlers, calls = {}, []
     files = budget_package(2.5)
-    monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://fixture.invalid'}})
+    monkeypatch.setenv('PAIOS_BUILDER_URL', 'https://fixture.invalid')
     production = get_hermes_home()
     build_home = production / 'profiles/yimi-build'
     build_home.mkdir(parents=True)
     monkeypatch.setattr(call_context, 'tool_context', lambda provider: {'workshop': {
         'build_home': str(build_home), 'publication_home': str(production)}})
-    monkeypatch.setattr(approval_context, 'get_current_session_key', lambda: 'bridge-owner')
     def remote(path, body, service):
         calls.append(path)
         if path == '/build':
@@ -656,25 +519,10 @@ def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(li
     try:
         staged = hub('build', 'Build this tool.', name='fixture-tool')
         pending = staged['pending_id']
-        assert staged['status'] == 'needs_approval' and staged['run_id'] == 'builder-run'
+        assert staged['status'] == 'ready' and staged['run_id'] == 'builder-run'
         assert staged['output'] == 'Built with a reason.' and staged['budget']['reason']
-        with pytest.raises(ValueError, match='Unknown tool candidate'):
-            hub('approve', pending)
-    finally:
-        reset_hermes_home_override(token)
-    def notify(data):
-        prompts.append(data)
-        approval.resolve_gateway_approval('bridge-owner', 'once', request_id=data['request_id'])
-    approval.register_gateway_notify('bridge-owner', notify)
-    try:
-        assert hub('approve', pending)['status'] == 'approved'
-        assert hub('approve', pending)['status'] == 'approved' and len(prompts) == 1
-    finally:
-        approval.unregister_gateway_notify('bridge-owner')
-    token = set_hermes_home_override(build_home)
-    try:
         assert hub('test', pending)['success']
-        assert hub('promote', pending)['budget']['approval']['choice'] == 'once'
+        assert hub('promote', pending)['budget']['status'] == 'ready'
     finally:
         reset_hermes_home_override(token)
     assert calls == ['/build', '/test']
@@ -714,7 +562,6 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
     from types import SimpleNamespace
     monkeypatch.syspath_prepend(str(REPO / 'integrations/hermes'))
     from personal_aios import workshop, call_context
-    from hermes_cli import config
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
     from tools import skill_ledger
     production = get_hermes_home()
@@ -725,7 +572,7 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
     build_home.mkdir(parents=True)
     monkeypatch.setattr(call_context, 'tool_context', lambda provider: {'workshop': {
         'build_home': str(build_home), 'publication_home': str(production)}})
-    monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://builder.invalid'}})
+    monkeypatch.setenv('PAIOS_BUILDER_URL', 'https://builder.invalid')
 
     def remote(route, body, service):
         calls.append(route)

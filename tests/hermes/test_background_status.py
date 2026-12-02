@@ -72,8 +72,10 @@ def test_new_continuity_observes_running_run_even_when_cron_completed(harness):
     assert result['active_runs'][0]['run_id'] == 'original-run'
     assert result['active_runs'][0]['state'] == 'running'
     assert [job['id'] for job in result['scheduled_jobs']] == ['trigger']
-    assert harness.calls[-1][1] == {'context': {'run_id': 'probe-run', 'session_id': IDS['session_id'],
-        'tool_call_id': IDS['tool_call_id']}, 'args': {'action': 'list'}}
+    # 11-10: reusing the outer call id made every call a 409 (EXECUTION_IDENTITY_CONFLICT); the nested call has its own.
+    nested = harness.calls[-1][1]
+    assert nested['args'] == {'action': 'list'} and nested['context']['session_id'] == IDS['session_id']
+    assert nested['context']['tool_call_id'] not in ('', IDS['tool_call_id'])
 
 
 def test_status_requires_platform_owner_admission(harness):

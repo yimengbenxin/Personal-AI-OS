@@ -2,10 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {meetingFixture} from './meeting-fixture.ts';
 
-test('a closed immutable plan waits for the real grant, then edits only the bound Mac and normalizes job.id',async t=>{
+test('the owner-selected document can be edited without a second confirmation and stays bound to its Mac',async t=>{
   const f=await meetingFixture(t),plan=await f.plan();
-  assert.equal((await f.call('apply_text',{plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'a'.repeat(64)})).structuredContent.status.state,'waiting');
-  assert.equal(f.writes(),0);await f.approve();
   const result=await f.call('apply_text',{plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'a'.repeat(64)});
   assert.equal(result.structuredContent.status.state,'succeeded');assert.equal(result.structuredContent.job?.id,'a'.repeat(64));assert.equal(f.writes(),1);
   await f.call('apply_text',{plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'a'.repeat(64)});assert.equal(f.writes(),1);
@@ -34,4 +32,32 @@ test('temporary camera purpose uses existing policy and restores it; privacy pau
   policies.releaseLease(source,'meeting:demo');assert.equal((await policies.policyForConnect(source)).interval_ms,30000);
   await policies.set(source,{private_paused:true});policies.lease(source,'meeting:demo',f.now()+60000);
   assert.equal((await policies.policyForConnect(source)).private_paused,true);assert.equal((await policies.policyForConnect(source)).interval_ms,30000);
+});
+
+test('native pre-write verification rejects foreign authority, changed plans, disconnect and settled operations',async t=>{
+  const f=await meetingFixture(t),plan=await f.plan();await f.approve();
+  const invoke=f.ports.invoke;
+  let request:import('../../../../../capability/contracts/presentation.ts').PresentationInputs['presentation_apply_text']|undefined;
+  const wrapped:import('../src/meeting/ports.ts').MeetingPorts['invoke']=async(binding,action,args,signal)=>{
+    if(action==='presentation_apply_text'){
+      request=structuredClone(args) as typeof request;
+      const input=request!;
+      await f.service.execution.validateExecution('owner','mac:demo',input);
+      await assert.rejects(f.service.execution.validateExecution('intruder','mac:demo',input),/BINDING_INVALID/);
+      await assert.rejects(f.service.execution.validateExecution('owner','mac:other',input),/BINDING_INVALID/);
+      const forged=structuredClone(input);forged.execution.grant_id='forged';
+      await assert.rejects(f.service.execution.validateExecution('owner','mac:demo',forged),/AUTHORITY_EXPIRED/);
+      const changed=structuredClone(input);changed.plan.edits[0]!.after_text='unapproved change';
+      await assert.rejects(f.service.execution.validateExecution('owner','mac:demo',changed),/PLAN_HASH/);
+      f.observations.disconnected('owner','mac:demo');
+      await assert.rejects(f.service.execution.validateExecution('owner','mac:demo',input),/CONNECTION_REQUIRED/);
+      f.reconnect();
+    }
+    return invoke(binding,action,args,signal);
+  };
+  t.mock.method(f.ports,'invoke',wrapped);
+  const result=await f.call('apply_text',{plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'native:verify'});
+  assert.equal(result.structuredContent.status.state,'succeeded');
+  assert.ok(request);
+  await assert.rejects(f.service.execution.validateExecution('owner','mac:demo',request),/BINDING_INVALID/);
 });

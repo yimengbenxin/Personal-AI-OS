@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -14,6 +15,7 @@ import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
 import {OutputAuthority} from '../src/output.ts';
+import {OutputTargetAuthority} from '../src/routing.ts';
 import {PaymentAuthority} from '../src/payment/authority.ts';
 import {EVENT_SCHEMA,sha256,digest,canonical} from '../src/contracts.ts';
 
@@ -35,9 +37,9 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const native=sourceClient({create:async body=>{
     entered.resolve();await release.promise;
-    return {run_id:'native-wire-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'completed'};
-  },status:async()=>({run_id:'native-wire-run',session_id:'canonical-session',conversation_session_id:'canonical-session',status:'completed'}),
-    cancel:async()=>({run_id:'native-wire-run',session_id:'canonical-session',conversation_session_id:'canonical-session',status:'cancelled'})});
+    return {run_id:'native-wire-run',session_id:'native-transcript',conversation_session_id:body.session_id,status:'completed'};
+  },status:async()=>({run_id:'native-wire-run',session_id:'native-transcript',conversation_session_id:'canonical-session',status:'completed'}),
+    cancel:async()=>({run_id:'native-wire-run',session_id:'native-transcript',conversation_session_id:'canonical-session',status:'cancelled'})});
   const admission=new RunAdmission(storage,native,{max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,
     native_idempotency_retention_ms:86400000,policy_version:'usage-http'}),archive=new RawArchive(storage,8192);
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),skill:'test',max_read_bytes:8192,
@@ -67,12 +69,13 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
     source:{channel:'fixture'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('hello')},
     {principal_id:'real-owner',device_id:'phone',device_type:'phone',consent_ref:'consent',channel:'fixture',submission:'explicit_text'});
   await storage.publish('processed-events',digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),Buffer.from(canonical(d)));
+  await new OutputTargetAuthority(storage).capture(d,{principal_id:'real-owner',device_id:'phone',device_type:'phone',channel:'fixture',route_version:'r1',output_modes:['text']});
   await admission.admit(d,'canonical-session','skill');await entered.promise;
   const attempt={attempt_id:'wire-attempt',request_id:'logical-request',environment:'test',profile:'owner',revision:1,provider_id:'fake-provider',
     model_id:'fake-model',role:'brain',base_url:'https://models.invalid/v1',run_id:'native-wire-run',session_id:'canonical-session',captured_at:new Date().toISOString(),
-    status:'completed',input_tokens:11,output_tokens:2,original_usage:{prompt_tokens:11,completion_tokens:2},cost:{kind:'unknown',amount:null,currency:'CNY'}};
+    status:'completed',input_tokens:11,output_tokens:2,max_tokens:8192,original_usage:{prompt_tokens:11,completion_tokens:2},cost:{kind:'unknown',amount:null,currency:'CNY'}};
   assert.equal((await post('usage',attempt)).status,200);assert.equal(usage.summary('test','real-owner').attempts,1);
-  assert.equal(latest().owner_chat,true);
+  assert.equal(latest().owner_chat,true);assert.equal(latest().max_tokens,8192);
   for(const changes of [{owner:'attacker'},{provider_id:'other'},{model_id:'other'},{base_url:'https://other.invalid'},
     {session_id:'not-admitted'},{original_usage:{prompt_tokens:'fake-inference-key-1234'}}]){
     const response=await post('usage',{...attempt,attempt_id:'rejected',...changes});assert.equal(response.status,200,'L07: not recorded, never a failed model call');
@@ -117,9 +120,9 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
     assert.equal((await post('usage',{...start,attempt_id:'bad-caption',source_context})).status,200);
   }
   assert.equal((await post('usage',{...start,attempt_id:'bad-role',role:'delegation'})).status,200);
-  const terminal={...start,phase:'terminal',status:'completed',input_tokens:100,output_tokens:10,original_usage:{prompt_tokens:100,completion_tokens:10,cached_tokens:0,cache_creation_input_tokens:0}};
+  const terminal={...start,phase:'terminal',status:'completed',input_tokens:100,output_tokens:10,first_chunk_ms:75,original_usage:{prompt_tokens:100,completion_tokens:10,cached_tokens:0,cache_creation_input_tokens:0}};
   assert.equal((await post('usage',terminal)).status,200);assert.equal((await post('usage',terminal)).status,200);
-  assert.equal(latest().status,'completed');
+  assert.equal(latest().status,'completed');assert.equal(latest().first_chunk_ms,75);
   const audio=await archive.archive({schema_version:EVENT_SCHEMA,event_id:'call-source',device_id:'phone',device_type:'phone',captured_at:new Date().toISOString(),source:{channel:'fixture'},
     media_type:'audio',mime:'audio/wav',representation:'uploaded_original',payload:Buffer.from('fixture-audio')},trusted);
   await archive.bindCallTrack(audio.raw_ref,{call_id:'call-source',principal_id:'real-owner',track:'microphone'});
@@ -143,13 +146,43 @@ test('service HTTP separates MCP token, binds submitting admission and exact rev
   assert.equal((await post('usage',{...liveStart,phase:'terminal',status:'completed',input_tokens:5,output_tokens:1,original_usage:{prompt_tokens:5,completion_tokens:1}})).status,200);
   assert.equal((await post('usage',{...liveStart,attempt_id:'unknown-revision',source_context:{...liveSource,archive_revision:'b'.repeat(64)}})).status,200);
   assert.equal((await post('usage',{...liveStart,attempt_id:'other-device',source_context:{...liveSource,device_id:'watch'}})).status,200);
-  release.resolve();let bound=false,lastRecord:unknown;
-  for(let index=0;index<100;index++){
-    const record=await admission.readOnly('real-owner','canonical-session',d.processed_event_id);
-    lastRecord=record;if(record?.run_id==='native-wire-run'){bound=true;break;}await new Promise(done=>setTimeout(done,5));
-  }
-  assert.equal(bound,true,JSON.stringify(lastRecord));
-  t.mock.method(admission,'modelUsageSource',()=>undefined); // No active entry: cron must use the persisted exact binding.
+  const listed=Promise.withResolvers<void>(),continueLookup=Promise.withResolvers<void>(),list=storage.list.bind(storage);let delayed=false;
+  const listing=t.mock.method(storage,'list',async(namespace:string,maxKeys?:number)=>{
+    const keys=await list(namespace,maxKeys);
+    if(namespace==='run-bindings'&&!delayed){delayed=true;listed.resolve();await continueLookup.promise;}
+    return keys;
+  });
+  const crossing=post('usage',{...attempt,attempt_id:'crossing-acceptance'});await listed.promise;release.resolve();
+  try {
+    await waitForCondition(async()=>(await admission.readOnly('real-owner','canonical-session',d.processed_event_id))?.state==='completed'&&
+      !admission.find('native-wire-run'));
+  } finally {continueLookup.resolve();listing.mock.restore();}
+  assert.equal((await crossing).status,200);
+  assert.ok(usage.recentAttempts('test','real-owner').some(row=>row.attempt_id==='crossing-acceptance'));
+  await t.test('late child usage retains the parent owner and budget pause',async()=>{
+    const late={...attempt,attempt_id:'late-child',role:'delegation',session_id:'native-transcript'};
+    const before=usage.summary('test','real-owner').attempts;
+    assert.equal((await post('usage',late)).status,200);
+    const recorded=usage.recentAttempts('test','real-owner').find(row=>row.attempt_id==='late-child');
+    assert.equal(recorded?.owner,'real-owner');assert.equal(recorded?.run_id,'native-wire-run');
+    assert.equal(usage.summary('test','real-owner').attempts,before+1);
+    const lateContext={...context,session_id:'native-transcript',role:'delegation'};
+    assert.equal((await responseObject(await post('admission',lateContext))).allowed,true);
+    assert.equal((await responseObject(await post('admission',{...lateContext,session_id:'canonical-session'}))).allowed,true);
+    for(const changes of [{session_id:'wrong-session'},{run_id:'unknown-run'}]){
+      const denied=await post('admission',{...lateContext,...changes});
+      assert.equal(denied.status,403);assert.deepEqual(await responseObject(denied),{error:{code:'MODEL_USAGE_ADMISSION_REQUIRED'}});
+    }
+    usage.pause('test','real-owner');
+    assert.equal((await responseObject(await post('admission',lateContext))).allowed,false);
+    const started={...late,attempt_id:'late-child-started',session_id:'canonical-session',phase:'started',status:'started',
+      input_tokens:null,output_tokens:null,original_usage:{},source_context:{kind:'run',run_id:'native-wire-run',session_id:'canonical-session',
+        principal_id:'real-owner',processed_event_id:d.processed_event_id}};
+    const paused=await post('usage',started);
+    assert.equal(paused.status,409);assert.deepEqual(await responseObject(paused),{error:{code:'MODEL_USAGE_PAUSED'}});
+    assert.equal(usage.summary('test','real-owner').attempts,before+1);usage.resume('test','real-owner');
+  });
+  t.mock.method(admission,'modelUsageSource',async()=>undefined); // No active entry: cron must use the persisted exact binding.
   const cronSource={kind:'run',run_id:'native-wire-run',session_id:'canonical-session',principal_id:'real-owner',processed_event_id:d.processed_event_id};
   const cronStart={...start,attempt_id:'cron-attempt',request_id:'cron-request',role:'cron',run_id:'native-wire-run',session_id:'canonical-session',source_context:cronSource};
   assert.equal((await post('usage',cronStart)).status,200);assert.equal(latest().owner_chat,false);

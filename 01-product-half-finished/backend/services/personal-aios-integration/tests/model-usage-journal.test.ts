@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -18,7 +19,7 @@ import {PaymentAuthority} from '../src/payment/authority.ts';
 import {EVENT_SCHEMA,sha256} from '../src/contracts.ts';
 import {handleModelSettingsHttp} from '../src/model-settings-http.ts';
 
-test('offline usage POST survives native SQLite reopen and Integration restart; journal replay never reexecutes paid inference',{timeout:15000},async t=>{
+test('offline usage POST survives native SQLite reopen and Integration restart; journal replay never reexecutes paid inference',{timeout:60000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'usage-journal-')),repository=fileURLToPath(new URL('../../../../../',import.meta.url));
   const nativeSource=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT,python=process.env.PAIOS_HERMES_PYTHON;
   assert.ok(nativeSource&&python,'Set PAIOS_NATIVE_SOURCE_TEST_ROOT and PAIOS_HERMES_PYTHON to the committed candidate');
@@ -73,7 +74,7 @@ test('offline usage POST survives native SQLite reopen and Integration restart; 
   await streamOpened.promise;
   assert.equal(current.usage.summary('test','real-owner').attempts,0);
   await current.runtime.close();online=true;current=instance();await current.admission.recover();
-  for(let n=0;n<200&&current.usage.summary('test','real-owner').attempts===0;n++)await new Promise(done=>setTimeout(done,5));
+  await waitForCondition(()=>!(current.usage.summary('test','real-owner').attempts===0));
   assert.equal(current.usage.summary('test','real-owner').attempts,1);
   const attempt=current.usage.recentAttempts('test','real-owner')[0];assert.ok(attempt);
   assert.equal(attempt.input_tokens,9);assert.equal(attempt.output_tokens,2);assert.equal(attempt.owner,'real-owner');

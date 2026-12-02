@@ -54,12 +54,8 @@ class FakeHermes:
                         reply = {"jsonrpc": "2.0", "id": body["id"], "result": {
                             "protocolVersion": "2025-11-25", "serverInfo": {"name": "paios-desktop", "version": "1"},
                             "capabilities": {"tools": {"listChanged": False}}}}
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream")
-                        self.send_header("Mcp-Session-Id", "fixture-desktop")
-                        self.end_headers()
-                        self.wfile.write(b"data: " + json.dumps(reply).encode() + b"\n\n")
-                    elif (self.headers.get("Mcp-Session-Id") != "fixture-desktop"
+                        self.respond(reply)
+                    elif (self.headers.get("Mcp-Session-Id") is not None
                             or self.headers.get("MCP-Protocol-Version") != "2025-11-25"):
                         self.respond({"error": "Invalid desktop session or protocol"}, 400)
                     elif body["method"] == "notifications/initialized":
@@ -91,10 +87,6 @@ class FakeHermes:
                 else:
                     fixture.stops.append(self.path)
                     self.respond({"status": "cancelled"}, 202)
-
-            def do_DELETE(self):
-                fixture.requests.append((self.path, {"session": self.headers.get("Mcp-Session-Id")}))
-                self.respond({}, 200)
 
             def do_GET(self):
                 if self.path == "/health":

@@ -2,6 +2,7 @@ import Foundation
 
 /// The public display snapshot. The server owns task state and completion decisions.
 struct CentralActivityUpdate: Codable, Equatable, Sendable {
+    var schema_version: String? = nil
     let operation: String
     let session_id: String
     let processed_event_id: String
@@ -88,7 +89,7 @@ struct ActivityPresentation: Identifiable, Equatable, Sendable {
     var card: CentralActivityCard { update.card }
     var processedEventID: String { update.processed_event_id }
     func elapsed(at now: Date) -> Int {
-        card.elapsed_ms + (card.state == .running || card.state == .waiting ? Int(max(0, now.timeIntervalSince(arrivedAt)) * 1000) : 0)
+        card.elapsed_ms + (card.state == .running ? Int(max(0, now.timeIntervalSince(arrivedAt)) * 1000) : 0)
     }
     func slowSeconds(at now: Date) -> Int? {
         guard card.state == .running else { return nil }

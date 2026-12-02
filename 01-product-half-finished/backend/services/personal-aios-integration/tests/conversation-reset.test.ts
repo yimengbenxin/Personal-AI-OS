@@ -176,6 +176,37 @@ test('kept new and protected D sourced-speech dependencies block old raw removal
   }
 });
 
+test('a retained call with a supplemental audio source blocks removal of that source',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-call-source-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const d={principal_id:'owner',processed_event_id:'d:call',raw_ref:`l5:${'e'.repeat(64)}`,media_type:'app_event',
+    captured_at:CONVERSATION_RESET_CUTOFF,received_at:CONVERSATION_RESET_CUTOFF,content:{app_event:{kind:'voice_turn'}}};
+  const key=digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id});
+  await storage.publish('processed-events',key,Buffer.from(JSON.stringify(d)));
+  await storage.publish('processed-event-sources',key,Buffer.from(JSON.stringify({call_turn:true,raw_ref:raw,archive_revision:'a'.repeat(64),start_ms:1,end_ms:2})));
+  const options={storage_root:root,storage,removed_raw_refs:[raw],selected_records:[{namespace:'processed-event-sources',key}]};
+  const preview=await resetIntegrationConversation(options);assert.deepEqual(preview.blocked_raw_refs,[raw]);
+  assert.equal(preview.categories.find(category=>category.name==='processed-event-sources')?.keep_count,1);
+  await assert.rejects(resetIntegrationConversation({...options,apply:true}),/RESET_D_SOURCE_CROSSES_CUTOFF/);
+});
+
+test('a retained completed call protects audio attached to its earlier handoff',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-linked-call-source-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const early={principal_id:'owner',processed_event_id:'d:early',event_id:'early',raw_ref:`l5:${'b'.repeat(64)}`,media_type:'app_event',
+    captured_at:new Date(cutoff-1).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{app_event:{kind:'voice_turn',phase:'handoff'}}};
+  const final={...early,processed_event_id:'d:final',event_id:'final',raw_ref:`l5:${'c'.repeat(64)}`,received_at:CONVERSATION_RESET_CUTOFF,
+    content:{app_event:{kind:'voice_turn',phase:'complete',handoff_event_id:early.event_id}}};
+  const key=(d:typeof early)=>digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id});
+  for(const d of [early,final])await storage.publish('processed-events',key(d),Buffer.from(JSON.stringify(d)));
+  await storage.publish('processed-event-sources',key(early),Buffer.from(JSON.stringify({call_turn:true,raw_ref:raw,archive_revision:'a'.repeat(64),start_ms:1,end_ms:2})));
+  await storage.publish('call-handoff-completions',digest({principal_id:'owner',event_id:early.event_id}),
+    Buffer.from(JSON.stringify({processed_event_id:final.processed_event_id,handoff_processed_event_id:early.processed_event_id})));
+  const options={storage_root:root,storage,removed_raw_refs:[raw,early.raw_ref],selected_records:[{namespace:'processed-event-sources',key:key(early)}]};
+  const preview=await resetIntegrationConversation(options);assert.deepEqual(new Set(preview.blocked_raw_refs),new Set([raw,early.raw_ref]));
+  await assert.rejects(resetIntegrationConversation({...options,apply:true}),/RESET_D_SOURCE_CROSSES_CUTOFF/);
+});
+
 test('missing D returns a public 404 instead of a storage exception after reset',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'reset-read-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const storage=new PosixStorage(root),archive=new RawArchive(storage,8192),native={create:never,status:never,cancel:never};

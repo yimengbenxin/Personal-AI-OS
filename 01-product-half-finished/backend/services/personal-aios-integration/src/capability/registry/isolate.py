@@ -11,7 +11,8 @@ from trace import trace
 def main():
     package, scratch, sdk = map(Path, sys.argv[1:4])
     command = json.loads(sys.argv[4])
-    dependencies = Path(sys.argv[5]) if len(sys.argv) > 5 else None
+    dependencies = Path(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
+    canaries = json.loads(sys.argv[6]) if len(sys.argv) > 6 else {}
     root = scratch / 'root'
     root.mkdir()
 
@@ -50,7 +51,14 @@ def main():
         destination = root / 'work' / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(base64.b64decode(value['base64']) if isinstance(value, dict) else value.encode())
-    status = trace(command, root, scratch / 'audit.json')
+    secret_env = {}
+    if canaries:
+        (root / 'run/secrets').mkdir(parents=True)
+    for index, (name, secret) in enumerate(canaries.items()):
+        file = root / 'run/secrets' / ('credential-canary-' + str(index))
+        file.write_text(secret)
+        secret_env[name] = '/run/secrets/' + file.name
+    status = trace(command, root, scratch / 'audit.json', secret_env)
     audit_path = scratch / 'audit.json'
     audit = json.loads(audit_path.read_text())
     artifacts = [path for path in (root / 'work').rglob('*')

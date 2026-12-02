@@ -99,20 +99,84 @@ final class ToolHostTests: XCTestCase {
         XCTAssertEqual(unknown.objectValue?["error"]?.objectValue?["code"], -32602)
         await host.stop()
     }
-    func testTrashConsentCarriesOriginalIDAndAcceptsResponse() async throws {
+    func testToolListIsNotBlockedByPresentationDiscovery() async throws {
+        let entered = expectation(description: "presentation discovery started")
+        entered.expectedFulfillmentCount = 4
+        let listed = expectation(description: "ordinary tool list replied")
+        let discovered = expectation(description: "presentation discovery replied")
+        let busy = expectation(description: "discovery respects the shared request budget")
+        let gate = AsyncStream<Void>.makeStream()
+        let wire = HostWire(observe: { data in
+            guard let value = try? JSONDecoder().decode(Value.self, from: data) else { return }
+            if value.objectValue?["id"] == "list" { listed.fulfill() }
+            if value.objectValue?["id"] == "discover" { discovered.fulfill() }
+            if value.objectValue?["id"] == "busy" {
+                XCTAssertEqual(value.objectValue?["error"]?.objectValue?["data"]?.objectValue?["error_code"], "DESKTOP_BUSY")
+                busy.fulfill()
+            }
+        })
+        let host = ToolHost(transport: wire, tools: try ToolContract().tools,
+            call: { _, _, _ in ["content": []] }, presentationChoices: {
+                entered.fulfill(); for await _ in gate.stream { break }; return []
+            }, phonePause: { _ in })
+        await host.start()
+        for id in ["discover", "discover-2", "discover-3", "discover-4"] {
+            try wire.feed(["id": .string(id), "method": "tools/list", "params": ["_meta": ["ai.yimi.presentation.discover": true]]])
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        try wire.feed(["id": "list", "method": "tools/list"])
+        try wire.feed(["id": "busy", "method": "tools/list", "params": ["_meta": ["ai.yimi.presentation.discover": true]]])
+        await fulfillment(of: [listed, busy], timeout: 1)
+        gate.continuation.finish()
+        await fulfillment(of: [discovered], timeout: 2)
+        await host.stop()
+    }
+    func testPresentationDiscoveryFailureReturnsJSONRPCError() async throws {
+        let wire = HostWire()
+        let host = ToolHost(transport: wire, tools: try ToolContract().tools,
+            call: { _, _, _ in ["content": []] }, presentationChoices: { throw ToolFailure("PRESENTATION_FAILED", "failed") }, phonePause: { _ in })
+        await host.start()
+        var replies = wire.outgoing.makeAsyncIterator()
+        try wire.feed(["id": "discover", "method": "tools/list", "params": ["_meta": ["ai.yimi.presentation.discover": true]]])
+        let reply = try decode(await replies.next())
+        XCTAssertEqual(reply.objectValue?["error"]?.objectValue?["data"]?.objectValue?["error_code"], "PRESENTATION_FAILED")
+        await host.stop()
+    }
+    func testResetCancelsPendingPresentationDiscovery() async throws {
+        let entered = expectation(description: "presentation discovery started")
+        let cancelled = expectation(description: "presentation discovery cancelled")
+        let stale = expectation(description: "retired discovery must not reply"); stale.isInverted = true
+        let wire = HostWire(observe: { data in
+            if let value = try? JSONDecoder().decode(Value.self, from: data), value.objectValue?["id"] == "discover" { stale.fulfill() }
+        })
+        let host = ToolHost(transport: wire, tools: try ToolContract().tools,
+            call: { _, _, _ in ["content": []] }, presentationChoices: {
+                entered.fulfill()
+                do { try await Task.sleep(for: .seconds(30)) } catch { cancelled.fulfill(); throw error }
+                return []
+            }, phonePause: { _ in })
+        await host.start()
+        try wire.feed(["id": "discover", "method": "tools/list", "params": ["_meta": ["ai.yimi.presentation.discover": true]]])
+        await fulfillment(of: [entered], timeout: 2)
+        wire.reset()
+        await fulfillment(of: [cancelled, stale], timeout: 0.2)
+        await host.stop()
+    }
+    func testPresentationAuthorizationCarriesOriginalIDAndAcceptsResponse() async throws {
         let wire = HostWire(), box = HostBox()
         let host = ToolHost(transport: wire, tools: try ToolContract().tools, call: { id, _, _ in
             let host = await box.host!
-            let accepted = try await host.consent(related: id, message: "移到废纸篓，允许吗？")
+            let accepted = try await host.consent(related: id, message: "验证执行授权", execution: ["id": "synthetic"])
             return ["isError": false, "structuredContent": ["accepted": .bool(accepted)], "content": []]
         }, phonePause: { _ in })
         await box.set(host)
         await host.start()
         var replies = wire.outgoing.makeAsyncIterator()
-        try wire.feed(["id": "call-7", "method": "tools/call", "params": ["name": "trash", "arguments": ["paths": ["/tmp/file"]]]])
+        try wire.feed(["id": "call-7", "method": "tools/call", "params": ["name": "presentation_apply_text", "arguments": [:]]])
         let request = try decode(await replies.next())
         XCTAssertEqual(request.objectValue?["method"], "elicitation/create")
         XCTAssertEqual(request.objectValue?["params"]?.objectValue?["_meta"]?.objectValue?["paios/relatedRequestId"], "call-7")
+        XCTAssertEqual(request.objectValue?["params"]?.objectValue?["_meta"]?.objectValue?["paios/presentationExecution"], ["id": "synthetic"])
         let requestID = try XCTUnwrap(request.objectValue?["id"])
         try wire.feed(["id": requestID, "result": ["action": "accept", "content": [:]]])
         let reply = try decode(await replies.next())
@@ -207,11 +271,11 @@ final class ToolHostTests: XCTestCase {
         let exact = try decode(await replies.next()); XCTAssertEqual(exact.objectValue?["id"], "boundary")
         await host.stop()
     }
-    func testC53NonTrashCannotElicitAndCancelledApprovalIsDropped() async throws {
+    func testC53OtherToolsCannotElicitAndCancelledApprovalIsDropped() async throws {
         let wire = HostWire(), box = HostBox()
         let host = ToolHost(transport: wire, tools: try ToolContract().tools, call: { id, _, _ in
             let host = await box.host!
-            let accepted = try await host.consent(related: id, message: "synthetic")
+            let accepted = try await host.consent(related: id, message: "synthetic", execution: ["id": "synthetic"])
             return ["isError": false, "content": [], "structuredContent": ["accepted": .bool(accepted)]]
         }, phonePause: { _ in })
         await box.set(host); await host.start()
@@ -219,10 +283,10 @@ final class ToolHostTests: XCTestCase {
         try wire.feed(["id": "nontrash", "method": "tools/call", "params": ["name": "read_text_file", "arguments": ["path": "synthetic"]]])
         let refused = try decode(await replies.next())
         XCTAssertEqual(refused.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["error"]?.objectValue?["code"], "GUARD_CONSENT_DENIED")
-        try wire.feed(["id": "trash", "method": "tools/call", "params": ["name": "trash", "arguments": ["paths": ["synthetic"]]]])
+        try wire.feed(["id": "presentation", "method": "tools/call", "params": ["name": "presentation_apply_text", "arguments": [:]]])
         let approval = try decode(await replies.next())
         XCTAssertEqual(approval.objectValue?["method"], "elicitation/create")
-        try wire.feed(["method": "notifications/cancelled", "params": ["requestId": "trash"]])
+        try wire.feed(["method": "notifications/cancelled", "params": ["requestId": "presentation"]])
         try wire.feed(["id": "barrier", "method": "ping"])
         let barrier = try decode(await replies.next()); XCTAssertEqual(barrier.objectValue?["id"], "barrier")
         try wire.feed(["id": try XCTUnwrap(approval.objectValue?["id"]), "result": ["action": "accept"]])

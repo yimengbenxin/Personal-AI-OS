@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ReadableStream, type ReadableStreamDefaultController } from 'node:stream/web';
@@ -290,7 +291,7 @@ test('room retirement and bootstrap share one drain and one camera queue budget'
     assert.equal(h.streams(),1,'replacement SDK acquisition waits for old queue release');
     assert.equal(callVideoResourcesSnapshot().readers-before.readers,1);
   }finally{gate.resolve();}
-  for(let n=0;n<20&&h.streams()!==2;n++)await tick();assert.equal(h.streams(),2);h.feed(2);await tick();await h.camera.close();
+  await waitForCondition(()=>h.streams()===2);assert.equal(h.streams(),2);h.feed(2);await tick();await h.camera.close();
   assert.deepEqual(saved.filter(row=>row.track==='track').map(row=>row.stamp),Array.from({length:48},(_,n)=>String(n)));
   assert.equal(saved.filter(row=>row.track==='fresh').length,2);assert.equal(overlaps,0);
   assert.equal(callVideoResourcesSnapshot().queued_bytes,before.queued_bytes);assert.deepEqual(h.errors,[]);

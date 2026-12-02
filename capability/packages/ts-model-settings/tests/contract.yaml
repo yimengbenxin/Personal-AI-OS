@@ -20,7 +20,7 @@
       }
     },
     {
-      "id": "paios_model_settings_draft",
+      "id": "owner-model-change",
       "tool": "paios_model_settings_draft",
       "args": {
         "action": "pause",
@@ -28,14 +28,27 @@
         "pause_on_limit": true
       },
       "raw": {
+        "status": "committed",
+        "desired": 2
+      },
+      "expected": {
+        "state": "succeeded"
+      }
+    },
+    {
+      "id": "protected-provider-change",
+      "tool": "paios_model_settings_draft",
+      "args": {
+        "action": "commit",
+        "expected_revision": 2,
+        "providers": [],
+        "roles": [],
+        "change_summary": "provider change"
+      },
+      "raw": {
         "status": "awaiting_owner_signature",
-        "draft": {
-          "draft_id": "draft"
-        },
-        "settings_entry": {
-          "label": "模型与密钥",
-          "draft_id": "draft"
-        }
+        "draft": {"draft_id": "draft"},
+        "settings_entry": {"label": "模型与密钥", "draft_id": "draft"}
       },
       "expected": {
         "state": "waiting"

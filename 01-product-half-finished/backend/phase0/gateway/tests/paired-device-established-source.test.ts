@@ -168,7 +168,7 @@ test('I14 enrollment tokens are single-use, five-minute, class-bound and active-
   assert.throws(()=>parseDeviceRegistration(registration(3,'glasses',['unknown'])),/INVALID_TERMINAL_CAPABILITIES/);
   await assert.rejects(pairDevice({pool:db as never,identity,registration:registration(3),origin:'http://api.example'}),/DEVICE_PAIRING_ORIGIN_INVALID/);
   await assert.rejects(pairDevice({pool:db as never,identity,registration:registration(3),origin:'https://api.example/path'}),/INVALID_LIVEKIT_CLOUD_URL/);
-  const devices=await createPairedTerminalAuthorities({pool:db as never,now:()=>T0+2});
+  const devices=await createPairedTerminalAuthorities({pool:db as never,listenerPool:db as never,now:()=>T0+2});
   const phoneOwner=devices.forDevice(phone.device_id),glassesOwner=devices.forDevice(glasses.device_id);
   await assert.rejects(glassesOwner.place.credential(glasses.token,{device_id:glasses.device_id,action:'issue'}),/PLACE_CREDENTIAL_DENIED/);
   const bearer=await devices.bearer.resolve({tokenSha256:createHash('sha256').update(glasses.token).digest('hex'),operation:'bootstrap'});
@@ -313,7 +313,7 @@ test('actual PG concurrent phone enrollment keeps one owner and phone; revocatio
     assert.equal(activePhones.rows.length,1,'concurrent enrollment leaves exactly one active phone');
     assert.ok(concurrent.some(device=>device.device_id===activePhones.rows[0]!.device_id));
     const phone=await pairDevice({origin:'https://api.example:9443',pool,identity,registration:registration(1)}),glasses=await pairDevice({origin:'https://api.example:9443',pool,identity,registration:registration(2,'glasses')});
-    devices=await createPairedTerminalAuthorities({pool});
+    devices=await createPairedTerminalAuthorities({pool,listenerPool:pool});
     const issued=await devices.place.credential(phone.token,{device_id:phone.device_id,action:'issue'});
     const digest=(token:unknown)=>createHash('sha256').update(token as string).digest('hex');
     assert.equal((await pool.query('SELECT place_token_sha256 FROM paired_devices WHERE device_id=$1',[phone.device_id])).rows[0]!.place_token_sha256,digest(issued.token));

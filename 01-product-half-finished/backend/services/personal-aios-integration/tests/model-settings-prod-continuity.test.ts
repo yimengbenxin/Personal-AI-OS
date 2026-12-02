@@ -6,13 +6,38 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
-import {writeModelSettingsProjection,verifyModelSettingsRollback} from '../src/model-settings-projection.ts';
+import {projectModelSettings,writeModelSettingsProjection,verifyModelSettingsRollback} from '../src/model-settings-projection.ts';
+import {loadModelSettingsImport} from '../src/model-settings-import.ts';
 import {migrateRunningModelSettings} from '../src/model-settings-migration.ts';
 import {validateModelSnapshot} from '../src/model-settings-contract.ts';
 import {legacyConsumerDifferences} from '../src/model-settings-consumers.ts';
 import {prodRevisionFive,actor,advanceToRevisionFive,approval,bundledWake,goEndpoint,fixtureKeys,loadN15Authority,loadN15Projection,n15Consumers,n15Prerequisite,prodBaseline,readFixtureKey,runningInput} from './model-settings-prod-fixture.ts';
 
-test('production-shaped migration keeps every role except the approved thorough tier, which gets its session header',n15Prerequisite,async t=>{
+test('migration carries the approved provider header without replacing an owner-selected header',async()=>{
+  for(const header of [undefined,'x-owner-session']){
+    const root=mkdtempSync(join(tmpdir(),'model-settings-approved-header-'));
+    const authority=ModelSettingsAuthority.open(join(root,'owner'),{environment_id:'test',master_key:Buffer.alloc(32,41),activate:async()=>{}});
+    try{
+      const snapshot=loadModelSettingsImport(new URL('../../../../../deploy/cloud/model-settings-import.example.json',import.meta.url));
+      const provider=snapshot.providers.find(value=>value.id==='opencode-paios')!;
+      if(header)provider.session_affinity=header;else delete provider.session_affinity;
+      const absent=new Set(['visual.embedding','client.apple.wakeword','client.glasses.wakeword','executor.ocr.det','executor.ocr.cls','executor.ocr.rec']);
+      snapshot.roles=snapshot.roles.filter(role=>!absent.has(role.id));
+      for(const role of snapshot.roles.filter(role=>role.profile==='executor')){
+        role.read_only=true;role.activation_boundary='read_only';
+        if(role.id==='executor.thorough')role.provider_ref='executor-siliconflow';
+      }
+      authority.bootstrap(snapshot,fixtureKeys);
+      const projections={brain:projectModelSettings(authority,'owner',1,'brain'),build:projectModelSettings(authority,'workshop',1,'build')};
+      const running=runningInput(authority,root,projections);
+      await migrateRunningModelSettings(authority,running as any,bundledWake(),approval,actor,{readKey:readFixtureKey});
+      const selected=authority.resolve('test','owner','auxiliary.vision',authority.read().desired).provider!;
+      assert.deepEqual(selected,{...provider,session_affinity:header??'x-opencode-session'});
+    }finally{authority.close();rmSync(root,{recursive:true,force:true});}
+  }
+});
+
+test('production-shaped migration preserves the approved session header on the route and shared provider',n15Prerequisite,async t=>{
   const root=mkdtempSync(join(tmpdir(),'model-settings-prod-continuity-'));
   const {authority,running}=await prodRevisionFive(root);
   t.after(()=>{authority.close();rmSync(root,{recursive:true,force:true});});
@@ -30,9 +55,8 @@ test('production-shaped migration keeps every role except the approved thorough 
   // N16-DELTA-D-RR6-P2-01: one provider record per endpoint; the settings page shows one OpenCode Go.
   const onGo=(snapshot:typeof before)=>snapshot.providers.filter(provider=>provider.base_url===goEndpoint).map(provider=>provider.id).sort();
   assert.deepEqual(onGo(after),onGo(before),'the migration adds no second record for the OpenCode Go endpoint');
-  assert.equal(thorough.provider!.session_affinity,undefined);
-  // The owner's vision provider record is not rewritten; every saved non-executor role stays byte-equal.
-  assert.deepEqual(after.providers.find(provider=>provider.id==='opencode-go-paios'),before.providers.find(provider=>provider.id==='opencode-go-paios'));
+  assert.deepEqual(thorough.provider,{...before.providers.find(provider=>provider.id==='opencode-go-paios'),session_affinity:'x-opencode-session'});
+  // Every saved non-executor role stays byte-equal.
   for(const role of before.roles.filter(role=>role.profile!=='executor'))
     assert.deepEqual(after.roles.find(value=>value.profile===role.profile&&value.id===role.id),role,`${role.profile}/${role.id}`);
   for(const [index,name] of ['manager','executor','fast_agent','app_opener','structured_output'].entries()){
@@ -151,8 +175,8 @@ test('the positive parameter contract covers production call voice and reply TTS
   const variant=(id:string,change:(parameters:any)=>void)=>{const copy=structuredClone(snapshot);
     change(copy.roles.find(role=>role.profile==='owner'&&role.id===id)!.parameters);return copy;};
   const refused=(copy:typeof snapshot,code:RegExp)=>assert.throws(()=>validateModelSnapshot(copy),code);
-  refused(variant('call.qwen',value=>{value.extra_body.dialect='bogus';}),/MODEL_SETTINGS_EXTRA_BODY_INVALID/);
-  refused(variant('call.qwen',value=>{value.extra_body.api_token='x';}),/MODEL_SETTINGS_EXTRA_BODY_INVALID/);
+  refused(variant('call.qwen',value=>{value.extra_body={dialect:'bogus'};}),/MODEL_SETTINGS_EXTRA_BODY_INVALID/);
+  refused(variant('call.qwen',value=>{value.extra_body={api_token:'x'};}),/MODEL_SETTINGS_EXTRA_BODY_INVALID/);
   refused(variant('reply.tts',value=>{value.extra_body.sample_rate='22050';}),/MODEL_SETTINGS_EXTRA_BODY_INVALID/);
   refused(variant('reply.tts',value=>{delete value.extra_body.sample_rate;}),/MODEL_SETTINGS_EXTRA_BODY_INVALID/);
   refused(variant('voice.frontend',value=>{value.voice='bad voice!';}),/MODEL_SETTINGS_VOICE_INVALID/);
@@ -160,8 +184,7 @@ test('the positive parameter contract covers production call voice and reply TTS
   live.providers.push({id:'live',display_name:'Live',wire_protocol:'openai_live',base_url:'https://live.invalid/v1',credential_ref:'live'});
   live.roles.push({id:'call.voice',profile:'owner',provider_ref:'live',model_id:'gpt-live-1',parameters:{voice:'longanlingxin'},
     ordered_fallbacks:[],activation_boundary:'brain_idle'});
-  refused(live,/MODEL_SETTINGS_VOICE_INVALID/);
-  live.roles.at(-1)!.parameters.voice='alloy';assert.doesNotThrow(()=>validateModelSnapshot(live),'OpenAI Live keeps its own list');
+  assert.doesNotThrow(()=>validateModelSnapshot(live),'OpenAI Live accepts an unlisted non-empty voice');
 });
 
 test('stored-integrity checks N15 v1 and N16 v2 projections by their own layout and covers the N16-only record',n15Prerequisite,async t=>{
@@ -184,7 +207,7 @@ test('stored-integrity checks N15 v1 and N16 v2 projections by their own layout 
   // A credential container smuggled into the N16-only record is quarantined like any stored object.
   const db=new DatabaseSync(join(directory,'model-settings.sqlite3'));
   const row=db.prepare('SELECT body FROM model_revision_extensions WHERE revision=?').get(desired) as {body:string};
-  const extension=JSON.parse(row.body);extension.roles.find((role:any)=>role.id==='call.qwen').parameters.extra_body.api_token='synthetic-only';
+  const extension=JSON.parse(row.body);extension.roles.find((role:any)=>role.id==='call.qwen').parameters.extra_body={api_token:'synthetic-only'};
   db.prepare('UPDATE model_revision_extensions SET body=? WHERE revision=?').run(JSON.stringify(extension),desired);db.close();
   reopened=ModelSettingsAuthority.open(directory,{...options,projection_dir:projections});
   const objects=(reopened.read().integrity?.objects??[]) as Array<{kind:string;object_id:string}>;

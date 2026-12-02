@@ -9,58 +9,50 @@ import Vision
 /// Attachments require visual review; there are no approved golden images.
 @MainActor
 final class YimiModelSettingsRenderingTests: XCTestCase {
-    func testActivationFailureDistinguishesSavedAndEffectiveVersions() async throws {
+    func testHomeShowsFailureAndHidesTechnicalStatus() async throws {
         let fixture = await Fixture.ready()
-        let shot = try await render(NavigationStack { YimiModelSettingsView(model: fixture.model) }, name: "activation-failed")
-        XCTAssertTrue(shot.contains("应用失败，仍用原设置"), shot.text)
-        XCTAssertTrue(shot.contains("期望v2"), shot.text)
-        XCTAssertTrue(shot.contains("实际v1"), shot.text)
-        XCTAssertTrue(shot.contains("主脑不可用"), shot.text)
-        XCTAssertTrue(shot.contains("更多角色"), shot.text)
+        let shot = try await render(NavigationStack { YimiModelSettingsView(model: fixture.model) }, name: "home")
+        for expected in ["主脑", "通话", "子代理", "服务商", "用量", "应用失败"] {
+            XCTAssertTrue(shot.contains(expected), "Missing \(expected): \(shot.text)")
+        }
+        XCTAssertFalse(shot.contains("期望v2"), shot.text)
+        XCTAssertFalse(shot.contains("更多角色"), shot.text)
     }
 
-    func testFrozenReviewRendersBothPagesAndFullPayload() async throws {
+    func testThreeRoutePickersRender() async throws {
+        let fixture = await Fixture.ready()
+        let display = ModelSettingsPresentation(snapshot: try XCTUnwrap(fixture.model.snapshot))
+        for role in [try XCTUnwrap(display.role("brain")), try XCTUnwrap(display.callRole), try XCTUnwrap(display.role("delegation"))] {
+            let shot = try await render(Form { ModelSettingsRoutePicker(model: fixture.model, role: role) { _ in } }, name: "route-" + role.id)
+            XCTAssertTrue(shot.contains("服务商"), shot.text)
+            XCTAssertTrue(shot.contains("模型"), shot.text)
+            XCTAssertTrue(shot.contains(role.id.hasPrefix("call.") ? "声音" : "推理强度"), shot.text)
+        }
+    }
+
+    func testReviewShowsSummaryWithoutFrozenPayload() async throws {
         let fixture = await Fixture.ready()
         var candidate = try XCTUnwrap(fixture.model.snapshot?.roles.first)
         candidate.model_id = "NEW-FIRST"
         await fixture.model.prepareRoutes(roles: [candidate], summary: "分页确认")
-        XCTAssertEqual(fixture.model.review?.pageCount, 2)
-        let shot = try await render(YimiModelSettingsConfirmationSheet(model: fixture.model), name: "frozen-review")
-        for expected in ["完整差异", "2页", "OLD-FIRST", "NEW-FIRST", "OLD-LAST", "NEW-LAST", "FROZEN-PAYLOAD-END", "确认更改"] {
+        let shot = try await render(YimiModelSettingsConfirmationSheet(model: fixture.model), name: "review")
+        for expected in ["主脑", "OLD-FIRST", "NEW-FIRST", "确认更改"] {
             XCTAssertTrue(shot.contains(expected), "Missing \(expected): \(shot.text)")
         }
+        XCTAssertFalse(shot.contains("FROZEN-PAYLOAD-END"), shot.text)
     }
 
-    func testConflictShowsLatestStateBesideOriginalEditingDraft() async throws {
+    func testConflictAndPausedUsageRemainVisible() async throws {
         let fixture = await Fixture.ready()
         let original = try XCTUnwrap(fixture.model.snapshot?.roles.first)
         await fixture.model.prepareRoutes(roles: [original], summary: "CAS")
         fixture.commitError = "MODEL_SETTINGS_REVISION_CONFLICT"
         fixture.latest = true
-        await fixture.model.confirm()
-        XCTAssertNil(fixture.model.review)
-        let shot = try await render(NavigationStack {
-            YimiModelRoleView(model: fixture.model, role: original, providers: fixture.model.snapshot?.providers ?? [])
-        }, name: "conflict-latest")
-        for expected in ["服务器当前设置", "LATEST-FIRST", "OLD-FIRST", "从当前设置重新编辑", "设置已在另一台设备修改"] {
-            XCTAssertTrue(shot.contains(expected), "Missing \(expected): \(shot.text)")
-        }
-    }
-
-    func testUndoReentryAndBrainUnavailableResumeRemainVisible() async throws {
-        let fixture = await Fixture.ready()
-        fixture.prepareError = "MODEL_SETTINGS_KEY_REENTRY_REQUIRED"
-        await fixture.model.prepareUndo(revision: 1)
-        let undo = try await render(NavigationStack { YimiModelUndoView(model: fixture.model) }, name: "undo-key-reentry")
-        XCTAssertTrue(undo.contains("密钥已被替换"), undo.text)
-        XCTAssertTrue(undo.contains("重新填写"), undo.text)
-        fixture.prepareError = nil
-        await fixture.model.prepareBudget(pauseOnLimit: true, reserve: 0)
-        let usage = try await render(NavigationStack { YimiModelUsageView(model: fixture.model) }, name: "brain-unavailable-resume")
-        for expected in ["已暂停", "恢复", "不依赖主脑", "至少1元", "估算", "费用未知的调用"] {
-            XCTAssertTrue(usage.contains(expected), "Missing \(expected): \(usage.text)")
-        }
-        XCTAssertFalse(usage.contains("已恢复"), "A visible resume action must not imply execution success")
+        await fixture.model.confirm(try XCTUnwrap(fixture.model.review))
+        let shot = try await render(NavigationStack { YimiModelSettingsView(model: fixture.model) }, name: "conflict")
+        XCTAssertTrue(shot.contains("设置已在另一台设备修改"), shot.text)
+        XCTAssertTrue(shot.contains("今天的付费工作已暂停"), shot.text)
+        XCTAssertTrue(shot.contains("继续"), shot.text)
     }
 
     private struct Shot {
@@ -154,6 +146,15 @@ final class YimiModelSettingsRenderingTests: XCTestCase {
                 case "model_settings_watch":
                     result = ["environment_id": "render", "desired": 2,
                         "groups": ["brain": ["desired": 2, "effective": 1, "status": "failed", "error": "主脑不可用"]]]
+                case "model_settings_catalog":
+                    let provider = fields["provider_ref"] as? String ?? "fixture-api"
+                    let item: [String: Any] = provider == "fixture-voice" ?
+                        ["id": "voice-model", "source": "configured", "purpose": "realtime_voice", "voices": ["voice-one"],
+                         "dialect": "nested-audio", "transcription_model": "speech-model"] :
+                        ["id": "text-model", "source": "configured", "purpose": "text", "reasoning_efforts": ["low", "high"]]
+                    result = ["draft_id": "render-draft", "change_sha256": String(repeating: "a", count: 64),
+                        "provider_ref": provider, "status": "available", "source": "configured",
+                        "fetched_at": "2026-11-18", "safe_error": "provider_no_list", "models": [item]]
                 case "model_settings_draft":
                     error = self.prepareError
                     self.action = fields["action"] as? String ?? "commit"
@@ -178,7 +179,18 @@ final class YimiModelSettingsRenderingTests: XCTestCase {
                 "model_id": prefix + (offset == 0 ? "-FIRST" : "-LAST"), "parameters": [:], "ordered_fallbacks": [], "activation_boundary": "brain_idle"]
             var items: [[String: Any]] = [["kind": "role", "value": role]]
             if offset == 0 { items.insert(["kind": "provider", "value": ["id": "fixture-api", "display_name": "Fixture API",
-                "wire_protocol": "chat_completions", "base_url": "https://fixture.invalid/v1", "credential_ref": "fixture-key"]], at: 0) }
+                "wire_protocol": "chat_completions", "base_url": "https://fixture.invalid/v1", "credential_ref": "fixture-key",
+                "catalog_capability": "unavailable", "models": [["id": "text-model", "purpose": "text", "reasoning_efforts": ["low", "high"]]]]], at: 0) }
+            if offset == 1 {
+                items.append(["kind": "role", "value": ["id": "delegation", "profile": "owner", "provider_ref": "fixture-api",
+                    "model_id": "text-model", "parameters": [:], "ordered_fallbacks": [], "activation_boundary": "brain_idle"]])
+                items.append(["kind": "role", "value": ["id": "call.qwen", "profile": "owner", "provider_ref": "fixture-voice",
+                    "model_id": "voice-model", "parameters": ["voice": "voice-one"], "ordered_fallbacks": [], "activation_boundary": "brain_idle"]])
+                items.append(["kind": "provider", "value": ["id": "fixture-voice", "display_name": "Fixture Voice",
+                    "wire_protocol": "dashscope_realtime", "base_url": "wss://voice.invalid", "credential_ref": "voice-ref", "region": "cn-beijing", "catalog_capability": "unavailable",
+                    "models": [["id": "voice-model", "purpose": "realtime_voice", "voices": ["voice-one"],
+                                "dialect": "nested-audio", "transcription_model": "speech-model"]]]])
+            }
             var page: [String: Any] = ["environment_id": "render", "revision": draft ? 3 : latest ? 3 : 2, "desired": draft ? 3 : 2,
                 "groups": ["brain": ["desired": 2, "effective": 1, "status": "failed", "error": "主脑不可用"]],
                 "usage": ["local_date": "2026-10-24", "attempts": 3, "known_cny": 11, "estimated_cny": 0.5,

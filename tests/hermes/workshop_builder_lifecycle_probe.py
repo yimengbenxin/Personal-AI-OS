@@ -32,7 +32,7 @@ def main():
     import tools.terminal_tool as terminal
     from integrations.hermes.personal_aios import PersonalAIOSProvider
     from integrations.hermes.personal_aios.call_context import tool_context
-    from yimi_gateway import register as register_gateway
+    from integrations.hermes.yimi_gateway import register as register_gateway
 
     public_ids = json.loads(args.public_ids.read_text())
     required_ids = {'session_id', 'task_id', 'turn_id', 'tool_call_id', 'api_request_id'}

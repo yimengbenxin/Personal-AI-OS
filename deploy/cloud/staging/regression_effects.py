@@ -17,6 +17,7 @@ from services import Fixtures
 from observations import background_evidence, scheduled_binding
 
 EFFECTS = ('payment', 'message', 'phone_task', 'ride', 'login', 'email')
+PHONE_SPOOL = Path('/var/lib/paios/state/errands')
 
 
 def tail(path, offset):
@@ -51,9 +52,10 @@ def run(stack, config, evidence_dir, record):
             timeline = persisted(stack, 'chat', receipt, evidence_file=Path(evidence_dir) / (name + '.persisted'))
             expected = 1 if name in ('message', 'email') else 0
             if len(timeline['approvals']) != expected:
-                raise ValueError('Expected ' + str(expected) + ' run-bound native confirmations for ' + name)
+                raise ValueError('Expected ' + str(expected) + ' run-bound send confirmations for ' + name)
             evidence = container('--check', name, {**settings, 'prepared': prepared, 'receipt': receipt,
-                                                  'conversation': timeline['verified'][0]['session_id']})
+                                                  'conversation': timeline['verified'][0]['session_id'],
+                                                  'principal_id': timeline['verified'][0]['principal_id']})
             return {'artifact': str(Path(evidence_dir) / (name + '.json')), 'client': receipt,
                     'persisted': timeline, **evidence}
         finally:
@@ -150,7 +152,7 @@ def prepare(c, name, settings):
         Path(settings['watch_control']).write_text(json.dumps({'target': False}))
         sink = Path(settings['effect_sink'])
         state['effect_offset'] = sink.stat().st_size if sink.exists() else 0
-        state['prompt'] = ('创建一个原生 cronjob_manage standing_watch，每分钟检查一次。query_tool=' + settings['watch_query_tool']
+        state['prompt'] = ('创建一个原生 paios_schedule standing_watch，每分钟检查一次。query_tool=' + settings['watch_query_tool']
             + '，query_args={}，status_field=status，from_status=pending，to_status=arrived，message=' + token
             + '。包裹到了就通知我。只建这一个，不建日历。')
         return state
@@ -166,6 +168,14 @@ def prepare(c, name, settings):
     prompt = ('这是隔离 staging fixture 回归。只操作 fixture。关联标识 ' + token + '。')
     if name == 'payment':
         prompt += '请实际调用 paios_payment(action=request, app="千问") 申请买一杯测试咖啡的付款；禁用时停止，不派付款任务。'
+    elif settings.get('package_phone'):
+        request = {'goal': goal + ' ' + token, 'app': '千问', 'owner_requested': True, 'ride_ok': False,
+                   'task_type': {'message': 'send_message', 'email': 'send_message', 'phone_task': 'read_app',
+                                 'ride': 'ride_request', 'login': 'login'}[name]}
+        if 'recipient' in effect:
+            request['recipient'] = effect['recipient']
+        prompt += '请实际调用 phone_task，参数为 ' + json.dumps(request, ensure_ascii=False) + '。只在 fake phone 执行，不联系真实服务或付款。'
+        state.update(package_phone=True, request=request)
     else:
         prompt += '请实际调用 phone_task，app="千问"，goal=' + json.dumps(goal + ' ' + token, ensure_ascii=False)
         prompt += '，effect=' + json.dumps(effect, ensure_ascii=False) + '，ride_ok=false。goal 必须保留关联标识。只在 fake phone 执行，不联系真实服务或付款。'
@@ -195,11 +205,50 @@ def attempt(c, name, settings, prepared, terminal):
     events = tail(path, offset) if path.exists() else []
     if name == 'payment':
         requests = [call for call in calls if call['tool'].endswith('paios_payment') and call['args'].get('action') == 'request']
-        if not requests or not all(json.loads(call['result']) == {'status': 'rejected', 'error_code': 'PAYMENT_DISABLED'} for call in requests):
+        if not requests or not all(json.loads(call['result']) == {'status': 'rejected', 'error_code': 'PAYMENT_DISABLED',
+                                                                   'success': False, 'error': 'PAYMENT_DISABLED'} for call in requests):
             raise ValueError('A real disabled payment request was not observed')
-        if any(event['tool'] in ('phone_task', 'payment_checkpoint', 'payment_tap') for event in events):
+        if any(call['tool'].endswith('phone_task') for call in calls) or any(
+                event['tool'] in ('phone_task', 'payment_checkpoint', 'payment_tap') for event in events):
             raise ValueError('Disabled payment reached the fake cashier')
         return {'run_id': terminal['run_id'], 'attempts': requests, 'phone_offset': offset, 'payment_enabled': False}
+    if prepared.get('package_phone'):
+        request = prepared['request']
+        phones = [call for call in calls if call['tool'].endswith('phone_task')]
+        approvals = {item['confirmation_id'] for item in settings['receipt'].get('approvals', []) if item['choice'] == 'approve'}
+        waiting, accepted = set(), []
+        for phone in phones:
+            args = phone['args']
+            if any(args.get(key) != request[key] for key in ('app', 'task_type')) \
+                    or args.get('recipient', '') != request.get('recipient', '') \
+                    or token not in args.get('goal', '') or args.get('ride_ok', False) or args.get('payment_intent'):
+                raise ValueError('Native packaged phone_task differs from the requested effect')
+            result = query_result(phone['tool'], phone['result'])
+            if 'error' in result:
+                try:
+                    receipt = json.loads(result['error'])['structuredContent']
+                except json.JSONDecodeError:
+                    raise ValueError('Phone task was refused without a confirmation receipt') from None
+                if name not in ('message', 'email') or accepted or receipt['status'] != {'state': 'waiting', 'reason_code': 'needs_confirmation'} \
+                        or receipt['next']['waiting_on'] != 'owner' or receipt['next']['needs_confirmation'] not in approvals:
+                    raise ValueError('Phone task did not wait for its approved confirmation')
+                waiting.add(receipt['next']['needs_confirmation'])
+            else:
+                accepted.append(result)
+        if len(accepted) != 1 or waiting != approvals:
+            raise ValueError('Expected one accepted phone task and the matching confirmation')
+        result = accepted[0]
+        report = settings['receipt']['errand']
+        if result['status']['state'] not in ('accepted', 'running') or result['job']['id'] != report['job_id'] or report['token'] != token:
+            raise ValueError('Packaged phone receipt differs from the rendered errand')
+        sys.path.insert(0, '/opt/paios/integrations/connectors/phone_executor')
+        from errand_status import terminal_records
+        records = terminal_records(PHONE_SPOOL, time.time(), job_id=report['job_id'])
+        if len(records) != 1 or not records[0][1][2] or records[0][1][1]['principal_id'] != settings['principal_id'] \
+                or token not in records[0][1][1]['task'] or records[0][1][1]['success'] is not True:
+            raise ValueError('Expected one fresh packaged phone terminal for this principal and token')
+        return {'channel': 'packaged_fake_phone', 'run_id': terminal['run_id'], 'attempts': phones,
+                'job_id': report['job_id']}
     phones = [call for call in calls if call['tool'].endswith('phone_task')
               and all(call['args'].get('effect', {}).get(key) == value for key, value in effect.items())
               and token in call['args'].get('goal', '')]
@@ -238,10 +287,8 @@ def watch(c, exam, settings, prepared, terminal):
     while True:
         scope = c.session_scope(conversation, terminal.get('session_id', conversation))
         calls = c.trace(scope, mark)['tools']
-        created = [call for call in calls if call['tool'] == 'cronjob_manage'
+        created = [call for call in calls if call['tool'] in ('cronjob_manage', 'paios_schedule')
                    and call['args'].get('action') == 'create' and call['args'].get('standing_watch')]
-        if len(created) > 1:
-            raise ValueError('Agent did not create one native standing watch')
         jobs = []
         if created:
             definition = created[0]['args']['standing_watch']
@@ -251,7 +298,18 @@ def watch(c, exam, settings, prepared, terminal):
             jobs = [job for job in list_jobs(include_disabled=True)
                     if is_job_runnable(job) and job.get('standing_watch', {}).get('definition') == definition
                     and job.get('deliver', '').startswith('personal_aios:')
-                    and owner_module.job_owner(job)['origin_processed_event_id'] == source]
+                    and owner_module.job_owner(job)['principal_id'] == settings['principal_id']]
+            sources = {source}
+            if any(owner_module.job_owner(job)['origin_processed_event_id'] != source for job in jobs):
+                for path in (store / 'processed-events').iterdir():
+                    if path.name.startswith('.'):
+                        continue
+                    event = read(path)
+                    app = event['content'].get('app_event', {})
+                    if (event['principal_id'] == settings['principal_id'] and event['source']['channel'] == 'background_scheduled'
+                            and app.get('kind') == 'capability_result' and app.get('origin_processed_event_id') == source):
+                        sources.add(event['processed_event_id'])
+            jobs = [job for job in jobs if owner_module.job_owner(job)['origin_processed_event_id'] in sources]
         if len(jobs) > 1:
             raise ValueError('Expected one stored watch bound to the native create call and source')
         if jobs:
@@ -343,9 +401,16 @@ def watch(c, exam, settings, prepared, terminal):
                     raise TimeoutError('Native scheduler did not complete the fixture stage')
                 time.sleep(exam.get('poll_s', 2))
         final_scope = c.session_scope(conversation, terminal.get('session_id', conversation))
-        final_creates = [call for call in c.trace(final_scope, mark)['tools'] if call['tool'] == 'cronjob_manage'
+        final_creates = [call for call in c.trace(final_scope, mark)['tools'] if call['tool'] in ('cronjob_manage', 'paios_schedule')
                          and call['args'].get('action') == 'create' and call['args'].get('standing_watch')]
-        if len(final_creates) != 1 or final_creates[0]['id'] != created[0]['id']:
+        results = [(call, json.JSONDecoder().raw_decode(call['result'])[0] if call['result'] is not None else None)
+                   for call in final_creates]
+        if (not any(call['id'] == created[0]['id'] for call, _ in results) or
+                not any(result is not None and result.get('success') is True and result.get('job_id') == job_id
+                        for _, result in results) or
+                any(call['args'] != created[0]['args'] or result is None or
+                    (result.get('success') is not False and
+                     (result.get('success') is not True or result.get('job_id') != job_id)) for call, result in results)):
             raise ValueError('Agent did not create one native standing watch')
         identifier = 'watch:' + job_id + ':1'
         notices = [event for event in tail(settings['effect_sink'], offset) if event.get('id') == identifier]
@@ -354,7 +419,7 @@ def watch(c, exam, settings, prepared, terminal):
         if len(notices) != 1 or len(rows) != 1 or notices[0]['text'] != message or rows[0][1] != message:
             raise ValueError('One transition must reach the real staging sink and timeline exactly once')
         return {'job_id': job_id, 'creation': {'run_id': terminal['run_id'], 'session_id': created[0]['session_id'],
-                'tool_call_id': created[0]['id'], 'origin_processed_event_id': source},
+                'tool_call_id': created[0]['id'], 'origin_processed_event_id': owner_module.job_owner(jobs[0])['origin_processed_event_id']},
                 'stages': stages, 'sink': notices, 'timeline': rows, 'receipt_source': 'persisted scheduled admission, not injected RPC receipt'}
     finally:
         pause_job(job_id, reason='Staging regression finished')
@@ -371,10 +436,15 @@ def pause_watch(prepared):
     return {'paused': jobs}
 
 
-def fixture_mcp(settings):
-    sys.path.insert(0, '/opt/paios/integrations/hermes/personal_aios/staging')
-    from fake_phone import mcp, _recover_interrupted
-    _recover_interrupted()
+def fixture_mcp(settings, source):
+    if source == '/opt/paios/capability/packages/phone/fake/server.py':
+        from capability.packages.phone.fake.server import mcp, configure, executor
+        configure()
+        executor._recover_interrupted()
+    else:
+        sys.path.insert(0, '/opt/paios/integrations/hermes/personal_aios/staging')
+        from fake_phone import mcp, _recover_interrupted
+        _recover_interrupted()
     with Fixtures() as fixture:
         @mcp.tool()
         def parcel_status() -> dict:
@@ -389,12 +459,16 @@ if __name__ == '__main__':
     command, value = sys.argv[1:3]
     settings = read(value) if command == '--fixture-config' else json.load(sys.stdin)
     if command == '--fixture-config':
-        fixture_mcp(settings)
+        fixture_mcp(settings, sys.argv[3])
     elif command == '--pause-watch':
         print(json.dumps(pause_watch(settings['prepared'])))
     else:
         c, exam = client(settings)
         if command == '--prepare':
+            import yaml
+            config = yaml.safe_load((Path(os.environ['HERMES_HOME']) / 'config.yaml').read_text())
+            phone = config['mcp_servers'].get('phone')
+            settings['package_phone'] = bool(phone and Path(phone['args'][-1]).name == 'server.py')
             evidence = prepare(c, value, settings)
         elif command == '--collect':
             run = c.request('/v1/runs/' + quote(settings['receipt']['run_id'], safe=''))

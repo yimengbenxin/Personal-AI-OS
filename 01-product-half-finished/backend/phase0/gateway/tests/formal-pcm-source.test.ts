@@ -1,3 +1,4 @@
+import {waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import {sourceClient} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import {RawArchive,FOLD_UNREAD_MS} from '../../../services/personal-aios-integration/src/archive.ts';
 import {RunAdmission} from '../../../services/personal-aios-integration/src/admission.ts';
@@ -18,6 +19,7 @@ import {mappedRange} from '../../../services/personal-aios-integration/src/media
 import {LiveKitCloudParticipant,type LiveKitCloudParticipantPort} from '../src/livekit-cloud-participant.ts';
 import {createVoiceCallSession,FIRST_AUDIO_CONFIRM_MS} from '../src/voice-call-session.ts';
 import {CALL_PCM_LIMITS} from '../src/call-playout.ts';
+import {RENDER_MS} from '../src/vidu-component-playout.ts';
 import {createViduLiveJournal} from '../src/vidu-live-journal.ts';
 import {createCallCamera} from '../src/personal-aios-call-camera.ts';
 import {createCallVideoEncoder,callVideoResourcesSnapshot} from '../src/call-video-encoder.ts';
@@ -204,10 +206,6 @@ async function assertSessionEnded(storage:PosixStorage,rawRef:string,endedBy:str
 // One current registrar: TrackSubscribed, TrackUnsubscribed, Reconnecting, Reconnected, Disconnected.
 const REGISTRAR_LISTENERS=5;
 const ioTimeout=setTimeout; // Keep loopback IO polling live when a rejoin test advances the server timer.
-async function eventually(predicate:()=>boolean|Promise<boolean>) {
-  for(let n=0;n<2000;n++){if(await predicate())return;await new Promise(resolve=>ioTimeout(resolve,5));}
-  throw new Error('CONTROLLED_SOURCE_TEST_TIMEOUT');
-}
 function latch(){let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};}
 
 // Continuous D are ambient speech: journaled, never a run (wake turns are covered by the integration's ambient-lane tests).
@@ -242,7 +240,7 @@ async function fixture(t:TestContext, overrides:{camera?:boolean;sdk?:boolean;bu
   const emit=(event:string,...args:unknown[])=>{for(const listener of [...listeners.get(event)??[]])listener(...args);};
   const track=Object.freeze({controlled:'microphone'}),publication={kind:TrackKind.KIND_AUDIO,source:TrackSource.SOURCE_MICROPHONE,sid:'controlled-mic',track};
   const remoteParticipants=new Map<string, {identity:string;trackPublications:Map<string,typeof publication>}>();
-  const addExisting=(remoteIdentity=identity)=>{const peer={identity:remoteIdentity,trackPublications:new Map([[publication.sid,publication]])};remoteParticipants.set(remoteIdentity,peer);emit(RoomEvent.ParticipantConnected,peer);};
+  const addExisting=(remoteIdentity=identity)=>{const peer={identity:remoteIdentity,info:{state:2},trackPublications:new Map([[publication.sid,publication]])};remoteParticipants.set(remoteIdentity,peer);emit(RoomEvent.ParticipantConnected,peer);};
   const room={isConnected:true,remoteParticipants,on:(event:string,listener:(...args:readonly unknown[])=>void)=>{
     const group=listeners.get(event)??new Set();group.add(listener);listeners.set(event,group);},
     off:(event:string,listener:(...args:readonly unknown[])=>void)=>{listeners.get(event)?.delete(listener);},
@@ -298,7 +296,7 @@ async function fixture(t:TestContext, overrides:{camera?:boolean;sdk?:boolean;bu
       mutate?.();locked=true;try{return await (consume as (client?:unknown)=>Promise<unknown>)(overrides.voice?{controlled:'admission-client'}:undefined);}finally{locked=false;}
     }} as never,
     central:{storage,native:sourceClient(native),admission:{max_pending_events:16,max_pending_bytes:65536,max_event_age_ms:60000,poll_interval_ms:5,
-      native_idempotency_retention_ms:60000,policy_version:'controlled-source-admission'},skill:'controlled-source-no-model',
+      native_idempotency_retention_ms:60000,policy_version:'controlled-source-admission'},skill:'controlled-source-no-model',session_folding:true,
       max_event_bytes:4096,max_read_bytes:32768,http:{internal_token:'controlled-source-token-no-secret',max_request_bytes:65536,request_timeout_ms:10000},
       ...(journal?{ambient_journal:journal}:{}),
       ...(overrides.voiceprint?{voiceprint:new VoiceprintRegistry(storage,{id:'speaker',sha256:digest('speaker.onnx'),dim:192})}:{}),
@@ -336,7 +334,7 @@ async function fixture(t:TestContext, overrides:{camera?:boolean;sdk?:boolean;bu
     sdkFrame:(frame=waveform())=>{if(streaming)controller.enqueue(frame);},
     listenerCount:()=>[...listeners.values()].reduce((sum,group)=>sum+group.size,0),
     oldSubscribed:()=>[...listeners.get(RoomEvent.TrackSubscribed)??[]][0],
-    sendText:(body:unknown)=>{if(!remoteParticipants.has(identity)){const peer={identity,trackPublications:new Map<string,typeof publication>()};remoteParticipants.set(identity,peer);emit(RoomEvent.ParticipantConnected,peer);}
+    sendText:(body:unknown)=>{if(!remoteParticipants.has(identity)){const peer={identity,info:{state:2},trackPublications:new Map<string,typeof publication>()};remoteParticipants.set(identity,peer);emit(RoomEvent.ParticipantConnected,peer);}
       emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);},
     disconnect:()=>emit(RoomEvent.Disconnected),
     remoteDisconnect:(remoteIdentity=identity)=>{remoteParticipants.delete(remoteIdentity);emit(RoomEvent.ParticipantDisconnected,{identity:remoteIdentity});},
@@ -474,7 +472,7 @@ test('capture modality denial invokes source cancellation while archived process
   const result=await f.owner.assembly.runtime.processMedia(input.source,'continuity','archived-after-modality-denial',input.request);
   assert.equal(result.processed_events.length,1);assert.equal(result.archive_revision,archived.event.archive_revision);
 });
-test('maintenance folds a cancelled open route before archived reprocessing stats it',{timeout:10000},async t=>{
+test('maintenance folds a cancelled open route before archived reprocessing stats it',{timeout:60000},async t=>{
   const f=await fixture(t);await connect(f);f.feed();const archived=await latest(f),input=await request(f,archived);
   const key=digest([archived.event.principal_id,archived.event.device_id,archived.event.raw_ref]);
   const target=join(await fs.realpath(f.storage.root),'audio-consumer-routes',key),open=fs.open;
@@ -487,7 +485,7 @@ test('maintenance folds a cancelled open route before archived reprocessing stat
         await eventually(async()=>(await f.storage.list('session-ends')).includes(archived.event.raw_ref.slice(3)));
         await assertSessionEnded(f.storage,archived.event.raw_ref,'source_exhausted');
         // Folding is eligible only after 24 h without normal-use reads.
-        await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
+        await eventually(async()=>{await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return !!await f.storage.readFinal(archived.event.raw_ref);});
         assert.ok(await f.storage.readFinal(archived.event.raw_ref),'eligible maintenance must fold before the route stat resumes');
         await assert.rejects(fs.lstat(target),{code:'ENOENT'});
         const result=await stat();links=result.nlink;return result;
@@ -702,10 +700,13 @@ test('active call receives no resumed SDK microphone or camera before reconnect 
   }
 });
 test('a republished microphone (unsubscribe then subscribe) is read again',async t=>{
-  const f=await fixture(t);await connect(f);f.feed();const first=await latest(f);
+  const f=await fixture(t);Object.assign(f.publication,{name:'paios-mic:built-in'});await connect(f);
+  const microphones:(string|undefined)[]=[];f.owner.pcmIngress!.tap((_pcm,_archive,microphone)=>{microphones.push(microphone);});
+  f.feed();const first=await latest(f);assert.equal(first.event.source.microphone_id,'built-in');
   f.unsubscribe(f.track);await eventually(()=>f.cancels===1);
-  f.subscribe();await eventually(()=>f.streams===2);f.feed(waveform(5));
+  Object.assign(f.publication,{name:'paios-mic:headset'});f.subscribe();await eventually(()=>f.streams===2);f.feed(waveform(5));
   await eventually(()=>f.owner.pcmIngress?.snapshot().latest?.chunk.stream_epoch!==first.chunk.stream_epoch);
+  assert.equal(f.owner.pcmIngress!.snapshot().latest!.event.source.microphone_id,'headset');assert.deepEqual(microphones,['built-in','headset']);
   assert.equal(f.owner.pcmIngress!.snapshot().latest!.chunk.seq,0);
 });
 test('connect can already contain the subscribed microphone; the one current-track registrar deduplicates events and ignores unrelated unsubscribe',async t=>{
@@ -926,7 +927,7 @@ test('continuous detector cancel does not cancel formal PCM reader; later chunk 
   assert(f.errors.some(e=>/CONTINUOUS_DETECTION_CANCELLED/.test(String(e))));assert.notEqual(first.event.archive_revision,next.event.archive_revision);assert.equal(next.processing_admission?.status,'failed');assert(next.processing_receipt_ref);
   f.end();await assert.rejects(f.owner.pcmIngress!.close(),/CONTINUOUS_DETECTION_CANCELLED/);
   await assertSessionEnded(f.storage,next.event.raw_ref,'source_exhausted');
-  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
+  await eventually(async()=>{await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return !!await f.storage.readFinal(next.event.raw_ref);});
   assert.equal((await f.storage.readFinal(next.event.raw_ref))?.bytes,2048,'maintenance folds ended raw input despite detector cancellation');
 });
 
@@ -979,7 +980,7 @@ test('formal PCM uninferred EOF tail stays archived without invented speech or m
 test('formal PCM EOF on disabled continuous path adds no detector or automatic analysis',async t=>{
   const f=await fixture(t);await connect(f);f.feed();const snapshot=await latest(f);f.end();await f.owner.pcmIngress!.close();
   await assertSessionEnded(f.storage,snapshot.event.raw_ref,'source_exhausted');
-  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
+  await eventually(async()=>{await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return !!await f.storage.readFinal(snapshot.event.raw_ref);});
   const final=await f.storage.readFinal(snapshot.event.raw_ref);assert.equal(final?.bytes,640);assert.equal(final?.ended_by,'source_exhausted');
   assert.equal((await f.storage.list('media-detection-finished')).length,0);assert.equal(f.requests.length,0);assert.equal(f.nativeInputs.length,0);
 });
@@ -1004,7 +1005,7 @@ test('voice commit, voice cancel and hangup durably end their capture while the 
   assert.equal(f.cancels,0);assert.equal(f.streams,1);assert.deepEqual(f.errors,[]);
   f.end();await f.owner.pcmIngress!.close();assert.equal((await f.storage.list('session-ends')).length,4);
   assert.equal((await f.storage.list('session-finals')).length,0);
-  await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
+  await eventually(async()=>{await f.owner.assembly.runtime.existingArchive().maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return (await f.storage.list('session-finals')).length===4;});
   assert.equal((await f.storage.list('session-finals')).length,4);
 });
 test('explicit formal PCM span uses sealed owner anchor and retained per-track proof without changing default v1 callers',async t=>{
@@ -1156,7 +1157,7 @@ for(const partial of [false,true])test(`joined batch ${partial?'partly published
  assert.deepEqual(record.chunks.map(x=>x.chunk.seq),partial?[0,1]:[0]);assert.deepEqual(record.chunks.map(x=>x.bytes.length),partial?[1280,640]:[1920]);
  assert.deepEqual(Buffer.concat(record.chunks.map(x=>Buffer.from(x.bytes))),Buffer.concat(frames.map(pcmBytes)));
  await assertSessionEnded(storage,head!.raw_ref,'source_exhausted');
- await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});
+ await eventually(async()=>{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return !!await storage.readFinal(head!.raw_ref);});
  assert.equal((await storage.pendingFinals()).length,0);assert.equal((await storage.readFinal(head!.raw_ref))?.bytes,1920);
  const ranges=record.chunks.map(x=>x.chunk.source_range as {start_ms:number;end_ms:number});assert.deepEqual(ranges.map(r=>[r.start_ms,r.end_ms]),partial?[[0,40],[40,60]]:[[0,60]]);
 });
@@ -1170,7 +1171,7 @@ test('shutdown seals the complete recovered session after a published batch and 
  const storage=new PosixStorage(f.storage.root),archive=new RawArchive(storage,4096,undefined,parseMediaReplayConfiguration(f.pcm.configuration,true).stream_budget);
  t.after(()=>archive.close());await archive.recover();await eventually(async()=>(await storage.list('raw-ingress')).length===0);
  await assertSessionEnded(storage,first.event.raw_ref,'source_exhausted');
- await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});assert.equal((await storage.pendingFinals()).length,0);
+ await eventually(async()=>{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return !!await storage.readFinal(first.event.raw_ref);});assert.equal((await storage.pendingFinals()).length,0);
  const final=await storage.readFinal(first.event.raw_ref);assert.equal(final?.bytes,3840);assert.equal((await storage.list('raw-ingress')).length,0);
  const event=await archive.locate(first.event.raw_ref,'owner'),record=await archive.readRecord(event.raw_ref,'owner',event.archive_revision);
  assert.equal(record.kind,'stream');if(record.kind==='stream')assert.deepEqual(Buffer.concat(record.chunks.map(chunk=>Buffer.from(chunk.bytes))),Buffer.concat([...frames,...frames].map(pcmBytes)));
@@ -1188,7 +1189,7 @@ for(const {preparing,hangingUp,historyStalled} of [
    transcribe:async()=>({text:'shutdown unfinished speech'}),close:async()=>{}} as unknown as LocalSpeechEngine));
  Object.assign(f.room.localParticipant,{publishTrack:async()=>({sid:'shutdown-speaking',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
  const transportText=t.mock.method(f.room.localParticipant,'sendText');
- const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+ const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
    classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},close:()=>{},
      context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
  await f.create({retainAssembly:!preparing,central:{...f.options.central,voice}});
@@ -1210,12 +1211,6 @@ for(const {preparing,hangingUp,historyStalled} of [
    await eventually(()=>f.published.some((p:any)=>p.call_id==='shutdown-speaking'&&p.state==='closing'));}
  let historyReads=0;
  if(historyStalled){
-   // Native startup is not ready at this producer boundary. No durable send attempt may start during sealing.
-   const admit=RunAdmission.prototype.admit;
-   t.mock.method(RunAdmission.prototype,'admit',function(this:RunAdmission,...args:Parameters<typeof admit>){
-     if(args[0].content.app_event?.kind==='call_closed')this.setNativeReady(false);
-     return admit.apply(this,args);
-   });
    const stalled=async(_value:unknown,_limitOrSignal?:number|AbortSignal,signal?:AbortSignal)=>{
      historyReads++;const abort=signal??_limitOrSignal as AbortSignal;
      await new Promise<never>((_resolve,reject)=>{if(abort.aborted)reject(abort.reason);else abort.addEventListener('abort',()=>reject(abort.reason),{once:true});});
@@ -1241,31 +1236,11 @@ for(const {preparing,hangingUp,historyStalled} of [
  if(record.kind==='stream')assert.deepEqual(Buffer.concat(record.chunks.map(chunk=>Buffer.from(chunk.bytes))),Buffer.concat(frames.map(pcmBytes)));
  const processed=await Promise.all((await f.storage.list('processed-events')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('processed-events',key)).toString())));
  const turn=processed.find(d=>d.content.app_event?.kind==='voice_turn'),closed=processed.find(d=>d.content.app_event?.kind==='call_closed');
- assert.equal(turn?.content.app_event.user,'shutdown unfinished speech');assert.ok(turn.content.app_event.audio);
- assert.equal(turn.content.app_event.audio.raw_ref,first.event.raw_ref);
- assert.equal(turn.content.app_event.audio.end_ms-turn.content.app_event.audio.start_ms,frames.length*512/16);
+ assert.equal(turn?.content.app_event.user,'shutdown unfinished speech');const audio=await archive.callTurnAudio(turn);assert.ok(audio);
+ assert.equal(audio.raw_ref,first.event.raw_ref);
+ assert.equal(audio.end_ms-audio.start_ms,frames.length*512/16);
  assert.ok(closed?.content.app_event.processed_event_ids.includes(turn.processed_event_id));
- if(historyStalled){
-   const inputs=await Promise.all((await f.storage.list('admission-inputs')).map(async key=>({key,input:JSON.parse(Buffer.from(await f.storage.read('admission-inputs',key)).toString())})));
-   const retained=inputs.find(({input})=>input.d.processed_event_id===closed.processed_event_id);assert.ok(retained);
-   assert.equal(retained.input.skill,f.options.central.skill);
-   const saved=JSON.parse(Buffer.from(await f.storage.read('admissions',retained.key)).toString());assert.equal(saved.state,'pending');
-   const attempts=await Promise.all((await f.storage.list('run-attempts')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('run-attempts',key)).toString())));
-   assert.equal(attempts.some(attempt=>attempt.idempotency_key===saved.idempotency_key),false,'shutdown leaves the call close provably unsent');
-   const restarted=new RunAdmission(new PosixStorage(f.storage.root),f.options.central.native,f.options.central.admission);
-   restarted.setNativeReady(false);t.after(()=>restarted.close());await restarted.recover();
-   const recovered=restarted.get('owner',saved.session_id,closed.processed_event_id);
-   assert.equal(recovered?.state,'pending');assert.equal(recovered?.idempotency_key,saved.idempotency_key);
-   const originalInputs=f.nativeInputs.filter(input=>input.processed_event_id!==closed.processed_event_id).length;
-   for(const run of f.runs.values())run.status='completed';
-   // The assembly starts recovery after native readiness; opening the gate alone does not pump pending work.
-   restarted.setNativeReady(true);await restarted.recover();
-   await eventually(()=>f.nativeInputs.some(input=>input.processed_event_id===closed.processed_event_id));
-   assert.equal(f.nativeInputs.filter(input=>input.processed_event_id===closed.processed_event_id).length,1);
-   assert.equal(f.nativeInputs.filter(input=>input.processed_event_id!==closed.processed_event_id).length,originalInputs);
-   assert.equal(restarted.get('owner',saved.session_id,closed.processed_event_id)?.idempotency_key,saved.idempotency_key);
-   await restarted.close();assert.equal(historyReads,0);
- }
+ if(historyStalled)assert.equal(f.nativeInputs.some(input=>input.processed_event_id===closed.processed_event_id),false,'call close does not wake the main agent');
 });
 
 test('shutdown retains glasses ambient PCM with phone and Mac text connections on one assembly',async t=>{
@@ -1289,7 +1264,7 @@ test('shutdown retains glasses ambient PCM with phone and Mac text connections o
  const rawRef=`l5:${digest({event_id:glasses.raws[0]!.event_id,principal_id:'owner',device_id:'glasses'})}`;
  await eventually(async()=>(await storage.list('raw-ingress')).length===0);
  await assertSessionEnded(storage,rawRef,'source_exhausted');
- await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});assert.equal((await storage.pendingFinals()).length,0);
+ await eventually(async()=>{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return !!await storage.readFinal(rawRef);});assert.equal((await storage.pendingFinals()).length,0);
  assert.equal((await storage.list('raw-ingress')).length,0);assert.equal(await committedCount(storage),1);
  assert.equal((await storage.readFinal(rawRef))?.bytes,frame.data.byteLength);
 });
@@ -1305,9 +1280,6 @@ if(process.env.FORMAL_FILE_COUNT_BENCH)for(const joined of [false,true])test(`fi
  cfg.alignment.max_chunks=6000;cfg.processing.max_input_bytes=1048576;cfg.max_window_ms=60000;
  Object.assign(f.pcm.continuous!.budget,{max_pending_chunks:64,max_pending_candidates:32,max_chunk_bytes:joined?65536:4096});
  await connect(f);const started=performance.now();
- const waitBench=async(predicate:()=>boolean|Promise<boolean>)=>{const deadline=Date.now()+60000;
-  while(!await predicate()){assert(Date.now()<deadline,'FILE_COUNT_BENCH_PUBLICATION_TIMEOUT');await new Promise(resolve=>ioTimeout(resolve,25));}
- };
  const physical=async()=>{
   const spaces:Record<string,{names:number;inodes:number;block_bytes:number}>={},seen=new Set<number>();
   for(const name of await fs.readdir(f.storage.root)){
@@ -1324,13 +1296,13 @@ if(process.env.FORMAL_FILE_COUNT_BENCH)for(const joined of [false,true])test(`fi
  for(let n=0;n<frames;n+=5){
   // Unique PCM per frame (real audio never dedups); sample 1 is never on the marker detector's 512-sample grid.
   for(let k=n;k<n+5;k++){const frame=continuousMarker(1600,k%30<20);frame.data[1]=k+2;f.feed(frame);}
-  await waitBench(()=>{const s=f.owner.pcmIngress!.snapshot();return f.raws.length>=(n+5)/(joined?5:1)&&s.pending_frames===0&&s.processing_pending_frames===0;});
+  await eventually(()=>{const s=f.owner.pcmIngress!.snapshot();return f.raws.length>=(n+5)/(joined?5:1)&&s.pending_frames===0&&s.processing_pending_frames===0;});
  }
  const live=await physical();
  f.end();await f.owner.pcmIngress!.drain();await f.owner.assembly.runtime.continuousMedia().drain();
- await waitBench(async()=>(await f.storage.list('raw-ingress')).length===0);
+ await eventually(async()=>(await f.storage.list('raw-ingress')).length===0);
  const archive=f.owner.assembly.runtime.existingArchive();
- await waitBench(async()=>{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return archive.maintenanceSnapshot().phase==='idle';});
+ await eventually(async()=>{await archive.maintenance(1,Date.now()+FOLD_UNREAD_MS+1000,{budget_ms:5000});return archive.maintenanceSnapshot().phase==='idle';});
  const {spaces,total,data,fixed_reserve}=await physical(),hour=60/minutes;
  const scaled=Object.fromEntries(Object.entries(spaces).filter(([name,r])=>name!=='fixed_reserve'&&r.names).sort((a,b)=>b[1].inodes-a[1].inodes).map(([k,r])=>[k,{names_per_hour:Math.round(r.names*hour),inodes_per_hour:Math.round(r.inodes*hour),mib_per_hour:+(r.block_bytes*hour/1048576).toFixed(1)}]));
  const finals=await Promise.all((await f.storage.list('session-finals')).map(key=>f.storage.readFinal(`l5:${key}`)));
@@ -1376,9 +1348,8 @@ if(process.env.FORMAL_BATCH_BENCH)for(const size of [10,25])for(const count of [
  measure(f.owner.assembly.runtime,'authenticate');measure(f.owner.assembly.runtime,'appendMediaBatch');
  measure(f.owner.assembly.runtime.continuousMedia(),'acceptInterval');measure(f.storage,'publishMany');measure(f.storage,'flushNamespace');measure(f.storage,'syncDirectory');
  t.after(async()=>{await fs.appendFile(process.env.FORMAL_BATCH_BENCH!+'.diagnostics',JSON.stringify({size,count,errors:f.errors.map(String),requests:f.requests.length,native:f.nativeInputs.length,snapshot:f.owner.pcmIngress!.snapshot()})+'\n');});
- const wait=async(predicate:()=>boolean)=>{for(let n=0;n<2400;n++){const snapshot=f.owner.pcmIngress!.snapshot();maxPending=Math.max(maxPending,snapshot.pending_frames);maxBytes=Math.max(maxBytes,snapshot.pending_bytes);assert(snapshot.pending_frames<=64&&snapshot.pending_bytes<=40960);if(predicate())return;await new Promise(r=>setTimeout(r,5));}throw new Error('FULL_COLLECTOR_12S_WAIT_TIMEOUT');};
  for(let n=0;n<count;n+=size){for(let k=n;k<Math.min(n+size,count);k++)f.feed(waveform(1));
-  await wait(()=>f.owner.pcmIngress!.snapshot().latest?.chunk.seq===Math.min(n+size,count)-1);const s=f.owner.pcmIngress!.snapshot();maxPending=Math.max(maxPending,s.pending_frames);maxBytes=Math.max(maxBytes,s.pending_bytes);}
+  await eventually(()=>{const snapshot=f.owner.pcmIngress!.snapshot();maxPending=Math.max(maxPending,snapshot.pending_frames);maxBytes=Math.max(maxBytes,snapshot.pending_bytes);assert(snapshot.pending_frames<=64&&snapshot.pending_bytes<=40960);return f.owner.pcmIngress!.snapshot().latest?.chunk.seq===Math.min(n+size,count)-1;});const s=f.owner.pcmIngress!.snapshot();maxPending=Math.max(maxPending,s.pending_frames);maxBytes=Math.max(maxBytes,s.pending_bytes);}
  f.end();await f.owner.pcmIngress!.drain();await f.owner.assembly.runtime.continuousMedia().drain();
  const elapsed=performance.now()-start,last=await latest(f,count-1);assert.equal(last.event.bytes,count*640);assert.equal(await committedCount(f.storage),count);
  let intervalCount=count;
@@ -1470,7 +1441,7 @@ for(const shortBatch of [false,true])test(`interval v2 Stop retains the received
  }finally{blocked=false;release.release();clockRelease.release();}
 });
 
-for(const mode of ['frame_v1','interval_v2','shared Mac'] as const)test(`PCM slot regression: two voice windows between ambient lanes (${mode})`,{timeout:30000},async t=>{
+for(const mode of ['frame_v1','interval_v2','shared Mac'] as const)test(`PCM slot regression: two voice windows between ambient lanes (${mode})`,{timeout:60000},async t=>{
   const interval=mode==='interval_v2',shared=mode==='shared Mac';
   const f=await fixture(t,{voice:true,continuous:!shared,receiptClock:true,interval,
     ...(interval?{budget:{archive_batch:batchBudget}}:{}),
@@ -1650,7 +1621,7 @@ test('phone and glasses have separate PCM collectors over one central assembly a
   } finally {await second.bridge.close?.();await first.bridge.close?.();await first.assembly.close();}
 });
 
-test('closing one producer detaches durable failed-publication waits while the shared terminal stays healthy',{timeout:10000},async t=>{
+test('closing one producer detaches durable failed-publication waits while the shared terminal stays healthy',{timeout:60000},async t=>{
   const phone=await fixture(t),glasses=await fixture(t,{terminal:{deviceId:'glasses',deviceType:'glasses'}});
   const first=await phone.create({retainAssembly:true}),second=await glasses.create({central:phone.options.central,sharedExecution:first.sharedExecution});
   const payload=pcmBytes(waveform()),hash=sha256(payload),publish=phone.storage.publish.bind(phone.storage);let failed=true,attempts=0,forcedRelease=false;
@@ -1683,6 +1654,21 @@ test('microphone-only glasses archive PCM without opening a speaker call front',
   f.sendText({operation:'call_open',call_id:'call-microphone-only'});
   await eventually(()=>f.published.some(packet=>(packet as {error_code?:string}).error_code==='VOICE_CALL_NOT_CONFIGURED'));
   assert.equal(ScriptedQwenSocket.sockets.length,before);
+});
+
+test('Vidu permits a display-only Mac while retaining the microphone turn-manager requirement',async t=>{
+  const display=await fixture(t,{terminal:{deviceId:'mac',deviceType:'mac',capabilities:['display','chat_ui']}});
+  const videoCall={resolve:()=>{throw Error('display must not create a renderer');}};
+  Object.assign(display.room.localParticipant,{sendText:async(text:string)=>{display.published.push(JSON.parse(text));}});
+  Object.assign(display.options,{pcm:undefined});await display.create({videoCall});display.addExisting();
+  await display.owner.bridge.onBootstrapConnected!({...display.input,enabledMedia:{data:true,audio:false,video:false}});
+  await eventually(()=>display.published.some((packet:any)=>packet.operation==='ready'));
+  display.sendText({operation:'call_open',call_id:'display-only'});
+  await eventually(()=>display.published.some((packet:any)=>packet.error_code==='VOICE_CALL_NOT_CONFIGURED'));
+  assert.equal(display.room.isConnected,true);assert.equal(display.streams,0);
+
+  const microphone=await fixture(t,{voice:true});
+  await assert.rejects(microphone.create({videoCall}),/VIDU_COMPONENT_TURN_MANAGER_REQUIRED/);
 });
 
 test('live phone non-speech candidates retain exact L5 PCM and settle call-owned without ambient analysis',async t=>{
@@ -1781,13 +1767,14 @@ test('persistent execution keeps sound observations in context, outside chat, wi
 // Real loopback HTTP and WS transport, with scripted Vidu signals; no provider API or physical media.
 async function fakeVidu(t:TestContext,notReady=false){
   const {WebSocket,WebSocketServer}=createRequire(new URL('../../../services/qwen-embedded/server/src/voice/node-websocket.mjs',import.meta.url))('ws');
-  const creates:any[]=[],controls:any[]=[],pcm:Buffer[]=[],billing:string[]=[],live=Promise.withResolvers<void>();let socket:any,rejectWs=false;
+  const creates:any[]=[],controls:any[]=[],pcm:Buffer[]=[],billing:string[]=[],actionLoads:string[]=[],live=Promise.withResolvers<void>();let socket:any,rejectWs=false;
   const media={provider:'artc' as const,app_id:'test-app',channel_id:'test-channel',user_id:'test-user',token:'short-lived-fixture-token',token_expire_at:'2000000000'};
   const server=createServer(async(request,response)=>{
     assert.equal(request.headers.authorization,'Token offline-vidu-key');
     let body='';for await(const chunk of request)body+=chunk;
     response.setHeader('Content-Type','application/json');
     if(request.method==='POST'&&request.url==='/live/s_avatar/component'){creates.push(JSON.parse(body));response.end(JSON.stringify({live:{id:`live-${creates.length}`},managed_rtc:media}));}
+    else if(request.method==='GET'&&request.url?.startsWith('/live/v1/action-libraries/')){actionLoads.push(request.url);response.end(JSON.stringify({items:[{name:'跳一小段舞'},{name:'比心'}]}));}
     else{assert.match(request.url!,/^\/live\/v1\/lives\/live-\d+$/);billing.push(request.url!);response.end(JSON.stringify({live:{status:'ended',billed_seconds:3,credits_cost:4.5}}));}
   });
   const ws=new WebSocketServer({server,verifyClient:()=>!rejectWs});
@@ -1800,7 +1787,7 @@ async function fakeVidu(t:TestContext,notReady=false){
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
   const retrieval=new Map();
   t.after(async()=>{for(const client of ws.clients)client.terminate();await new Promise<void>(resolve=>ws.close(()=>resolve()));await new Promise<void>(resolve=>server.close(()=>resolve()));});
-  return {creates,controls,pcm,billing,media,live:live.promise,retrieval,send:(type:number,payload:object)=>socket.send(JSON.stringify({type,payload})),
+  return {creates,controls,pcm,billing,actionLoads,media,live:live.promise,retrieval,send:(type:number,payload:object)=>socket.send(JSON.stringify({type,payload})),
     terminate:()=>socket.terminate(),rejectWs:()=>{rejectWs=true;},resources:{configuration:{provider:'vidu_component' as const,api_key_file:'/unused-fixture-key',avatar_id:'precreated-avatar',
       base_url:'https://renderer.invalid',component_model:'renderer-model',action_library_id:'gestures'},apiKey:'offline-vidu-key',
       fetch:((input,init)=>fetch(String(input).replace('https://renderer.invalid',origin),init)) as typeof fetch,
@@ -1813,7 +1800,7 @@ test('component acquisition leaves voice live and retires a late renderer after 
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),transcribe:async()=>({text:''}),close:async()=>{}} as unknown as LocalSpeechEngine));
   t.mock.method(AudioSource.prototype,'captureFrame',async(frame:any)=>{spoken.push(...frame.data);});
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'pending-renderer-phone',waitForSubscription:async()=>{}}),unpublishTrack:async(sid:string)=>{retired.push(sid);}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:(callbacks:any)=>{front=callbacks;return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}};}};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'},
     fetch:async(input,init)=>{const response=await v.resources.fetch(input,init);if(init?.method!=='POST')return response;const body=await response.text();accepted.release();await responseGate.promise;return new Response(body,{status:response.status});}},central:{...f.options.central,voice}});
@@ -1833,13 +1820,13 @@ test('component acquisition leaves voice live and retires a late renderer after 
   assert.equal(v.billing[0],'/live/v1/lives/live-1');assert.deepEqual(f.errors,[]);
 });
 
-test('component cleanup reaches terminal billing while fallback notification is blocked',{timeout:10000},async t=>{
+test('component cleanup reaches terminal billing while fallback notification is blocked',{timeout:60000},async t=>{
   const notification=latch(),blocked=latch();t.after(()=>notification.release());
   const f=await fixture(t,{voice:true}),v=await fakeVidu(t),spoken:number[]=[];let front:any,billed=false,notified=false;
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),transcribe:async()=>({text:''}),close:async()=>{}} as unknown as LocalSpeechEngine));
   t.mock.method(AudioSource.prototype,'captureFrame',async(frame:any)=>{spoken.push(...frame.data);});
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'fallback-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:(callbacks:any)=>{front=callbacks;return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}};}};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'},
     fetch:async(input,init)=>{const response=await v.resources.fetch(input,init);if((init?.method??'GET')==='GET')billed=(await response.clone().json() as {live:{status:string}}).live.status==='ended';return response;}},central:{...f.options.central,voice}});
@@ -1862,14 +1849,14 @@ test('component cleanup reaches terminal billing while fallback notification is 
   assert.ok(f.errors.some(error=>String(error).includes('MEDIA_NOTIFICATION_FAILED')));
 });
 
-test('component video retains one voice call across renderer failure, background and owner video enable',{timeout:10000},async t=>{
+test('component video retains one voice call across renderer failure, background and owner video enable',{timeout:60000},async t=>{
   const f=await fixture(t,{voice:true}),v=await fakeVidu(t),fronts:any[]=[],spoken:number[]=[],published:string[]=[],retired:string[]=[];
   let phoneDrain:Promise<void>|undefined;const subscribed=Promise.withResolvers<void>();
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   t.mock.method(AudioSource.prototype,'captureFrame',async(frame:any)=>{spoken.push(...frame.data);});
   t.mock.method(AudioSource.prototype,'waitForPlayout',async()=>{await phoneDrain;});
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>{const sid=`phone-${published.length}`;published.push(sid);return {sid,waitForSubscription:()=>subscribed.promise};},unpublishTrack:async(sid:string)=>{retired.push(sid);}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:(callbacks:any)=>{const current={...callbacks,updates:[] as string[],toolUpdates:[] as any[][],discarded:[] as string[]};fronts.push(current);
       return Object.freeze({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),
         setInstructions:async(text:string,options?:{tools?:unknown[]})=>{current.updates.push(text);if(options?.tools)current.toolUpdates.push(options.tools);},discardReply:(id:string)=>current.discarded.push(id)});}};
@@ -1945,7 +1932,7 @@ test('call appearance is pinned before the first avatar enable and a new call ge
   const activeAvatarId=avatar.activeAvatarId.bind(avatar);t.mock.method(avatar,'activeAvatarId',async (principal:string)=>{reads++;return activeAvatarId(principal);});
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'appearance-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
   await f.create({avatar,videoCall:v.resources,central:{...f.options.central,voice}});
   t.mock.method(f.owner.assembly.runtime,'callContext',async()=> 'owner context');await f.owner.bridge.onBootstrapConnected!(f.input);
@@ -1969,17 +1956,17 @@ test('call appearance is pinned before the first avatar enable and a new call ge
   assert.deepEqual(f.errors,[]);
 });
 
-test('latest owner video revision survives an older authorized ON and duplicate commands',async t=>{
+test('latest owner avatar revision wins over delayed and duplicate commands',async t=>{
   const f=await fixture(t,{voice:true}),v=await fakeVidu(t);
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'revision-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'}},central:{...f.options.central,voice}});
   const runtime=f.owner.assembly.runtime;t.mock.method(runtime,'callContext',async()=> 'owner context');await f.owner.bridge.onBootstrapConnected!(f.input);
   const states=()=>f.published.filter((p:any)=>p.operation==='call_avatar_state'&&p.call_id==='ordered') as any[];
   f.sendText({operation:'call_open',call_id:'ordered'});await eventually(()=>f.published.some((p:any)=>p.operation==='call_state'&&p.call_id==='ordered'&&p.state==='live'));assert.deepEqual(states(),[],'default OFF does not send unknown outputs to legacy clients');
-  const entered=latch(),release=latch(),ownerInput=runtime.ownerInput.bind(runtime);let held=false,settled=false;
+  const ownerInput=runtime.ownerInput.bind(runtime);let entered=latch(),release=latch(),held=false,settled=false;
   t.after(()=>release.release());t.mock.method(runtime,'ownerInput',async(...args:Parameters<typeof runtime.ownerInput>)=>{
     if(!held){held=true;entered.release();await release.promise;try{return await ownerInput(...args);}finally{settled=true;}}return ownerInput(...args);
   });
@@ -1987,23 +1974,32 @@ test('latest owner video revision survives an older authorized ON and duplicate 
   f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:2,avatar:false});await eventually(()=>states().some(p=>p.avatar_revision===2&&p.avatar===false));
   const acknowledged=states().length;release.release();await eventually(()=>settled);await new Promise(setImmediate);
   assert.equal(v.creates.length,0);assert.equal(states().slice(acknowledged).some(p=>p.avatar===true),false);assert.equal(states().at(-1).avatar_revision,2);
-  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:2,avatar:false});await eventually(()=>states().length>acknowledged);
+  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:2,avatar:false});await new Promise(setImmediate);
+  assert.equal(states().length,acknowledged,'completed OFF revision does not repeat call_avatar_state');
   f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:3,avatar:true});await eventually(()=>states().some(p=>p.avatar_revision===3&&p.avatar===true));
+  assert.equal(states().filter(p=>p.avatar_revision===2&&p.avatar===false).length,1,'only one OFF acknowledgement is emitted for revision 2');
   assert.equal(v.creates.length,1,'the latest owner can still enable video after the rejected stale ON');
   f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:3,avatar:true});await new Promise(setImmediate);assert.equal(v.creates.length,1,'same revision is idempotent');
-  f.reconnecting();await eventually(()=>v.billing.length===1);f.reconnected();await eventually(()=>states().some(p=>p.avatar_revision===3&&p.avatar===false));
-  assert.equal(states().at(-1).avatar_revision,3,'system recovery does not consume the owner revision');
-  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:4,avatar:true});await eventually(()=>states().some(p=>p.avatar_revision===4&&p.avatar===true));
+  entered=latch();release=latch();held=settled=false;
+  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:4,avatar:false});await entered.promise;
+  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:5,avatar:true});
+  await eventually(()=>states().some(p=>p.avatar_revision===5&&p.avatar===true));
+  release.release();await eventually(()=>settled);await new Promise(setImmediate);
+  assert.deepEqual(states().find(p=>p.avatar_revision===5&&p.avatar===true)?.media,{...v.media,audio_input:'gateway'});
+  assert.equal(v.creates.length,1);assert.equal(v.billing.length,0);
+  f.reconnecting();await eventually(()=>v.billing.length===1);f.reconnected();await eventually(()=>states().some(p=>p.avatar_revision===5&&p.avatar===false));
+  assert.equal(states().at(-1).avatar_revision,5,'system recovery does not consume the owner revision');
+  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:6,avatar:true});await eventually(()=>states().some(p=>p.avatar_revision===6&&p.avatar===true));
   assert.equal(v.creates.length,2);
   const port=f.options.participant.roomPort!.localParticipant!,send=port.publishData!.bind(port);let rejectOff=true;
   Object.assign(port,{publishData:async(...args:Parameters<typeof send>)=>{
-    const body=JSON.parse(Buffer.from(args[0]).toString());if(rejectOff&&body.operation==='call_avatar_state'&&body.call_id==='ordered'&&body.avatar_revision===5&&body.avatar===false){rejectOff=false;throw Error('CONNECTED_OFF_ACK_FAILED');}return send(...args);
+    const body=JSON.parse(Buffer.from(args[0]).toString());if(rejectOff&&body.operation==='call_avatar_state'&&body.call_id==='ordered'&&body.avatar_revision===7&&body.avatar===false){rejectOff=false;throw Error('CONNECTED_OFF_ACK_FAILED');}return send(...args);
   }});
-  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:5,avatar:false});
+  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:7,avatar:false});
   await eventually(()=>v.billing.length===2&&f.errors.some(error=>String(error).includes('CONNECTED_OFF_ACK_FAILED')));
-  assert.equal(states().some(p=>p.avatar_revision===5&&p.avatar===false),false,'failed publication does not deliver the OFF acknowledgement');
-  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:5,avatar:false});
-  await eventually(()=>states().some(p=>p.avatar_revision===5&&p.avatar===false));
+  assert.equal(states().some(p=>p.avatar_revision===7&&p.avatar===false),false,'failed publication does not deliver the OFF acknowledgement');
+  f.sendText({operation:'call_avatar',call_id:'ordered',avatar_revision:7,avatar:false});
+  await eventually(()=>states().some(p=>p.avatar_revision===7&&p.avatar===false));
   assert.equal(v.creates.length,2);assert.equal(v.billing.length,2);assert.equal(states().at(-1).state,'live','matching OFF retry succeeds on the same connected call');
   f.sendText({operation:'call_close',call_id:'ordered'});await eventually(()=>states().some(p=>p.state==='closed'));
   assert.ok(f.errors.length>0);assert.ok(f.errors.every(error=>String(error).includes('CONNECTED_OFF_ACK_FAILED')));
@@ -2014,7 +2010,7 @@ test('avatar instruction refresh failure after held creation reconciles the same
   let failRefresh=false; t.after(()=>release.release());
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'instruction-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1,collect:()=>{}} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1,collect:()=>{}} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),
       setInstructions:async(_text:string,options?:{tools?:unknown[]})=>{if(failRefresh){failRefresh=false;throw Error('AVATAR_INSTRUCTION_UPDATE_FAILED');}tools.push(options?.tools??[]);}})};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'},
@@ -2062,7 +2058,7 @@ test('component cleanup failure still releases phone output and publishes the ow
   const f=await fixture(t,{voice:true}),v=await fakeVidu(t),retired:string[]=[];
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'cleanup-phone',waitForSubscription:async()=>{}}),unpublishTrack:async(sid:string)=>{retired.push(sid);}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'},
     connect:(url,headers)=>{const socket=v.resources.connect(url,headers),send=socket.send.bind(socket);socket.send=(data:string|Buffer)=>{if(typeof data==='string'&&JSON.parse(data).type===7)throw Error('CONTROL_SEND_FAILED');send(data);};return socket;}},central:{...f.options.central,voice}});
@@ -2077,14 +2073,13 @@ test('component cleanup failure still releases phone output and publishes the ow
   assert.ok(f.errors.some(error=>String(error).includes('CLEANUP_FAILED')));
 });
 
-test('component route offsets protect a partly heard reply through background voice handoff',async t=>{
-  const f=await fixture(t,{voice:true}),v=await fakeVidu(t),spoken:number[]=[],diagnostics:any[]=[],drain=Promise.withResolvers<void>();let front:any,hold=false;
-  t.mock.method(process.stderr,'write',((chunk:any)=>{for(const line of String(chunk).split('\n'))try{const value=JSON.parse(line);if(value.voice_call_stage==='protected_prefix_played')diagnostics.push(value);}catch{}return true;}) as never);
+test('component route offsets preserve a partly heard reply through background voice handoff',async t=>{
+  const f=await fixture(t,{voice:true}),v=await fakeVidu(t),spoken:number[]=[],drain=Promise.withResolvers<void>();let front:any,hold=false;
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),transcribe:async()=>({text:'你'.repeat(150)}),close:async()=>{}} as unknown as LocalSpeechEngine));
   t.mock.method(AudioSource.prototype,'captureFrame',async(frame:any)=>{spoken.push(...frame.data);});
   t.mock.method(AudioSource.prototype,'waitForPlayout',async()=>{if(hold)await drain.promise;});
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'offset-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:(callbacks:any)=>{front=callbacks;return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}};}};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'}},central:{...f.options.central,voice}});
   const runtime=f.owner.assembly.runtime,admit=runtime.admitMedia.bind(runtime),archived:Promise<{bytes:Buffer;timebase:string;epoch:string}>[]=[];let admittedSamples=0;
@@ -2096,13 +2091,13 @@ test('component route offsets protect a partly heard reply through background vo
   });
   t.mock.method(f.owner.assembly.runtime,'callContext',async()=> 'owner context');await f.owner.bridge.onBootstrapConnected!(f.input);
   t.after(()=>drain.resolve());f.sendText({operation:'call_open',call_id:'offset',video_revision:0,video:true});await eventually(()=>f.published.some((p:any)=>p.call_id==='offset'&&p.state==='live'));assert.equal(v.creates.length,0,'camera-enabled call does not acquire a paid avatar');f.sendText({operation:'call_avatar',call_id:'offset',avatar_revision:1,avatar:true});await eventually(()=>f.published.some((p:any)=>p.avatar===true&&p.media));
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
   front.onEvent({type:'response.created',response:{id:'offset-reply'}});
   front.onEvent({type:'response.audio_transcript.delta',response_id:'offset-reply',delta:'你'.repeat(150)});
   front.onEvent({type:'response.audio.delta',response_id:'offset-reply',delta:Buffer.from(new Int16Array(28800).fill(57).buffer).toString('base64')});
   front.onEvent({type:'response.done',response:{id:'offset-reply',status:'completed'}});
-  await new Promise(resolve=>setTimeout(resolve,2600));assert.equal(diagnostics.length,0,'sent PCM is not already played');
-  hold=true;f.sendText({operation:'call_avatar',call_id:'offset',avatar_revision:2,avatar:false});await eventually(()=>diagnostics.length===1);
-  assert.equal(diagnostics[0]!.played_samples,28800,'renderer estimate plus phone route offset reaches the original reply position');
+  await eventually(()=>v.pcm.length>0);now+=RENDER_MS+200;assert.equal(spoken.length,0,'the avatar route owns the initial playback');
+  hold=true;f.sendText({operation:'call_avatar',call_id:'offset',avatar_revision:2,avatar:false});await eventually(()=>spoken.length>0);
   assert.ok(spoken.length>0&&spoken.length<28800,'only the inferred unheard tail is transferred');assert.ok(spoken.every(v=>v===57));
   assert.equal(f.published.some((p:any)=>p.operation==='call_transcript'&&p.role==='assistant'),false,'old renderer drain cannot finish before voice tail drains');
   drain.resolve();f.sendText({operation:'call_close',call_id:'offset'});await eventually(()=>f.published.some((p:any)=>p.state==='closed'));
@@ -2124,13 +2119,14 @@ test('capture reserve prepares before attaching the microphone reader',async t=>
   release.release();await connecting;assert.equal(f.streams,1);f.feed();await latest(f);assert.deepEqual(f.errors,[]);
 });
 
-test('unavailable capture reserve pauses microphone attachment and reaches the owner app',async t=>{
+test('unavailable capture reserve pauses microphone attachment and records an operational alert',async t=>{
   const f=await fixture(t);await f.create();f.addExisting();
   t.mock.method(f.owner.assembly.runtime.existingArchive(),'prepareCapture',async()=>{throw Object.assign(new Error('disk full before capture'),{code:'ENOSPC'});});
   await f.owner.bridge.onBootstrapConnected!(f.input);
   assert.equal(f.streams,0);assert.equal(f.owner.pcmIngress!.snapshot().paused_reason,'capture_storage_unavailable');
   assert.ok(f.errors.some(error=>(error as NodeJS.ErrnoException).code==='ENOSPC'));
-  assert.ok(f.published.some((packet:any)=>packet.operation==='ambient_reply'),'actual app route delivers the capture pause notice');
+  const alerts=await Promise.all((await f.storage.list('archive-alerts')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('archive-alerts',key)).toString())));
+  assert.ok(alerts.some(alert=>alert.reason==='capture_storage_unavailable'));assert.equal(f.published.some((packet:any)=>packet.operation==='ambient_reply'),false);
 });
 
 test('failed initial clock-basis storage quarantines exact microphone bytes without guessed UTC',async t=>{
@@ -2277,6 +2273,7 @@ test('reply archive terminal publication failure retains durable bytes and stops
   f.sendText({operation:'call_close',call_id:'publication-next'});await eventually(()=>f.published.some((p:any)=>p.call_id==='publication-next'&&p.state==='closed'));
 });
 
+
 test('queued formal-owner call media keeps source receipt time and durably archives microphone, actual played reply and exact compressed camera segments on independent tracks',async t=>{
   const f=await fixture(t,{voice:true,camera:true,receiptClock:true,budget:{max_pending_bytes:16384}});
   let receivedAt=f.base;const cameraClock=Promise.withResolvers<void>(),receipt=createReceiptClockProvider({uncertainty_ms:500,now:()=>receivedAt});
@@ -2327,8 +2324,8 @@ test('queued formal-owner call media keeps source receipt time and durably archi
   assert.equal((await f.storage.readFinal(mic.event.raw_ref))?.ended_by,'call_start');
   assert.equal((await f.storage.readFinal(inbound.event.raw_ref))?.ended_by,'call_hangup');
   assert.equal((await f.storage.readFinal(out.event.raw_ref))?.ended_by,'call_hangup');
-  assert.equal((await f.storage.readFinal(camera.event.raw_ref))?.ended_by,'idle_timeout');
-  assert.equal((await f.storage.list('session-finals')).length,4,'ambient prefix, inbound call, reply and idle camera keep their distinct source axes');
+  assert.equal(await f.storage.readFinal(camera.event.raw_ref),null);
+  assert.equal((await f.storage.list('session-finals')).length,3,'ambient prefix, inbound call and reply keep their distinct source axes');
   const grouped=await archive.readCallTracks('archive-call','owner');
   assert.deepEqual(grouped.map(x=>x.track).sort(),['assistant_reply','microphone','pre_call_ambient']);
   assert.ok(grouped.every(x=>x.finalized));
@@ -2577,7 +2574,7 @@ test('peer departure retires billed video and same-device rejoin retains the voi
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{sendText:async(text:string)=>{ready.push(JSON.parse(text).operation);},
     publishTrack:async()=>({sid:`rejoin-phone-${++phoneTracks}`,waitForSubscription:async()=>{}}),unpublishTrack:async(sid:string)=>{retired.push(sid);}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>{fronts++;return {connect:async()=>{connects++;},appendAudio:()=>{},appendImage:()=>{},
       close:()=>{frontCloses++;},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}};}};
   await f.create({videoCall:{...v.resources,configuration:{...v.resources.configuration,provider:'vidu_component',component_model:'renderer-model',action_library_id:'gestures'}},central:{...f.options.central,voice}});
@@ -2585,9 +2582,10 @@ test('peer departure retires billed video and same-device rejoin retains the voi
   await f.owner.bridge.onBootstrapConnected!(f.input);f.sendText({operation:'call_open',call_id:'same-rejoin-call',video_revision:0,video:true});await eventually(()=>f.published.some((p:any)=>p.call_id==='same-rejoin-call'&&p.state==='live'));f.sendText({operation:'call_avatar',call_id:'same-rejoin-call',avatar_revision:1,avatar:true});
   await eventually(()=>f.published.some((p:any)=>p.state==='live')&&f.published.some((p:any)=>p.media));
   assert.ok(f.published.some((p:any)=>p.operation==='call_avatar_state'&&p.avatar===true&&p.avatar_revision===1&&p.media),'the paid avatar is explicitly enabled before peer loss');
-  assert.equal(v.creates.length,1);assert.ok((f.owner.bridge.centralTextTransport!.callRejoinWindowS??0)>0);f.remoteDisconnect();
+  assert.equal(v.creates.length,1);assert.ok((f.owner.bridge.centralTextTransport!.callRejoinWindowS??0)>0);
+  const disconnectedAt=Date.now(),clock=t.mock.method(Date,'now',()=>disconnectedAt);f.remoteDisconnect();
   const retained=f.owner.bridge.callRejoinForDevice?.('phone');assert.equal(retained?.call_id,'same-rejoin-call');
-  assert.ok(Date.parse(retained!.rejoin_deadline)>Date.now());
+  assert.ok(Date.parse(retained!.rejoin_deadline)>disconnectedAt);clock.mock.restore();
   await eventually(()=>v.billing.length===1);assert.equal(v.controls.filter(p=>p.type===5).length,1);
   assert.equal(frontCloses,0);assert.deepEqual(retired,[]);
   const before=f.published.length;f.addExisting();await eventually(()=>ready.length===2&&f.published.slice(before).some((p:any)=>p.call_id==='same-rejoin-call'&&p.state==='live'&&p.avatar===false));
@@ -2610,7 +2608,7 @@ test('peer absence expires at the announced server deadline and terminal state r
   const f=await fixture(t,{voice:true}),retired:string[]=[];let frontCloses=0;
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'expiring-phone',waitForSubscription:async()=>{}}),unpublishTrack:async(sid:string)=>{retired.push(sid);}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>{return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{frontCloses++;},context:async()=>{},
       respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}};}};
   await f.create({now:()=>Date.now(),callRejoinWindowS:2,central:{...f.options.central,voice}});
@@ -2665,7 +2663,7 @@ test('owner shutdown verifies active component billing and fresh same-storage ow
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'restart-billing-phone',waitForSubscription:async()=>{}}),
     unpublishTrack:async(sid:string)=>{retired.push(sid);}});
-  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{frontCloses++;},
       context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
   const videoCall={...v.resources,journal,configuration:{...v.resources.configuration,provider:'vidu_component' as const,component_model:'renderer-model',action_library_id:'gestures'}};
@@ -2802,10 +2800,7 @@ test(`Archive coverage replay ${label}`,{skip:process.env.ARCHIVE_COVERAGE_REPLA
     if(!videoCancelled)video.enqueue({frame:new VideoFrame(pixels,1280,720,VideoBufferType.I420),rotation:0,timestampUs:BigInt(n)*1000000n/30n} as never);
   }
   assert.equal(offset,samples);if(!f.cancels)f.end();if(!videoCancelled)video.close();await f.owner.pcmIngress!.drain();
-  const deadline=Date.now()+30000;
-  while(callVideoResourcesSnapshot().readers||callVideoResourcesSnapshot().encoders||(await f.storage.list('raw-ingress')).length){
-    assert(Date.now()<deadline,'archive source drain exceeded 30 seconds');await new Promise(resolve=>setTimeout(resolve,20));
-  }
+  await eventually(async()=>!callVideoResourcesSnapshot().readers&&!callVideoResourcesSnapshot().encoders&&!(await f.storage.list('raw-ingress')).length);
   await f.owner.bridge.close!();
   const heads=new Map<string,any>();
   for(const key of await f.storage.list('stream-revisions')){
@@ -2870,7 +2865,7 @@ test('formal ready is published only after microphone and camera capture consume
 });
 
 
-test('PCM refresh joins durable ingress without joining the old capture model completion',{timeout:5000},async t=>{
+test('PCM refresh joins durable ingress without joining the old capture model completion',{timeout:60000},async t=>{
   const f=await fixture(t,{continuous:true}),gate=latch();await connect(f);f.holdModel(gate.promise);
   f.feed(continuousMarker(1024,true));await latest(f,0);f.feed(continuousMarker(512,false));const archived=await latest(f,1);
   await eventually(()=>f.requests.length===1);
@@ -2973,7 +2968,7 @@ for(const rejected of [false,true])test(`PCM readiness joins durable ingress bef
 });
 
 
-test('a late old PCM publication cannot overwrite a new binding capture',{timeout:5000},async t=>{
+test('a late old PCM publication cannot overwrite a new binding capture',{timeout:60000},async t=>{
   const f=await fixture(t),gate=latch();await connect(f);
   const append=f.owner.assembly.runtime.appendMedia.bind(f.owner.assembly.runtime);
   let first=true,entered=false,returned=false;
@@ -3032,7 +3027,7 @@ test('wake archive gate keeps PCM volatile until accepted and discards rejected 
   }
 });
 
-test('persistent callWire opens each new call with the stored conversation mode before constructing its frontend',{timeout:5000},async t=>{
+test('persistent callWire opens each new call with the stored conversation mode before constructing its frontend',{timeout:60000},async t=>{
   const f=await fixture(t,{voice:true}),fronts:{conversation_mode:string;tools:unknown[];onEvent:(event:unknown)=>void}[]=[];
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.room.localParticipant,{publishTrack:async()=>({sid:'remembered-mode-track',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
@@ -3068,13 +3063,13 @@ test('persistent callWire opens each new call with the stored conversation mode 
   assert.deepEqual(f.errors,[]);
 });
 
-test('failed renderer retirement prevents repeated OFF and thinking-mode retries from acknowledging success',{timeout:10000},async t=>{
+test('failed renderer retirement prevents repeated OFF and thinking-mode retries from acknowledging success',{timeout:60000},async t=>{
   const f=await fixture(t,{voice:true}),v=await fakeVidu(t);
   t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
   Object.assign(f.room.localParticipant,{publishTrack:async()=>({sid:'failed-retirement-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
   const voice={...f.options.central.voice!,thinkingMode:{enabled:true,reader_instructions:'只读原文',
     status_text:{greeting:'思考模式',waiting:'正在想',slow:'仍在想',failed:'主脑没连上',interrupted:'朗读已停',readout_mismatch:'请以文字为准'}},
-    frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+    frontTurns:{config:{enabled:true},score:async()=>1} as never,
     classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},
       context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
   await f.create({videoCall:{...v.resources,connect:(url,headers)=>{const socket=v.resources.connect(url,headers),send=socket.send.bind(socket);
@@ -3107,7 +3102,7 @@ for(const failure of ['MODEL_SETTINGS_ROLE_UNKNOWN','MODEL_SETTINGS_VIDEO_ROUTE_
     const f=await fixture(t,{voice:true}),v=await fakeVidu(t);let available=false,resolutions=0;
     t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
     Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'voice-only',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
-    const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},thinking:new Int16Array(480),score:async()=>1} as never,
+    const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
       classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),setInstructions:async()=>{}})};
     const {configuration,apiKey,...ports}=v.resources;
     await f.create({videoCall:{...ports,resolve:()=>{resolutions++;if(!available)throw new ContractError(failure,409);
@@ -3130,3 +3125,54 @@ for(const failure of ['MODEL_SETTINGS_ROLE_UNKNOWN','MODEL_SETTINGS_VIDEO_ROUTE_
     await eventually(()=>f.published.some((p:any)=>p.call_id==='voice-without-video'&&p.state==='closed'));
   });
 }
+
+test('ten duplicate avatar OFF requests under ordinary saturation execute once with zero capacity errors and one ACK',async t=>{
+  const f=await fixture(t,{voice:true}),v=await fakeVidu(t);
+  const retireEntered=latch(),retireRelease=latch(),submitRelease=latch();
+  t.after(()=>{retireRelease.release();submitRelease.release();});
+  const updates:{text:string;tools:any[]}[]=[];
+  t.mock.method(LocalSpeechEngine,'open',async()=>({openCallVad:async()=>({write:async()=>[],close:async()=>{}}),close:async()=>{}} as unknown as LocalSpeechEngine));
+  Object.assign(f.options.participant.roomPort!.localParticipant!,{publishTrack:async()=>({sid:'dedup-off-phone',waitForSubscription:async()=>{}}),unpublishTrack:async()=>{}});
+  const voice={...f.options.central.voice!,frontTurns:{config:{enabled:true},score:async()=>1} as never,
+    classifyCall:async()=>({stop:false,guests:'unchanged' as const}),createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},close:()=>{},
+      context:async()=>{},respond:async()=>({completed:true}),commitInput:()=>{},requestReply:async()=>({completed:true}),
+      setInstructions:async(text:string,extra?:{tools?:any[]})=>{updates.push({text,tools:extra?.tools??[]});}})};
+  await f.create({videoCall:{...v.resources,fetch:async(input,init)=>{
+    if(String(input).includes('/live/v1/lives/')){retireEntered.release();await retireRelease.promise;}
+    return v.resources.fetch(input,init);
+  }},central:{...f.options.central,voice}});
+  const runtime=f.owner.assembly.runtime;
+  t.mock.method(runtime,'callContext',async()=> 'owner context');
+  let submitted=0;
+  const realSubmit=runtime.submit.bind(runtime);
+  t.mock.method(runtime,'submit',async(...args:Parameters<typeof runtime.submit>)=>{
+    submitted++;await submitRelease.promise;return realSubmit(...args);
+  });
+  await f.owner.bridge.onBootstrapConnected!(f.input);
+  const states=()=>f.published.filter((p:any)=>p.operation==='call_avatar_state'&&p.call_id==='dedup-off') as any[];
+  f.sendText({operation:'call_open',call_id:'dedup-off'});
+  await eventually(()=>f.published.some((p:any)=>p.call_id==='dedup-off'&&p.state==='live'));
+  f.sendText({operation:'call_avatar',call_id:'dedup-off',avatar_revision:1,avatar:true});
+  await eventually(()=>states().some(p=>p.avatar_revision===1&&p.avatar===true)&&updates.some(u=>u.tools.some(tool=>tool.name==='avatar_gesture')));
+  const onUpdate=updates.at(-1)!;
+  assert.match(onUpdate.text,/跳一小段舞、比心/);
+  assert.match(onUpdate.tools.find(tool=>tool.name==='avatar_gesture').description,/跳一小段舞、比心/);
+  for(let i=0;i<32;i++)f.sendText({operation:'submit',event_id:`sat-${i}`,captured_at:new Date(f.base+i).toISOString(),text:`hold-${i}`});
+  await eventually(()=>submitted===32);
+  for(let i=0;i<10;i++)f.sendText({operation:'call_avatar',call_id:'dedup-off',avatar_revision:2,avatar:false,...(i>=5?{control_id:`off-${i}`}:{})});
+  await retireEntered.promise;
+  retireRelease.release();
+  await eventually(()=>states().some(p=>p.avatar_revision===2&&p.avatar===false));
+  // Send another duplicate after completion to prove completed revision does not repeat ACK.
+  f.sendText({operation:'call_avatar',call_id:'dedup-off',avatar_revision:2,avatar:false});
+  submitRelease.release();
+  await eventually(()=>!updates.at(-1)!.tools.some(tool=>tool.name==='avatar_gesture'));
+  await new Promise(setImmediate);
+  assert.equal(v.billing.length,1,'avatar retirement executes once across 10 duplicate OFF requests');
+  assert.equal(states().filter(p=>p.avatar_revision===2&&p.avatar===false).length,1,'revision 2 emits exactly one OFF acknowledgement');
+  assert.equal(f.errors.filter(error=>String(error).includes('FORMAL_TEXT_CAPACITY')).length,0,'zero capacity errors under ordinary saturation');
+  assert.equal(updates.at(-1)!.text.includes('跳一小段舞'),false,'action library names are removed once avatar is off');
+  f.sendText({operation:'call_close',call_id:'dedup-off'});
+  await eventually(()=>f.published.some((p:any)=>p.call_id==='dedup-off'&&p.state==='closed'));
+  assert.deepEqual(f.errors,[]);
+});

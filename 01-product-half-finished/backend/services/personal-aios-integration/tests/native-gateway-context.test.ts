@@ -12,7 +12,7 @@ import {RawArchive} from '../src/archive.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {createPersonalAIOSServer} from '../src/server.ts';
-import {digest,EVENT_SCHEMA} from '../src/contracts.ts';
+import {digest,EVENT_SCHEMA,sha256} from '../src/contracts.ts';
 
 const internal='synthetic-gateway-context-internal-key';
 async function setup(t:test.TestContext){
@@ -45,7 +45,7 @@ async function setup(t:test.TestContext){
     await new AdmissionHooks(storage,native.routeTarget(binding.profile).profile_home!).reserve(key,binding.requested_session_id,input);
     const ids={session_id:binding.requested_session_id,task_id:guest?'guest-task':'owner-task',turn_id:guest?'guest-turn':'owner-turn',
       tool_call_id:'call',api_request_id:'attempt'};
-    await runtime.capabilityHook({hook:'pre_llm_call',payload:{...ids,user_message:input}},binding.profile);
+    await runtime.capabilityHook({hook:'pre_llm_call',payload:{...ids,input_sha256:sha256(input)}},binding.profile);
     return {binding,input,ids};
   }
   async function rpc(profile:string,operation:string,body:object,key=deriveNativeProfileKey(internal,profile as any)){
@@ -74,6 +74,12 @@ test('gateway model context projects root tools and refuses a forged public task
   assert.deepEqual(result.tools,[tools[0],tools[2]]);assert.deepEqual(result.report.refs,[]);
   assert.equal((await rpc('default','model',{...ids,task_id:'forged',api_mode:'chat_completions',tools})).status,403);
   assert.equal((await rpc('yimi-guest','model',{...ids,api_mode:'chat_completions',tools})).status,403);
+});
+
+test('the gateway decision keeps guest tools within their sandbox',async t=>{
+  const {bind,rpc}=await setup(t),{ids}=await bind(true);
+  const response=await rpc('yimi-guest','decide',{...ids,tool_name:'read_file',args:{},middleware_trace:[]});
+  assert.equal(response.status,200);assert.equal((await response.json() as {action:string}).action,'block');
 });
 
 test('a restricted profile can load public tool contracts with its own key',async t=>{

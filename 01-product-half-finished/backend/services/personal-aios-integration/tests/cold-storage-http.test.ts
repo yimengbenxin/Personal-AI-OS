@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -10,18 +11,20 @@ import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {sha256} from '../src/contracts.ts';
 
-async function fixture(t:any,deadline=1000){
+async function fixture(t:any,deadline=60000){
   const root=await mkdtemp(join(tmpdir(),'l5-http-')),objects=new Map<string,Buffer>(),requests:string[]=[];
-  const state={corrupt:false,stall:false,ignoreRange:false,backupFolder:false,mkcolStatus:0,getStatus:0,
+  const state={corrupt:false,stall:false,ignoreRange:false,backupFolder:false,mkcolStatus:0,getStatus:0,putStatus:0,
+    targets:[] as {method:string;path:string;destination:string|string[]|undefined;overwrite:string|string[]|undefined}[],
     getGate:undefined as Promise<void>|undefined,onGet:undefined as (()=>void)|undefined};
   const server=createServer(async(req,res)=>{
     requests.push(`${req.method} ${req.headers.range??'full'}`);
+    state.targets.push({method:req.method!,path:req.url!,destination:req.headers.destination,overwrite:req.headers.overwrite});
     assert.equal(req.headers.authorization,`Basic ${Buffer.from('scoped:secret').toString('base64')}`);
     if(state.stall)return;
     if(req.method==='GET'){state.onGet?.();await state.getGate;if(state.getStatus){res.writeHead(state.getStatus).end();return;}}
     if(req.method==='MKCOL'){const status=state.mkcolStatus||(state.backupFolder?405:201);if(status===201)state.backupFolder=true;res.writeHead(status).end();return;}
     if(req.method==='PUT'&&req.url?.startsWith('/backups/')&&!state.backupFolder){res.writeHead(409).end();return;}
-    if(req.method==='PUT'){const parts:Buffer[]=[];for await(const p of req)parts.push(p);objects.set(req.url!,Buffer.concat(parts));res.writeHead(201).end();return;}
+    if(req.method==='PUT'){const parts:Buffer[]=[];for await(const p of req)parts.push(p);if(state.putStatus){res.writeHead(state.putStatus).end();return;}objects.set(req.url!,Buffer.concat(parts));res.writeHead(201).end();return;}
     if(req.method==='DELETE'){objects.delete(req.url!);res.writeHead(204).end();return;}
     let bytes=objects.get(req.url!);if(!bytes){res.writeHead(404).end();return;}
     if(state.corrupt){bytes=Buffer.from(bytes);bytes[bytes.length-1]=bytes[bytes.length-1]!^1;}
@@ -38,28 +41,50 @@ async function fixture(t:any,deadline=1000){
 }
 const record=(text:string)=>({namespace:'raw',key:sha256(Buffer.from(text)),bytes:Buffer.from(text)});
 
-test('PUT independently reads full pack before locations publish; corruption leaves no location',async t=>{
-  const f=await fixture(t),r=record('exact original');f.state.corrupt=true;
-  await assert.rejects(f.cold.move([r]),/COLD_COPY_INTEGRITY/u);assert.equal(await f.cold.contains(r.namespace,r.key),false);
-  assert.equal((await f.cold.packs()).length,1);assert.deepEqual(await f.cold.packs(true),[]);
-  assert.deepEqual(await f.cold.locations([r]),[]);assert.deepEqual(await f.cold.keys(r.namespace),[]);
-  f.state.corrupt=false;const receipt=await f.cold.move([r]);assert.deepEqual(f.requests.slice(-2),['PUT full','GET full']);
+test('successful uploads do not require a follow-up read',async t=>{
+  const f=await fixture(t),r=record('successful upload');f.state.getStatus=503;
+  await f.cold.move([r]);
+  assert.deepEqual(f.requests,['PUT full']);
+  assert.equal(await f.cold.contains(r.namespace,r.key),true);
+  await f.cold.upload('backups/original.age',r.bytes);
+  assert.deepEqual(f.requests,['PUT full','MKCOL full','PUT full']);
+});
+
+test('WebDAV PUT failure preserves the hot original until a successful retry',async t=>{
+  const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:{...f.config,url:`${f.config.url}/dav`}});
+  t.after(()=>storage.close());
+  const bytes=Buffer.from('original during PUT outage'),key=sha256(bytes),r={namespace:'objects',key,bytes};
+  await storage.publish(r.namespace,key,bytes);f.state.putStatus=503;
+  await assert.rejects(storage.moveCold([r]),/COLD_HTTP_FAILED/);
+  assert.deepEqual(await storage.readHot(r.namespace,key),bytes);assert.equal(await storage.cold!.contains(r.namespace,key),false);
+  f.state.putStatus=f.state.getStatus=0;f.state.targets.length=0;
+  await storage.moveCold([r]);assert.equal(await storage.cold!.contains(r.namespace,key),true);
+  assert.deepEqual(await storage.cold!.read(r.namespace,key),bytes);
+  const writes=f.state.targets.filter(target=>target.method==='PUT');
+  assert.equal(writes.length,1);assert.match(writes[0]!.path,/^\/dav\/[a-f0-9]{64}\.l5pack$/u);
+  assert.equal(writes[0]!.destination,undefined);assert.equal(writes[0]!.overwrite,undefined);
+  assert.equal(f.state.targets.some(target=>target.method==='MOVE'),false);
+});
+
+test('successful PUT publishes its location and actual reads still detect corruption',async t=>{
+  const f=await fixture(t),r=record('exact original');
+  const receipt=await f.cold.move([r]);assert.deepEqual(f.requests,['PUT full']);
   assert.deepEqual(await f.cold.records(receipt.pack),[r]);
   assert.deepEqual((await f.cold.packs(true)).map(p=>({...p})),[{key:receipt.pack,size:receipt.bytes}]);
   assert.deepEqual(await f.cold.keys(r.namespace),[r.key]);assert.deepEqual(await f.cold.keys('other'),[]);
   assert.deepEqual((await f.cold.locations([r],receipt.pack)).map(p=>({...p})),[{namespace:r.namespace,key:r.key,pack:receipt.pack,size:r.bytes.length,hash:r.key}]);
   assert.deepEqual(await f.cold.locations(undefined,receipt.pack),await f.cold.locations([r]));
-  f.state.corrupt=true;await assert.rejects(f.cold.verifiedRecords([r]),/COLD_COPY_INTEGRITY/u);
+  f.state.corrupt=true;await assert.rejects(f.cold.records(receipt.pack),/COLD_COPY_INTEGRITY/u);
   const corrupted={namespace:'objects',key:sha256('archived original'),bytes:Buffer.from('corrupt hot bytes')},before=f.requests.length;
   await assert.rejects(f.cold.move([corrupted]),/COLD_ORIGINAL_INTEGRITY/);assert.equal(f.requests.length,before);
   assert.equal(await f.cold.contains(corrupted.namespace,corrupted.key),false);
 });
 
-test('selected block range reads share in-flight work and reject ignored Range',async t=>{
+test('a pack opens with one Range read that its objects share, and ignored Range rejects',async t=>{
   const f=await fixture(t),a=record('photo'),b=record('file');await f.cold.move([a,b]);f.requests.length=0;
   const reads=await Promise.all([f.cold.read(a.namespace,a.key),f.cold.read(b.namespace,b.key),f.cold.read(a.namespace,a.key)]);
-  assert.deepEqual(reads,[a.bytes,b.bytes,a.bytes]);assert.equal(f.requests.length,3);assert.ok(f.requests.every(r=>r.startsWith('GET bytes=')));
-  f.state.ignoreRange=true;await assert.rejects(f.cold.read(a.namespace,a.key),/COLD_RANGE_INVALID/u);
+  assert.deepEqual([...reads,await f.cold.read(b.namespace,b.key)],[a.bytes,b.bytes,a.bytes,b.bytes]);assert.deepEqual(f.requests,[`GET bytes=0-${f.objects.values().next().value!.length-1}`]);
+  const c=record('unopened');await f.cold.move([c]);f.state.ignoreRange=true;await assert.rejects(f.cold.read(c.namespace,c.key),/COLD_RANGE_INVALID/u);
 });
 
 test('legacy L5P1 without block hashes validates every item in selected block',async t=>{
@@ -72,9 +97,8 @@ test('legacy L5P1 without block hashes validates every item in selected block',a
       {...invalid,size:b.bytes.length,offset:a.bytes.length,block:0}]}));
   const prefix=Buffer.alloc(8);prefix.write('L5P1');prefix.writeUInt32BE(header.length,4);
   // A historical location points at this key; Range validates items even when encoded-block hashes are absent.
-  const bytes=Buffer.concat([prefix,header,encoded]);f.objects.set(`/${receipt.pack}.l5pack`,bytes);
-  // Keep indexed size equal so header bounds model the old pack faithfully.
-  const old=f.objects.get(`/${receipt.pack}.l5pack`)!;assert.ok(old.length<=receipt.bytes);
+  // Padded to the indexed size so header bounds model the old pack faithfully.
+  const bytes=Buffer.concat([prefix,header,encoded]);f.objects.set(`/${receipt.pack}.l5pack`,Buffer.concat([bytes,Buffer.alloc(receipt.bytes-bytes.length)]));
   await assert.rejects(f.cold.read(a.namespace,a.key),/COLD_OBJECT_INTEGRITY/u);
   }
 });
@@ -83,8 +107,10 @@ test('HTTP deadline fails without publishing cold locations; legacy uses same bo
   const f=await fixture(t,40),r=record('timeout');f.state.stall=true;
   await assert.rejects(f.cold.move([r]));assert.equal(await f.cold.contains(r.namespace,r.key),false);
   f.state.stall=false;f.objects.set('/originals/2026-10-14/capture.jpg',r.bytes);
-  assert.deepEqual(await f.cold.download('originals/2026-10-14/capture.jpg'),r.bytes);
-  await f.cold.delete('originals/2026-10-14/capture.jpg');assert.equal(f.objects.size,0);
+  const resumed=new ColdStorage(join(f.root,'hot'),f.config,60000);
+  try{assert.deepEqual(await resumed.download('originals/2026-10-14/capture.jpg'),r.bytes);
+    await resumed.delete('originals/2026-10-14/capture.jpg');assert.equal(f.objects.size,0);}
+  finally{await resumed.close();}
 });
 
 test('explicit records reads freshly verify remote full hash and decoded objects',async t=>{
@@ -97,15 +123,8 @@ test('explicit records reads freshly verify remote full hash and decoded objects
   assert.deepEqual(f.requests,['GET full','GET full']);
 });
 
-test('authority upload independently verifies exact bytes before returning receipt',async t=>{
-  const f=await fixture(t),bytes=Buffer.from('encrypted backup payload'),ref='backups/2026-10-14.age.parts-000000';
-  assert.deepEqual(await f.cold.upload(ref,bytes),{size:bytes.length,hash:sha256(bytes)});
-  assert.deepEqual(f.requests,['MKCOL full','PUT full','GET full']);f.state.corrupt=true;
-  await assert.rejects(f.cold.upload(ref,bytes),/COLD_COPY_INTEGRITY/u);
-});
-
-test('accepted 64 MiB PCM packs losslessly and reads back within the shared codec budget',async t=>{
-  const f=await fixture(t,5000),bytes=Buffer.alloc(64*1024*1024,0x5a),r={namespace:'objects',key:sha256(bytes),bytes,format:'pcm_s16le:16000:1'};
+test('accepted 64 MiB PCM packs losslessly and reads back',async t=>{
+  const f=await fixture(t),bytes=Buffer.alloc(64*1024*1024,0x5a),r={namespace:'objects',key:sha256(bytes),bytes,format:'pcm_s16le:16000:1'};
   const receipt=await f.cold.move([r]);assert.ok(receipt.bytes<bytes.length);
   const restored=await f.cold.read(r.namespace,r.key);assert.equal(restored.length,bytes.length);assert.equal(sha256(restored),r.key);
   await assert.rejects(f.cold.move([r,record('x')]),/COLD_SEGMENT_LIMIT/u);
@@ -129,43 +148,63 @@ test('backup folder creation rejects forbidden MKCOL before uploading; URL query
 });
 
 
-test('stalled then failing remote eviction leaves healthy hot ingress unfenced and stops the sweep',{timeout:5000},async t=>{
+test('tiering removes the hot copy only after the remote copy matches',async t=>{
   const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config,layout:'files'}),archive=new RawArchive(storage,65536);
-  await storage.prepareCapture();
-  for(const text of ['first retained original','second retained original']){
-    const r={...record(text),namespace:'objects'};await storage.publish(r.namespace,r.key,r.bytes);await storage.moveCold([r]);
-    const old=new Date(Date.now()-3*86400000);await utimes(join(storage.root,'objects',r.key),old,old);
+  t.after(async()=>{await archive.close();await storage.close();});
+  await storage.prepareCapture();const r={...record('tiered original'),namespace:'objects'};
+  await storage.publish(r.namespace,r.key,r.bytes);await storage.moveCold([r]);
+  const old=new Date(Date.now()-3*86400000);await utimes(join(storage.root,'objects',r.key),old,old);
+  const [path,copy]=[...f.objects.entries()][0]!;
+  for(const mismatch of ['content','size']){
+    f.state.corrupt=mismatch==='content';
+    if(mismatch==='size')f.objects.set(path,copy.subarray(0,copy.length-1));
+    f.requests.length=0;await assert.rejects(archive.moveCold(),/L5_COLD_VERIFICATION_FAILED/);
+    assert.deepEqual(await storage.readHot(r.namespace,r.key),r.bytes);
+    assert.deepEqual(f.requests,['GET full']);
   }
-  let release!:()=>void,entered!:()=>void;f.state.getGate=new Promise<void>(done=>{release=done;});
-  const started=new Promise<void>(done=>{entered=done;});f.state.onGet=entered;f.state.getStatus=503;f.requests.length=0;
-  const eviction=archive.moveCold();const rejected=assert.rejects(eviction,/L5_COLD_VERIFICATION_FAILED/u);
-  try{
-    await started;
-    const bytes=Buffer.alloc(320,7),captured_at=new Date().toISOString();
-    const admitted=await archive.admitStream({schema_version:'paios.event.v1',event_id:'healthy-hot-call',device_id:'phone',device_type:'phone',captured_at,
-      source:{channel:'livekit'},media_type:'livekit_tracks',mime:'audio/pcm',representation:'received_decoded_sample',payload:bytes},
-      {principal_id:'owner',device_id:'phone',device_type:'phone',channel:'livekit',consent_ref:'fixture',submission:'observation'},
-      {track_id:'microphone',stream_epoch:'call',seq:0,modality:'audio',format:'pcm_s16le:16000:1',
-        source_range:{kind:'interval',timebase_id:'audio_pts',stream_epoch:'call',start_ms:0,end_ms:10}});
-    const capture=await admitted.commit;assert.equal(capture.event.archive_status,'durable');
-    assert.deepEqual(await storage.readHot('objects',sha256(bytes)),bytes);
-  }finally{release();}
-  await rejected;assert.deepEqual(f.requests,['GET full'],'first transport/integrity failure ends the sweep');
-  assert.equal((await storage.listHot('objects')).length,3);await archive.close();await storage.close();
+  f.state.corrupt=false;f.objects.set(path,copy);f.requests.length=0;
+  await until(async()=>{await archive.moveCold();return !(await storage.listHot(r.namespace)).includes(r.key);});
+  await assert.rejects(storage.readHot(r.namespace,r.key),{code:'ENOENT'});
+  assert.deepEqual(f.requests,['GET full']);
+  assert.deepEqual(await storage.cold!.read(r.namespace,r.key),r.bytes);
 });
 
-test('one pack owns input bytes through remote verification and releases on failure',async t=>{
-  const f=await fixture(t),r=record('owned until remote verified');
-  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  f.state.getGate=release.promise;f.state.onGet=()=>entered.resolve();f.state.getStatus=503;
-  const moving=f.cold.move([r]),failed=assert.rejects(moving,/COLD_HTTP_FAILED/);
-  try{await entered.promise;const snapshot=f.cold.snapshot();
-    assert.equal(snapshot.active,1);assert.equal(snapshot.input_bytes,r.bytes.length);
-    assert.equal(snapshot.queued,0);assert.equal(snapshot.max_input_bytes,64*1024*1024);
-    await assert.rejects(f.cold.move([r]),/COLD_BUDGET_BUSY/);
-  }finally{release.resolve();}
-  await failed;assert.equal(f.cold.snapshot().input_bytes,0);assert.equal(f.cold.snapshot().active,0);
-  assert.equal(await f.cold.contains(r.namespace,r.key),false);
+for(const uploaded of [false,true])test(`tiering moves an overdue ${uploaded?'copied':'new'} record while foreground cold reads fill the queue`,async t=>{
+  const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config,layout:'files'}),archive=new RawArchive(storage,65536);
+  t.after(async()=>{await archive.close();await storage.close();});
+  archive.setSessionFolding(false);await storage.prepareCapture();const cold=storage.cold!,packs:string[]=[];
+  for(let n=0;n<8;n++)packs.push((await cold.move([record(`foreground ${n}`)])).pack);
+  const r={...record('overdue original'),namespace:'objects'};
+  await storage.publish(r.namespace,r.key,r.bytes);if(uploaded)await storage.moveCold([r]);
+  const old=new Date(Date.now()-3*86400000);await utimes(join(storage.root,r.namespace,r.key),old,old);
+  let release!:()=>void,entered!:()=>void;
+  f.state.getGate=new Promise<void>(done=>{release=done;});
+  const started=new Promise<void>(done=>{entered=done;});f.state.onGet=entered;
+  const reads=packs.map(pack=>cold.records(pack));await started;
+  const timer=setTimeout(release,400);
+  try{await archive.moveCold(1,Date.now(),{budget_ms:5000});}
+  finally{clearTimeout(timer);release();await Promise.all(reads);f.state.getGate=undefined;}
+  await assert.rejects(storage.readHot(r.namespace,r.key),{code:'ENOENT'});
+  assert.deepEqual(await storage.read(r.namespace,r.key),r.bytes);
+});
+
+test('an expired waiting verification does not block the next tier tick',async t=>{
+  const f=await fixture(t),packs:string[]=[];
+  for(let n=0;n<8;n++)packs.push((await f.cold.move([record(`reader ${n}`)])).pack);
+  const r=record('waiting verification');await f.cold.move([r]);
+  let release!:()=>void,entered!:()=>void;
+  f.state.getGate=new Promise<void>(done=>{release=done;});
+  const started=new Promise<void>(done=>{entered=done;});f.state.onGet=entered;
+  const reads=packs.map(pack=>f.cold.records(pack));await started;
+  const deadline=performance.now()+100,expired=Object.assign(()=>{
+    if(performance.now()>=deadline)throw new Error('tier deadline');
+  },{deadline});
+  try{
+    await assert.rejects(f.cold.verifiedRecords([r],expired),/tier deadline/);
+    const next=f.cold.verifiedRecords([r],Object.assign(()=>{},{deadline:performance.now()+60000}));
+    await new Promise<void>(done=>setImmediate(done));release();
+    assert.equal((await next).length,1);await Promise.all(reads);
+  }finally{release();f.state.getGate=undefined;}
 });
 
 test('full-copy length mismatch is an integrity failure for both short and long remote packs',async t=>{
@@ -177,21 +216,19 @@ test('full-copy length mismatch is an integrity failure for both short and long 
 });
 
 
-test('codec output failure keeps admission until its exact child exits and releases pending stdin',async t=>{
+test('codec failure releases its child and does not publish a location',async t=>{
   const f=await fixture(t),bin=join(f.root,'bin'),pidFile=join(f.root,'codec-pids');await mkdir(bin);
   const savedPath=process.env.PATH,savedPid=process.env.PAIOS_TEST_CODEC_PIDS;
   await writeFile(join(bin,'ffmpeg'),`#!${process.execPath}
 import fs from 'node:fs';
 fs.appendFileSync(process.env.PAIOS_TEST_CODEC_PIDS,process.pid+'\\n');
-if(process.argv[process.argv.indexOf('-c:a')+1]==='pcm_s16le'){
-  process.stdout.write(Buffer.alloc(1024));setInterval(()=>{},1000);
-}else{process.stdin.resume();process.stdin.on('end',()=>process.stdout.write('controlled encoded block'));}
+process.stdin.resume();process.stdin.on('end',()=>{process.stderr.write('controlled failure');process.exitCode=1;});
 `,{mode:0o700});
   process.env.PATH=bin+':'+savedPath;process.env.PAIOS_TEST_CODEC_PIDS=pidFile;
   t.after(()=>{process.env.PATH=savedPath;if(savedPid===undefined)delete process.env.PAIOS_TEST_CODEC_PIDS;else process.env.PAIOS_TEST_CODEC_PIDS=savedPid;});
   const bytes=Buffer.alloc(320),r={namespace:'objects',key:sha256(bytes),bytes,format:'pcm_s16le:16000:1'};
-  await assert.rejects(f.cold.move([r]),/COLD_CODEC_OUTPUT_LIMIT/);
-  const pids=(await readFile(pidFile,'utf8')).trim().split('\n').map(Number);assert.equal(pids.length,2);
+  await assert.rejects(f.cold.move([r]),/COLD_FLAC_FAILED/);
+  const pids=(await readFile(pidFile,'utf8')).trim().split('\n').map(Number);assert.equal(pids.length,1);
   for(const pid of pids)assert.throws(()=>process.kill(pid,0),(error:any)=>error.code==='ESRCH');
   assert.equal(f.cold.snapshot().active,0);assert.equal(f.cold.snapshot().input_bytes,0);
   assert.equal(await f.cold.contains(r.namespace,r.key),false);
@@ -202,7 +239,7 @@ import {DatabaseSync} from 'node:sqlite';
 test('pack listings probe locations by pack per row instead of scanning every location (per-minute tier stall)',async t=>{
   const f=await fixture(t),receipts=[];
   for(const text of ['first','second','third'])receipts.push(await f.cold.move([record(text)]));
-  f.state.corrupt=true;await assert.rejects(f.cold.move([record('unreferenced')]),/COLD_COPY_INTEGRITY/u);f.state.corrupt=false;
+  f.state.putStatus=503;await assert.rejects(f.cold.move([record('unreferenced')]),/COLD_HTTP_FAILED/u);f.state.putStatus=0;
   const referenced=receipts.map(r=>r.pack).sort(),all=(await f.cold.packs()).map(p=>p.key),unreferenced=all.filter(k=>!referenced.includes(k));
   assert.equal(unreferenced.length,1);
   const seen:string[]=[],prepare=DatabaseSync.prototype.prepare;

@@ -1,0 +1,4 @@
+fixtures:
+  - {name: query, tool: luckin_query, args: {operation: queryShopList, arguments: {latitude: 31.23, longitude: 121.47}}, state: succeeded}
+  - {name: prepare_order, tool: luckin_query, args: {operation: prepareOrder, arguments: {}}, state: waiting}
+  - {name: forbidden_order, tool: luckin_query, args: {operation: createOrder, arguments: {}}, state: failed}

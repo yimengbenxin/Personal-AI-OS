@@ -33,7 +33,7 @@ before(async()=>{
 },{timeout:20000});
 after(async()=>{if(root)await rm(root,{recursive:true,force:true});});
 for(const staging of [false,true])test(`standing watch cron/tool transcript reaches timeline and ${staging?'staging sink':'notification'} once across ACK loss and restart`,
-  {skip:!nativeAvailable?'native patched source and venv required':false,timeout:30000},async t=>{
+  {skip:!nativeAvailable?'native patched source and venv required':false,timeout:60000},async t=>{
   const caseRoot=join(root,staging?'staging':'notification');
   const storage=new PosixStorage(join(caseRoot,'storage')),notifications:unknown[]=[],runs:any[]=[];
   const nativeRuns=new Map<string,any>(),running=Promise.withResolvers<void>();

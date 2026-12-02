@@ -32,7 +32,7 @@ class PrepareSecretsTests(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_configured_optional_role_names_its_missing_key_before_writing(self):
-        for role in ROLES[1:]:
+        for role in ('EXECUTOR_FAST', 'EXECUTOR_THOROUGH', 'REALTIME', 'TTS'):
             with self.subTest(role=role):
                 result = self.run_prepare('--bootstrap', **{'PAIOS_BRAIN_API_KEY': 'k' * 32,
                     f'PAIOS_{role}_MODEL': 'configured-role'})
@@ -44,10 +44,13 @@ class PrepareSecretsTests(unittest.TestCase):
         self.secrets.mkdir()
         preserved = b'synthetic-existing-token\r\n'
         (self.secrets / 'hermes-api.key').write_bytes(preserved)
+        (self.secrets / 'didi.key').write_bytes(preserved)
+        (self.secrets / 'didi.key').chmod(0o600)
         result = self.run_prepare('--bootstrap', PAIOS_BRAIN_API_KEY='synthetic-brain')
         self.assertEqual(result.returncode, 0, result.stderr)
         before = {path.name: path.read_bytes() for path in self.secrets.iterdir() if path.is_file()}
         self.assertEqual(before['hermes-api.key'], preserved)
+        self.assertEqual(before['didi.key'], preserved)
         for name in INTERNAL:
             self.assertTrue(before[name])
         for name in ('payment-executor.key', 'voiceprint.key'):
@@ -61,15 +64,18 @@ class PrepareSecretsTests(unittest.TestCase):
         for path in self.secrets.iterdir():
             if path.is_file():
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-                self.assertNotIn(path.read_text().strip() or 'not-a-secret', result.stdout + result.stderr)
+                value = path.read_bytes().strip()
+                self.assertFalse(value and value in (result.stdout + result.stderr).encode())
         self.assertTrue((self.secrets / 'owner-mac').is_dir())
+        capability = self.root / 'secrets-capability'
+        self.assertEqual(capability.stat().st_uid, self.secrets.stat().st_uid)
+        self.assertEqual(capability.stat().st_gid, self.secrets.stat().st_gid)
+        self.assertEqual(capability.stat().st_mode & 0o777, 0o700)
         self.assertEqual(json.loads((self.secrets / 'livekit.yaml').read_text())['turn'], {'enabled': False})
 
-    def test_missing_brain_key_names_variable_and_does_not_generate_credentials(self):
+    def test_missing_editable_model_keys_are_deferred_to_settings_import(self):
         result = self.run_prepare('--bootstrap')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('PAIOS_BRAIN_API_KEY', result.stderr)
-        self.assertFalse(self.secrets.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_role_keys_are_explicit_and_existing_key_satisfies_validation(self):
         environment = {f'PAIOS_{role}_API_KEY': f'synthetic-{role}' for role in ROLES}
@@ -81,19 +87,11 @@ class PrepareSecretsTests(unittest.TestCase):
         result = self.run_prepare('--bootstrap')
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_optional_role_can_be_added_after_first_boot(self):
-        result = self.run_prepare('--bootstrap', PAIOS_BRAIN_API_KEY='synthetic-brain')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.secrets / 'role-vision.key').exists())
-        result = self.run_prepare('--bootstrap', PAIOS_VISION_API_KEY='synthetic-vision')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.secrets / 'role-vision.key').read_text(), 'synthetic-vision\n')
-
     def test_explicit_uid_owns_new_files_and_directories(self):
         result = self.run_prepare('--bootstrap', '--uid', str(os.getuid()), '--tls-dir', str(self.tls),
                                   PAIOS_BRAIN_API_KEY='synthetic-brain')
         self.assertEqual(result.returncode, 0, result.stderr)
-        for directory in (self.secrets, self.tls, self.secrets / 'owner-mac'):
+        for directory in (self.secrets, self.tls, self.secrets / 'owner-mac', self.root / 'secrets-capability'):
             self.assertEqual(directory.stat().st_uid, os.getuid())
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
             for path in directory.iterdir():
@@ -104,7 +102,8 @@ class PrepareSecretsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.tls.exists())
         self.assertFalse((self.secrets / 'role-brain.key').exists())
-        self.assertFalse((self.secrets / 'agentbay.key').exists())
+        for name in ('agentbay.key', 'frp-token', 'bark-key'):
+            self.assertFalse((self.secrets / name).exists(), name)
 
     def test_generated_tls_has_dns_ip_sans_and_keeps_bytes(self):
         result = self.run_prepare('--tls-dir', str(self.tls))

@@ -98,7 +98,9 @@ config['compression']={'enabled':False}
 for profile in (home,home/'workshop'):
  (profile/'config.yaml').write_text(yaml.safe_dump(config))
 from hermes_cli import skills_hub
+from tools import skills_hub_search
 skills_hub.do_search=lambda query,console:console.print('Fixture discovery: no reusable tool')
+skills_hub_search.create_source_router=lambda auth=None:[]
 # Replace only the external SSH boundary. Execute real fixture code in a private local directory.
 import tools.terminal_tool as terminal
 from tools.registry import registry
@@ -148,6 +150,7 @@ try:
  # Exercise the plugin bridge across build, production and scratch-test profile contexts.
  sys.path.insert(0,str(root/'integrations/hermes'))
  from personal_aios import workshop
+ os.environ['PAIOS_BUILDER_URL']='https://fixture.invalid'
  config['personal_aios']={'builder_url':'https://fixture.invalid','builder_token_file':'unused'}
  (home/'config.yaml').write_text(yaml.safe_dump(config))
  def remote(path,body,config=None):

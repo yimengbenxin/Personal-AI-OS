@@ -31,7 +31,7 @@ import time
 import uuid
 
 # Build hosts share the receipt contract without loading the native provider package.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'integrations/hermes/personal_aios'))
+sys.path.append(str(Path(__file__).resolve().parents[2] / 'integrations/hermes/personal_aios'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_status import project_result
 import release_build
@@ -217,18 +217,29 @@ def activate_records(host, release, run, receipt):
         raise RuntimeError('RECORDS_ACTIVATION_POSTCHECK_FAILED')
 
 
+def validate_config(config, contract):
+    required = set(contract.get('required_capability_packages', []))
+    if (required or 'storage_layout' in config) and config.get('session_folding') is not False:
+        raise ValueError('N16_FOLDING_GATE_NOT_PASSED')
+    if required and (any(required - set(config['capability_packages'][field]) for field in ('enabled', 'gateway'))
+                     or 'owner-mac' in required and config['desktop']['enabled'] is not True):
+        raise ValueError('CAPABILITY_PACKAGE_SELECTION_REQUIRED')
+
+
 def start(host, release, run, receipt, before_services=None):
     release_data_reset.guard_start(host)
     config_path = release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')
     config = json.loads(config_path.read_text())
-    if 'storage_layout' in config and config.get('session_folding') is not False:
-        raise ValueError('N16_FOLDING_GATE_NOT_PASSED')
+    contract = release_migrations.release_contract(release)
+    validate_config(config, contract)
+    hooks = release / 'deploy/cloud/release-hooks.json'
+    send_after_native = hooks.exists() and json.loads(hooks.read_text()).get('send_consents_after_native') is True
     s, up = host.suffix, ['up', '-d', '--no-deps', '--no-build', '--pull', 'never']
     run(up + ['--wait', 'postgres' + s], capture_output=True)
     # The candidate's ledgered migrator is the schema authority; its result is recorded, not re-derived here.
     release_migrations.recorded(run, ['run', '--rm', '--no-deps', '--pull', 'never', 'gateway' + s, 'node',
          '01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts',
-         'migrate', '--config', '/etc/paios/cloud.json', '--root', '/var/lib/paios'], receipt, 'migration')
+         'migrate-offline' if send_after_native else 'migrate', '--config', '/etc/paios/cloud.json', '--root', '/var/lib/paios'], receipt, 'migration')
     if before_services:
         before_services()
     release_data_reset.guard_start(host)
@@ -247,10 +258,24 @@ def start(host, release, run, receipt, before_services=None):
     if not gateway_first:
         run(up + ['gateway' + s], capture_output=True)
         receipt.update(release_checks.wait_health(run, s))
+    if contract.get('required_capability_packages'):
+        receipt['capabilities'] = release_checks.capabilities(run, contract['required_capability_packages'], s)
+        if not receipt['capabilities']['passed']:
+            raise RuntimeError('CAPABILITY_REGISTRATION_CHECK_FAILED')
+    if send_after_native:
+        release_migrations.recorded(run, ['run', '--rm', '--no-deps', '--pull', 'never', 'gateway' + s, 'node',
+             '01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts',
+             'send-consents', '--config', '/etc/paios/cloud.json', '--root', '/var/lib/paios'], receipt.setdefault('migration', {}), 'send_consents')
     receipt['core_postcheck'] = release_checks.postcheck(run, s, core_only=True)
     if not receipt['core_postcheck']['passed']:
         raise RuntimeError('CORE_POSTCHECK_FAILED')
     activate_records(host, release, run, receipt)
+    if 'task-watchdog' + s in services:
+        run(['run', '--rm', '--no-deps', '-T', '--pull', 'never', 'task-watchdog-token' + s], capture_output=True)
+        run(up + ['--force-recreate', 'task-watchdog' + s], capture_output=True)
+        receipt['task_watchdog'] = release_checks.task_watchdog(run, s)
+        if not receipt['task_watchdog']['passed']:
+            raise RuntimeError('TASK_WATCHDOG_CHECK_FAILED')
     relay = [name for name in ('owner-mac-relay', 'owner-mac-visitor') if host.stage == 'production' and name in services]
     if relay:
         run(up + relay, capture_output=True)
@@ -462,12 +487,14 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
         except Exception as error:
             raise PointerTransitionError('RELEASE_POINTER_SERVICES_UNRESOLVED') from error
         return record_switch(host, release, accepted, receipt)
+    contract = release_migrations.release_contract(release)
+    current = host.release('current')
+    boundary = release_migrations.boundary_transition(current, release, release_migrations.accepted_commit(current))
     # Validated before anything changes: a refused authorization leaves services, pointers and front untouched.
     hold = owner_hold(owner_authorization, accepted['commit']) if owner_authorization else None
     for role in host.config.get('image_roles', ('gateway', 'hermes', 'workshop', 'watchdog')):
         if release_build.image_id(accepted['images'][role]) != accepted['images'][role]:
             raise ValueError('CANDIDATE_IMAGE_NOT_LOADED: ' + role)
-    current = host.release('current')
     if current == release:
         raise PointerTransitionError('RELEASE_ALREADY_CURRENT')
     release_id = release.name + '-' + now().strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:12]
@@ -475,6 +502,8 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
                'previous': str(current), 'commit': accepted['commit'], 'started_at': now().isoformat()}
     if hold:
         receipt['owner_no_auto_rollback'] = hold
+    if boundary['rollback_blocked']:
+        receipt['direct_rollback_blocked'] = True
     timeline = release_migrations.timeline_transition(host, current, release)
     if timeline and timeline['no_auto_rollback']:
         receipt['timeline_forward_only'] = timeline
@@ -484,15 +513,21 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
         raise RuntimeError('DRAIN_FAILED: ' + json.dumps(receipt['drain']))
     candidate_env(host, release, accepted['images'], copy_secrets)
     render(host, release)
+    if contract.get('required_capability_packages'):
+        config_path = release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')
+        validate_config(json.loads(config_path.read_text()), contract)
+    if contract.get('task_watchdog') == 'required' and 'task-watchdog' + host.suffix not in host.definition(release)['services']:
+        raise RuntimeError('TASK_WATCHDOG_SERVICE_REQUIRED')
     model_migration = release_model_settings.prepare(host, current, release, receipt)
     stopped = flipped = False
     retired_watchdog = None
     try:
-        if hold or timeline and (timeline['upgrade'] or timeline['no_auto_rollback']):
+        if hold or receipt.get('direct_rollback_blocked') or timeline and (timeline['upgrade'] or timeline['no_auto_rollback']):
             retired_watchdog = release_compose.retire_watchdog(host, old_run)
         receipt['front'] = front(host, release, front_sha, release_id)
-        # Owner hold and an incompatible previous writer both prohibit automatic rollback.
-        receipt['watchdog'] = ('disabled_by_owner_hold' if hold else 'disabled_by_forward_only'
+        # Do not arm a watchdog when the previous release is an unsafe rollback target.
+        receipt['watchdog'] = ('disabled_by_owner_hold' if hold else 'disabled_by_effects'
+                               if receipt.get('direct_rollback_blocked') else 'disabled_by_forward_only'
                                if receipt.get('timeline_forward_only') else watchdog_record(
                                    host, lock, 'prepare', release_id, release, current))
         # Everything a rollback needs exists before any release container changes: the previous release dir, its env,
@@ -520,10 +555,11 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
         try:
             if isinstance(error, PointerTransitionError):
                 receipt['pointer_recovery_required'] = str(error)
-            elif flipped and (hold or receipt.get('timeline_forward_only')):
+            elif flipped and (hold or receipt.get('timeline_forward_only') or receipt.get('direct_rollback_blocked')):
                 # A held or irreversible switch retains the candidate for forward repair.
                 # Its installed front is now the live front, so it is committed rather than left as an open attempt.
-                receipt['immediate_rollback'] = {'skipped': 'OWNER_NO_AUTO_ROLLBACK' if hold else 'TIMELINE_FORWARD_ONLY'}
+                receipt['immediate_rollback'] = {'skipped': 'OWNER_NO_AUTO_ROLLBACK' if hold else 'DIRECT_ROLLBACK_REQUIRES_RECONCILIATION'
+                                                 if receipt.get('direct_rollback_blocked') else 'TIMELINE_FORWARD_ONLY'}
                 if commit_front(release, release_id):
                     receipt['front']['state'] = 'committed'
                 finish_pair(host.root, release_id)
@@ -535,7 +571,8 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
                 record = front_record(release)
                 receipt['front_restored'] = (restore_front(release, release_id)
                                              if record and record.get('attempt') == release_id else False)
-                restart_safe = not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup'))
+                restart_safe = not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup')) and not (
+                    stopped and receipt.get('direct_rollback_blocked'))
                 if timeline and timeline['source_upgrades']:
                     release_compose.retire_watchdog(host, old_run)
                 if stopped and restart_safe:
@@ -545,6 +582,9 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
         finally:
             release_build.write(release / f'.release/switch-{release_id}.json', receipt)
         raise
+    finally:
+        if model_migration:
+            model_migration.cleanup()
     return record_switch(host, release, accepted, receipt)
 
 
@@ -553,12 +593,16 @@ def finish_switch(host, release, lock, accepted, receipt):
     release_id = receipt['release_id']
     run = host.runner(release)
     start(host, release, run, receipt)
-    receipt['postcheck'] = release_checks.postcheck(run, host.suffix, expected=expected_images(accepted, host.suffix),
+    expected = expected_images(accepted, host.suffix)
+    if 'task-watchdog' + host.suffix in host.definition(release)['services']:
+        expected['task-watchdog' + host.suffix] = accepted['images']['gateway']
+    receipt['postcheck'] = release_checks.postcheck(run, host.suffix, expected=expected,
                                                    edge_forward='edge-forward' in host.config['profiles'])
     if not receipt['postcheck']['passed']:
         raise RuntimeError('POSTCHECK_FAILED')
-    if not receipt.get('owner_no_auto_rollback') and not receipt.get('timeline_forward_only') and watchdog_record(
-            host, lock, 'arm', release_id, release, Path(receipt['previous'])):
+    if (not receipt.get('owner_no_auto_rollback') and not receipt.get('timeline_forward_only')
+            and not receipt.get('direct_rollback_blocked') and watchdog_record(
+                host, lock, 'arm', release_id, release, Path(receipt['previous']))):
         run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'release-watchdog' + host.suffix], capture_output=True)
         receipt['watchdog'] = 'armed'
     if commit_front(release, release_id):
@@ -598,6 +642,7 @@ def rollback(host, reason, receipt=None, front_attempt=None, model_differences_o
     if pointer_intent(host.root):
         raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
     failed, target = host.release('current'), host.release('previous')
+    release_migrations.boundary_transition(failed, target, release_migrations.accepted_commit(failed))
     front_record(failed, front_attempt)
     receipt = {} if receipt is None else receipt
     receipt.update({'from': str(failed), 'to': str(target)})

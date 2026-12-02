@@ -62,7 +62,7 @@ def product(tmp_path, monkeypatch):
         calls.append(['reset'])
         return stores.settings, None, stores.cold if cold else None
     monkeypatch.setattr(release_data_reset.data_reset_host, 'context', context)
-    monkeypatch.setattr(release.release_checks, 'drain', lambda *a: (calls.append(['drain']), {'passed': True})[1])
+    monkeypatch.setattr(release.release_checks, 'drain', lambda *a, **k: (calls.append(['drain']), {'passed': True})[1])
     monkeypatch.setattr(release.release_checks, 'wait_health', lambda *a: {})
     monkeypatch.setattr(release.release_checks, 'native_ready', lambda *a: {'official_native_ready': True})
     monkeypatch.setattr(release.release_checks, 'postcheck', lambda *a, **kw: {'passed': True})

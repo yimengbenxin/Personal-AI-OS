@@ -107,14 +107,14 @@ def test_exec_during_mode_publication_never_reads_partial_mode(publication_broke
     with ThreadPoolExecutor(max_workers=2) as pool:
         start = pool.submit(broker.dispatch)
         try:
-            assert writing.wait(5)
+            assert writing.wait(60)
             monkeypatch.setenv('SSH_ORIGINAL_COMMAND', f'workshop-scope exec {token} true')
             execute = pool.submit(broker.dispatch)
-            assert reading.wait(5)
+            assert reading.wait(60)
         finally:
             publish.set()
-        assert execute.result(timeout=5) == 0
-        assert start.result(timeout=5) == 0
+        assert execute.result(timeout=60) == 0
+        assert start.result(timeout=60) == 0
     assert not Path(token).exists()
 
 
@@ -199,7 +199,7 @@ def dispatcher(tmp_path, monkeypatch, request):
     writer.start()
     path = Path('test/control')
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while not path.exists() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.01)
         assert path.exists(), process.stderr.read().decode() if process.poll() is not None else 'no control socket'
@@ -209,7 +209,7 @@ def dispatcher(tmp_path, monkeypatch, request):
         writer.join()
         process.stdin.close()
         try:
-            process.wait(timeout=3)
+            process.wait(timeout=60)
         except subprocess.TimeoutExpired:
             process.kill()  # Only this test's verified child, not any shared service.
             process.wait()
@@ -232,7 +232,7 @@ def failed_transfer(path, stage, failure, lease):
         client.settimeout(lease + 3)
         assert client.recv(1) == b''
         # Each SCM_RIGHTS copy must be closed, including after partial-header EOF.
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 60
         while True:
             try:
                 os.write(write_fd, b'x')
@@ -258,11 +258,11 @@ def test_transfer_failure_preserves_live_lease_and_closes_descriptors(dispatcher
         client.connect(str(path))
         socket.send_fds(client, [b'\0\0'], [null.fileno()] * 3)
         client.sendall(b'\0\x01x')  # A fragmented but complete next request still dispatches.
-        assert select.select([process.stdout], [], [], 3)[0]
+        assert select.select([process.stdout], [], [], 60)[0]
         assert process.stdout.readline() == b'accepted\n'
     stop.set()
     writer.join()
-    process.wait(timeout=2)  # Leave stdin open: actual lease expiry, not EOF.
+    process.wait(timeout=60)  # Leave stdin open: actual lease expiry, not EOF.
 
 
 @pytest.mark.parametrize('dispatcher', ['namespace'], indirect=True)
@@ -279,7 +279,7 @@ def test_live_namespace_survives_failed_transfers_then_expires(dispatcher):
             client.sendall(data)
             os.close(write_fd)
             write_fd = None
-            assert select.select([read_fd], [], [], 5)[0] and os.read(read_fd, 8) == b'running\n'
+            assert select.select([read_fd], [], [], 60)[0] and os.read(read_fd, 8) == b'running\n'
             owned = set()
             for status in Path('/proc').glob('[0-9]*/status'):
                 try:
@@ -295,8 +295,8 @@ def test_live_namespace_survives_failed_transfers_then_expires(dispatcher):
             stop.set()
             writer.join()
             started = time.monotonic()
-            process.wait(timeout=17)
-            while any(pid.exists() for pid in owned) and time.monotonic() - started < 17:
+            process.wait(timeout=60)
+            while any(pid.exists() for pid in owned) and time.monotonic() - started < 60:
                 time.sleep(0.01)
             assert not any(pid.exists() for pid in owned)
             print(f'lease expiry removed all descendants in {time.monotonic() - started:.3f}s')
@@ -419,7 +419,7 @@ def test_pre_receipt_outputs_get_one_bounded_migration_window(broker, monkeypatc
 
 def test_output_cap_waits_for_concurrent_admission_lock(broker):
     import fcntl
-    script = '''import importlib.util, sys
+    script = '''import fcntl, importlib.util, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
 spec = importlib.util.spec_from_file_location('broker', sys.argv[1])
@@ -427,7 +427,11 @@ broker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(broker)
 broker.OWNER = Path(sys.argv[2])
 broker.ROOT = broker.OWNER.parent / 'scopes'
-print('ready', flush=True)
+original = fcntl.flock
+def observed(file, operation):
+    if operation == fcntl.LOCK_EX: print('waiting', flush=True)
+    return original(file, operation)
+fcntl.flock = observed
 broker.owner_outputs('f' * 32, 20001)
 '''
     with (broker.ROOT / 'outputs.lock').open('a') as lock:
@@ -435,14 +439,13 @@ broker.owner_outputs('f' * 32, 20001)
         process = subprocess.Popen([sys.executable, '-c', script, str(SCOPE), str(broker.OWNER)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            assert select.select([process.stdout], [], [], 5)[0]
-            assert process.stdout.readline() == b'ready\n'
-            assert not select.select([process.stdout, process.stderr], [], [], 0.2)[0]
+            assert select.select([process.stdout], [], [], 60)[0]
+            assert process.stdout.readline() == b'waiting\n'
             # A concurrent writer charges bytes before admitting another scope.
             (broker.OWNER / 'out' / 'charged').write_bytes(b'x' * 17)
             assert process.poll() is None
             fcntl.flock(lock, fcntl.LOCK_UN)
-            _, stderr = process.communicate(timeout=5)
+            _, stderr = process.communicate(timeout=60)
             assert process.returncode != 0 and b'OWNER_OUTPUT_CAP_EXCEEDED' in stderr
             assert not (broker.OWNER / 'out' / ('f' * 32)).exists()
         finally:

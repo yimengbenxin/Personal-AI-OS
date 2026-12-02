@@ -41,7 +41,7 @@
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
-      "rule": "Explicitly requested owner changes are allowed; otherwise confirm per invocation."
+      "rule": "Owner data changes use role scope without effect confirmation."
     },
     "send": {
       "legacy_effect_kind": "send",
@@ -55,7 +55,9 @@
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
-      "rule": "First send per principal, stable recipient and task_type; requested sends remember that scope, unrequested sends confirm per invocation."
+      "rule": "First send per principal and stable recipient; later kinds reuse that grant unless specifically revoked.",
+      "previous_rule": "First send per principal, stable recipient and task_type; later sends reuse that scope regardless of requested flags.",
+      "legacy_rule": "First send per principal, stable recipient and task_type; requested sends remember that scope, unrequested sends confirm per invocation."
     },
     "account": {
       "legacy_effect_kind": "login",
@@ -69,7 +71,7 @@
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
-      "rule": "Preserve current requested semantics: explicit requests allow; otherwise confirm per invocation. Do not invent durable login consent."
+      "rule": "Account operations use role scope without effect confirmation."
     },
     "delete": {
       "legacy_effect_kind": "delete",
@@ -83,7 +85,7 @@
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
-      "rule": "Preserve current requested semantics: explicit requests allow; otherwise confirm per invocation."
+      "rule": "File deletion moves items to recoverable trash without effect confirmation."
     },
     "physical": {
       "legacy_effect_kind": "external",
@@ -171,7 +173,7 @@
       "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
     },
     "meaning": "The model judges whether the owner explicitly requested this specific effect. This is exactly effect.requested, not owner identity, run scope, or who initiated the turn.",
-    "current_rule": "required = sending || !effect.requested; persistent = sending && effect.requested",
+    "current_rule": "Only sending requires ordinary effect confirmation; physical actions require a verified owner request.",
     "compatibility_note": "Hermes modify shallow-merges args, so omission alone cannot remove this argument. The P1 plugin must demonstrate consumption before execution."
   }
 }

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -65,13 +66,6 @@ const budget: ContinuousBudget = {
   overlap_samples: 8_000,
 };
 
-async function until(predicate: () => boolean | Promise<boolean>) {
-  for (let attempt = 0; attempt < 500; attempt++) {
-    if (await predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
-  assert.fail('condition did not settle');
-}
 
 interface FixtureOptions {
   worker?: WorkerPort;

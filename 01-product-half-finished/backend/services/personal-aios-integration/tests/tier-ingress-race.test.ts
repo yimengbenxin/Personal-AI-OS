@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -28,7 +29,7 @@ test('ingress admitted after discovery cannot acknowledge an unprocessed tier pa
   t.mock.method(storage,'withOriginalWrite',async <T,>(work:()=>Promise<T>)=>{
     if(armed&&!admitted){admitted=true;await storage.publish('raw-ingress',inputKey,encoded);busy=true;}return fence(work);
   });
-  await archive.maintenance(1,Date.now()+49*3600000,{budget_ms:5000,busy:()=>busy});
+  await until(async()=>{await archive.maintenance(1,Date.now()+49*3600000,{busy:()=>busy});return admitted;});
   assert.equal(admitted,true);assert.equal(await storage.cold!.contains('objects',key),false);
   const page=await storage.tierWorkPage('objects','records',64,Date.now()+49*3600000,86400000);
   assert.ok(page.entries.some(record=>record.key===key),'unprocessed records must remain on the durable pending page');
@@ -37,7 +38,7 @@ test('ingress admitted after discovery cannot acknowledge an unprocessed tier pa
   assert.equal(await storage.cold!.contains('objects',key),false,'the new pending input protects the original');
   assert.deepEqual(await storage.read('objects',key),bytes);
   await storage.removeIngress(inputKey);
-  for(let tick=0;tick<4&&!await storage.cold!.contains('objects',key);tick++)await archive.maintenance(1,Date.now()+49*3600000,{budget_ms:5000});
+  await until(async()=>{await archive.maintenance(1,Date.now()+49*3600000);return storage.cold!.contains('objects',key);});
   assert.equal(await storage.cold!.contains('objects',key),true);
   assert.deepEqual(await storage.cold!.read('objects',key),bytes);
 });

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -8,7 +9,7 @@ import {PosixStorage} from '../src/storage.ts';
 import {sha256} from '../src/contracts.ts';
 import {webdav} from './stream-materialized-fixture.ts';
 
-for(const phase of ['upload','eviction'] as const)test(`${phase} recheck does not wait past its deadline for a capture writer`,{timeout:10000},async t=>{
+for(const phase of ['upload','eviction'] as const)test(`${phase} recheck does not wait past its deadline for a capture writer`,async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'tier-fence-budget-')),dav=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{layout:'records',cold:dav.config,min_free_bytes:1,min_free_inodes:1});
   const archive=new RawArchive(storage,1024*1024);archive.setSessionFolding(false);archive.setAlert(async()=>{});t.mock.method(console,'info',()=>{});
@@ -24,15 +25,15 @@ for(const phase of ['upload','eviction'] as const)test(`${phase} recheck does no
     }
     return result;
   });
-  const now=Date.now()+49*3600000,tick=archive.maintenance(1,now,{budget_ms:1500});
+  const now=Date.now()+49*3600000;let clock=performance.now();
+  const mockedClock=t.mock.method(performance,'now',()=>clock),tick=archive.maintenance(1,now,{budget_ms:1500});
   try{
-    await Promise.race([entered.promise,new Promise<never>((_,reject)=>setTimeout(()=>reject(new Error('fixture did not reach the fence')),3000))]);
-    const stopped=await Promise.race([tick.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),2500))]);
-    assert.equal(stopped,true,'maintenance returns while the capture writer still holds the fence');
+    assert.equal(await Promise.race([entered.promise.then(()=>true),tick.then(()=>false)]),true,'fixture reaches the fence');
+    clock+=1501;await tick;
     assert.equal(await storage.cold!.contains('objects',key),phase==='eviction');
     assert.deepEqual(await storage.readHot('objects',key),bytes);
-  }finally{release.resolve();await writing;await tick;}
-  for(let count=0;count<3;count++)await archive.maintenance(1,now,{budget_ms:5000});
+  }finally{release.resolve();await writing;await tick;mockedClock.mock.restore();}
+  await until(async()=>{await archive.maintenance(1,now,{budget_ms:5000});return await storage.cold!.contains('objects',key)&&!(await storage.listHot('objects')).includes(key);});
   assert.deepEqual(await storage.cold!.read('objects',key),bytes);
   await assert.rejects(storage.readHot('objects',key),{code:'ENOENT'});
 });

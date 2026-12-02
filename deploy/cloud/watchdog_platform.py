@@ -389,6 +389,9 @@ class Platform:
             raise ValueError('WATCHDOG_CONTRACT_SUPERSEDED')
         if (Path(record['root']) / 'current').resolve(strict=True) != Path(record['candidate_release']).resolve(strict=True):
             raise ValueError('WATCHDOG_CANDIDATE_NOT_CURRENT')
+        from release_migrations import accepted_commit, boundary_transition
+        boundary_transition(record['candidate_release'], record['previous_release'],
+                            accepted_commit(record['candidate_release']))
         from release_watchdog import release_files
         from release_migrations import projection, project_rollback, timeline_contract, timeline_transition, backup_timeline
         if timeline_contract(record['candidate_release']) or timeline_contract(record['previous_release']) or projection(record['candidate_release']):
@@ -400,6 +403,7 @@ class Platform:
                 prefix = release_compose.command(selected, record['project'], profiles, executable=('docker-compose',))
                 return lambda args, **options: subprocess.run(prefix + args, check=True, env=environment, **options)
             host = SimpleNamespace(config={'profiles': profiles}, suffix='-staging' if record['profile'] == 'staging' else '',
+                                   release=lambda name: (Path(record['root']) / name).resolve(strict=True),
                                    runner=runner, definition=lambda selected: json.loads(runner(selected)(
                                        ['config', '--format', 'json'], capture_output=True, text=True).stdout))
             timeline = timeline_transition(host, record['candidate_release'], record['previous_release'])

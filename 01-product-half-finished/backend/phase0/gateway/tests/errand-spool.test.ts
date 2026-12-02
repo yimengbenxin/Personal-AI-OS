@@ -1,11 +1,16 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
-import { ContractError, DeliveryStageError, digest } from '../../../services/personal-aios-integration/src/contracts.ts';
+import { ActivityJournal } from '../../../services/personal-aios-integration/src/activity-journal.ts';
+import { ContractError, DeliveryStageError, digest, utc } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { createErrandSpool, errandNotice, parseErrandResult, type ErrandProgress, type ErrandResult } from '../src/errand-spool.ts';
+import { Ajv } from 'ajv';
+import { succeeded } from '../../../../../capability/sdk/ts/receipt.ts';
+import formalContract from '../../../../../integrations/contracts/formal-message.v1.json' with {type:'json'};
 
 function spoolFixture(dir:string,onError:(error:unknown)=>void,options:Parameters<typeof createErrandSpool>[2]={}) {
   let deliver:(r:ErrandResult)=>Promise<boolean>=async()=>false,progress:((r:ErrandProgress[])=>Promise<boolean>)|undefined;
@@ -16,6 +21,29 @@ function spoolFixture(dir:string,onError:(error:unknown)=>void,options:Parameter
 const result = (job_id: string): ErrandResult => ({principal_id:'owner',job_id, task: '帮我点一杯香柠养乐多', app: '千问', success: true,
   answer: '已下单，实付 16.6 元', finished_at: '2026-10-08T10:00:00.000Z'});
 
+test('executor receipts stay on terminal results while spool progress satisfies the canonical formal schema',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'errand-progress-contract-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const receipt={receipt:1,status:{state:'accepted'},job:{id:'job-0123456789ab',revision:1}};
+  const raw={principal_id:'owner',job_id:receipt.job.id,title:'查价格',app:'千问',state:'running',
+    started_at:'2026-10-08T10:00:00.000Z',step:1,max_steps:20,capability_receipt:receipt};
+  const ajv=new Ajv({strict:true});ajv.addFormat('paios-utc',{type:'string',validate:value=>{utc(value);return true;}});
+  const validate=ajv.compile({$defs:formalContract.$defs,...formalContract.outputs.errand_progress});
+  const envelope=(errands:unknown[])=>({schema_version:formalContract.schema,operation:'errand_progress',session_id:'continuity',errands});
+  const {principal_id,...unprojected}=raw;
+  assert.equal(validate(envelope([unprojected])),false);
+  assert.ok(validate.errors?.some(error=>error.keyword==='additionalProperties'&&error.params.additionalProperty==='capability_receipt'));
+  const published:ErrandProgress[][]=[],delivered:ErrandResult[]=[];
+  const spool=createErrandSpool(dir,error=>{throw error;},{progress:async(principal,jobs)=>{
+    assert.equal(principal,principal_id);assert.equal(validate(envelope(jobs)),true,JSON.stringify(validate.errors));published.push(jobs);
+  },deliver:async value=>{delivered.push(value);return true;}});t.after(()=>spool.close());
+  await writeFile(join(dir,`${raw.job_id}.running.json`),JSON.stringify(raw));await spool.refresh();
+  const {capability_receipt,...expected}=unprojected;
+  assert.deepEqual(published,[[expected]]);
+  const terminal={...result(raw.job_id),capability_receipt};
+  await writeFile(join(dir,`${raw.job_id}.done.json`),JSON.stringify(terminal));await spool.sweep();
+  assert.deepEqual(delivered,[terminal]);
+});
+
 test('failed phone cards retain their source evidence through one durable delivery; owner cancellation is not a failure',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'errand-failure-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const delivered:ErrandResult[]=[];
@@ -24,7 +52,8 @@ test('failed phone cards retain their source evidence through one durable delive
   for(const [index,terminal_reason] of ['timed_out','failed','error','interrupted','cancelled_by_user'].entries()){
     const job_id=`job-${index.toString().padStart(12,'0')}`,raw={...result(job_id),success:false,terminal_reason,answer:'【部分结果】示例店甲参考价 68–98 元；配送费未核实。',
       partial_findings:{verified:['示例店甲：68–98 元'],not_verified:['[pending] 配送费未读到'],last_screen_text:'示例店乙，距离 2 公里',truncated:false},
-      title:'查千问香辣蟹价格',evidence_ref:{tool:'phone_status',job_id},...(index===3?{self_check_of:'job-original-failure'}:{})};
+      title:'查千问香辣蟹价格',evidence_ref:{tool:'phone_status',job_id},...(index===0?{watchdog_indexed:true as const}:{}),
+      ...(index===3?{self_check_of:'job-original-failure',interruption_reason:'executor_restart' as const}:{})};
     const parsed=parseErrandResult(raw);
     assert.deepEqual(parsed,raw);
     await writeFile(join(dir,`${job_id}.done.json`),JSON.stringify(raw));
@@ -108,6 +137,35 @@ test('historical principal recovery uses only exact protected job bindings and p
   assert.equal(await readFile(`${path}.principal-recovery`,'utf8'),bytes);
 });
 
+test('historical principal recovery reads the persisted work record after legacy bindings disappear',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'errand-record-recover-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
+  const job=result('job-777777777777'),key=digest({principal_id:job.principal_id,job_id:job.job_id});
+  await storage.publish('errand-origins',key,Buffer.from(JSON.stringify({principal_id:job.principal_id,job_id:job.job_id,origin_processed_event_id:'pe-history'})));
+  for(let imports=0;imports<3;imports++){
+    const journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});
+    await journal.initialize();journal.close();
+  }
+  await storage.removeOriginals!([{namespace:'errand-origins',key}]);
+  const {principal_id,...unowned}=job,path=join(dir,`${job.job_id}.done.json`);
+  await writeFile(path,JSON.stringify(unowned));const delivered:ErrandResult[]=[];
+  const spool=createErrandSpool(dir,error=>{throw error;},{originStorage:storage,deliver:async result=>{delivered.push(result);return true;}});
+  t.after(()=>spool.close());await spool.sweep();await spool.sweep();
+  assert.deepEqual(delivered,[job]);assert.equal(JSON.parse(await readFile(join(dir,`${job.job_id}.delivered.json`),'utf8')).principal_id,principal_id);
+});
+
+test('a mismatched protected binding key cannot assign a historical result to an owner',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'errand-binding-invalid-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
+  const {principal_id,...raw}=result('job-888888888888'),bytes=JSON.stringify(raw),path=join(dir,`${raw.job_id}.done.json`);
+  await storage.publish('errand-origins',digest({principal_id:'another-owner',job_id:raw.job_id}),
+    Buffer.from(JSON.stringify({principal_id,job_id:raw.job_id,origin_processed_event_id:'pe-history'})));
+  await writeFile(path,bytes);const errors:unknown[]=[],seen:ErrandResult[]=[];
+  const spool=createErrandSpool(dir,error=>errors.push(error),{originStorage:storage,deliver:async result=>{seen.push(result);return true;}});
+  t.after(()=>spool.close());await spool.sweep();
+  assert.deepEqual(seen,[]);assert.equal(await readFile(path,'utf8'),bytes);assert.equal(errors.length,1);
+});
+
 test('trusted historical recovery preserves the failed delivery and reports it once without executor replay',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'errand-recovered-failure-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
@@ -139,10 +197,11 @@ test('conflicting protected job owners remain unknown and protected storage fail
   const valid=result('job-555555555555'),delivered:string[]=[];
   await writeFile(join(dir,`${valid.job_id}.done.json`),JSON.stringify(valid));
   await writeFile(path,bytes);const errors:unknown[]=[];
+  const listing=t.mock.method(storage,'list',async()=>{throw Error('storage offline');});
   const broken=createErrandSpool(dir,e=>errors.push(e),{
-    originStorage:{async *hotKeys(){throw Error('storage offline');},read:storage.read.bind(storage)},
+    originStorage:storage,
     deliver:async result=>{delivered.push(result.job_id);return true;}});
-  await broken.sweep();await broken.close();assert.equal(await readFile(path,'utf8'),bytes);
+  await broken.sweep();await broken.close();listing.mock.restore();assert.equal(await readFile(path,'utf8'),bytes);
   assert.deepEqual(delivered,[valid.job_id]);
   const spool=createErrandSpool(dir,e=>errors.push(e),{originStorage:storage});t.after(()=>spool.close());await spool.sweep();
   assert.equal(await readFile(join(dir,`${raw.job_id}.invalid.json`),'utf8'),bytes);assert.equal(errors.length,2);
@@ -238,7 +297,7 @@ for (const terminal_reason of ['completed', 'failed', 'cancelled_by_user', 'time
     t.after(() => spool.close());
     await writeFile(join(dir, `${raw.job_id}.done.json`), JSON.stringify(raw));
     await spool.sweep(); await spool.sweep();
-    assert.deepEqual(notices, [{title: raw.success ? '依米：办好了' : '依米：没办成', body: '解锁依米查看金额和收款方。'}]);
+    assert.deepEqual(notices.map(notice => notice.body), ['解锁依米查看金额和收款方。']);
     assert.deepEqual(await readdir(dir), [`${raw.job_id}.notified.json`]);
     spool.attach(async value => {delivered.push(value); return true;});
     await spool.sweep(); await spool.sweep();
@@ -343,7 +402,8 @@ test('a disconnected terminal still permits one phone notice and later agent del
     notify: async notice => { if (failing) throw new Error('BARK_PUSH_FAILED'); notices.push(notice); }});
   await spool.start();
   spool.attach(async()=>false);
-  await writeFile(join(dir, 'job-00000004.done.json'), JSON.stringify(result('job-00000004')));
+  await writeFile(join(dir, 'job-00000004.done.json'), JSON.stringify({...result('job-00000004'),
+    capability_receipt: succeeded({job: {id: 'job-00000004', revision: 1}})}));
   await spool.sweep();
   assert.deepEqual(await readdir(dir), ['job-00000004.done.json'], 'a failed push keeps the result');
   failing = false;
@@ -369,6 +429,31 @@ test('a disconnected terminal still permits one phone notice and later agent del
 
 const running = (job_id: string, extra: Partial<ErrandProgress> = {}): ErrandProgress => ({job_id, title: '点一杯香柠养乐多', app: '千问',
   state: 'running', started_at: '2026-10-08T10:00:00.000Z', step: 3, max_steps: 40, ...extra});
+
+test('watchdog reads only executor active jobs and surfaces unreadable state',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'errand-watchdog-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const active=join(dir,'active'),job='job-0000000000a1',historic='job-0000000000b2';
+  await mkdir(active);
+  await writeFile(join(dir,`${job}.running.json`),JSON.stringify({principal_id:'owner',...running(job),deadline_at:'2026-10-08T10:20:00.000Z'}));
+  await symlink(`../${job}.running.json`,join(active,`${job}.running.json`));
+  await writeFile(join(dir,`${historic}.done.json`),JSON.stringify(result(historic)));
+  const spool=createErrandSpool(dir,()=>{}),signal=AbortSignal.timeout(5000);
+  const view=await spool.watchdogSnapshot(signal);
+  assert.deepEqual(view.jobs,[{principal_id:'owner',job_id:job,status:'running',at_ms:Date.parse('2026-10-08T10:00:00.000Z'),
+    deadline_at_ms:Date.parse('2026-10-08T10:20:00.000Z')}]);
+  await writeFile(join(dir,`${job}.done.json`),JSON.stringify(result(job)));
+  assert.deepEqual((await spool.watchdogSnapshot(signal)).jobs,[]);
+  await rm(join(dir,`${job}.done.json`));await writeFile(join(dir,`${job}.running.json`),'{');
+  await assert.rejects(spool.watchdogSnapshot(signal));
+  await rm(active,{recursive:true});await assert.rejects(spool.watchdogSnapshot(signal));
+});
+
+test('an unreadable errand spool is reported instead of treated as empty',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'errand-unreadable-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const errors:unknown[]=[],spool=createErrandSpool(join(dir,'missing'),error=>errors.push(error));
+  t.after(()=>spool.close());await spool.sweep();
+  assert.equal((errors[0] as NodeJS.ErrnoException)?.code,'ENOENT');
+});
 
 test('running errands reach the attached connection as snapshots: on attach, on change, and empty once done', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'errand-spool-'));
@@ -479,7 +564,7 @@ test('an SMS errand is one atomic owner-only request file whose job id derives f
   const message = {principal_id:'owner',id: 'alert-1', to: '13800000000', text: '【依米紧急提醒】…'};
   const sending = spool.sms(message);
   let names: string[] = [];
-  while (!(names = await readdir(dir)).some(name => name.endsWith('.request.json'))) await new Promise(resolve => setTimeout(resolve, 5));
+  await waitForCondition(async()=>(names = await readdir(dir)).some(name => name.endsWith('.request.json')));
   const requestName = names.find(name => name.endsWith('.request.json'))!;
   await writeFile(join(dir, requestName.replace('.request.json', '.delivered.json')), JSON.stringify({
     ...result(requestName.slice(0, 16)), task: message.text, tier: 'deterministic', terminal_reason: 'completed'}));
@@ -502,8 +587,7 @@ test('the persisted SMS deadline is also the gateway result-wait deadline', asyn
   t.mock.timers.enable({apis:['Date'],now:1_000_000});
   const spool=createErrandSpool(dir,error=>{throw error;});let finished=false;
   const sending=assert.rejects(spool.sms({principal_id:'owner',id:'alert-expiry',to:'13800000000',text:'紧急提醒'}),/SMS_SEND_STATE_UNKNOWN/).then(()=>{finished=true;});
-  let name:string|undefined;
-  while(!(name=(await readdir(dir)).find(name=>name.endsWith('.request.json'))))await new Promise(resolve=>setTimeout(resolve,5));
+  const name=await waitForCondition(async()=>(await readdir(dir)).find(name=>name.endsWith('.request.json')),Boolean);
   const request=JSON.parse(await readFile(join(dir,name),'utf8'));
   assert.equal(request.deadline_ms,1_120_000);
   t.mock.timers.setTime(request.deadline_ms-1);

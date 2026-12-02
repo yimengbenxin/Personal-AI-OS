@@ -159,7 +159,7 @@ test('unexpected content or an unreadable registry in the reviewed historical di
   assert.match(unknownDirectory.stderr,/RESET_HISTORICAL_VOICEPRINT_UNKNOWN/);
 });
 
-test('legacy registry and override settings survive the same worker projection', async t => {
+test('legacy registry survives the same worker projection', async t => {
   const f = await fixture(t);
   const {channel, ...legacyOwner} = f.document.owner_sets[0]!;
   const legacy = {schema:'paios.voiceprint.registry.v1',revision:4,next_number:125,owner:legacyOwner,
@@ -171,10 +171,5 @@ test('legacy registry and override settings survive the same worker projection',
   const after = JSON.parse(Buffer.from(f.cipher.open(await readFile(f.path))).toString());
   for (const key of ['owner','clusters','assistant','next_number']) assert.deepEqual(after[key],(legacy as any)[key]);
   assert.equal(JSON.parse(legacyRun.stdout).partition_schema,'paios.rq102.voiceprint-partition.v2');
-  const override = join(f.settings.roots.owner,'override.json');
-  await writeFile(override,JSON.stringify({enabled:true,expires_at:42,enabled_by_device:'synthetic',failures:[1,2]}));
-  const overrideRun = spawnSync(process.execPath,[worker],{input:JSON.stringify({...request,path:override,override:true}),encoding:'utf8'});
-  assert.equal(overrideRun.status,0,overrideRun.stdout);
-  assert.deepEqual(JSON.parse(await readFile(override,'utf8')),
-    {failures:[],enabled:true,expires_at:42,enabled_by_device:'synthetic'});
+
 });

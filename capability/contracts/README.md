@@ -1,5 +1,8 @@
 # Capability contracts v1
 
+`child-export.v1.schema.json` defines the scoped child observation and paged export requests and responses.
+The grant is opaque; the caller's response budget bounds each exported page.
+
 A capability package is one Agent Plugins v1 directory. It has root
 `plugin.json`, optional `mcp.json`, `skills/`, its server code, `fake/`, and
 `tests/contract.yaml`. The examples here are manifest fixtures, not runnable
@@ -11,6 +14,10 @@ Use the upstream wrapper schema as well when validating a whole `plugin.json`.
 `upstream/plugin-1.0.0.schema.json` is an unmodified copy from
 [Agent Plugins](https://github.com/agentplugins/agent-plugins-spec/blob/main/schemas/1.0.0/plugin.schema.json).
 There are no credentials in these fixtures; `secrets` admits only `{name}`.
+For image-bundled dedicated MCPs that bind package credentials, each credential
+name is an environment-variable name and its file is `/run/secrets/capability/<name>`.
+The production host enables the package at startup only when those files are
+nonempty; the gateway applies the manifest's normal scope and effect policy.
 
 The extension declares compatibility, the runtime server, allowed scopes,
 network egress, tools, staging commands, tests, and provenance. Network egress
@@ -24,15 +31,38 @@ An unmapped argument has no declared effect; a future gateway must reject it.
 There is no guessed default. `target` also uses JSONPath into tool arguments.
 `retry`, `check_with`, `task_type`, `context_inject`, and `long_running` describe
 the tool. Missing optional fields do not grant permissions or inject context.
+`owner_facts: false` marks pipeline results as internal; receipts still enter the ledger.
 Yimi-maintained packages cannot declare `spend` or `self_change`, including in
 any argument branch. `effect-classes.v1.json` maps all nine classes to existing
 gates and records the exact current `requested` semantics.
 
-`owner_requested` is a reserved boolean argument. The model judges whether
-the owner explicitly requested this specific effect. The gateway consumes it
-before execution. Identity or an owner-initiated turn cannot substitute for it.
-All observe calls use role scope only. Only requested sends have remembered
-consent; account and delete follow the existing `effectConsent`.
+`native-tool-scope.v1.json` maps each native tool name in `tool_effects` to a
+fixed class or an `effect_by_arg` declaration as above. The gateway uses it to
+record an audit-only unverified stub (`owner_facts: false`), leaving the native
+result unchanged; owner facts come only from package receipts or
+producer-published source receipts. A native tool counts as owner work (and
+opens an activity card) unless its `tool_effects` declaration is the fixed
+class `observe` or `workspace` (`effect_by_arg` tools count as owner work);
+package tools still follow their manifest's `owner_facts`.
+Optional `conversation_tool_actions` maps a tool outside `conversation_tools` to
+the `action` values allowed for main-conversation calls without adding that tool
+to the main-conversation `modelTools` list.
+
+`owner_requested` is a reserved boolean argument consumed by the gateway.
+It does not prove owner identity. Ride requests follow the owner's explicit
+intent. Sending requires the first-recipient confirmation; payment requires
+confirmation for each transaction. Other actions use role scope without a
+confirmation card. Prior receipts do not block dispatch or require a read first.
+
+File deletion moves the file to recoverable trash, never `rm -rf` or an
+automatic trash purge. The Mac uses its Trash; cloud execution uses a durable
+trash directory. A successful receipt identifies the trash item and states
+that it is recoverable. For platform L5 originals, `trash_refs` identify
+manifests in the storage `trash` directory; their `objects` name the retained
+content files in that directory and `source` preserves their reconstruction
+metadata. Failed preservation must not be reported as deletion.
+Older visual originals use `trash_files`, paths relative to the visual storage
+directory, for the same recovery purpose.
 
 A package returns a receipt as MCP `structuredContent`, declares the receipt
 schema in its tool `outputSchema`, and supplies one text block in `content`.
@@ -82,7 +112,12 @@ hook payload names pinned to commit bf0203a794a07aac3ff764972ab9087baa4e4f4e.
 The legacy telemetry_schema_version marker is optional on the RPC wire.
 Decide returns exactly allow, modify with args, block with message, or approve
 with message and rule_key, all discriminated by action. Receipt returns only
-model_view. Observe and lineage return 204 with no response body.
+model_view: null preserves a package receipt or media, while a nonempty string
+replaces the tool result. Observe and lineage return 204 with no response body.
+When Decide is unavailable, only calls matching `UnavailableSafeCall` may proceed;
+all other calls remain blocked. A native stop is a request, not proof of termination.
+Model returns the admitted tools, report, and an optional append instruction
+with the provider message field and role selected by the platform.
 Hermes shallow-merges modify args; omission cannot delete owner_requested.
 The P1 plugin must prove that consumption before any real tool is executed.
 
@@ -90,8 +125,27 @@ Receipt versions are integers. A version only adds optional fields and retains
 existing meanings and enum values. Incompatible changes require a new integer.
 Package releases use semver. The gateway API version is an integer, declared
 by compat.gateway_api and x-yimi-gateway-api; OpenAPI info.version is its string.
-No runtime, tool, plugin, skill, or native patch is wired to these files yet.
 
 Run TS tests with the integration service's existing node --test runner on
 tests/capability-contracts.test.ts. Run Python tests with pytest on
 capability/sdk/python/test_yimi_receipt.py. Both use existing dependencies.
+
+The host supplies the neutral Python `CapabilityEntry` protocol from
+`capability.sdk.python.entry`. Its `identity(call?)` returns the authenticated
+platform execution context issued through `tool-context`: `principal_id`,
+`profile`, `run_id`, `child_id`, `task_id`, `tool_call_id`, `tool_name`, `lineage`
+and `source_lineage` (admitted processed-event and raw references, followed by validated source ancestors)
+and the existing session context. `tool_name` is null when this identity lookup
+has no actual invocation; the platform resolves the canonical tool name for
+guarded execution. It does not expose raw Harness transport IDs
+as platform identity. The host binding uses raw call fields only internally to
+resolve this identity and submit reports through their existing authorities.
+Its `context(call?)` returns the platform's existing `tool-context` response,
+including the admitted context. Its `report(source, receipt, call?)` publishes
+a receipt v1 and returns the existing `source-receipt` acknowledgement. Neither
+method grants owner identity or authority from package-authored arguments.
+Packages receive this entry by explicit host injection and depend on the protocol,
+not Hermes imports. The Hermes binding delegates to its current native identity
+and the existing platform endpoints. It owns no identity registry, admission
+state, receipt storage, retries, or fallback. Existing compatibility wrappers
+delegate to that same binding.

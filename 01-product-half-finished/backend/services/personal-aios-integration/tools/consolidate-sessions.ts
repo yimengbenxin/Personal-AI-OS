@@ -1,7 +1,7 @@
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {PosixStorage} from '../src/storage.ts';
-import {RawArchive} from '../src/archive.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
 import {discoverSessions,measureDisk} from './session-discovery.ts';
 export {discoverSessions,measureDisk} from './session-discovery.ts';
 export type {DiskStats,SessionPlan,ConversionPlan} from './session-discovery.ts';

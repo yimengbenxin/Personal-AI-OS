@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 import {parseArgs} from 'node:util';
 import {readFileSync} from 'node:fs';
-import {ModelUsage,type ModelPriceFact} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-usage.ts';
-import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings.ts';
-import {loadModelSettingsImport} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-import.ts';
-import {writeModelSettingsProjection} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-projection.ts';
+import {ModelUsage,type ModelPriceFact} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-usage-entry.ts';
+import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
+import {writeModelSettingsProjection} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
 
 /** Trusted deployment import/export. Raw provider keys are accepted only on stdin and never echoed. */
 function main(){
@@ -23,7 +22,7 @@ function main(){
     const integrity=authority.read().integrity?.objects??[];
     if(values.import){
       const keys=values['keys-stdin']?JSON.parse(readFileSync(0,'utf8')) as Record<string,string>:{};
-      if(!values.bootstrap||authority.read().desired===0)authority.bootstrap(loadModelSettingsImport(values.import),keys);
+      if(!values.bootstrap||authority.read().desired===0)authority.bootstrap(JSON.parse(readFileSync(values.import,'utf8')),keys);
     }else if(values['keys-stdin'])throw Error('MODEL_SETTINGS_CLI_IMPORT_REQUIRED');
     const revision=values.revision==='current'?authority.read().groups[values.group].effective:Number(values.revision);
     if(!Number.isSafeInteger(revision)||revision<1)throw Error('MODEL_SETTINGS_CLI_REVISION_INVALID');

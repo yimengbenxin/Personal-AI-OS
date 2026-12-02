@@ -1,5 +1,5 @@
 import { canonical, check, ContractError, digest, id, sha256 } from '../contracts.ts';
-import { withTransaction } from '../../../platform-data/src/transaction.ts';
+import { withTransaction } from '../../../platform-data/src/transaction-entry.ts';
 type Pool = Parameters<typeof withTransaction>[0];
 type PoolClient = Parameters<Parameters<typeof withTransaction>[1]>[0];
 import { forgetDigest, type ForgetRequest, type ForgetReceipt, type TrustedForgetContext, commandDigest, evidenceIdentity, validateCommand, type L3Assertion, type L3Inspection, type L3InvalidationCause, type L3Command, type L3Receipt, type Scope, type TrustedL3Context } from './contracts.ts';
@@ -238,7 +238,9 @@ export class L3Service {
   private async forgetAccepted(request:ForgetRequest, context:TrustedForgetContext):Promise<ForgetReceipt> {
     if (!context.authenticated || context.source!=='explicit_user_request') throw new ContractError('L3_FORGET_AUTH_REQUIRED',403);
     for (const value of [context.principal_id,context.run_id,context.context_ref,context.consent_ref,request.command_id,request.assertion_id]) id(value);
-    if (Object.keys(request).sort().join(',')!=='assertion_id,command_id,expected_version,payload_sha256,principal_id,retention,scope') throw new ContractError('L3_FORGET_SCOPE_INVALID',422);
+    if (!['assertion_id,command_id,expected_version,payload_sha256,principal_id,retention,scope',
+      'assertion_id,command_id,evidence_ref,expected_version,payload_sha256,principal_id,retention,scope'].includes(Object.keys(request).sort().join(','))) throw new ContractError('L3_FORGET_SCOPE_INVALID',422);
+    if (request.evidence_ref!==undefined && (!request.evidence_ref || typeof request.evidence_ref!=='object')) throw new ContractError('L3_FORGET_SCOPE_INVALID',422);
     const {payload_sha256,...payload}=request;
     if (forgetDigest(payload)!==payload_sha256) throw new ContractError('L3_DIGEST_MISMATCH',409);
     if (request.principal_id!==context.principal_id) throw new ContractError('L3_SCOPE_DENIED',403);
@@ -251,38 +253,116 @@ export class L3Service {
         if (prior.rows[0].payload_sha256!==payload_sha256) throw new ContractError('L3_COMMAND_CONFLICT',409);
         return prior.rows[0].receipt as ForgetReceipt;
       }
+      const priorReceipt=await client.query('SELECT payload_sha256,receipt FROM paios_l3_receipts WHERE principal_id=$1 AND command_id=$2',
+        [context.principal_id,request.command_id]);
+      if (priorReceipt.rows[0]) {
+        if (priorReceipt.rows[0].payload_sha256!==payload_sha256 || !priorReceipt.rows[0].receipt.forget_result) throw new ContractError('L3_COMMAND_CONFLICT',409);
+        return priorReceipt.rows[0].receipt.forget_result as ForgetReceipt;
+      }
       if (!await context.authorize(request)) throw new ContractError('L3_AUTHORIZATION_REQUIRED',403);
-      if ((await client.query('SELECT 1 FROM paios_l3_receipts WHERE principal_id=$1 AND command_id=$2',[context.principal_id,request.command_id])).rows.length)
-        throw new ContractError('L3_COMMAND_CONFLICT',409);
       const current=await this.head(client,context.principal_id,request.assertion_id);
       if (!current || current.version!==request.expected_version) throw new ContractError('L3_VERSION_CONFLICT',409);
-      const dependencyInvalidations=await this.invalidate(client,context.principal_id,current,request.command_id);
-      // Historical dependency pins remain sensitive even after a dependent gets a new head.
-      // Forget the whole assertion lineage so neither inspection nor rebuilding can recover it.
+      const source=await client.query('SELECT assertion_payload FROM paios_l3_payloads WHERE principal_id=$1 AND assertion_id=$2',
+        [context.principal_id,request.assertion_id]);
+      const sourceEvidence=source.rows.flatMap(row=>(row.assertion_payload as L3Assertion).evidence_refs);
+      const selected=request.evidence_ref ? evidenceIdentity(request.evidence_ref) : null;
+      if (selected && !sourceEvidence.some(ref=>evidenceIdentity(ref)===selected)) throw new ContractError('L3_EVIDENCE_NOT_FOUND',404);
       const closure=await client.query(`WITH RECURSIVE affected(assertion_id) AS (
-        SELECT $2::text UNION SELECT d.assertion_id FROM paios_l3_dependencies d
+        SELECT seed.assertion_id FROM (SELECT $2::text AS assertion_id UNION
+          SELECT p.assertion_id FROM paios_l3_payloads p WHERE p.principal_id=$1 AND $3::jsonb IS NOT NULL AND EXISTS(
+            SELECT 1 FROM jsonb_array_elements((p.assertion_payload->'evidence_refs') || (p.command_payload->'evidence_refs') ||
+              (p.command_payload->'assertion'->'evidence_refs')) e
+            WHERE e->>'raw_ref'=$3::jsonb->>'raw_ref' AND COALESCE(e->'segment_id','null'::jsonb)=$3::jsonb->'segment_id'
+              AND COALESCE(e->'time_range','null'::jsonb)=$3::jsonb->'time_range')) seed
+        UNION SELECT d.assertion_id FROM paios_l3_dependencies d
         JOIN affected a ON d.dependency_id=a.assertion_id WHERE d.principal_id=$1)
-        SELECT h.assertion_id,h.version FROM paios_l3_heads h JOIN affected a USING(assertion_id)
+        SELECT h.assertion_id,h.version,p.assertion_payload FROM paios_l3_heads h JOIN affected a USING(assertion_id)
+        JOIN paios_l3_payloads p USING(principal_id,assertion_id,version)
         WHERE h.principal_id=$1 AND NOT EXISTS(SELECT 1 FROM paios_l3_forgotten f
           WHERE f.principal_id=h.principal_id AND f.assertion_id=h.assertion_id)
-        ORDER BY h.assertion_id`,[context.principal_id,request.assertion_id]);
-      const affected=closure.rows.map(row=>row.assertion_id as string);
-      const invalidated=[...new Set([...dependencyInvalidations,...affected.filter(id=>id!==request.assertion_id)])];
+        ORDER BY h.assertion_id`,[context.principal_id,request.assertion_id,selected]);
+      const removedEvidence=selected ? sourceEvidence.filter(ref=>evidenceIdentity(ref)===selected) : sourceEvidence;
+      const forgottenEvidence=new Set<string>(removedEvidence.map(evidenceIdentity));
+      const remaining=(assertion:L3Assertion)=>assertion.evidence_refs.filter(ref=>!forgottenEvidence.has(evidenceIdentity(ref)));
+      const affected=closure.rows.filter(row=>row.assertion_id===request.assertion_id && !selected ||
+        !remaining(row.assertion_payload as L3Assertion).length).map(row=>row.assertion_id as string);
+      const erasedIds=new Set(affected);
+      const preserved=closure.rows.filter(row=>!erasedIds.has(row.assertion_id));
+      const redact=<T extends L3Assertion>(assertion:T):T=>({...assertion,
+        evidence_refs:remaining(assertion), depends_on:assertion.depends_on.filter(dep=>!erasedIds.has(dep.assertion_id)),
+        typed_scores:Object.fromEntries(Object.entries(assertion.typed_scores).flatMap(([key,score])=>{
+          const basis_refs=score.basis_refs.filter(ref=>remaining(assertion).some(e=>e.raw_ref===ref));
+          return basis_refs.length ? [[key,{...score,basis_refs}]] : [];
+        }))});
+      const dependencyInvalidations:string[]=[];
+      for(const row of closure.rows)if(row.assertion_id===request.assertion_id ||
+        (row.assertion_payload as L3Assertion).evidence_refs.some(ref=>forgottenEvidence.has(evidenceIdentity(ref))))
+        dependencyInvalidations.push(...await this.invalidate(client,context.principal_id,row.assertion_payload as L3Assertion,request.command_id));
+      const invalidated=[...new Set([...dependencyInvalidations.filter(id=>erasedIds.has(id)),
+        ...affected.filter(id=>id!==request.assertion_id)])].sort();
       const erased=await client.query('DELETE FROM paios_l3_payloads WHERE principal_id=$1 AND assertion_id=ANY($2::text[]) RETURNING version',
         [context.principal_id,affected]);
-      if (erased.rows.length!==closure.rows.reduce((sum,row)=>sum+row.version,0)) throw new ContractError('L3_PAYLOAD_HISTORY_INCOMPLETE',503);
-      const watermark=(await client.query("SELECT nextval('paios_l3_watermark')::text AS value")).rows[0].value;
       const now=new Date().toISOString();
+      const advanced=new Map<string,number>();
+      for(const row of preserved){
+        const prior=redact(row.assertion_payload as L3Assertion);
+        if(['deleted','retracted'].includes(prior.status) ||
+          canonical(prior)===canonical(row.assertion_payload) && !dependencyInvalidations.includes(row.assertion_id)) continue;
+        advanced.set(row.assertion_id,prior.version+1);
+        await client.query('INSERT INTO paios_l3_versions VALUES($1,$2,$3,$4)',[context.principal_id,row.assertion_id,prior.version+1,
+          {schema:'l3.audit.v1',status:prior.status,applicability_status:prior.applicability_status}]);
+      }
+      let erasedVersions=erased.rows.length;
+      for(const row of preserved){
+        const history=await client.query('DELETE FROM paios_l3_payloads WHERE principal_id=$1 AND assertion_id=$2 RETURNING version,assertion_payload,command_payload',
+          [context.principal_id,row.assertion_id]);
+        for(const old of history.rows){
+          const assertion=redact(old.assertion_payload as L3Assertion);
+          if(!assertion.evidence_refs.length){erasedVersions++;continue;}
+          const command=old.command_payload as L3Command;
+          await client.query('INSERT INTO paios_l3_payloads VALUES($1,$2,$3,$4,$5)',
+            [context.principal_id,row.assertion_id,old.version,assertion,{...command,
+              assertion:redact(command.assertion as L3Assertion),
+              evidence_refs:command.evidence_refs.filter(ref=>!forgottenEvidence.has(evidenceIdentity(ref)))}]);
+        }
+        const prior=redact(row.assertion_payload as L3Assertion);
+        if(!advanced.has(row.assertion_id)) continue;
+        // Dependencies are immutable: advance the retained fact to a clean version, carrying unrelated invalidations.
+        const {version,previous_version,created_at,effective_at,authorizing_context_ref,...fields}=prior;
+        const input={...fields,depends_on:fields.depends_on.map(dep=>({...dep,version:advanced.get(dep.assertion_id)??dep.version}))};
+        const commandId='forget-support-'+digest([context.principal_id,request.command_id,row.assertion_id]);
+        const command={command_id:commandId,operation:'correct' as const,expected_version:version,
+          assertion:input,evidence_refs:input.evidence_refs};
+        const payload_sha256=commandDigest(command),next={...input,version:version+1,previous_version:version,
+          created_at:now,effective_at:now,authorizing_context_ref:context.context_ref};
+        await client.query('INSERT INTO paios_l3_payloads VALUES($1,$2,$3,$4,$5)',
+          [context.principal_id,row.assertion_id,next.version,next,{...command,payload_sha256}]);
+        await client.query('UPDATE paios_l3_heads SET version=$3 WHERE principal_id=$1 AND assertion_id=$2',
+          [context.principal_id,row.assertion_id,next.version]);
+        for(const dep of next.depends_on)await client.query('INSERT INTO paios_l3_dependencies VALUES($1,$2,$3,$4,$5)',
+          [context.principal_id,row.assertion_id,next.version,dep.assertion_id,dep.version]);
+        await client.query(`INSERT INTO paios_l3_invalidations SELECT principal_id,assertion_id,$3,command_id,reason
+          FROM paios_l3_invalidations WHERE principal_id=$1 AND assertion_id=$2 AND version=$4 AND command_id<>$5`,
+          [context.principal_id,row.assertion_id,next.version,version,request.command_id]);
+        const nextWatermark=(await client.query("SELECT nextval('paios_l3_watermark')::text AS value")).rows[0].value;
+        const nextReceipt:L3Receipt={receipt_ref:'l3:'+context.principal_id+':'+commandId,command_id:commandId,payload_sha256,
+          status:'committed',assertion_id:row.assertion_id,version:next.version,previous_version:version,
+          authority_watermark:nextWatermark,committed_at:now,invalidated:[]};
+        await client.query('INSERT INTO paios_l3_receipts VALUES($1,$2,$3,$4,$5,$6)',
+          [context.principal_id,commandId,payload_sha256,context.run_id,nextReceipt,
+            {schema:'l3.command-audit.v1',operation:'correct',assertion_id:row.assertion_id,expected_version:version}]);
+      }
+      const watermark=(await client.query("SELECT nextval('paios_l3_watermark')::text AS value")).rows[0].value;
       const receipt:ForgetReceipt={receipt_ref:'l3-forget:'+context.principal_id+':'+request.command_id,
         command_id:request.command_id,payload_sha256,assertion_id:request.assertion_id,version:current.version,
-        scope:request.scope,status:'committed',erased_versions:erased.rows.length,authority_watermark:watermark,
+        scope:request.scope,status:'committed',erased_versions:erasedVersions,authority_watermark:watermark,
         committed_at:now,invalidated,consent_ref:context.consent_ref,authorizing_context_ref:context.context_ref,residual:{audit:'retained',proposal:'not_run',l2:'not_run',l4:'not_run',l5:'not_run',backups:'not_run'}};
       const effect:L3Receipt={receipt_ref:'l3:'+context.principal_id+':'+request.command_id,
         command_id:request.command_id,payload_sha256,status:'committed',assertion_id:request.assertion_id,
-        version:current.version,previous_version:current.previous_version,authority_watermark:watermark,committed_at:now,invalidated};
+        version:current.version,previous_version:current.previous_version,authority_watermark:watermark,committed_at:now,invalidated,forget_result:receipt};
       await client.query('INSERT INTO paios_l3_receipts VALUES($1,$2,$3,$4,$5,$6)',[context.principal_id,request.command_id,
         payload_sha256,context.run_id,effect,{schema:'l3.command-audit.v1',operation:'forget',assertion_id:request.assertion_id,expected_version:current.version}]);
-      for (const row of closure.rows) await client.query('INSERT INTO paios_l3_forgotten VALUES($1,$2,$3,$4,$5,$6)',
+      for (const row of closure.rows.filter(row=>erasedIds.has(row.assertion_id))) await client.query('INSERT INTO paios_l3_forgotten VALUES($1,$2,$3,$4,$5,$6)',
         [context.principal_id,row.assertion_id,row.version,request.command_id,payload_sha256,receipt]);
       return receipt;
     });

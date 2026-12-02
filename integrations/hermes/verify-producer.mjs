@@ -41,13 +41,13 @@ function parseArgs(argv) {
 
 function loadLock(path) {
   const lock = JSON.parse(readFileSync(path, 'utf8'));
-  const ok = lock.schema === 'paios.hermes-producer-lock.v1' && typeof lock.contract === 'string' &&
+  const ok = lock.schema === 'paios.hermes-producer-lock.v2' && typeof lock.contract === 'string' &&
     HEX40.test(lock.upstream?.commit ?? '') && typeof lock.upstream?.repository === 'string' &&
     HEX64.test(lock.patch?.sha256 ?? '') && typeof lock.patch?.path === 'string' && HEX40.test(lock.result_tree ?? '') &&
     HEX64.test(lock.shape_sha256 ?? '') && typeof lock.producer?.publisher === 'string' &&
-    typeof lock.producer?.shape_schema === 'string' && typeof lock.consumer?.shape_schema === 'string' &&
+    typeof lock.consumer?.shape_schema === 'string' &&
     typeof lock.consumer?.pin === 'string';
-  if (!ok) throw new Error(`${path}: not a valid paios.hermes-producer-lock.v1`);
+  if (!ok) throw new Error(`${path}: not a valid paios.hermes-producer-lock.v2`);
   if (lock.build_products) {
     const paths = lock.build_products.paths;
     if (!HEX64.test(lock.build_products.dockerfile_sha256 ?? '') || !Array.isArray(paths) || !paths.length ||
@@ -74,23 +74,19 @@ function checkRepo(lock, lockPath) {
   const consumerBytes = readFileSync(join(REPO, lock.consumer.shape_schema));
   if (sha256(consumerBytes) !== lock.shape_sha256)
     fail('CONSUMER_SHAPE_MISMATCH', `${lock.consumer.shape_schema} sha256 ${sha256(consumerBytes)} != lock ${lock.shape_sha256}`,
-      'The consumer schema and the producer schema must change together in the fork, then --export.');
+      'Align the canonical schema, consumer pin and producer declaration, then --export.');
   const client = readFileSync(join(REPO, lock.consumer.pin), 'utf8');
   const pin = /NATIVE_RUN_SHAPE_SHA256\s*=\s*'([0-9a-f]{64})'/u.exec(client)?.[1];
   const contract = /'X-Hermes-Run-Contract'\s*:\s*'([^']+)'/u.exec(client)?.[1];
   if (pin !== lock.shape_sha256 || contract !== lock.contract)
     fail('CONSUMER_PIN_MISMATCH', `${lock.consumer.pin} pins ${pin}/${contract}, lock has ${lock.shape_sha256}/${lock.contract}`,
       'Do not relax the client; align the producer fork and re-export the lock.');
-  return {patchPath, consumerBytes};
+  return {patchPath};
 }
 
-// The tree that actually runs must publish the consumer's exact shape bytes and contract literals.
-function checkProducerFiles(root, lock, consumerBytes) {
-  const schemaPath = join(root, lock.producer.shape_schema), publisherPath = join(root, lock.producer.publisher);
-  const schema = existsSync(schemaPath) ? readFileSync(schemaPath) : Buffer.alloc(0);
-  if (!schema.equals(consumerBytes))
-    fail('PRODUCER_SHAPE_MISMATCH', `${schemaPath} (sha256 ${sha256(schema)}) is not byte-identical to ${lock.consumer.shape_schema}`,
-      'The producer does not publish the consumer shape; rebuild from the lock or fix the fork.');
+// The tree that actually runs must declare the canonical shape and contract.
+function checkProducerFiles(root, lock) {
+  const publisherPath = join(root, lock.producer.publisher);
   const publisher = existsSync(publisherPath) ? readFileSync(publisherPath, 'utf8') : '';
   for (const literal of [`schema="${lock.contract}"`, `shape_sha256="${lock.shape_sha256}"`, 'X-Hermes-Run-Contract'])
     if (!publisher.includes(literal))
@@ -98,7 +94,7 @@ function checkProducerFiles(root, lock, consumerBytes) {
 }
 
 function rebuild(lock, lockPath, options) {
-  const {patchPath, consumerBytes} = checkRepo(lock, lockPath);
+  const {patchPath} = checkRepo(lock, lockPath);
   const work = options.keep ? resolve(options.keep) : mkdtempSync(join(tmpdir(), 'paios-hermes-rebuild-'));
   let tree = null, owned = !options.keep;
   try {
@@ -118,7 +114,7 @@ function rebuild(lock, lockPath, options) {
     if (tree !== lock.result_tree)
       fail('REBUILT_TREE_MISMATCH', `pin+patch tree ${tree} != lock result_tree ${lock.result_tree}`,
         `The archived patch does not reproduce the locked producer; re-export with --export <fork dir>.`);
-    checkProducerFiles(work, lock, consumerBytes);
+    checkProducerFiles(work, lock);
     // A kept rebuild is a deployable checkout: committed, clean, and accepted by --check-running.
     if (options.keep && !failures.length)
       git(work, ['-c', 'user.name=Personal-AIOS producer lock', '-c', 'user.email=producer-lock@paios.invalid',
@@ -132,7 +128,7 @@ function rebuild(lock, lockPath, options) {
 }
 
 function checkRunning(lock, lockPath, dir) {
-  const {consumerBytes} = checkRepo(lock, lockPath);
+  checkRepo(lock, lockPath);
   const root = resolve(dir);
   let tree = null, inspected = null;
   try {
@@ -179,7 +175,7 @@ function checkRunning(lock, lockPath, dir) {
       }
     }
   }
-  checkProducerFiles(root, lock, consumerBytes);
+  checkProducerFiles(root, lock);
   return {mode: 'check-running', dir: root, tree};
 }
 
@@ -192,8 +188,9 @@ function exportFork(lock, lockPath, dir) {
     '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', lock.upstream.commit, head]);
   const patchPath = resolve(dirname(lockPath), lock.patch.path);
   writeFileSync(patchPath, patch);
-  const next = {...lock, patch: {...lock.patch, sha256: sha256(Buffer.from(patch))},
-    shape_sha256: sha256(readFileSync(join(root, lock.producer.shape_schema))),
+  const next = {...lock, schema: 'paios.hermes-producer-lock.v2', producer: {publisher: lock.producer.publisher},
+    patch: {...lock.patch, sha256: sha256(Buffer.from(patch))},
+    shape_sha256: sha256(readFileSync(join(REPO, lock.consumer.shape_schema))),
     result_tree: git(root, ['rev-parse', 'HEAD^{tree}']), exported_from_commit: head};
   writeFileSync(lockPath, JSON.stringify(next, null, 2) + '\n');
   console.error(`exported ${patchPath} and ${lockPath} from ${root}@${head}; verifying a clean rebuild`);

@@ -1,4 +1,4 @@
-import { PosixStorage } from '../storage.ts';
+import { PosixStorage } from '../memory/storage-entry.ts';
 import { check, digest, sha256 } from '../contracts.ts';
 import type { ActionCommand } from './contracts.ts';
 export interface NoteArtifact {artifact_ref: string; artifact_sha256: string; bytes: number}

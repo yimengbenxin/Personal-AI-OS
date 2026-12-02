@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
-import {EVENT_SCHEMA,type RawEvent,type TrustedContext} from '../src/contracts.ts';
+import {EVENT_SCHEMA,digest,type RawEvent,type TrustedContext} from '../src/contracts.ts';
 import {SEGMENT_DIRECTORY} from '../src/l5-layout.ts';
 import {DatabaseSync} from 'node:sqlite';
 import {withCurrentOwnerDeletions} from '../src/archive-deletion-authority.ts';
@@ -16,6 +16,110 @@ const original=(name:string):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:na
   source:{channel:'livekit'},media_type:'file',mime:'application/octet-stream',representation:'uploaded_original',payload:Buffer.from(name)});
 
 for(const layout of ['files','records'] as const){
+  test(`${layout} interrupted descendant deletion recovers and applies to an older snapshot`,async t=>{
+    const path=await fs.mkdtemp(join(tmpdir(),'l5-child-recovery-')),storage=new PosixStorage(join(path,'hot'),{layout}),archive=new RawArchive(storage,320000,()=>at);
+    t.after(async()=>{await fs.rm(path,{recursive:true,force:true});});
+    const root=await archive.archive(original('root'),trusted),other=await archive.archive(original('other'),trusted);
+    const child=await (await archive.admitOriginal(original('child'),trusted,{source:'child'},[root.raw_ref])).commit;
+    const grandchild=await (await archive.admitOriginal(original('grandchild'),trusted,undefined,[root.raw_ref,child.raw_ref])).commit;
+    const waiting=original('waiting child'),waitingRef=`l5:${digest({principal_id:'owner',event_id:waiting.event_id})}`;
+    archive.setOriginalDescendants(async(principal,refs)=>principal==='owner'&&refs.includes(root.raw_ref)?[child.raw_ref,grandchild.raw_ref,waitingRef]:[]);
+    const snapshot=await archive.snapshot(),restored=join(path,'restored');await fs.cp(snapshot.root,restored,{recursive:true});
+    const publish=storage.publishIngressMeta.bind(storage);
+    const failure=t.mock.method(storage,'publishIngressMeta',async(...args:Parameters<PosixStorage['publishIngressMeta']>)=>{
+      const [namespace,key]=args;
+      if(namespace==='owner-deletions'&&key===child.raw_ref.slice(3))throw new Error('interrupted child tombstone');
+      return publish(...args);
+    });
+    await assert.rejects(archive.delete(root.raw_ref,'owner'),/interrupted child tombstone/);failure.mock.restore();
+    for(const event of [child,grandchild]){
+      await assert.rejects(archive.locate(event.raw_ref,'owner'),/RAW_DELETED/);
+      await assert.rejects(archive.read(event.raw_ref,'owner',event.archive_revision),/RAW_DELETED/);
+      await assert.rejects(archive.readRecord(event.raw_ref,'owner',event.archive_revision,{proof_only:true}),/RAW_DELETED/);
+    }
+    await archive.snapshot();
+    const back=new PosixStorage(restored,{layout}),reader=new RawArchive(back,320000,()=>at);reader.setAlert(async()=>{});
+    await back.recoverPending();await reader.restoreSnapshot(archive);
+    for(const event of [root,child,grandchild])await assert.rejects(reader.read(event.raw_ref,'owner',event.archive_revision),/RAW_DELETED/);
+    await archive.close();await storage.close();
+    const reopened=new PosixStorage(join(path,'hot'),{layout}),recovered=new RawArchive(reopened,320000,()=>at);recovered.setAlert(async()=>{});
+    try{
+      await reopened.recoverPending();await recovered.recover();
+      for(const event of [root,child,grandchild])await assert.rejects(recovered.read(event.raw_ref,'owner',event.archive_revision),/RAW_DELETED/);
+      await assert.rejects(reopened.read('original-source-metadata',child.raw_ref.slice(3)),/ENOENT/);
+      await assert.rejects(recovered.admitOriginal(waiting,trusted,undefined,[root.raw_ref]),/RAW_DELETED/);
+      await assert.rejects(reader.admitOriginal(waiting,trusted,undefined,[root.raw_ref]),/RAW_DELETED/);
+      await assert.rejects(recovered.admitOriginal(original('new child'),trusted,undefined,[root.raw_ref]),/RAW_DELETED/);
+      assert.deepEqual(await reader.read(other.raw_ref,'owner',other.archive_revision),original('other').payload);
+    }finally{await reader.close();await back.close();await recovered.close();await reopened.close();}
+  });
+
+  test(`${layout} a child registered during deletion is included before the original-write fence`,async t=>{
+    const path=await fs.mkdtemp(join(tmpdir(),'l5-child-race-')),storage=new PosixStorage(join(path,'hot'),{layout}),archive=new RawArchive(storage,320000,()=>at);
+    t.after(async()=>{await archive.close();await storage.close();await fs.rm(path,{recursive:true,force:true});});
+    const root=await archive.archive(original('race root'),trusted),input=original('race child');
+    const ref=`l5:${digest({principal_id:'owner',event_id:input.event_id})}`;
+    let registered=false;archive.setOriginalDescendants(async()=>registered?[ref]:[]);
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),fence=storage.withOriginalWrite.bind(storage);let pause=true;
+    t.mock.method(storage,'withOriginalWrite',async <T,>(work:()=>Promise<T>)=>{
+      if(pause){pause=false;entered.resolve();await release.promise;}return fence(work);
+    });
+    const deleting=archive.delete(root.raw_ref,'owner');await entered.promise;registered=true;
+    const child=await (await archive.admitOriginal(input,trusted,undefined,[root.raw_ref])).commit;
+    release.resolve();await deleting;
+    await assert.rejects(archive.read(child.raw_ref,'owner',child.archive_revision),/RAW_DELETED/);
+  });
+
+  test(`${layout} final publication rejects a staged child after another archive forgets its ancestor`,async t=>{
+    const path=await fs.mkdtemp(join(tmpdir(),'l5-child-publish-')),storage=new PosixStorage(join(path,'hot'),{layout}),archive=new RawArchive(storage,320000,()=>at);
+    const remover=new RawArchive(storage,320000,()=>at);archive.setAlert(async()=>{});
+    t.after(async()=>{await fs.rm(path,{recursive:true,force:true});});
+    const root=await archive.archive(original('publish root'),trusted),input=original('staged child');
+    const ref=`l5:${digest({principal_id:'owner',event_id:input.event_id})}`;
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),read=storage.read.bind(storage);
+    const publish=storage.publishIngress.bind(storage);let staged=false,pause=true;
+    t.mock.method(storage,'publishIngress',async(...args:Parameters<PosixStorage['publishIngress']>)=>{await publish(...args);staged=true;});
+    t.mock.method(storage,'read',async(namespace:string,key:string)=>{
+      const bytes=await read(namespace,key);if(staged&&pause&&namespace==='objects'){pause=false;entered.resolve();await release.promise;}return bytes;
+    });
+    const admitted=await archive.admitOriginal(input,trusted,{source:'child'},[root.raw_ref]);await entered.promise;
+    await remover.delete(root.raw_ref,'owner');release.resolve();await assert.rejects(admitted.commit,/RAW_DELETED/);
+    await assert.rejects(archive.locate(ref,'owner'),/RAW_REF_NOT_FOUND|ENOENT/);
+    await assert.rejects(storage.read('original-source-metadata',ref.slice(3)),/ENOENT/);
+    await remover.close();await archive.close();await storage.close();
+    const reopened=new PosixStorage(join(path,'hot'),{layout}),recovered=new RawArchive(reopened,320000,()=>at);
+    try{await reopened.recoverPending();await recovered.recover();await assert.rejects(recovered.locate(ref,'owner'),/RAW_REF_NOT_FOUND|ENOENT/);}
+    finally{await recovered.close();await reopened.close();}
+  });
+
+  test(`${layout} a deleted intermediate ancestor blocks a later grandchild`,async t=>{
+    const path=await fs.mkdtemp(join(tmpdir(),'l5-grandchild-')),storage=new PosixStorage(join(path,'hot'),{layout}),archive=new RawArchive(storage,320000,()=>at);
+    archive.setAlert(async()=>{});
+    t.after(async()=>{await archive.close();await storage.close();await fs.rm(path,{recursive:true,force:true});});
+    const root=await archive.archive(original('live root'),trusted);
+    const child=await (await archive.admitOriginal(original('forgotten child'),trusted,undefined,[root.raw_ref])).commit;
+    await archive.delete(child.raw_ref,'owner');
+    await assert.rejects(archive.admitOriginal(original('late grandchild'),trusted,undefined,[root.raw_ref,child.raw_ref]),/RAW_DELETED/);
+    assert.deepEqual(await archive.read(root.raw_ref,'owner',root.archive_revision),original('live root').payload);
+  });
+
+  test(`${layout} recoverable trash retains original source metadata`,async t=>{
+    const path=await fs.mkdtemp(join(tmpdir(),'l5-trash-metadata-')),storage=new PosixStorage(join(path,'hot'),{layout}),archive=new RawArchive(storage,320000,()=>at);
+    t.after(async()=>{await archive.close();await storage.close();await fs.rm(path,{recursive:true,force:true});});
+    const metadata={turn_id:'owner-turn'},event=await (await archive.admitOriginal(original('trash with metadata'),trusted,metadata)).commit;
+    const trash=await archive.trashMany([event.raw_ref],'owner');
+    const saved=JSON.parse(Buffer.from(await storage.read('trash',trash.trash_refs[0]!)).toString());
+    assert.deepEqual(saved.source_metadata,metadata);
+    await assert.rejects(storage.read('original-source-metadata',event.raw_ref.slice(3)),/ENOENT/);
+    delete saved.source_metadata;
+    await storage.replace('trash',trash.trash_refs[0]!,Buffer.from(JSON.stringify(saved)));
+    await storage.publish('original-source-metadata',event.raw_ref.slice(3),Buffer.from(JSON.stringify(metadata)));
+    await archive.recover();
+    const recovered=JSON.parse(Buffer.from(await storage.read('trash',trash.trash_refs[0]!)).toString());
+    assert.deepEqual(recovered.source_metadata,metadata);
+    await assert.rejects(storage.read('original-source-metadata',event.raw_ref.slice(3)),/ENOENT/);
+  });
+
   test(`${layout} snapshot preserves SQLite original bytes and the following segment object`,async t=>{
     const path=await fs.mkdtemp(join(tmpdir(),'l5-snapshot-sqlite-')),database=join(path,'original.sqlite');
     const db=new DatabaseSync(database);db.exec("CREATE TABLE original(value TEXT); INSERT INTO original VALUES('retained bytes')");db.close();

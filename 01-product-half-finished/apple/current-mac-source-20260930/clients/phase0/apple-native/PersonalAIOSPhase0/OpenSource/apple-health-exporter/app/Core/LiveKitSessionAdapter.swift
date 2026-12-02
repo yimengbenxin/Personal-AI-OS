@@ -2,6 +2,13 @@ import Foundation
 import AVFoundation
 import LiveKit
 import AVFAudio
+#if os(macOS)
+import CoreAudio
+
+extension Notification.Name {
+    static let assistantMicrophoneRouteChanged = Notification.Name("paios.microphone.route.changed")
+}
+#endif
 
 struct AssistantVideoTrackUpdate: @unchecked Sendable {
     let localVideoTrack: VideoTrack?
@@ -176,6 +183,7 @@ struct AssistantCyclingControlCommand: Codable, Equatable, Sendable {
 }
 
 enum AssistantRealtimeEvent: Equatable, Sendable {
+    case microphoneRouteChanged
     case connected
     case reconnecting
     case callRejoinBudget(Date)
@@ -741,6 +749,7 @@ actor LiveKitSessionAdapter: AssistantRealtimeTransporting,
     private var callActive = false
     private var callRecoveryDeadline: Date? { AssistantCallRejoinBudget.deadline(frozenRejoinDeadline) }
     private var readyDeadline: Task<Void, Never>?
+    private var macReconnectDeadline: ContinuousClock.Instant?
     private var readyWaiters: [UUID: (continuation: CheckedContinuation<Void, Error>, bounded: Bool)] = [:]
     private var pendingEncryptionActive = false
     private var eventHandler: (@Sendable (AssistantRealtimeEvent) -> Void)?
@@ -782,6 +791,7 @@ actor LiveKitSessionAdapter: AssistantRealtimeTransporting,
         let previousAttemptID = activeAttemptID
         nextAttemptID &+= 1
         let attemptID = nextAttemptID
+        macReconnectDeadline = nil
         resetCentralReady(error: LiveKitSessionError.superseded)
         activeAttemptID = attemptID
         connected = false
@@ -908,12 +918,16 @@ actor LiveKitSessionAdapter: AssistantRealtimeTransporting,
                 return
             case .reconnecting, .resuming:
                 freezeCallRecoveryBudget()
+                if readyBinding?.deviceClass == "mac", !callActive, macReconnectDeadline == nil {
+                    macReconnectDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+                }
                 let retained = event == .resuming && centralReady
                 let retainedPacket = retained ? readyPacket : nil
                 resetCentralReady(error: CentralTextError.contextChanged(), preservingCallWaiters: true)
                 connected = false
                 centralReady = retained; readyPacket = retainedPacket; readyError = nil
-                beginCentralReadyDeadline()
+                if let deadline = macReconnectDeadline { beginCentralReadyDeadline(deadline: deadline) }
+                else { beginCentralReadyDeadline() }
             case .reconnected:
                 connected = true
                 // Recovery must precede the readiness that it releases.
@@ -922,6 +936,7 @@ actor LiveKitSessionAdapter: AssistantRealtimeTransporting,
                 return
             case .disconnected:
                 freezeCallRecoveryBudget()
+                macReconnectDeadline = nil
                 resetCentralReady(error: LiveKitSessionError.notConnected)
                 connected = false
             default: break
@@ -994,6 +1009,7 @@ actor LiveKitSessionAdapter: AssistantRealtimeTransporting,
             eventHandler?(.encryptionActive)
         }
         guard encryptionReleased else { return }
+        macReconnectDeadline = nil
         readyDeadline?.cancel(); readyDeadline = nil
         frozenRejoinDeadline = nil
         let waiters = readyWaiters; readyWaiters.removeAll()
@@ -1193,6 +1209,7 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
     RoomDelegate, AVAudioPlayerDelegate, @unchecked Sendable {
     private let encryptionProvider: any LiveKitEncryptionOptionsProviding
     private let reconnectedDataEncryptionVerifier: @Sendable (Room) -> Bool
+    private var connectingStreams: [UUID: (room: Room, attempt: UInt64, epoch: UInt64, continuation: CheckedContinuation<Void, Error>)] = [:]
     private let lock = NSLock()
     private var room: Room?
     private var byteEpoch: UInt64 = 0
@@ -1239,7 +1256,44 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
         self.encryptionProvider = encryptionProvider
         self.videoTrackObserver = videoTrackObserver
         self.cameraActivation = cameraActivation
+        super.init()
+        #if os(macOS)
+        AudioManager.shared.onDeviceUpdate = { [weak self] _ in
+            NotificationCenter.default.post(name: .assistantMicrophoneRouteChanged, object: nil)
+            guard let self, let attempt = self.lock.withLock({ self.activeAttemptID }) else { return }
+            self.emit(.microphoneRouteChanged, attemptID: attempt)
+        }
+        #endif
     }
+
+    #if os(macOS)
+    static func microphoneID() -> String? {
+        let selected = AudioManager.shared.inputDevice
+        if !selected.isDefault { return selected.deviceId }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var device = AudioDeviceID(kAudioObjectUnknown), size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr else { return nil }
+        address.mSelector = kAudioDevicePropertyDeviceUID
+        var uid: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &uid) == noErr, let uid else { return nil }
+        return uid.takeRetainedValue() as String
+    }
+    #elseif os(iOS)
+    static func microphoneID() -> String? { AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid }
+    #endif
+
+    #if os(macOS) || os(iOS)
+    private func publishMicrophone(in room: Room) async throws {
+        let track = await LocalAudioTrack.createTrack()
+        try await track.start()
+        guard let uid = Self.microphoneID() else { try await track.stop(); throw LiveKitError(.invalidState) }
+        do { _ = try await room.localParticipant.publish(audioTrack: track, options: AudioPublishOptions(name: "paios-mic:\(uid)")) }
+        catch { try await track.stop(); throw error }
+    }
+
+    #endif
 
     func connect(
         _ request: AssistantRealtimeConnectRequest,
@@ -1317,26 +1371,6 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
                 )
             }
 
-            if request.centralBinding != nil {
-                try await newRoom.registerTextStreamHandler(for: AssistantCentralTextWire.outputTopic) { [weak self, weak newRoom] reader, sender in
-                    guard let self, let room = newRoom,
-                          let binding = self.lock.withLock({ self.centralBinding }),
-                          sender.stringValue == binding.expectedGatewayIdentity,
-                          reader.info.encryptionType != .none,
-                          self.isCurrentConnectedEncryptedDataRoom(room) else { return }
-                    // Node sendText omits totalLength; bound its actual UTF-8 chunks before retaining them.
-                    var data = Data()
-                    for try await chunk in reader {
-                        guard chunk.utf8.count <= binding.maxPacketBytes - data.count else { return }
-                        data.append(contentsOf: chunk.utf8)
-                    }
-                    guard let packet = Self.centralPacket(data, binding: binding, sender: sender.stringValue, requiredOperation: "ready",
-                            encrypted: reader.info.encryptionType != .none,
-                            current: self.isCurrentConnectedEncryptedDataRoom(room)) else { return }
-                    _ = self.emit(.centralText(packet), from: room)
-                }
-            }
-
             if request.centralBinding?.voiceTransport == AssistantCentralTextWire.voiceTransport {
                 try await newRoom.registerByteStreamHandler(for: AssistantCentralTextWire.voiceTopic) { [weak self, weak newRoom] reader, sender in
                     guard let self, let room = newRoom else { return }
@@ -1373,6 +1407,24 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
     }
 
     func registerCentralByteStreams(in newRoom: Room, attemptID: UInt64) async throws {
+        try await newRoom.registerTextStreamHandler(for: AssistantCentralTextWire.outputTopic) { [weak self, weak newRoom] reader, sender in
+            guard let self, let room = newRoom else { return }
+            let (binding, epoch) = self.lock.withLock { (self.centralBinding, self.byteEpoch) }
+            let current = { self.lock.withLock { self.room === room && self.activeAttemptID == attemptID && self.byteEpoch == epoch }
+                && (room.connectionState == .connecting || room.connectionState == .connected)
+                && Self.isDataChannelEncryptionActive(room.e2eeManager) }
+            guard let binding, sender.stringValue == binding.expectedGatewayIdentity,
+                  reader.info.encryptionType != .none, current() else { return }
+            // An encrypted ready may arrive during join; the adapter releases it only after join succeeds.
+            var data = Data()
+            for try await chunk in reader {
+                guard current(), chunk.utf8.count <= binding.maxPacketBytes - data.count else { return }
+                data.append(contentsOf: chunk.utf8)
+            }
+            guard let packet = Self.centralPacket(data, binding: binding, sender: sender.stringValue, requiredOperation: "ready",
+                encrypted: reader.info.encryptionType != .none, current: current()) else { return }
+            _ = self.emit(.centralText(packet), from: room)
+        }
         guard let streams = lock.withLock({ byteStreams }) else { return }
         for topic in streams.topics {
             try await newRoom.registerByteStreamHandler(for: topic) { [weak self, weak newRoom] reader, sender in
@@ -1380,7 +1432,31 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
                     guard let self, let room = newRoom else { throw CancellationError() }
                     let epoch = self.lock.withLock { self.byteEpoch }
                     guard Self.acceptsCentralSender(binding: self.lock.withLock({ self.centralBinding }), sender: sender.stringValue,
-                        encrypted: reader.info.encryptionType != .none, current: self.isCurrentConnectedEncryptedDataRoom(room)) else { throw CentralTextError.unavailable }
+                        encrypted: reader.info.encryptionType != .none,
+                        current: self.lock.withLock({ self.room === room && self.activeAttemptID == attemptID })
+                            && (room.connectionState == .connecting || room.connectionState == .connected)
+                            && Self.isDataChannelEncryptionActive(room.e2eeManager)) else { throw CentralTextError.unavailable }
+                    // Initial join can receive initialize before the SDK reports connected.
+                    let id = UUID()
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            self.lock.withLock {
+                                guard !Task.isCancelled, self.room === room, self.activeAttemptID == attemptID, self.byteEpoch == epoch else {
+                                    continuation.resume(throwing: CancellationError()); return
+                                }
+                                switch room.connectionState {
+                                case .connected: continuation.resume()
+                                case .connecting: self.connectingStreams[id] = (room, attemptID, epoch, continuation)
+                                default: continuation.resume(throwing: LiveKitSessionError.notConnected)
+                                }
+                            }
+                        }
+                    } onCancel: {
+                        self.lock.withLock { self.connectingStreams.removeValue(forKey: id) }?.continuation.resume(throwing: CancellationError())
+                    }
+                    try Task.checkCancellation()
+                    guard self.lock.withLock({ self.byteEpoch == epoch && self.activeAttemptID == attemptID }),
+                          self.isCurrentConnectedEncryptedDataRoom(room) else { throw CentralTextError.unavailable }
                     try await self.withCentralByteDeadline(attempt: attemptID, epoch: epoch, seconds: topic == "paios.desktop.mcp.v1" ? 30 : 180) { progress in
                         try await streams.receive(topic, reader, (current: { [weak self, weak room] in
                             guard let self, let room else { return false }
@@ -1400,7 +1476,8 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
     // The session remains the only sender/E2EE authority for extension byte streams.
     var pairedDeviceID: String? { lock.withLock { activeAttemptID == nil ? nil : centralBinding?.deviceID } }
     func configureByteStreams(topics: [String], reset: @escaping @Sendable () -> Void = {}, receive: @escaping @Sendable (String, ByteStreamReader, AssistantByteStreamContext) async throws -> Void) {
-        lock.withLock { byteEpoch &+= 1; byteStreams = (topics, reset, receive) }
+        let previousRoom = lock.withLock { byteEpoch &+= 1; byteStreams = (topics, reset, receive); return room }
+        if let previousRoom { completeConnectingStreams(for: previousRoom, error: LiveKitSessionError.superseded, retiredOnly: true) }
     }
 
     func captureRequestedFrame(frameID: String, camera: String) async throws {
@@ -1577,11 +1654,28 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
         case .microphone:
             // The SDK's own off only mutes a microphone: the track stays published and the audio device keeps
             // recording. Unpublishing is what stops the capture (and the gateway's subscription).
+            #if os(macOS) || os(iOS)
+            let participant = currentRoom.localParticipant
+            let publication = participant.localAudioTracks.first { $0.source == .microphone }
+            if enabled {
+                if let publication, let uid = Self.microphoneID(), publication.name == "paios-mic:\(uid)" {
+                    try await participant.setMicrophone(enabled: true)
+                } else {
+                    if let publication { try await participant.unpublish(publication: publication) }
+                    try await publishMicrophone(in: currentRoom)
+                }
+            } else if keepPublished {
+                try await participant.setMicrophone(enabled: false)
+            } else if let publication {
+                try await participant.unpublish(publication: publication)
+            }
+            #else
             if enabled || keepPublished {
                 try await currentRoom.localParticipant.setMicrophone(enabled: enabled)
             } else if let publication = currentRoom.localParticipant.localAudioTracks.first(where: { $0.source == .microphone }) {
                 try await currentRoom.localParticipant.unpublish(publication: publication)
             }
+            #endif
         }
     }
 
@@ -1845,6 +1939,7 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
         remoteVideoParticipantIdentity = nil
         lock.unlock()
 
+        if let currentRoom { completeConnectingStreams(for: currentRoom, error: LiveKitSessionError.superseded) }
         for (track, renderer) in stoppedObservers { track.remove(audioRenderer: renderer); renderer.stop() }
         stoppedPlayer?.stop(); try? stoppedSession?.release(); stoppedPlayback?.resource.remove()
         notifyVideoTracks(
@@ -2098,19 +2193,38 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
         }
     }
 
+    private func completeConnectingStreams(for room: Room, error: Error? = nil, retiredOnly: Bool = false) {
+        let waiting = lock.withLock {
+            let waiting = connectingStreams.filter {
+                guard $0.value.room === room else { return false }
+                let current = self.room === room && activeAttemptID == $0.value.attempt && byteEpoch == $0.value.epoch
+                if retiredOnly { return !current }
+                return error != nil || (current && room.connectionState == .connected)
+            }
+            for id in waiting.keys { connectingStreams.removeValue(forKey: id) }
+            return waiting.values.map(\.continuation)
+        }
+        for continuation in waiting {
+            if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+        }
+    }
+
     func roomDidConnect(_ room: Room) {
         emit(.connected, from: room)
+        completeConnectingStreams(for: room)
     }
 
     func room(
         _ room: Room,
         didStartReconnectWithMode reconnectMode: ReconnectMode
     ) {
-        guard let attemptID = lock.withLock({ self.room === room ? activeAttemptID : nil }) else { return }
-        lock.withLock {
+        guard let attemptID = lock.withLock({ () -> UInt64? in
+            guard self.room === room, let attemptID = activeAttemptID else { return nil }
             byteEpoch &+= 1
             byteStreams?.reset()
-        }
+            return attemptID
+        }) else { return }
+        completeConnectingStreams(for: room, error: LiveKitSessionError.superseded, retiredOnly: true)
         _ = try? invalidateCentralVoice(attemptID: attemptID)
         emit(reconnectMode == .quick ? .resuming : .reconnecting, from: room)
     }
@@ -2144,12 +2258,14 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
         guard !leaveIfGatewayGone(room) else { return }
         guard emit(.reconnected, from: room) else { return }
         emit(.encryptionActive, from: room)
+        completeConnectingStreams(for: room)
     }
 
     func room(
         _ room: Room,
         didDisconnectWithError error: LiveKitError?
     ) {
+        completeConnectingStreams(for: room, error: LiveKitSessionError.notConnected)
         clearVideoTracks(from: room)
         emit(
             .disconnected(errorCode: error == nil ? nil : "network"),

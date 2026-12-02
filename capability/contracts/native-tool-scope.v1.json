@@ -30,7 +30,9 @@
       "skill_view",
       "skill_manage",
       "skills_hub",
-      "todo_list"
+      "capability_find",
+      "todo_list",
+      "paios_capability_registry"
     ]
   },
   "conversation_tools": [
@@ -39,6 +41,8 @@
     "skills_list",
     "skill_view",
     "session_search",
+    "capability_find",
+    "paios_model_settings_read",
     "paios_background_status",
     "mcp__self__runtime_query",
     "mcp__self__runtime_status",
@@ -47,6 +51,8 @@
     "paios_call_offer",
     "paios_l3_query",
     "paios_l3_inspect",
+    "paios_l3_commit",
+    "paios_l3_forget",
     "paios_l5_locate",
     "paios_l5_read",
     "paios_ambient_journal_search",
@@ -55,6 +61,11 @@
     "kanban_list",
     "kanban_show"
   ],
+  "conversation_tool_actions": {
+    "paios_capability_registry": [
+      "find"
+    ]
+  },
   "action_toolsets": {
     "terminal": [
       "terminal",
@@ -66,6 +77,61 @@
       "patch",
       "search_files"
     ]
+  },
+  "tool_effects": {
+    "agent_run_archive": "workspace",
+    "capability_find": "observe",
+    "clarify": "workspace",
+    "cronjob_manage": {
+      "effect_by_arg": {
+        "$.action": {
+          "create": "owner_data",
+          "list": "observe",
+          "update": "owner_data",
+          "pause": "owner_data",
+          "resume": "owner_data",
+          "remove": "delete",
+          "trigger": "owner_data"
+        }
+      }
+    },
+    "delegate_task": "workspace",
+    "execute_code": "workspace",
+    "kanban_create": "workspace",
+    "kanban_list": "observe",
+    "kanban_show": "observe",
+    "mcp__self__runtime_query": "observe",
+    "mcp__self__runtime_status": "observe",
+    "memory": "owner_data",
+    "paios_ambient_journal_search": "observe",
+    "paios_background_status": "observe",
+    "paios_call_offer": "owner_data",
+    "paios_capability_registry": "self_change",
+    "paios_health_query": "observe",
+    "paios_l3_commit": "owner_data",
+    "paios_l3_forget": "delete",
+    "paios_l3_inspect": "observe",
+    "paios_l3_query": "observe",
+    "paios_l5_locate": "observe",
+    "paios_l5_read": "observe",
+    "paios_open_reply": "workspace",
+    "paios_terminal_question": "owner_data",
+    "paios_visual_recall": "observe",
+    "patch": "workspace",
+    "process_manage": "workspace",
+    "read_file": "observe",
+    "search_files": "observe",
+    "session_search": "observe",
+    "skill_manage": "self_change",
+    "skill_view": "observe",
+    "skills_hub": "self_change",
+    "skills_list": "observe",
+    "terminal": "workspace",
+    "todo_list": "workspace",
+    "vision_analyze": "observe",
+    "web_extract": "observe",
+    "web_search": "observe",
+    "write_file": "workspace"
   },
   "desktop_prefixes": [
     "mcp__desktop__",

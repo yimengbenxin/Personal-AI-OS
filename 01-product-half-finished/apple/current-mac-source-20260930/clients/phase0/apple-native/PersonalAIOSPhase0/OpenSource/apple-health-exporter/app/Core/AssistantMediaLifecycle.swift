@@ -108,10 +108,7 @@ final class AssistantMediaLifecycleObserver {
         incomingCalls = AssistantIncomingCallObserver { await onAudioInterruption(.incomingCall) }
         self.notificationCenter = notificationCenter
         tokens.append(notificationCenter.addObserver(forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(), queue: nil) { notification in
-                guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
-                      [.newDeviceAvailable, .oldDeviceUnavailable].contains(reason) else { return }
+            object: AVAudioSession.sharedInstance(), queue: nil) { _ in
                 Task { await onAudioInterruption(.audioRouteChanged) }
             })
         tokens.append(

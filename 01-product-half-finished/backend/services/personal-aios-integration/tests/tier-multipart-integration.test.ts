@@ -4,14 +4,14 @@ import {promises as fs} from 'node:fs';
 import {randomBytes} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {performance} from 'node:perf_hooks';
 import {DatabaseSync} from 'node:sqlite';
 import {RawArchive} from '../src/archive.ts';
 import {sha256,type RawEvent,type TrustedContext} from '../src/contracts.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {webdav} from './stream-materialized-fixture.ts';
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 
-test('a large original resumes bounded uploads and verification across archive restart',async t=>{
+test('a large original resumes bounded uploads across archive restart',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'tier-multipart-integration-')),dav=await webdav(t,root),bytes=randomBytes(1024*1024);
   let storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'}),archive=new RawArchive(storage,2*1024*1024);
   const configure=()=>{archive.setSessionFolding(false);archive.setAlert(async()=>{});};configure();t.mock.method(console,'info',()=>{});
@@ -20,37 +20,44 @@ test('a large original resumes bounded uploads and verification across archive r
     captured_at:new Date().toISOString(),source:{channel:'upload'},media_type:'file',mime:'application/octet-stream',representation:'uploaded_original',payload:bytes},
     {principal_id:'owner',device_id:'phone',device_type:'phone',channel:'upload',consent_ref:'fixture',submission:'observation'});
   const now=Date.now()+49*3600000,policy={max_upload_kbps:8000,budget_ms:1000};let complete=false,evicted=false;
-  for(let tick=0;tick<30&&!evicted;tick++){
-    const started=performance.now();await archive.maintenance(1,now,policy);
-    assert.ok(performance.now()-started<1600,'a tick must not wait for the entire original');
+  let tick=0;await until(async()=>{
+    await archive.maintenance(1,now,policy);
     complete=await storage.cold!.contains('objects',event.payload_sha256);
     try{await storage.readHot('objects',event.payload_sha256);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')evicted=true;else throw error;}
-    if(tick===1){assert.equal(complete,false,'no partial location may be published');await archive.close();await storage.close();
+    if(tick++===1){assert.equal(complete,false,'no partial location may be published');await archive.close();await storage.close();
       storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'});archive=new RawArchive(storage,2*1024*1024);configure();}
-  }
-  assert.equal(complete,true);assert.equal(evicted,true,'the final verified object must leave the hot tier');
+    return evicted;
+  });
+  assert.equal(complete,true);assert.equal(evicted,true,'the uploaded object must leave the hot tier');
   assert.deepEqual(Buffer.from(await storage.cold!.read('objects',event.payload_sha256)),bytes);
 });
 
-test('finished multipart verification survives a call and restart until the hot copy is evicted',async t=>{
+test('multipart verification protects the hot copy and resumes after restart',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'tier-proof-ack-')),dav=await webdav(t,root),bytes=randomBytes(1024*1024);
-  let storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'}),archive=new RawArchive(storage,2*1024*1024),busy=false,verified=false;
+  let storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'}),archive=new RawArchive(storage,2*1024*1024),busy=false,uploaded=false;
   const configure=()=>{archive.setSessionFolding(false);archive.setAlert(async()=>{});};configure();t.mock.method(console,'info',()=>{});
   t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
   const event=await archive.archive({schema_version:'paios.event.v1',event_id:'proof-ack',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'upload'},media_type:'file',mime:'application/octet-stream',representation:'uploaded_original',payload:bytes},
     {principal_id:'owner',device_id:'phone',device_type:'phone',channel:'upload',consent_ref:'fixture',submission:'observation'});
-  const original=storage.cold!.advanceMultipartVerification.bind(storage.cold);
-  t.mock.method(storage.cold!,'advanceMultipartVerification',async(...args:Parameters<typeof original>)=>{const result=await original(...args);
-    if(result?.complete&&!verified){verified=true;busy=true;}return result;});
+  const original=storage.cold!.advanceMultipart.bind(storage.cold);
+  t.mock.method(storage.cold!,'advanceMultipart',async(...args:Parameters<typeof original>)=>{const result=await original(...args);
+    if(result.complete&&!uploaded){uploaded=true;busy=true;}return result;});
   const now=Date.now()+49*3600000,policy={max_upload_kbps:8000,budget_ms:1000,busy:()=>busy};
-  for(let tick=0;tick<30&&!verified;tick++)await archive.maintenance(1,now,policy);
-  assert.equal(verified,true);assert.deepEqual(await storage.readHot('objects',event.payload_sha256),bytes);
+  await until(async()=>{await archive.maintenance(1,now,policy);return uploaded;});
+  assert.equal(uploaded,true);assert.deepEqual(await storage.readHot('objects',event.payload_sha256),bytes);
   await archive.close();await storage.close();storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'});
   archive=new RawArchive(storage,2*1024*1024);configure();busy=false;
-  let completeOnResume=false;const resumed=storage.cold!.advanceMultipartVerification.bind(storage.cold);
-  t.mock.method(storage.cold!,'advanceMultipartVerification',async(...args:Parameters<typeof resumed>)=>{const result=await resumed(...args);completeOnResume=result?.complete??false;return result;});
-  await archive.maintenance(1,now,policy);assert.equal(completeOnResume,true,'completed proof must survive restart');
+  dav.state.corrupt=true;
+  await assert.rejects(archive.maintenance(1,now,policy),/L5_COLD_VERIFICATION_FAILED/);
+  assert.deepEqual(await storage.readHot('objects',event.payload_sha256),bytes);
+  dav.state.corrupt=false;
+  let evicted=false;
+  await until(async()=>{
+    await archive.maintenance(1,now,policy);
+    try{await storage.readHot('objects',event.payload_sha256);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')evicted=true;else throw error;}
+    return evicted;
+  });
   await assert.rejects(storage.readHot('objects',event.payload_sha256),{code:'ENOENT'});
   assert.deepEqual(await storage.cold!.read('objects',event.payload_sha256),bytes);
 });
@@ -67,14 +74,13 @@ test('a multipart original resumes verified parts after restart even when the ne
     return db.prepare('SELECT pack FROM cold_parts WHERE namespace=? AND key=? ORDER BY ordinal').all('objects',event.payload_sha256).map(row=>String(row.pack));
   }finally{db.close();}};
   const now=Date.now()+49*3600000;let prior:string[]=[];
-  for(let tick=0;tick<8&&!prior.length;tick++){await archive.maintenance(1,now,{max_upload_kbps:8000,budget_ms:1000});prior=parts();}
+  await until(async()=>{await archive.maintenance(1,now,{max_upload_kbps:8000,budget_ms:1000});prior=parts();return prior.length>0;});
   assert.ok(prior.length>0);assert.equal(await storage.cold!.contains('objects',event.payload_sha256),false);
   await archive.close();await storage.close();storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'});
   archive=new RawArchive(storage,2*1024*1024);configure();
   const ordinary:string[]=[],move=storage.moveCold.bind(storage);
   t.mock.method(storage,'moveCold',async(...args:Parameters<PosixStorage['moveCold']>)=>{ordinary.push(...args[0].map(record=>record.key));return move(...args);});
-  for(let tick=0;tick<12&&!await storage.cold!.contains('objects',event.payload_sha256);tick++)
-    await archive.maintenance(1,now,{max_upload_kbps:8000,budget_ms:5000});
+  await until(async()=>{await archive.maintenance(1,now,{max_upload_kbps:8000,budget_ms:5000});return storage.cold!.contains('objects',event.payload_sha256);});
   assert.equal(await storage.cold!.contains('objects',event.payload_sha256),true);
   assert.deepEqual(parts().slice(0,prior.length),prior,'verified parts must survive the restart and larger budget');
   assert.ok(!ordinary.includes(event.payload_sha256),'a pending multipart original must not restart as an ordinary pack');
@@ -100,7 +106,7 @@ test('records-layout multipart resumes after folding rediscovers its original wi
     return {plan:job?JSON.parse(String(job.plan)):undefined,packs:db.prepare('SELECT pack FROM cold_parts WHERE namespace=? AND key=? ORDER BY ordinal').all('objects',key).map(row=>String(row.pack))};
   }finally{db.close();}};
   const now=Date.now()+49*3600000,policy={max_upload_kbps:8000,budget_ms:1000};let prior:string[]=[];
-  for(let tick=0;tick<12&&!prior.length;tick++){await archive.maintenance(1,now,policy);const state=parts();prior=state.packs;if(prior.length)assert.equal(state.plan.format,undefined);}
+  await until(async()=>{await archive.maintenance(1,now,policy);const state=parts();prior=state.packs;if(prior.length)assert.equal(state.plan.format,undefined);return prior.length>0;});
   assert.ok(prior.length>0);assert.equal(await storage.cold!.contains('objects',key),false);
   await archive.close();await storage.close();storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'});
   archive=new RawArchive(storage,2*1024*1024,()=>at,budget);archive.setSessionFolding(true);
@@ -110,7 +116,7 @@ test('records-layout multipart resumes after folding rediscovers its original wi
   t.mock.method(storage,'tierWalkStart',()=>firstWalk?(firstWalk=false,Promise.resolve(0)):walkStart());
   const hints:(string|undefined)[]=[],advance=storage.cold!.advanceMultipart.bind(storage.cold);
   t.mock.method(storage.cold!,'advanceMultipart',async(...args:Parameters<typeof advance>)=>{if(args[0].namespace==='objects'&&args[0].key===key)hints.push(args[0].format);return advance(...args);});
-  for(let tick=0;tick<24&&!await storage.cold!.contains('objects',key);tick++)await archive.moveCold(1,now,policy);
+  await until(async()=>{await archive.moveCold(1,now,policy);return storage.cold!.contains('objects',key);});
   assert.ok(hints.includes('png'),'the existing job must be rediscovered through the final');
   assert.equal(await storage.cold!.contains('objects',key),true);assert.deepEqual(parts().packs.slice(0,prior.length),prior);
   assert.deepEqual(await storage.cold!.read('objects',key),frame);

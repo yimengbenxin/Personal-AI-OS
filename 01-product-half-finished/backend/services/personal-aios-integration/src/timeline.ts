@@ -5,13 +5,15 @@ import {openOwnerDatabase,inTransaction,resetOwnerDatabase,resetRowCounts} from 
 import {join} from 'node:path';
 import type {RegisteredDevice} from './source-authority.ts';
 import type {StoragePort} from './storage.ts';
-import type {OutputContext} from './output.ts';
+import type {OutputContext} from './runtime-entry.ts';
 import {createFormalVoiceAuthority} from './voice/formal-authority.ts';
 import type {VoiceRecord} from './voice/contracts.ts';
 import type {StoredSample} from './health/store.ts';
 import type {JournalSoundEvent, JournalEntry, JournalProjectionSource} from './ambient/journal.ts';
 import {HEALTH_SOUNDS} from './voiceprint/contracts.ts';
-import type {RunAdmission} from './admission.ts';
+import type {RunAdmission} from './runtime-entry.ts';
+import {admitReceipt} from './capability/receipt.ts';
+import {statusText} from './capability/activity-entry.ts';
 
 
 /** Bounded L4 read projection, shared by every terminal. No transcript is read from timeline.sqlite. */
@@ -39,6 +41,32 @@ const chars = (text: string) => Array.from(text);
 export const clip = (text: string, limit: number) => {const all = chars(text.replace(/\s+/gu, ' ').trim());
   return all.length > limit ? `${all.slice(0, limit - 1).join('')}…` : all.join('');};
 export const safe = (text: string) => !SENSITIVE.test(text) && !SECRET_SHAPE.test(text);
+/** 依米's messages reach the owner as parts of about this many characters (RQ-176). */
+const PART_CHARS = 300;
+/** Whole paragraphs, packed up to PART_CHARS; a longer paragraph by sentences. A paragraph holding a code fence is never cut. */
+function parts(text: string): string[] {
+  if (chars(text).length <= PART_CHARS) return [text];
+  const out: string[] = [], paragraphs: string[][] = [[]];
+  let fenced = false, current = '';
+  for (const line of text.split('\n')) {
+    if (!fenced && !line.trim()) {paragraphs.push([]); continue;}
+    if (line.trimStart().startsWith('```')) fenced = !fenced;
+    paragraphs.at(-1)!.push(line);
+  }
+  const add = (piece: string, joint: string) => {
+    if (current && chars(current + joint + piece).length > PART_CHARS) {out.push(current); current = '';}
+    current = current ? current + joint + piece : piece;
+  };
+  for (const lines of paragraphs.filter(lines => lines.length)) {
+    const paragraph = lines.join('\n');
+    if (chars(paragraph).length <= PART_CHARS || paragraph.includes('```')) {add(paragraph, '\n\n'); continue;}
+    paragraph.match(/[^。！？!?；;\n]*(?:[。！？!?；;]+[”’"'）)」』]*|\n|$)/gu)!.filter(Boolean).forEach((sentence, index) => add(sentence, index ? '' : '\n\n'));
+  }
+  if (current) out.push(current);
+  return out.map(part => part.trim()).filter(Boolean);
+}
+const callReply=(turn:{assistant?:unknown;assistant_heard?:unknown})=>turn.assistant_heard==='unknown'?'（回复被打断，实际听到的内容未知）':
+  typeof turn.assistant==='string'&&turn.assistant.trim()?turn.assistant_heard==='partial'?`${turn.assistant}（回复被打断，以上是估计听到的前缀）`:turn.assistant:'';
 /** The owner's own words and 依米's replies in one main-agent message (tool traffic and others' turns never). */
 function lines(message: Message, principal: string): TimelineLine[] {
   const at = typeof message.timestamp === 'number' ? message.timestamp * 1000 : 0;
@@ -50,15 +78,15 @@ function lines(message: Message, principal: string): TimelineLine[] {
   catch {return [];}
   const content = (d.content ?? {}) as Record<string, unknown>;
   const transcript = content.transcript as {text?: unknown} | string | undefined;
-  const app = content.app_event as {kind?: unknown; user?: unknown; assistant?: unknown; task?:string; answer?:string; success?:boolean; finished_at?:string} | undefined;
+  const app = content.app_event as {kind?: unknown; user?: unknown; assistant?: unknown; assistant_heard?:unknown;task?:string; answer?:string; capability_receipt?:unknown; finished_at?:string} | undefined;
   if(app?.kind==='errand_result'&&d.origin==='device_observation')return [{at:Date.parse(app.finished_at!),who:'跑腿',
-    text:`${app.task}；${app.success?'办好了':'没办成'}：${app.answer}`}];
+    text:`${app.task}；${statusText[admitReceipt(app.capability_receipt).status.state][1].slice(0,-1)}：${app.answer}`}];
   if(runScope(d)!=='owner')return [];
   const said = typeof content.text === 'string' ? content.text : typeof transcript === 'string' ? transcript :
     typeof transcript?.text === 'string' ? transcript.text : typeof (content.wake_request as {text?: unknown})?.text === 'string' ?
     (content.wake_request as {text: string}).text : app?.kind === 'voice_turn' && typeof app.user === 'string' ? app.user : '';
   const out: TimelineLine[] = said.trim() ? [{at, who: '主人', text: said}] : [];
-  if (app?.kind === 'voice_turn' && typeof app.assistant === 'string' && app.assistant.trim()) out.push({at, who: '依米', text: app.assistant});
+  if (app?.kind === 'voice_turn') {const reply=callReply(app);if(reply)out.push({at, who: '依米', text:reply});}
   return out;
 }
 export async function history(sources: TimelineContextSources, principal: string, current: string, sessions = HISTORY_SESSIONS,
@@ -93,8 +121,8 @@ const replyMode = (message: Message, toolName: NativeHistoryReader['toolName']) 
 };
 /** A mirrored call turn the live front left unanswered. */
 const frontUnanswered = (message: Message) => {
-  try {const app = (JSON.parse(String(message.content)) as ProcessedEvent).content?.app_event as {kind?: unknown; assistant?: unknown} | undefined;
-    return app?.kind === 'voice_turn' && !(typeof app.assistant === 'string' && app.assistant.trim());}
+  try {const app = (JSON.parse(String(message.content)) as ProcessedEvent).content?.app_event as {kind?: unknown; assistant?: unknown; assistant_heard?:unknown} | undefined;
+    return app?.kind === 'voice_turn' && app.assistant_heard!=='unknown' && !(typeof app.assistant === 'string' && app.assistant.trim());}
   catch {return false;}
 };
 /** One session's messages in order, without the final texts of runs that declared no reply (paios_open_reply none:
@@ -160,7 +188,7 @@ type TerminalClass='iphone'|'glasses'|'mac'|'watch';
 export type TimelineAttachment=Pick<FileAttachment,'name'|'kind'|'size'>;
 /** The call an item belongs to. A line carries its turn and who said it; the call's end carries its duration
  *  (closed minus opened, both gateway clock), so the end item's `at` minus `duration_ms` is when the call opened. */
-export interface TimelineCall {id:string;turn?:number;role?:'user'|'assistant'|'main_agent';duration_ms?:number}
+export interface TimelineCall {id:string;turn?:number;role?:'user'|'assistant'|'main_agent';duration_ms?:number;media?:'voice'|'video'}
 export interface TimelineItem {seq:number;item_id:string;kind:'owner'|'yimi'|'notice';via:'text'|'ptt'|'ambient'|'call'|'errand'|'proactive'|'queue';text:string;at:string;source_class?:TerminalClass;attachments?:TimelineAttachment[];call?:TimelineCall}
 export interface TimelineRemoval {seq:number;removed_seqs:number[]}
 export interface TimelinePage {items:TimelineItem[];head_seq:number;has_more:boolean;removals?:TimelineRemoval[];reset?:boolean}
@@ -168,16 +196,16 @@ export interface TimelineOptions {directory:string;enabled?:boolean;fanout_class
   queue?:{max_pending?:number;default_ttl_min?:number;max_ttl_min?:number;terminal_ttl_ms?:number;max_terminal?:number;max_terminal_bytes?:number};now?:()=>number;replay_window_ms?:number}
 type Item=Omit<TimelineItem,'seq'|'at'>&{principal_id:string;at_ms:number;source_at_ms?:number;source_device_id?:string;session_id?:string;processed_event_id?:string};
 interface Row {seq:number;item_id:string;kind:TimelineItem['kind'];via:TimelineItem['via'];text:string;at_ms:number;source_class:TerminalClass|null;attachments:string|null;
-  call_id:string|null;call_turn:number|null;call_role:TimelineCall['role']|null;call_duration_ms:number|null}
+  call_id:string|null;call_turn:number|null;call_role:TimelineCall['role']|null;call_duration_ms:number|null;call_media:TimelineCall['media']|null}
 /** A call turn D's app event (`voice_turn`), as the gateway's call mirror writes it. */
-type CallTurnEvent={user:string;assistant:string;phase?:string;call_id?:string;turn?:number;handoff_event_id?:string;retry_of_processed_event_id?:string;
-  call_mode?:string;call_intent?:string};
+type CallTurnEvent={user:string;assistant:string;assistant_heard?:'partial'|'unknown';reply_to_turn?:number;phase?:string;call_id?:string;turn?:number;handoff_event_id?:string;completed_event_id?:string;retry_of_processed_event_id?:string;
+  call_mode?:string;call_intent?:string;call_media?:TimelineCall['media']};
 /** How the owner talked: a call he placed (any device) or took on the phone is a call; a voice session that opened itself
  *  (the wake word, 随身模式) is ambient. The gateway records the call's mode and intent on every turn it mirrors. */
 const callVia=(turn:CallTurnEvent):TimelineItem['via']=>turn.call_mode==='ambient'&&turn.call_intent==='automatic'?'ambient':'call';
 /** A line of its call, keyed by the call's own id and turn order (a turn without call identity has no call to join). */
 const callLine=(turn:CallTurnEvent,role:NonNullable<TimelineCall['role']>):{call?:TimelineCall}=>
-  typeof turn.call_id==='string'&&Number.isSafeInteger(turn.turn)?{call:{id:turn.call_id,turn:turn.turn!,role}}:{};
+  typeof turn.call_id==='string'&&Number.isSafeInteger(turn.turn)?{call:{id:turn.call_id,turn:turn.turn!,role,...(turn.call_media?{media:turn.call_media}:{})}}:{};
 interface QueueRow {queue_id:string;principal_id:string;task:string;task_digest:string|null;terminal_at_ms:number|null;origin_processed_event_id:string|null;created_at_ms:number;expires_at_ms:number;state:'pending'|'admitted'|'expired'|'cancelled';admitted_device_id:string|null}
 type QueueItem=Omit<QueueRow,'task_digest'|'terminal_at_ms'>;
 const queueWire=(row:QueueRow,task=row.task):QueueItem=>{const {task_digest,terminal_at_ms,...item}=row;return {...item,task};};
@@ -190,7 +218,7 @@ const ITEMS=(name:string)=>`CREATE TABLE IF NOT EXISTS ${name}(
   text TEXT NOT NULL,at_ms INTEGER NOT NULL,source_class TEXT CHECK(source_class IS NULL OR source_class IN ('iphone','glasses','mac','watch')),
   source_device_id TEXT,session_id TEXT,processed_event_id TEXT,attachments TEXT,
   call_id TEXT,call_turn INTEGER CHECK(call_turn IS NULL OR call_turn>=0),call_role TEXT CHECK(call_role IS NULL OR call_role IN ('user','assistant','main_agent')),
-  call_duration_ms INTEGER CHECK(call_duration_ms IS NULL OR call_duration_ms>=0),
+  call_duration_ms INTEGER CHECK(call_duration_ms IS NULL OR call_duration_ms>=0),call_media TEXT CHECK(call_media IS NULL OR call_media IN ('voice','video')),
   CHECK((call_turn IS NULL)=(call_role IS NULL) AND (call_id IS NULL AND call_turn IS NULL AND call_duration_ms IS NULL OR
     call_id IS NOT NULL AND (call_turn IS NULL)<>(call_duration_ms IS NULL))),
   UNIQUE(principal_id,item_id)) STRICT;`;
@@ -209,7 +237,7 @@ INSERT OR IGNORE INTO meta SELECT 'sequence',CAST(MAX(COALESCE((SELECT MAX(seq) 
 INSERT INTO seen SELECT principal_id,item_id,processed_event_id,at_ms,at_ms FROM items WHERE NOT EXISTS(SELECT 1 FROM meta WHERE key='replay-upgrade') ON CONFLICT DO NOTHING;`;
 const deviceClass=(device:{device_type:string}):TerminalClass=>device.device_type==='phone'?'iphone':device.device_type as TerminalClass;
 const wire=(row:Row):TimelineItem=>({seq:row.seq,item_id:row.item_id,kind:row.kind,via:row.via,text:row.text,at:new Date(row.at_ms).toISOString(),...(row.source_class?{source_class:row.source_class}:{}),...(row.attachments?{attachments:JSON.parse(row.attachments)}:{}),
-  ...(row.call_id===null?{}:{call:{id:row.call_id,...(row.call_turn===null?{duration_ms:row.call_duration_ms!}:{turn:row.call_turn,role:row.call_role!})}})});
+  ...(row.call_id===null?{}:{call:{id:row.call_id,...(row.call_turn===null?{duration_ms:row.call_duration_ms!}:{turn:row.call_turn,role:row.call_role!}),...(row.call_media?{media:row.call_media}:{})}})});
 
 /** The owner's final conversation and bounded deferred work. Admission and output keep their existing authorities. */
 export class Timeline {
@@ -236,7 +264,10 @@ export class Timeline {
   private readonly admission:Pick<RunAdmission,'readOnly'>;
   private expiryTimer:ReturnType<typeof setTimeout>|undefined;private closing=false;
   private draining:Promise<PromiseSettledResult<unknown>[]>|undefined;
-  constructor(options:TimelineOptions,storage:StoragePort,submit:Submit,admission:Pick<RunAdmission,'readOnly'>) {
+  private readonly ownerConfirmation:import('./host-configuration.ts').OwnerConfirmationMode;
+  constructor(options:TimelineOptions,storage:StoragePort,submit:Submit,admission:Pick<RunAdmission,'readOnly'>,
+    ownerConfirmation:import('./host-configuration.ts').OwnerConfirmationMode='ask') {
+    this.ownerConfirmation=ownerConfirmation;
     this.storage=storage;this.submit=submit;this.admission=admission;
     this.now=options.now??Date.now;
     this.options={directory:options.directory,enabled:options.enabled??true,fanout_classes:options.fanout_classes??['iphone','mac'],
@@ -255,6 +286,8 @@ export class Timeline {
 INSERT INTO items_v3(seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments)
   SELECT seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments FROM items;
 DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_principal_seq ON items(principal_id,seq);`));
+    if(!(this.db.prepare('PRAGMA table_info(items)').all() as {name:string}[]).some(column=>column.name==='call_media'))
+      inTransaction(this.db,()=>this.db.exec("ALTER TABLE items ADD COLUMN call_media TEXT CHECK(call_media IS NULL OR call_media IN ('voice','video'))"));
     if(!(this.db.prepare('PRAGMA table_info(desktop_queue)').all() as {name:string}[]).some(column=>column.name==='task_digest'))
       inTransaction(this.db,()=>this.db.exec('ALTER TABLE desktop_queue ADD COLUMN task_digest TEXT;ALTER TABLE desktop_queue ADD COLUMN terminal_at_ms INTEGER;UPDATE desktop_queue SET terminal_at_ms=created_at_ms WHERE state<>\'pending\''));
     if(!this.db.prepare("SELECT 1 FROM meta WHERE key='replay-upgrade'").get())this.db.prepare("INSERT INTO meta VALUES('replay-upgrade',?)").run(this.db.prepare('SELECT 1 FROM items LIMIT 1').get()?String(this.now()):'0');
@@ -290,13 +323,19 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
     if(sourceAt<Math.max(this.number('replay-upgrade'),this.number(`replay:${item.principal_id}`)))return;
     this.db.prepare('INSERT INTO seen VALUES(?,?,?,?,?)').run(item.principal_id,item.item_id,item.processed_event_id??null,sourceAt,this.now());
     const seq=this.next(item.principal_id);
-    const row=this.db.prepare('INSERT INTO items(seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments,call_id,call_turn,call_role,call_duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
+    const row=this.db.prepare('INSERT INTO items(seq,principal_id,item_id,kind,via,text,at_ms,source_class,source_device_id,session_id,processed_event_id,attachments,call_id,call_turn,call_role,call_duration_ms,call_media) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
       .get(seq,item.principal_id,item.item_id,item.kind,item.via,item.text,item.at_ms,item.source_class??null,item.source_device_id??null,item.session_id??null,item.processed_event_id??null,item.attachments?canonical(item.attachments):null,
-        item.call?.id??null,item.call?.turn??null,item.call?.role??null,item.call?.duration_ms??null) as unknown as Row;
+        item.call?.id??null,item.call?.turn??null,item.call?.role??null,item.call?.duration_ms??null,item.call?.media??null) as unknown as Row;
     return wire(row);
   }
+  /** Everything but the owner's words and call lines is one item per part: the first keeps the item's identity, part n is
+   *  `<item_id>/n`, all in one transaction and in order, so a retry or replay stores and shows each part once. */
   append(item:Item):TimelineItem|undefined {
-    const saved=inTransaction(this.db,()=>{const saved=this.insert(item);this.compact();return saved;});if(saved)this.emit(item.principal_id);return saved;
+    const texts=item.kind==='owner'||item.call?[item.text]:parts(item.text);
+    const saved=inTransaction(this.db,()=>{const saved=this.insert({...item,text:texts[0]!});
+      if(saved)texts.slice(1).forEach((text,index)=>this.insert({...item,item_id:`${item.item_id}/${index+2}`,text}));
+      this.compact();return saved;});
+    if(saved)this.emit(item.principal_id);return saved;
   }
   private emit(principal:string):void {for(const watcher of this.watchers)if(watcher.principal===principal)watcher.push();}
   page(principal:string,request:{after_seq?:number;before_seq?:number;limit?:number}={}):TimelinePage {
@@ -371,7 +410,7 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
       at_ms:at,source_at_ms:at,source_device_id:source.device_id,source_class:deviceClass(source)});
   }
   observations(principal:string):TimelineLine[] {
-    return (this.db.prepare("SELECT at_ms,text,kind FROM items WHERE principal_id=? AND (kind='notice' AND item_id LIKE 'observation:%' OR kind='yimi' AND (item_id LIKE '%:checkin' OR item_id LIKE '%:alert')) ORDER BY at_ms DESC,seq DESC LIMIT 32")
+    return (this.db.prepare("SELECT at_ms,text,kind FROM items WHERE principal_id=? AND (kind='notice' AND (item_id LIKE 'observation:%' OR item_id LIKE 'care-delivery:%') OR kind='yimi' AND (item_id LIKE '%:checkin' OR item_id LIKE '%:alert')) ORDER BY at_ms DESC,seq DESC LIMIT 32")
       .all(principal) as {at_ms:number;text:string;kind:string}[]).map(row=>({at:row.at_ms,who:row.kind==='yimi'?'依米':'观察',text:row.text}));
   }
   health(source:RegisteredDevice,metric:string,samples:StoredSample[]):void {
@@ -396,7 +435,7 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
   async input(d:ProcessedEvent,session:string,resolve?:OwnerOriginResolver):Promise<void> {
     const app=d.content.app_event as {kind?:string;queue_id?:string}|undefined;
     if(app?.kind==='desktop_queue_task')this.db.prepare("UPDATE meta SET value=json_set(value,'$.processed_event_id',?) WHERE key=? AND EXISTS(SELECT 1 FROM desktop_queue WHERE queue_id=? AND principal_id=?)").run(d.processed_event_id,`queue-source:${app.queue_id}`,app.queue_id!,d.principal_id);
-    if(app?.kind==='voice_turn'&&runScope(d)!=='owner'){
+    if(app?.kind==='voice_turn'&&runScope(d,this.ownerConfirmation)!=='owner'){
       const observations=d.content.audio_observations;
       if(Array.isArray(observations))for(const [index,value] of observations.entries()){
         const observed=value as {observation_kind?:unknown;speaker_ref?:unknown;text?:unknown;evidence?:{processed_event_id?:unknown}}|null;
@@ -419,12 +458,12 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
     }
     if(app?.kind==='call_closed'){
       // The end of a call the conversation shows (a guest-only or 随身 session has no call lines, so no end).
-      const closed=d.content.app_event as {call_id:string;opened_at:string;closed_at:string};
+      const closed=d.content.app_event as {call_id:string;opened_at:string;closed_at:string;call_media?:TimelineCall['media']};
       if(!this.db.prepare("SELECT 1 FROM items WHERE principal_id=? AND call_id=? AND via='call'").get(d.principal_id,closed.call_id))return;
       const at=Date.parse(closed.closed_at);
       this.append({principal_id:d.principal_id,item_id:`call-end:${digest([d.device_id,closed.call_id])}`,kind:'notice',via:'call',text:'通话结束',
         at_ms:at,source_at_ms:Date.parse(d.received_at),source_class:deviceClass(d),source_device_id:d.device_id,session_id:session,
-        processed_event_id:d.processed_event_id,call:{id:closed.call_id,duration_ms:at-Date.parse(closed.opened_at)}});
+        processed_event_id:d.processed_event_id,call:{id:closed.call_id,duration_ms:at-Date.parse(closed.opened_at),...(closed.call_media?{media:closed.call_media}:{})}});
       return;
     }
     let confirmedWatch=false;
@@ -437,7 +476,7 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
         record.candidate_ref===transcript.candidate_ref&&record.candidate.event.transcript===transcript.text;
       check(confirmedWatch,'TIMELINE_VOICE_SOURCE_CONFLICT',409);
     }
-    if(!confirmedWatch&&!(await ownerActionGrant(d,resolve)).length)return;
+    if(!confirmedWatch&&!(await ownerActionGrant(d,resolve,undefined,this.ownerConfirmation)).length)return;
     const confirmed=d;
     if(app?.kind==='voice_confirmation')d=JSON.parse(Buffer.from(await this.storage.read('processed-events',digest({principal_id:d.principal_id,processed_event_id:(app as {confirms_processed_event_id?:string}).confirms_processed_event_id}))).toString()) as ProcessedEvent;
     const common={principal_id:d.principal_id,source_class:deviceClass(d),source_device_id:d.device_id,session_id:session,processed_event_id:confirmed.processed_event_id,source_at_ms:Date.parse(confirmed.received_at),at_ms:Date.parse(d.captured_at),kind:'owner' as const};
@@ -454,10 +493,10 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
             .all(d.principal_id,`me-${turn.handoff_event_id}`) as {seq:number;principal_id:string;at_ms:number}[];
           this.removeRows(early);
           if(turn.user?.trim())this.append({...common,at_ms:early[0]?.at_ms??common.at_ms,item_id:finalKey,via,text:turn.user,...said});
-        }else if(turn.user?.trim()&&!this.db.prepare('SELECT 1 FROM seen WHERE principal_id=? AND item_id=?').get(d.principal_id,finalKey))
+        }else if(turn.user?.trim()&&!this.db.prepare('SELECT 1 FROM seen WHERE principal_id=? AND item_id IN (?,?)').get(d.principal_id,finalKey,`me-${turn.completed_event_id}`))
           this.append({...common,item_id:`me-${d.event_id}`,via,text:turn.user,...said});
       }
-      if(turn.assistant?.trim())this.append({...common,item_id:`call-${d.processed_event_id}`,kind:'yimi',via,text:turn.assistant,...callLine(turn,'assistant')});
+      const reply=callReply(turn);if(reply)this.append({...common,item_id:`call-${d.processed_event_id}`,kind:'yimi',via,text:reply,...callLine(turn.reply_to_turn===undefined?turn:{...turn,turn:turn.reply_to_turn},'assistant')});
     }else if(app?.kind==='scheduled_task'||app?.kind==='desktop_queue_task'){
       const task=d.content.app_event as {task?:string;prompt?:string};
       this.append({...common,item_id:`task-${d.processed_event_id}`,via:'queue',text:task.task??task.prompt!});
@@ -480,16 +519,18 @@ DROP TABLE items;ALTER TABLE items_v3 RENAME TO items;CREATE INDEX items_princip
     const watchFinal=d.device_type==='watch'&&d.source.channel==='watch_https'&&['voice_frontend','voice_frontend_local_voiceprint'].includes(d.processing.path_id)&&
       result.reply_phase==='sealed'&&result.result_status==='completed'&&ctx.target.device_type==='phone'&&ctx.target.device_id===d.source.relay_device_id&&
       !!this.db.prepare("SELECT 1 FROM seen WHERE principal_id=? AND processed_event_id=? AND item_id LIKE 'me-voice-%'").get(d.principal_id,d.processed_event_id);
-    if((!watchFinal&&runScope(d)!=='owner')||kind==='proactive_care'||result.reply_mode==='none'||result.reply_phase!=='sealed'||!result.reply_text.trim()||!result.output_plan.length)return;
+    if((!watchFinal&&runScope(d,this.ownerConfirmation)!=='owner')||kind==='proactive_care'||result.reply_mode==='none'||result.reply_phase!=='sealed'||!result.reply_text.trim()||!result.output_plan.length)return;
     const turn=kind==='voice_turn'?d.content.app_event as CallTurnEvent:undefined;
     const via:TimelineItem['via']=turn?callVia(turn):d.content.wake_request!==undefined?'ambient':['voice_frontend','voice_frontend_local_voiceprint'].includes(d.processing.path_id)?'ptt':
       kind==='errand_result'||kind==='desktop_queue_task'?'errand':kind==='wechat_notification_preview'||kind==='scheduled_task'||kind==='place_transition'?'proactive':'text';
-    this.append({principal_id:d.principal_id,item_id:`${kind==='wechat_notification_preview'?'wechat-reply':'her'}-${d.processed_event_id}`,kind:'yimi',via,text:result.reply_text,at_ms:this.now(),source_at_ms:Date.parse(d.received_at),
-      source_class:deviceClass(d),source_device_id:d.device_id,session_id:ctx.session_id,processed_event_id:d.processed_event_id,...(turn?callLine(turn,'main_agent'):{})});
+    // Each text say of the run is its own message, n-th as `<item_id>:n`; a call line stays one line.
+    for(const [index,text] of (!turn&&result.says||[result.reply_text]).entries())
+      this.append({principal_id:d.principal_id,item_id:`${kind==='wechat_notification_preview'?'wechat-reply':'her'}-${d.processed_event_id}${index?`:${index+1}`:''}`,kind:'yimi',via,text,at_ms:this.now(),source_at_ms:Date.parse(d.received_at),
+        source_class:deviceClass(d),source_device_id:d.device_id,session_id:ctx.session_id,processed_event_id:d.processed_event_id,...(turn?callLine(turn,'main_agent'):{})});
   }
   /** A reply that stayed undeliverable until the replay window ended: the owner's timeline says it never arrived. */
   undelivered(d:ProcessedEvent,session:string):void {
-    if(runScope(d)!=='owner')return;
+    if(runScope(d,this.ownerConfirmation)!=='owner')return;
     const at=this.now();
     this.append({principal_id:d.principal_id,item_id:`undelivered-${d.processed_event_id}`,kind:'notice',via:'text',text:'有一条回复没能送达，已超过保留期限。',
       at_ms:at,source_at_ms:at,source_device_id:d.device_id,session_id:session,processed_event_id:d.processed_event_id});

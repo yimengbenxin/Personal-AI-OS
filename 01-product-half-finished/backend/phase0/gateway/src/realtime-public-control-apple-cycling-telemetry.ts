@@ -1,10 +1,10 @@
-import { assertAppleFormalWatchBindingReceipt } from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
+import { assertAppleFormalWatchBindingReceipt } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import { createHash } from 'node:crypto';
 
 import type {
   AppleFormalWatchBindingReceipt,
   ApplePhysicalCanaryBindingReceipt,
-} from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
+} from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import type { CurrentBindingLookup, RealtimeCurrentBindingProjection, OpaqueCanonicalRef } from '../../../services/realtime-core/src/types.ts';
 
 const SHA256 = /^[0-9a-f]{64}$/u;

@@ -1,8 +1,8 @@
 import {DEFAULT_TIME_ZONE} from './deployment-time.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {inTransaction} from './owner-db.ts';
-import {canonical} from './contracts.ts';
+import {inTransaction} from './memory/owner-db-entry.ts';
+import {canonical,check,id,utc} from './contracts.ts';
 import type {ModelProvider} from './model-settings-contract.ts';
 
 export type CacheWriteBilling='input'|'separate';
@@ -30,6 +30,7 @@ export interface UsageAttempt {
   attempt_id:string;request_id:string;environment:string;owner:string;provider_id:string;model_id:string;
   role:string;revision:string;owner_chat:boolean;captured_at:string;status:'started'|'completed'|'failed'|'cancelled';
   input_tokens:number|null;output_tokens:number|null;
+  first_chunk_ms?:number;max_tokens?:number;reasoning_effort?:string;thinking?:'enabled'|'disabled';
   cost:{kind:'known'|'estimated'|'unknown';amount:number|null;currency:string};
   fallback_reason?:string;
   cache_read_tokens?:number|null;cache_write_tokens?:number|null;reasoning_tokens?:number|null;
@@ -44,7 +45,7 @@ export type ModelUsageSource={kind:'capture';raw_ref:string;archive_revision:str
   |{kind:'call';raw_ref:string;archive_revision:string;principal_id:string;device_id:string;call_id:string;continuity:string}
   |{kind:'run';run_id:string;session_id:string;principal_id:string;processed_event_id:string}
   |{kind:'settings_probe';draft_id:string;change_sha256:string;principal_id:string;device_id:string};
-const measurementFields=new Set(['status','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens','reasoning_tokens','cost','original_usage','provider_usage','fallback_reason','price_version']);
+const measurementFields=new Set(['status','input_tokens','output_tokens','first_chunk_ms','cache_read_tokens','cache_write_tokens','reasoning_tokens','cost','original_usage','provider_usage','fallback_reason','price_version']);
 const attemptScope=(attempt:UsageAttempt)=>canonical(Object.fromEntries(Object.entries(attempt).filter(([field])=>!measurementFields.has(field))));
 export interface ModelPriceFact {
   environment:string;provider_id:string;model_id:string;currency:string;price_version:string;source:string;updated_at:string;
@@ -59,6 +60,36 @@ export interface BudgetNotice {
 }
 export interface ModelWireAttempt extends Omit<UsageAttempt,'owner'|'owner_chat'|'revision'> {
   revision:number;profile:string;run_id:string;session_id:string;base_url:string;
+}
+
+export function modelUsageWire(body:Record<string,unknown>):ModelWireAttempt {
+  const allowed=['attempt_id','request_id','environment','profile','revision','provider_id','model_id','role','run_id','session_id',
+    'base_url','captured_at','status','input_tokens','output_tokens','first_chunk_ms','max_tokens','reasoning_effort','thinking','cost','fallback_reason','original_usage','provider_usage','phase','source_context'];
+  check(Object.keys(body).every(key=>allowed.includes(key)),'MODEL_USAGE_FIELDS_INVALID');
+  for(const key of ['attempt_id','request_id','environment','profile','provider_id','role','session_id'])id(body[key]);
+  check(typeof body.run_id==='string'&&typeof body.model_id==='string'&&body.model_id.length>0&&body.model_id.length<=200&&
+    typeof body.base_url==='string'&&Number.isSafeInteger(body.revision)&&Number(body.revision)>0&&
+    ['started','completed','failed','cancelled'].includes(String(body.status)),'MODEL_USAGE_ATTEMPT_INVALID');
+  check(body.source_context?body.phase===(body.status==='started'?'started':'terminal'):body.phase===undefined&&body.status!=='started','MODEL_USAGE_PHASE_INVALID');
+  if(body.run_id)id(body.run_id);utc(body.captured_at);
+  const wire=body as unknown as ModelWireAttempt;
+  check(wire.max_tokens===undefined||Number.isSafeInteger(wire.max_tokens)&&wire.max_tokens>0,'MODEL_USAGE_MAX_TOKENS_INVALID');
+  check(wire.reasoning_effort===undefined||typeof wire.reasoning_effort==='string'&&/^[a-z]{1,16}$/u.test(wire.reasoning_effort), 'MODEL_USAGE_REASONING_INVALID');
+  check(wire.thinking===undefined||['enabled','disabled'].includes(wire.thinking), 'MODEL_USAGE_THINKING_INVALID');
+  check(wire.cost&&typeof wire.cost==='object'&&!Array.isArray(wire.cost)&&
+    Object.keys(wire.cost).length===3&&Object.keys(wire.cost).every(key=>['kind','amount','currency'].includes(key))&&
+    typeof wire.cost.currency==='string','MODEL_USAGE_COST_INVALID');
+  const usage=wire.original_usage??{},numericKeys=['prompt_tokens','completion_tokens','input_tokens','output_tokens','cache_read_input_tokens',
+    'cache_creation_input_tokens','cached_tokens','reasoning_tokens'];
+  check(usage&&typeof usage==='object'&&!Array.isArray(usage)&&Object.entries(usage).every(([key,value])=>
+    numericKeys.includes(key)&&Number.isSafeInteger(value)&&value>=0),'MODEL_USAGE_RAW_USAGE_INVALID');
+  // The provider's own report, kept verbatim (numeric leaves by path) beside the normalized counters priced below.
+  const provider=wire.provider_usage;
+  check(provider===undefined||provider!==null&&typeof provider==='object'&&!Array.isArray(provider)&&Object.entries(provider).every(([key,value])=>
+    key.length>0&&key.length<=200&&typeof value==='number'&&Number.isFinite(value)),'MODEL_USAGE_PROVIDER_USAGE_INVALID');
+  check(wire.fallback_reason===undefined||['rate_limit','provider_error','timeout','authentication_error','model_not_found'].includes(wire.fallback_reason),
+    'MODEL_USAGE_FALLBACK_REASON_INVALID');
+  return wire;
 }
 interface Policy {enabled:number;paused_at:string|null;resumed_day:string|null;reserve_start_seq:number;reserve_micros:number}
 const micro=(amount:number)=>Math.round(amount*1_000_000);
@@ -138,6 +169,7 @@ export class ModelUsage {
       throw Error('USAGE_COST_INVALID');
     for(const tokens of [attempt.input_tokens,attempt.output_tokens,attempt.cache_read_tokens??null,attempt.cache_write_tokens??null,attempt.reasoning_tokens??null])
       if(tokens!==null&&(!Number.isSafeInteger(tokens)||tokens<0))throw Error('USAGE_TOKENS_INVALID');
+    if(attempt.first_chunk_ms!==undefined&&(!Number.isSafeInteger(attempt.first_chunk_ms)||attempt.first_chunk_ms<0))throw Error('USAGE_FIRST_CHUNK_INVALID');
     if(!['started','completed','failed','cancelled'].includes(attempt.status)||attempt.status==='started'&&(!attempt.source_context||attempt.input_tokens!==null||attempt.output_tokens!==null||cost.kind!=='unknown'))throw Error('USAGE_ATTEMPT_INVALID');
     const sourceBody=canonical(attempt),existing=this.db.prepare('SELECT body,source_body FROM model_usage_attempts WHERE environment=? AND owner=? AND attempt_id=?')
       .get(attempt.environment,attempt.owner,attempt.attempt_id) as {body:string;source_body:string}|undefined;
@@ -164,7 +196,7 @@ export class ModelUsage {
     const row=this.db.prepare('SELECT body FROM model_usage_attempts WHERE environment=? AND owner=? AND attempt_id=?').get(environment,owner,id) as {body:string}|undefined;
     return row?JSON.parse(row.body) as UsageAttempt:undefined;
   }
-  summary(environment:string,owner:string) {
+  private totals(environment:string,owner:string) {
     const local_date=this.day(this.now());
     const totals=this.db.prepare(`SELECT COUNT(*) attempts,
       COALESCE(SUM(CASE WHEN cost_kind='known' AND currency='CNY' THEN amount_micros ELSE 0 END),0) known,
@@ -173,10 +205,40 @@ export class ModelUsage {
       COALESCE(SUM(CASE WHEN currency!='CNY' THEN 1 ELSE 0 END),0) foreign_currency_attempts
       FROM model_usage_attempts WHERE environment=? AND owner=? AND local_date=?`).get(environment,owner,local_date) as
       {attempts:number;known:number;estimated:number;unknown_attempts:number;foreign_currency_attempts:number};
-    const policy=this.policy(environment,owner);
     return {environment,owner,local_date,attempts:totals.attempts,known_cny:totals.known/1_000_000,
       estimated_cny:totals.estimated/1_000_000,estimate_note:MODEL_COST_ESTIMATE_NOTE,unknown_attempts:totals.unknown_attempts,
-      foreign_currency_attempts:totals.foreign_currency_attempts,subscription_remaining:'套餐余量未知',threshold_cny:10,
+      foreign_currency_attempts:totals.foreign_currency_attempts,subscription_remaining:'套餐余量未知',threshold_cny:10};
+  }
+  watchdogView(environment:string) {
+    const owners=this.db.prepare('SELECT DISTINCT owner FROM model_usage_attempts WHERE environment=? AND local_date=?')
+      .all(environment,this.day(this.now())) as {owner:string}[];
+    return owners.map(({owner})=>this.totals(environment,owner));
+  }
+  private budgetNotice(facts:ReturnType<ModelUsage['totals']>,kind:'known'|'estimated'):BudgetNotice {
+    const {environment,owner,local_date}=facts;
+    const row=this.db.prepare('SELECT body FROM model_budget_facts WHERE environment=? AND owner=? AND local_date=? AND alert_kind=?')
+      .get(environment,owner,local_date,kind) as {body:string}|undefined;
+    if(row)return JSON.parse(row.body) as BudgetNotice;
+    const scope=createHash('sha256').update(JSON.stringify([environment,owner])).digest('hex').slice(0,32);
+    const notice:BudgetNotice={principal_id:owner,id:`budget:${scope}:${local_date}:1:${kind}`,captured_at:new Date(this.now()).toISOString(),
+      text:kind==='known'?`今天已知消费 ${facts.known_cny.toFixed(2)} 元，超过你设的 10 元。`:
+        `今天模型消费估算 ${(facts.known_cny+facts.estimated_cny).toFixed(2)} 元（其中已知 ${facts.known_cny.toFixed(2)} 元），超过你设的 10 元。`,
+      system_event:{type:'budget_alert',environment,local_date,threshold_version:1,alert_kind:kind,
+        known_cny:facts.known_cny,estimated_cny:facts.estimated_cny,unknown_attempts:facts.unknown_attempts,threshold_cny:10}};
+    notice.text+=' OpenCode 套餐余量未知。';
+    if(kind==='estimated')notice.text+=' '+MODEL_COST_ESTIMATE_NOTE;
+    if(facts.unknown_attempts)notice.text+=` 另有 ${facts.unknown_attempts} 次调用费用未知。`;
+    this.db.prepare('INSERT INTO model_budget_facts VALUES (?,?,?,?,?)').run(environment,owner,local_date,kind,JSON.stringify(notice));
+    return notice;
+  }
+  watchdogNotice(environment:string,owner:string):BudgetNotice|undefined {
+    const facts=this.totals(environment,owner),kind=facts.known_cny>10?'known':
+      facts.known_cny+facts.estimated_cny>10?'estimated':undefined;
+    return kind?this.budgetNotice(facts,kind):undefined;
+  }
+  summary(environment:string,owner:string) {
+    const totals=this.totals(environment,owner),policy=this.policy(environment,owner);
+    return {...totals,
       pause_on_limit:!!policy.enabled,paused:!!policy.paused_at,
       owner_reserve_cny:policy.reserve_micros/1_000_000,resumed_local_date:policy.resumed_day};
   }
@@ -234,23 +296,7 @@ export class ModelUsage {
     const kind=facts.known_cny>10?'known':facts.known_cny+facts.estimated_cny>10?'estimated':undefined;
     if(!kind)return;
     if(policy.enabled&&facts.known_cny>10&&policy.resumed_day!==facts.local_date)this.pause(environment,owner);
-    const existing=this.db.prepare('SELECT body FROM model_budget_facts WHERE environment=? AND owner=? AND local_date=? AND alert_kind=?')
-      .get(environment,owner,facts.local_date,kind) as {body:string}|undefined;
-    let notice:BudgetNotice;
-    if(existing)notice=JSON.parse(existing.body) as BudgetNotice;
-    else {
-      const scope=createHash('sha256').update(JSON.stringify([environment,owner])).digest('hex').slice(0,32);
-      notice={principal_id:owner,id:`budget:${scope}:${facts.local_date}:1:${kind}`,captured_at:new Date(this.now()).toISOString(),
-        text:kind==='known'?`今天已知消费 ${facts.known_cny.toFixed(2)} 元，超过你设的 10 元。`:
-          `今天模型消费估算 ${(facts.known_cny+facts.estimated_cny).toFixed(2)} 元（其中已知 ${facts.known_cny.toFixed(2)} 元），超过你设的 10 元。`,
-        system_event:{type:'budget_alert',environment,local_date:facts.local_date,threshold_version:1,alert_kind:kind,
-          known_cny:facts.known_cny,estimated_cny:facts.estimated_cny,unknown_attempts:facts.unknown_attempts,threshold_cny:10}};
-      notice.text+=' OpenCode 套餐余量未知。';
-      if(kind==='estimated')notice.text+=' '+MODEL_COST_ESTIMATE_NOTE;
-      if(facts.unknown_attempts)notice.text+=` 另有 ${facts.unknown_attempts} 次调用费用未知。`;
-      this.db.prepare('INSERT INTO model_budget_facts VALUES (?,?,?,?,?)').run(environment,owner,facts.local_date,kind,JSON.stringify(notice));
-    }
     // Existing system_event delivery owns outbox/retry and deduplicates this stable fact identity.
-    await this.notify(notice);
+    await this.notify(this.budgetNotice(facts,kind));
   }
 }

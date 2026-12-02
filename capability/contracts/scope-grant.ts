@@ -13,6 +13,7 @@ export interface ScopeGrantRequest extends ScopeTarget {
   scope_session_id:string;expires_at:string;allowed_operation_kinds:string[];
 }
 export interface ScopeGrant extends ScopeGrantRequest {
+  /** confirmation_id is an owner card or an owner-request: source event reference. */
   version:1;grant_id:string;principal_id:string;confirmation_id:string;confirmed_at:string;
 }
 export interface ScopeRunBinding extends ScopeTarget {

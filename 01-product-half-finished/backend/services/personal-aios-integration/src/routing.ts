@@ -1,5 +1,5 @@
 import { canonical, check, digest, id, validateProcessed, type DeviceType, type ProcessedEvent } from './contracts.ts';
-import type { StoragePort } from './storage.ts';
+import type { StoragePort } from './memory/storage-entry.ts';
 import type { OutputContext } from './output.ts';
 export type OutputTarget = OutputContext['target'];
 export interface RouteSource {

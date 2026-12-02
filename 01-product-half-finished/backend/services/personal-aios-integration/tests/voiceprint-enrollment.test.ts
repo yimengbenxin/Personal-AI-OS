@@ -38,7 +38,7 @@ const sentence = (voice: number, ms: number) => {
   return pcm;
 };
 
-async function fixture(t: test.TestContext, withSpeech = true,owner_override_active?:()=>Promise<boolean>) {
+async function fixture(t: test.TestContext, withSpeech = true) {
   const directory = await mkdtemp(join(tmpdir(), 'paios-voiceprint-enroll-'));
   const storage = new PosixStorage(directory);
   const budget = {max_chunk_bytes: 700000, max_total_bytes: 2000000, max_chunks: 200, max_revisions: 200, max_seq: 200};
@@ -47,7 +47,7 @@ async function fixture(t: test.TestContext, withSpeech = true,owner_override_act
     cancel: async () => {throw new Error('no runs');}};
   const admission = new RunAdmission(storage, native, {max_pending_events: 2, max_pending_bytes: 100000, max_event_age_ms: 10000,
     poll_interval_ms: 5, native_idempotency_retention_ms: 86400000, policy_version: 'enroll'});
-  const registry = new VoiceprintRegistry(storage, MODEL,owner_override_active?{owner_override_active}:{}), speech = engine();
+  const registry = new VoiceprintRegistry(storage, MODEL), speech = engine();
   const device = (principal_id: string, device_id: string, device_type: 'glasses' | 'phone') => ({principal_id, device_id, device_type,
     consent_ref: 'c', channel: 'fixture', route_version: 'r', output_modes: ['text'], token_sha256: sha256(`${device_id}-token`)});
   const runtime = new PersonalAIOSRuntime({storage, archive, admission, native, output: new OutputAuthority(storage), skill: 'fixed',
@@ -287,15 +287,4 @@ test('natural enrollment status keeps a live same-channel legacy profile through
   assert.equal(state.issue, 'VOICE_ENROLLMENT_MORE_SPEECH_REQUIRED'); assert.deepEqual(state.owner, legacy);
   assert.deepEqual(await f.registry.owner('phone_app'), legacy);
   assert.equal((await f.registry.owner('phone_app', true)).enrolled, false);
-});
-
-test('override refuses enrollment capture before embedding or retaining a draft and off resumes clean collection',async t=>{
- let active=true;const f=await fixture(t,true,async()=>active),window=await f.record(sentence(7,2400));
- await assert.rejects(f.runtime.voiceprintSample(f.phone,window),/VOICEPRINT_LEARNING_FROZEN/);assert.deepEqual(f.speech.embedded,[]);
- const enrollment=new ConversationVoiceprintEnrollment(f.registry,async()=>f.speech,new SherpaSileroStreamFactory(async()=>f.speech),true);
- const owner={principal_id:'owner',device_id:'phone',device_type:'phone'},started=await enrollment.control(owner,'start',undefined,'override-call');let reads=0;
- const collect=()=>enrollment.collect(owner,started.session_id!,'override-call',0,{start_ms:0,end_ms:2400},async()=>{reads++;return sentence(7,2400);});
- await assert.rejects(collect(),/VOICEPRINT_LEARNING_FROZEN/);assert.equal(reads,0);assert.deepEqual(f.speech.embedded,[]);
- active=false;const measured=await f.runtime.voiceprintSample(f.phone,window);assert.equal(measured.quality,'ok');
- const collected=await collect();assert.equal(reads,1);assert.ok(collected.clean_speech_ms>0);assert.equal((await f.registry.owner()).samples,0);
 });

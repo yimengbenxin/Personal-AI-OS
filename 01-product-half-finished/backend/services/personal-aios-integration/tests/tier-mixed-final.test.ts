@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -23,7 +24,7 @@ test('a recent physical final keeps its own hot window beside an older session r
   await storage.moveCold([{namespace:'session-finals',key,bytes}]);
   await archive.maintenance(1,now,{budget_ms:5000});
   assert.deepEqual(await fs.readFile(path),bytes,'the newer physical file is still inside its hot window');
-  for(let tick=0;tick<3;tick++)await archive.maintenance(1,now+2*86400000,{budget_ms:5000});
+  await until(async()=>{await archive.maintenance(1,now+2*86400000);return !(await fs.readdir(join(hot,'session-finals'))).includes(key);});
   await assert.rejects(fs.lstat(path),{code:'ENOENT'});
   assert.deepEqual(await storage.cold!.read('session-finals',key),bytes);
   assert.deepEqual(await storage.readFinal(`l5:${key}`),final);
@@ -38,8 +39,7 @@ test('multipart final upload validates the physical file when a matching session
     object_hash:sha256('original'),bytes:8,records:[],objects:[],ended_by:'x'.repeat(2100000)};
   const bytes=Buffer.from(JSON.stringify(final,null,2));await storage.publish('session-finals',key,bytes);await storage.publishFinal(final);
   assert.notEqual(bytes.length,await storage.hotSize('session-finals',key),'file and row have different encodings');
-  for(let tick=0;tick<8&&!await storage.cold!.contains('session-finals',key);tick++)
-    await archive.moveCold(1,Date.now(),{budget_ms:5000});
+  await until(async()=>{await archive.moveCold(1,Date.now());return storage.cold!.contains('session-finals',key);});
   assert.equal(await storage.cold!.contains('session-finals',key),true);
   assert.deepEqual(await storage.cold!.read('session-finals',key),bytes);
 });
@@ -52,8 +52,7 @@ test('multipart final upload still reads and validates an ordinary session row',
   const key=sha256('row-multipart-final'),final={schema:'paios.session.final.v1' as const,raw_ref:`l5:${key}`,
     object_hash:sha256('original'),bytes:8,records:[],objects:[],ended_by:'x'.repeat(2100000)};
   await storage.publishFinal(final);
-  for(let tick=0;tick<8&&!await storage.cold!.contains('session-finals',key);tick++)
-    await archive.moveCold(1,Date.now(),{budget_ms:5000});
+  await until(async()=>{await archive.moveCold(1,Date.now());return storage.cold!.contains('session-finals',key);});
   assert.equal(await storage.cold!.contains('session-finals',key),true);
   assert.deepEqual(await storage.cold!.read('session-finals',key),Buffer.from(canonical(final)));
 });

@@ -7,9 +7,9 @@ import type {VadStreamFactory} from './silero-stream.ts';
 import {TURN_WINDOW_MAX_MS} from '../voiceprint/contracts.ts';
 import { canonical,digest,sha256,check,ContractError, id, validateRange,validateProcessed, type ArchivedEvent, type ProcessedEvent, type RawEvent,
   type MediaSegment, type TimeRange, type TrustedContext, type AudioCapture } from '../contracts.ts';
-import { RawArchive } from '../archive.ts';
-import { publishRawRecord, requireRawAvailable, StreamArchive, type TrackChunk, type StreamManifest } from '../stream-archive.ts';
-import type { StoragePort } from '../storage.ts';
+import { RawArchive } from '../memory/archive-entry.ts';
+import { publishRawRecord, requireRawAvailable, StreamArchive, type TrackChunk, type StreamManifest } from '../memory/stream-entry.ts';
+import type { StoragePort } from '../memory/storage-entry.ts';
 import { alignSegment, type AlignConfig, type ClockMap } from './align.ts';
 import type {DemuxPort} from './tracks.ts';
 import { MediaProcessor, type CapabilitySource, type WorkerRequest } from './processing.ts';
@@ -103,7 +103,6 @@ export class MediaService {
   /** The request revision of a captured-speech D carrying a wake turn (see MediaProcessor.request). */
   request(original:ProcessedEvent,framing:import('../contracts.ts').Json,signal?:AbortSignal,location?:import('../contracts.ts').CaptureLocation){
     return this.config.processor.request(original,framing,signal,location);}
-  overrideRequest(original:ProcessedEvent){return this.config.processor.overrideRequest(original);}
   attachContinuous(admit:import('./continuous-source.ts').ContinuousSourceOptions['admit'],release?:(raw_ref:string)=>void,
     idle?:import('./continuous-source.ts').ContinuousSourceOptions['idle'],
     disposition?:import('./continuous-source.ts').ContinuousSourceOptions['disposition']) {

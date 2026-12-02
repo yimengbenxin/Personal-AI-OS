@@ -135,5 +135,7 @@ if [ "$up" = 1 ]; then
     # Gateway needs the API to initialize; Hermes discovers Gateway's MCP at process startup.
     # Complete that second phase only after the shared Gateway host is healthy.
     compose up -d --no-deps --force-recreate --wait --wait-timeout 240 hermes
+    compose run -T --rm --no-deps gateway node 01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts \
+        send-consents --root /var/lib/paios --config /etc/paios/cloud.json
     echo "Single-host services are ready. Pair a client as described in docs/first-run.md."
 fi

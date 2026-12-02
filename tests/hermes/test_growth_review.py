@@ -96,7 +96,7 @@ def product_review_context(run, monkeypatch, schemas):
     try:
         from plugins.memory import _load_provider_from_dir
         source = Path(personal_aios.__file__).parent
-        assert _load_provider_from_dir(source) is not None
+        assert _load_provider_from_dir(source / 'memory') is not None
         manager._load_plugin(plugins.PluginManifest(
             name='personal_aios', key='personal_aios', source='user', path=str(source)))
         assert manager._plugins['personal_aios'].enabled

@@ -1,5 +1,5 @@
 import {readReusedAudio,audioContent,verifySelectedAudio,type MediaInputRecord} from './media/processing.ts';
-import {publishUnknownClock,readUnknownClock,validateUnknownClock,type UnknownClockRaw,type QuarantinedOriginal} from './unknown-clock.ts';
+import {publishUnknownClock,readUnknownClock,validateUnknownClock,OriginalAdmission,type UnknownClockRaw,type QuarantinedOriginal} from './archive-admission-entry.ts';
 import type {StoredChunk,TrackChunk} from './stream-archive.ts';
 import { bindRaw, canonical, check, ContractError, digest, principalAttribution, sha256, validateProcessed, validateRange, type ArchivedEvent, type BoundEvent,
   type RawEvent, type TrustedContext, type ProcessedEvent, type TimeRange } from './contracts.ts';
@@ -13,7 +13,6 @@ import {constants,promises as fs} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {createHash,randomBytes} from 'node:crypto';
 import {PosixStorage} from './storage.ts';
-import {OriginalAdmission} from './original-admission.ts';
 import {finalizeSession} from './session-finalization.ts';
 import {discoverSessionRecords} from './session-discovery.ts';
 import type {CallAudioTrack,FinalSession} from './session-records.ts';
@@ -21,12 +20,11 @@ export type {CallAudioTrack} from './session-records.ts';
 import {performance} from 'node:perf_hooks';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {SEGMENT_DIRECTORY,TIER_SCOPES,type TierWorkPage,type TierWorkOutcome,type TierScope} from './l5-layout.ts';
+import {SEGMENT_DIRECTORY,TIER_SCOPES,captureRef,type Capture,type TierWorkPage,type TierWorkOutcome,type TierScope} from './l5-entry.ts';
 import type {TierWorkSignals} from './tier-work.ts';
 import {sealOwnerDeletions,withCurrentOwnerDeletions,type DeletionCut} from './archive-deletion-authority.ts';
 import {snapshotCharge,SNAPSHOT_CONSUMERS} from './archive-snapshot.ts';
-import {captureRef,type Capture} from './capture-ref.ts';
-export {TIER_NAMESPACES} from './l5-layout.ts';
+export {TIER_NAMESPACES} from './l5-entry.ts';
 
 type TierPage={page:TierWorkPage;next?:TierScope};
 type TierCandidate=TierRecord|TierPage|null;
@@ -48,12 +46,35 @@ class TierUploadDeferred extends Error {
 class MaintenanceClosed extends Error {}
 
 type CaptureResult=Awaited<ReturnType<StreamArchive['append']>>|QuarantinedOriginal|ArchivedEvent;
+type LineageCapture=Capture&{ancestor_raw_refs?:string[]};
 
 export type OriginalArchiveRecord = {kind:'original'; event:BoundEvent; bytes:Uint8Array;
   archive_revision:string;payload_sha256:string;total_bytes:number;selected_bytes:number};
 export type StreamArchiveRecord = VerifiedStreamRecord & {kind:'stream';event:BoundEvent;archive_revision:string};
 export type ArchiveRecord = OriginalArchiveRecord | StreamArchiveRecord;
 export type ArchiveReadOptions=StreamReadOptions&{read_purpose?:'user'|'system'};
+export type CallAudio={raw_ref:string;archive_revision:string;start_ms:number;end_ms:number;microphone_id?:string};
+export async function callAudioSource(storage:StoragePort,d:ProcessedEvent):Promise<{audio:CallAudio;processed_event_id:string}|undefined> {
+  const app=d.content.app_event as {kind?:string;phase?:string;handoff_event_id?:string}|undefined;
+  if(app?.kind!=='voice_turn')return;
+  const read=async(id:string):Promise<(CallAudio&{call_turn:true})|undefined>=>{
+    try{return JSON.parse(Buffer.from(await storage.read('processed-event-sources',digest({principal_id:d.principal_id,processed_event_id:id}))).toString());}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+  };
+  let source=d.processed_event_id,saved=await read(source);
+  const event_id=app.phase==='handoff'?d.event_id:app.phase==='complete'?app.handoff_event_id:undefined;
+  if(!saved&&event_id){
+    let link:{processed_event_id:string;handoff_processed_event_id?:string};
+    try{link=JSON.parse(Buffer.from(await storage.read('call-handoff-completions',digest({principal_id:d.principal_id,event_id}))).toString());}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+    const other=app.phase==='handoff'&&link.handoff_processed_event_id===d.processed_event_id?link.processed_event_id:
+      app.phase==='complete'&&link.processed_event_id===d.processed_event_id?link.handoff_processed_event_id:undefined;
+    if(other){source=other;saved=await read(other);}
+  }
+  if(!saved)return;
+  check(saved.call_turn===true,'CALL_AUDIO_EVIDENCE_INVALID',403);
+  const {call_turn:_callTurn,...audio}=saved;return {audio,processed_event_id:source};
+}
 export interface OriginalArchive {
   read(rawRef:string,principalId:string,revision:string):Promise<Uint8Array>;
   readRecord(rawRef:string,principalId:string,revision:string,options?:ArchiveReadOptions):Promise<ArchiveRecord>;
@@ -63,7 +84,7 @@ export interface OriginalArchive {
 
 interface Manifest {
   schema_version: 'paios.archive.v1'; event: BoundEvent; fingerprint: string;
-  payload_sha256: string; bytes: number; archive_revision: string;
+  payload_sha256: string; bytes: number; archive_revision: string; ancestor_raw_refs?:string[];
 }
 export class DurableCaptureDetached extends Error {
   readonly ingress_keys:string[];
@@ -93,7 +114,7 @@ export class RawArchive implements OriginalArchive {
   private nextUploadAt=0;
   private tierPaused=false;
   private backlog:TierBacklog={hot_records:0,hot_bytes:0,old_records:0,old_bytes:0,oversized_records:0,oldest_hot_record:null,observed_at:null,complete:false};
-  private readonly tierProgress={verified_records:0,hot_bytes:0,cold_bytes:0,evicted_records:0,evicted_bytes:0};
+  private readonly tierProgress={hot_bytes:0,cold_bytes:0,evicted_records:0,evicted_bytes:0};
   private evictionAfter='';
   private reclaimAfter='';
   private evictionPack:string|undefined;
@@ -107,6 +128,9 @@ export class RawArchive implements OriginalArchive {
     discovery:{scanned:0,adopted:0,unresolved:0},
     active_raw_ref:null as string|null,last_error:null as string|null,observed_at:null as string|null};
   private removal:((principal:string,processed:readonly string[],rawRefs:readonly string[])=>void|Promise<void>)|undefined;
+  private originalDescendants:((principal:string,rawRefs:readonly string[])=>Promise<readonly string[]>)|undefined;
+  setOriginalDescendants(resolve:NonNullable<RawArchive['originalDescendants']>){this.originalDescendants=resolve;}
+  get originalBudget(){return this.maxEventBytes;}
   async setRemoval(owner:(principal:string,processed:readonly string[],rawRefs:readonly string[])=>void|Promise<void>):Promise<void> {
     this.removal=owner;
     await this.reconcileRemovals();
@@ -131,9 +155,14 @@ export class RawArchive implements OriginalArchive {
       const derived=Array.isArray(observations)&&observations.some(o=>o!==null&&typeof o==='object'&&!Array.isArray(o)&&
         o.observation_kind==='sourced_speech'&&o.evidence!==null&&typeof o.evidence==='object'&&!Array.isArray(o.evidence)&&
         typeof o.evidence.raw_ref==='string'&&targets.has(o.evidence.raw_ref));
-      if(d.principal_id===principal&&(targets.has(d.raw_ref)||derived))processed.push(d.processed_event_id);
+      const source=d.principal_id===principal?await callAudioSource(this.storage,d):undefined;
+      const callAudio=source!==undefined&&targets.has(source.audio.raw_ref);
+      if(d.principal_id===principal&&(targets.has(d.raw_ref)||derived||callAudio))processed.push(d.processed_event_id);
     }
     await this.removal(principal,processed,[...targets]);
+  }
+  async callTurnAudio(d:ProcessedEvent):Promise<CallAudio|undefined> {
+    const source=await callAudioSource(this.storage,d);if(source)await requireRawAvailable(this.storage,source.audio.raw_ref);return source?.audio;
   }
   private readonly systemReads=new AsyncLocalStorage<true>();
   /** Normal use of a session's archive. Folding, tiering, evidence verification, deletion and backup reads do not count. */
@@ -166,7 +195,7 @@ export class RawArchive implements OriginalArchive {
     this.derivatives=new DerivedArchive(storage,this.streams.budget);
     this.admission=new OriginalAdmission(storage,(record,payload)=>this.commitCapture(record as Capture,payload),(error,record)=>{
       this.notify('L5_CAPTURE_PAUSED',(record as Capture|undefined)?.trusted.principal_id);},
-      record=>requireRawAvailable(storage,this.captureRef(record as Capture)),async record=>{
+      record=>this.authorizeCapture(record as LineageCapture),async record=>{
         const capture=record as Capture,ref=this.captureRef(capture);
         if(this.endingSessions.has(ref))await this.endSession(ref);
         if(capture.kind==='stream'&&await storage.readFinal?.(ref))await storage.resumeFinalCleanup?.(ref);
@@ -193,6 +222,16 @@ export class RawArchive implements OriginalArchive {
     });
   }
   private captureRef(c:Capture){return captureRef(c);}
+  private async requireAncestors(refs?:string[]){
+    check(refs===undefined||Array.isArray(refs),'RAW_INGRESS_CAPTURE_INVALID',500);
+    for(const ref of refs??[]){
+      check(typeof ref==='string'&&/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');
+      await requireRawAvailable(this.storage,ref);
+    }
+  }
+  private async authorizeCapture(c:LineageCapture){
+    await requireRawAvailable(this.storage,this.captureRef(c));await this.requireAncestors(c.ancestor_raw_refs);
+  }
   recover():Promise<void>{
     if(this.closing)return Promise.reject(new ContractError('RAW_ARCHIVE_CLOSED',503));
     return this.recovery??=(async()=>{
@@ -247,21 +286,27 @@ export class RawArchive implements OriginalArchive {
     const admitted=await this.admission.admit({kind:'unknown',raw:metadata,trusted,chunk,binding,received_at} satisfies Capture,payload);
     return {...admitted,commit:admitted.commit as Promise<QuarantinedOriginal>};
   }
-  async admitOriginal(raw:RawEvent,trusted:TrustedContext,sourceMetadata?:unknown){
+  async admitOriginal(raw:RawEvent,trusted:TrustedContext,sourceMetadata?:unknown,ancestorRawRefs?:readonly string[]){
     const {payload,...metadata}=structuredClone(raw);
-    const admitted=await this.admission.admit({kind:'original',raw:metadata,trusted:structuredClone(trusted),received_at:this.now(),...(sourceMetadata===undefined?{}:{binding:structuredClone(sourceMetadata)})} satisfies Capture,payload);
+    const admitted=await this.admission.admit({kind:'original',raw:metadata,trusted:structuredClone(trusted),received_at:this.now(),
+      ...(sourceMetadata===undefined?{}:{binding:structuredClone(sourceMetadata)}),
+      ...(ancestorRawRefs===undefined?{}:{ancestor_raw_refs:[...ancestorRawRefs]})} satisfies LineageCapture,payload);
     return {...admitted,commit:admitted.commit as Promise<ArchivedEvent>};
   }
-  private commitCapture(c:Capture,payload:Uint8Array):Promise<CaptureResult>{
+  private commitCapture(c:LineageCapture,payload:Uint8Array):Promise<CaptureResult>{
     check(['stream','unknown','original'].includes(c.kind),'RAW_INGRESS_CAPTURE_INVALID',500);
-    if(c.kind==='original')return (async()=>{
-      if(c.binding!==undefined){
-        const bytes=Buffer.from(canonical(c.binding)),key=digest({principal_id:c.trusted.principal_id,event_id:c.raw.event_id});
-        const saved=await this.storage.publish('original-source-metadata',key,bytes);
-        check(Buffer.from(saved).equals(bytes),'EVENT_ID_PAYLOAD_CONFLICT',409);
-      }
-      return this.archive({...c.raw,payload} as RawEvent,c.trusted);
-    })();
+    if(c.kind==='original'){
+      const work=async()=>{
+        await this.authorizeCapture(c);
+        if(c.binding!==undefined){
+          const bytes=Buffer.from(canonical(c.binding)),key=digest({principal_id:c.trusted.principal_id,event_id:c.raw.event_id});
+          const saved=await this.storage.publish('original-source-metadata',key,bytes);
+          check(Buffer.from(saved).equals(bytes),'EVENT_ID_PAYLOAD_CONFLICT',409);
+        }
+        return this.archiveOwned({...c.raw,payload} as RawEvent,c.trusted,c.ancestor_raw_refs);
+      };
+      return this.storage.withOriginalWrite?this.storage.withOriginalWrite(work):work();
+    }
     if(c.kind==='stream')return this.streams.append({...c.raw,payload} as RawEvent,c.trusted,c.received_at,c.chunk);
     const work=()=>publishUnknownClock(this.storage,this.maxEventBytes,{...c.raw,payload} as UnknownClockRaw,c.trusted,c.chunk,c.binding,c.received_at);
     return this.storage.withOriginalWrite?this.storage.withOriginalWrite(work):work();
@@ -279,19 +324,20 @@ export class RawArchive implements OriginalArchive {
     ({raw,trusted}=structuredClone({raw,trusted}));
     return this.storage.withOriginalWrite?this.storage.withOriginalWrite(()=>this.archiveOwned(raw,trusted)):this.archiveOwned(raw,trusted);
   }
-  private async archiveOwned(raw:RawEvent,trusted:TrustedContext):Promise<ArchivedEvent>{
+  private async archiveOwned(raw:RawEvent,trusted:TrustedContext,ancestorRawRefs?:string[]):Promise<ArchivedEvent>{
     check(raw.payload.byteLength <= this.maxEventBytes, 'EVENT_TOO_LARGE', 413);
     const event = bindRaw(raw, trusted, this.now());
     const payloadHash = sha256(raw.payload);
     // received_at is transport metadata; a retry must not create a new logical event.
     const {received_at: _received, ...sourceMetadata} = event;
-    const fingerprint = digest({event: sourceMetadata, payload_sha256: payloadHash});
+    const ancestry=ancestorRawRefs===undefined?{}:{ancestor_raw_refs:ancestorRawRefs};
+    const fingerprint = digest({event: sourceMetadata, payload_sha256: payloadHash,...ancestry});
     const key = digest({principal_id: trusted.principal_id, event_id: raw.event_id});
     await requireRawAvailable(this.storage,`l5:${key}`);
     const object = await this.storage.publish('objects', payloadHash, raw.payload);
     check(sha256(object) === payloadHash, 'ARCHIVE_OBJECT_INTEGRITY_FAILURE', 500);
     const proposed: Manifest = {schema_version: 'paios.archive.v1', event, fingerprint,
-      payload_sha256: payloadHash, bytes: raw.payload.byteLength, archive_revision: fingerprint};
+      payload_sha256: payloadHash, bytes: raw.payload.byteLength, archive_revision: fingerprint,...ancestry};
     const stored = await this.storage.publish('manifests', key, Buffer.from(canonical(proposed)));
     const manifest = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(stored)) as Manifest;
     check(manifest.schema_version === 'paios.archive.v1' && manifest.event.principal_id === trusted.principal_id,
@@ -301,7 +347,7 @@ export class RawArchive implements OriginalArchive {
     const {location: _retryLocation, ...sourceIdentity} = event.source;
     const replayMetadata = {...sourceMetadata, source: {...sourceIdentity,
       ...(manifest.event.source.location === undefined ? {} : {location: manifest.event.source.location})}};
-    check(manifest.fingerprint === digest({event: replayMetadata, payload_sha256: payloadHash}),
+    check(manifest.fingerprint === digest({event: replayMetadata, payload_sha256: payloadHash,...ancestry}),
       'EVENT_ID_PAYLOAD_CONFLICT', 409);
     return {...manifest.event, raw_ref: `l5:${key}`, archive_status: 'durable',
       archive_revision: manifest.archive_revision, payload_sha256: manifest.payload_sha256, bytes: manifest.bytes};
@@ -344,19 +390,16 @@ export class RawArchive implements OriginalArchive {
       this.legacyDiscovered=true;
     }
     const refs=new Set([...(await this.storage.pendingFinals?.()??[]),...(await this.storage.listHot?.('session-ends')??[]).map(k=>`l5:${k}`)]);
-    const candidates:{ref:string;at:number;files:number;idle:boolean}[]=[];
-    for(const ref of await this.storage.activeSessionRefs?.()??[]){await this.foldCheckpoint();refs.add(ref);}
+    const candidates:{ref:string;at:number;files:number}[]=[];
     for(const ref of refs){
-      await this.foldCheckpoint();let at:number,idle=false;
+      await this.foldCheckpoint();let at:number;
       try{at=await this.storage.modifiedAt!('session-ends',ref.slice(3));}
       catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
         const final=await this.storage.readFinal?.(ref);
-        if(final)at=0;
-        else{const head=await this.streams.head(ref,{checkpoint:this.foldCheckpoint});if(!head)continue;
-          at=head.chunks.reduce((latest,c)=>Math.max(latest,Date.parse(c.received_at)),-Infinity);idle=true;}}
+        if(final)at=0;else continue;}
       // A committed fold (at=0) always finishes its cleanup; anything else waits for 24 h without normal-use reads.
       if(at!==0&&Math.max(at,await this.storage.lastSessionRead?.(ref)??0)>unreadBefore)continue;
-      candidates.push({ref,at,files:await this.storage.sessionRecordCount?.(ref)??0,idle});
+      candidates.push({ref,at,files:await this.storage.sessionRecordCount?.(ref)??0});
     }
     candidates.sort((a,b)=>a.at-b.at||a.ref.localeCompare(b.ref));
     this.folding.sessions_remaining=candidates.length;this.folding.files_remaining=candidates.reduce((n,c)=>n+c.files,0);
@@ -365,7 +408,7 @@ export class RawArchive implements OriginalArchive {
       await this.foldCheckpoint();this.folding.phase='folding';this.folding.active_raw_ref=candidate.ref;
       try{
         const final=await finalizeSession(this.storage,this.streams,candidate.ref,'idle_timeout',true,
-          {checkpoint:this.foldCheckpoint,unread_before:unreadBefore,...(candidate.idle?{idle_before:unreadBefore}:{})});
+          {checkpoint:this.foldCheckpoint,unread_before:unreadBefore});
         if(final){this.folding.completed++;this.folding.sessions_remaining--;this.folding.files_remaining-=candidate.files;this.endingSessions.delete(candidate.ref);}
       }catch(error){if(error instanceof MaintenanceClosed)throw error;
         this.folding.last_error=`${candidate.ref}: ${error instanceof Error?error.message:String(error)}`;this.notify('L5_SESSION_FOLD_FAILED');}
@@ -582,7 +625,6 @@ export class RawArchive implements OriginalArchive {
     const reason=()=>this.closing?'closing':upload.paused?'paused':upload.busy?.()?'busy':performance.now()>=deadline?'deadline':undefined;
     const yielded=()=>reason()!==undefined;
     const gate=Object.assign(()=>{const cause=reason();if(cause)throw new TierUploadDeferred(cause);},{deadline});
-    const reserveCold=()=>{const state=cold?.snapshot();if(state&&(state.active||state.queued))throw new TierUploadDeferred('busy');};
     // Reserve most of a tick for verification, codecs and scheduling. The cap includes header/codec headroom.
     const configured=upload.max_upload_kbps?Math.min(2*1024*1024,Math.floor(upload.max_upload_kbps*(upload.budget_ms??5000)*0.35/8)-65536):2*1024*1024;
     const packLimit=Math.min(configured,this.tierAdaptiveLimit??configured);
@@ -672,20 +714,20 @@ export class RawArchive implements OriginalArchive {
               validate:async()=>{gate();try{const current=await stat();if(current.size!==record.bytes.length||
                     current.modified!==modified)throw new TierUploadDeferred();}
                 catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')throw new TierUploadDeferred();throw error;}}};
-            reserveCold();attempted=packLimit;const part=await cold.advanceMultipart(source,packLimit,gate,pace);attempted=0;
+            attempted=packLimit;const part=await cold.advanceMultipart(source,packLimit,gate,pace);attempted=0;
             cold_bytes+=part.bytes;this.tierProgress.cold_bytes+=part.bytes;
             if(!part.complete)break;
             check(part.pack,'COLD_LOCATION_INVALID',500);receipt={pack:part.pack,bytes:0};
-          }else{reserveCold();attempted=batchBytes;receipt=await this.storage.moveCold!(batch,gate,pace);attempted=0;}
+          }else{attempted=batchBytes;receipt=await this.storage.moveCold!(batch,gate,pace);attempted=0;}
           const eligibleSize=batch.reduce((n,record)=>n+record.bytes.length,0);
-          segments++;hot_bytes+=eligibleSize;cold_bytes+=receipt.bytes;this.tierProgress.verified_records+=batch.length;
+          segments++;hot_bytes+=eligibleSize;cold_bytes+=receipt.bytes;
           this.tierProgress.hot_bytes+=eligibleSize;this.tierProgress.cold_bytes+=receipt.bytes;this.tierPending=eligible.slice(batch.length);
           this.evictionPack??=receipt.pack;
           if(evictAt!==undefined)await this.evictCold(evictAt,false,0,yielded,gate);}}
         if(this.tierPage&&!this.tierPending.length){const outcomes=await this.tierWorkOutcomes(this.tierPage.page,referenceNow,gate);
           await (this.storage as PosixStorage).commitTierWorkPage(this.tierPage.page,outcomes,this.tierPage.next);this.tierPage=undefined;this.tierSettle=undefined;}
       }
-      await this.refreshTierBacklog();return {segments,hot_bytes,cold_bytes};
+      return {segments,hot_bytes,cold_bytes};
     }catch(error){
       if(error instanceof TierUploadDeferred){
         // A pack started near the end of a productive tick has not had a full budget yet.
@@ -693,7 +735,8 @@ export class RawArchive implements OriginalArchive {
           this.tierAdaptiveLimit=Math.max(16*1024,Math.floor(Math.min(packLimit,attempted)/2));
         return {segments,hot_bytes,cold_bytes};
       }
-      await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPage=undefined;this.tierPending=[];this.tierSettle=undefined;throw error;}}));
+      await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPage=undefined;this.tierPending=[];this.tierSettle=undefined;throw error;
+    }finally{await this.refreshTierBacklog();}}));
   }
   private async evictCold(now:number,emergency:boolean,pendingBytes=0,yieldWork=()=>false,gate?:()=>void){
     const disk=this.storage as PosixStorage,cold=disk.cold;if(!cold)return 0;
@@ -770,7 +813,7 @@ export class RawArchive implements OriginalArchive {
               if(modified===snapshot.modified&&(emergency||await this.lastUse(record,modified)<before)){
                 const release=disk.beginEviction(record,version);if(release){releases.push(release);removals.push(record);bytes+=snapshot.bytes;}}}
             catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
-          // The verified cold copy keeps these bytes; segment space returns when its last original leaves.
+          // Segment space returns when its last hot original leaves.
           gate?.();
           await disk.removeOriginals(removals,{erase:false});freed+=bytes;
           this.tierProgress.evicted_records+=removals.length;this.tierProgress.evicted_bytes+=bytes;
@@ -828,7 +871,7 @@ export class RawArchive implements OriginalArchive {
     return options.proof_only||options.read_purpose==='system'?work():this.normalRead(rawRef,work,record=>record.kind==='original'?
       [{namespace:'manifests',key:rawRef.slice(3)},{namespace:'objects',key:record.payload_sha256}]:[]);
   }
-  private async readRecordOwned(rawRef:string,principalId:string,revision:string,options:StreamReadOptions):Promise<ArchiveRecord> {
+  private async readRecordOwned(rawRef:string,principalId:string,revision:string,options:StreamReadOptions,forDeletion=false):Promise<ArchiveRecord> {
     options = structuredClone(options);
     check(/^l5:[a-f0-9]{64}$/u.test(rawRef), 'INVALID_RAW_REF');
     await requireRawAvailable(this.storage,rawRef);
@@ -845,8 +888,10 @@ export class RawArchive implements OriginalArchive {
     check(options.source_range === undefined && options.track_ids === undefined, 'ORIGINAL_SELECTION_UNSUPPORTED');
     const {received_at:_received,...sourceMetadata}=manifest.event;
     check(manifest.schema_version==='paios.archive.v1'&&manifest.fingerprint===revision&&
-      digest({event:sourceMetadata,payload_sha256:manifest.payload_sha256})===revision&&
+      digest({event:sourceMetadata,payload_sha256:manifest.payload_sha256,
+        ...(manifest.ancestor_raw_refs===undefined?{}:{ancestor_raw_refs:manifest.ancestor_raw_refs})})===revision&&
       rawRef===`l5:${digest({principal_id:principalId,event_id:manifest.event.event_id})}`,'ARCHIVE_MANIFEST_INVALID',500);
+    if(!forDeletion)await this.requireAncestors(manifest.ancestor_raw_refs);
     this.validateOriginalBytes(manifest);
     const limit=options.maxReadBytes??this.maxEventBytes;
     check(Number.isSafeInteger(limit)&&limit>0,'INVALID_READ_BUDGET');
@@ -854,10 +899,15 @@ export class RawArchive implements OriginalArchive {
     const bytes = options.proof_only?new Uint8Array():await this.storage.read('objects', manifest.payload_sha256);
     check(options.proof_only||bytes.byteLength === manifest.bytes && sha256(bytes) === manifest.payload_sha256,
       'ARCHIVE_OBJECT_INTEGRITY_FAILURE', 500);
+    if(!forDeletion)await this.requireAncestors(manifest.ancestor_raw_refs);
     return {kind:'original',event:manifest.event,bytes,archive_revision:revision,
       payload_sha256:manifest.payload_sha256,total_bytes:manifest.bytes,selected_bytes:bytes.length};
   }
   async delete(rawRef:string,principal:string):Promise<{status:'deleted'}>{return this.deleteMany([rawRef],principal);}
+  async trashMany(rawRefs:string[],principal:string){
+    await this.deleteMany(rawRefs,principal,true);
+    return {status:'trashed' as const,recoverable:true,trash_refs:[...new Set(rawRefs)].map(ref=>digest(['manifest',principal,ref]))};
+  }
   private async ownerDeletionProof(ref:string,principal:string,previous?:OwnerDeletionProof):Promise<OwnerDeletionProof>{
     check(/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');
     const key=ref.slice(ref.indexOf(':')+1);
@@ -879,7 +929,7 @@ export class RawArchive implements OriginalArchive {
       }
       if(stored){
         const manifest=JSON.parse(Buffer.from(stored).toString()) as Manifest;
-        const record=await this.readRecordOwned(ref,principal,manifest.archive_revision,{proof_only:true});
+        const record=await this.readRecordOwned(ref,principal,manifest.archive_revision,{proof_only:true},true);
         check(record.kind==='original','ARCHIVE_MANIFEST_INVALID',500);return {kind:'original',hashes:[record.payload_sha256]};
       }
       if(namespace==='quarantine-manifests')return {kind:'missing',error:missing};
@@ -899,15 +949,51 @@ export class RawArchive implements OriginalArchive {
     if(ref.startsWith('l5-quarantine:'))return exists('quarantine-manifests',key);
     return await exists('manifests',key)||await exists('stream-revisions',digest([ref,1]));
   }
-  /** Exact owner-confirmed references only. Tombstones survive crashes; shared payloads survive other owners' deletion. */
-  async deleteMany(rawRefs:string[],principal:string):Promise<{status:'deleted'}>{
+  /** Exact owner-scoped references only. Tombstones survive crashes; shared payloads survive other owners' deletion. */
+  async deleteMany(rawRefs:string[],principal:string,trash=false):Promise<{status:'deleted'}>{
     return this.exclusively(async()=>{
       let previous=new Map<string,OwnerDeletionProof>();
       for(;;){
-        const proofs=new Map<string,OwnerDeletionProof>();for(const ref of new Set(rawRefs))proofs.set(ref,await this.ownerDeletionProof(ref,principal,previous.get(ref)));
+        const targets=new Set(rawRefs),descendants=new Set<string>();
+        if(!trash){
+          for(const ref of targets){
+            check(/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');
+            let intent:{principal_id:string;raw_ref?:string;cascade_refs?:string[]};
+            try{intent=JSON.parse(Buffer.from(await this.storage.read('owner-deletions',ref.slice(ref.indexOf(':')+1))).toString());}
+            catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+            check(intent.principal_id===principal&&(!intent.raw_ref||intent.raw_ref===ref),'RAW_ACCESS_DENIED',403);
+            check(intent.cascade_refs===undefined||Array.isArray(intent.cascade_refs),'OWNER_DELETE_INTENT_INVALID',500);
+            for(const child of intent.cascade_refs??[]){targets.add(child);descendants.add(child);}
+          }
+          for(const ref of await this.originalDescendants?.(principal,rawRefs)??[]){targets.add(ref);descendants.add(ref);}
+        }
+        const refs=[...targets],proofs=new Map<string,OwnerDeletionProof>();
+        for(const ref of refs)proofs.set(ref,await this.ownerDeletionProof(ref,principal,previous.get(ref)));
         const work=async()=>{
+          if(!trash)for(const ref of await this.originalDescendants?.(principal,rawRefs)??[])if(!targets.has(ref))return null;
           for(const [ref,proof] of proofs)if(await this.deletionProofAdvanced(ref,proof))return null;
-          return this.storage instanceof PosixStorage?sealOwnerDeletions(this.storage,()=>this.deleteManyOwned(rawRefs,principal,proofs)):this.deleteManyOwned(rawRefs,principal,proofs);
+          if(trash)for(const [ref,proof] of proofs){
+            const key=digest(['manifest',principal,ref]);
+            if(proof.kind==='intent'){
+              const saved=JSON.parse(Buffer.from(await this.storage.read('trash',key)).toString());
+              check(saved.principal_id===principal&&saved.raw_ref===ref,'TRASH_REFERENCE_INVALID',403);continue;
+            }
+            if(proof.kind==='missing')throw proof.error;
+            let source:unknown;
+            if(ref.startsWith('l5-quarantine:'))source=JSON.parse(Buffer.from(await this.storage.read('quarantine-manifests',ref.slice(14))).toString());
+            else {const event=await this.locateMetadata(ref,principal),record=await this.readRecordOwned(ref,principal,event.archive_revision,{proof_only:true});
+              source=record.kind==='original'?{event:record.event,archive_revision:record.archive_revision,payload_sha256:record.payload_sha256}:
+                {manifest:record.manifest,archive_revision:record.archive_revision};}
+            const hashes=proof.kind==='stream'?proof.snapshot.hashes:proof.hashes,objects=[];
+            for(const hash of new Set(hashes)){
+              const object=await this.storage.read('objects',hash);check(sha256(object)===hash,'ARCHIVE_OBJECT_INTEGRITY_FAILURE',500);
+              const objectKey=digest(['object',principal,hash]),saved=await this.storage.publish('trash',objectKey,object);
+              check(sha256(saved)===hash,'ARCHIVE_OBJECT_INTEGRITY_FAILURE',500);objects.push({hash,key:objectKey});
+            }
+            check(this.storage.replace,'TRASH_STORAGE_REQUIRED',503);
+            await this.storage.replace('trash',key,Buffer.from(canonical({schema:'paios.file-trash.v1',principal_id:principal,raw_ref:ref,source,objects})));
+          }
+          return this.storage instanceof PosixStorage?sealOwnerDeletions(this.storage,()=>this.deleteManyOwned(refs,principal,proofs,descendants)):this.deleteManyOwned(refs,principal,proofs,descendants);
         };
         const result=await (this.storage.withOriginalWrite?this.storage.withOriginalWrite(work):work());
         if(result)return result;
@@ -916,7 +1002,7 @@ export class RawArchive implements OriginalArchive {
       }
     });
   }
-  private async deleteManyOwned(rawRefs:string[],principal:string,proofs?:Map<string,OwnerDeletionProof>):Promise<{status:'deleted'}>{
+  private async deleteManyOwned(rawRefs:string[],principal:string,proofs?:Map<string,OwnerDeletionProof>,descendants:ReadonlySet<string>=new Set()):Promise<{status:'deleted'}>{
     check(this.storage.removeOriginals,'OWNER_DELETE_NOT_CONFIGURED',503);
     // A realtime yield may hold an uncommitted pack. Deletion retires that scan before changing its sources.
     await this.tierScan?.return(null);this.tierScan=undefined;this.tierNext=undefined;this.tierPage=undefined;this.tierPending=[];this.tierSettle=undefined;
@@ -939,20 +1025,28 @@ export class RawArchive implements OriginalArchive {
       const ref=this.captureRef(c);if(targets.has(ref))check(c.trusted.principal_id===principal,'RAW_ACCESS_DENIED',403);
       pending.push({key,ref,hash:input.object_hash as string});
     }
-    for(const ref of targets){check(/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');const key=ref.slice(ref.indexOf(':')+1);let intent:{principal_id:string;raw_ref?:string;objects:string[];derivations?:string[];records?:TierRecord[]};
+    for(const ref of targets){check(/^l5(?:-quarantine)?:[a-f0-9]{64}$/u.test(ref),'INVALID_RAW_REF');const key=ref.slice(ref.indexOf(':')+1);
+      const cascade=ref===rawRefs[0]&&descendants.size?rawRefs.filter(other=>other!==ref):[];
+      let intent:{principal_id:string;raw_ref?:string;objects:string[];derivations?:string[];records?:TierRecord[];cascade_refs?:string[]};
       try{intent=JSON.parse(Buffer.from(await this.storage.read('owner-deletions',key)).toString());}
       catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
         const proof=proofs?.get(ref);check(proof&&proof.kind!=='intent','OWNER_DELETE_PROOF_REQUIRED',500);
-        if(proof.kind==='missing'&&!pending.some(p=>p.ref===ref))throw proof.error;
+        if(proof.kind==='missing'&&!pending.some(p=>p.ref===ref)&&!descendants.has(ref))throw proof.error;
         const hashes=proof.kind==='missing'?[]:(proof.kind==='stream'?proof.snapshot.hashes:proof.hashes).slice();
         const final=ref.startsWith('l5:')?await this.storage.readFinal?.(ref):null;
         if(final)hashes.push(final.object_hash,...final.objects.map(o=>o.key),...final.retained_objects?.map(o=>o.key)??[]);
-        intent={principal_id:principal,raw_ref:ref,objects:[...new Set([...hashes,...pending.filter(p=>p.ref===ref).map(p=>p.hash)])]};
+        intent={principal_id:principal,raw_ref:ref,objects:[...new Set([...hashes,...pending.filter(p=>p.ref===ref).map(p=>p.hash)])],
+          ...(cascade.length?{cascade_refs:cascade}:{})};
         const bytes=Buffer.from(canonical(intent));
         const disk=this.storage;
         if(disk instanceof PosixStorage)await disk.publishIngressMeta('owner-deletions',key,bytes,()=>disk.revokeSessionReads(ref));
         else if(disk.publishIngressMeta)await disk.publishIngressMeta('owner-deletions',key,bytes);else await disk.publish('owner-deletions',key,bytes);}
       check(intent.principal_id===principal&&(!intent.raw_ref||intent.raw_ref===ref),'RAW_ACCESS_DENIED',403);
+      if(cascade.some(child=>!intent.cascade_refs?.includes(child))){
+        check(this.storage.replace,'OWNER_DELETE_INTENT_UPDATE_NOT_CONFIGURED',503);
+        intent={...intent,cascade_refs:[...new Set([...(intent.cascade_refs??[]),...cascade])]};
+        await this.storage.replace('owner-deletions',key,Buffer.from(canonical(intent)));
+      }
       if(this.storage instanceof PosixStorage)this.storage.revokeSessionReads(ref);
       const final=ref.startsWith('l5:')?await this.storage.readFinal?.(ref):null;
       const owned=[...derivations].filter(([,d])=>d.raw_ref===ref),derivedHashes=owned.flatMap(([,d])=>d.hashes);
@@ -1014,7 +1108,20 @@ export class RawArchive implements OriginalArchive {
       await this.storage.publishRestored(record.namespace,record.key,await this.storage.read(record.namespace,record.key));
     }
     for(const hash of preserved)objects.delete(hash);
-    remove.push(...[...objects].map(key=>({namespace:'objects',key})),...rawRefs.filter(ref=>ref.startsWith('l5:')).map(ref=>({namespace:'session-ends',key:ref.slice(3)})));
+    for(const ref of rawRefs.filter(ref=>ref.startsWith('l5:'))){
+      let source_metadata:unknown,trash:Record<string,unknown>;const key=digest(['manifest',principal,ref]);
+      try{
+        source_metadata=JSON.parse(Buffer.from(await this.storage.read('original-source-metadata',ref.slice(3))).toString());
+        trash=JSON.parse(Buffer.from(await this.storage.read('trash',key)).toString());
+      }catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+      check(trash.principal_id===principal&&trash.raw_ref===ref,'TRASH_REFERENCE_INVALID',403);
+      if(!Object.hasOwn(trash,'source_metadata')){
+        check(this.storage.replace,'TRASH_STORAGE_REQUIRED',503);
+        await this.storage.replace('trash',key,Buffer.from(canonical({...trash,source_metadata})));
+      }
+    }
+    remove.push(...[...objects].map(key=>({namespace:'objects',key})),...rawRefs.filter(ref=>ref.startsWith('l5:'))
+      .flatMap(ref=>['session-ends','original-source-metadata'].map(namespace=>({namespace,key:ref.slice(3)}))));
     const exclusive=remove.filter(record=>!sharedRecords.has(`${record.namespace}:${record.key}`));
     // Only the sources about to be deleted may lose their unfinished cold jobs.
     await (this.storage as PosixStorage).cold?.cancelPendingMultipart(exclusive);
@@ -1030,8 +1137,10 @@ export class RawArchive implements OriginalArchive {
     try{const m=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await this.storage.read('manifests',ref.slice(3)))) as Manifest;
       const {received_at:_received,...metadata}=m.event;
       check(m.event.principal_id===principal,'RAW_ACCESS_DENIED',403);
-      check(m.schema_version==='paios.archive.v1'&&m.fingerprint===m.archive_revision&&digest({event:metadata,payload_sha256:m.payload_sha256})===m.archive_revision&&
+      check(m.schema_version==='paios.archive.v1'&&m.fingerprint===m.archive_revision&&digest({event:metadata,payload_sha256:m.payload_sha256,
+        ...(m.ancestor_raw_refs===undefined?{}:{ancestor_raw_refs:m.ancestor_raw_refs})})===m.archive_revision&&
         ref===`l5:${digest({principal_id:principal,event_id:m.event.event_id})}`,'ARCHIVE_MANIFEST_INVALID',500);
+      await this.requireAncestors(m.ancestor_raw_refs);
       this.validateOriginalBytes(m);
       return {...m.event,raw_ref:ref,archive_revision:m.archive_revision,archive_status:'durable',payload_sha256:m.payload_sha256,bytes:m.bytes};}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
@@ -1128,7 +1237,11 @@ export class RawArchive implements OriginalArchive {
       }
       for(const key of await this.storage.list('owner-deletions')){
       const intent=JSON.parse(Buffer.from(await this.storage.read('owner-deletions',key)).toString());
-      await this.deleteManyOwned([intent.raw_ref??`l5:${key}`],intent.principal_id);
+      check(intent.cascade_refs===undefined||Array.isArray(intent.cascade_refs),'OWNER_DELETE_INTENT_INVALID',500);
+      const descendants=new Set<string>(intent.cascade_refs??[]),refs=[intent.raw_ref??`l5:${key}`,...descendants];
+      const proofs=new Map<string,OwnerDeletionProof>();
+      for(const ref of descendants)proofs.set(ref,await this.ownerDeletionProof(ref,intent.principal_id));
+      await this.deleteManyOwned(refs,intent.principal_id,proofs,descendants);
     }}));
     if(receipt.consumer_root){const labels=join(dirname(disk.root),'state','call-turns');let files:string[]=[];
     try{files=await fs.readdir(labels);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
@@ -1176,7 +1289,7 @@ export class RawArchive implements OriginalArchive {
       check(canonical(d.content.attachments ?? null) === canonical(attachments ?? null), 'EVIDENCE_ATTACHMENT_MISMATCH');
       const actualMetadata=Object.fromEntries(Object.keys(sourceMetadata).map(key=>[key,d[key as keyof ProcessedEvent]]));
       // Captured audio has no speaker at acquisition; owner-verified speech is attributed by processing, not by the source.
-      if(['owner_voice','owner_override'].includes(principalAttribution(d)??'')&&sourceMetadata.user_identity==='unknown')actualMetadata.user_identity='unknown';
+      if(principalAttribution(d)==='owner_voice'&&sourceMetadata.user_identity==='unknown')actualMetadata.user_identity='unknown';
       // Nor a place: a wake turn's request revision is located by its device's latest fix (the runtime's one per-device
       // authority), the only field it may add to the captured stream's source.
       if(d.processing.path_id==='ambient_wake_request'&&sourceMetadata.source.location===undefined&&d.source.location!==undefined){

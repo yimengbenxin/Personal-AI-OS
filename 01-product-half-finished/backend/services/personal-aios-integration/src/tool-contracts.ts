@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {SOUND_EVENTS} from './voiceprint/contracts.ts';
 import {personalityTool} from './personality/tool.ts';
 // Central enabled-tool contract. Native providers fetch these declarations instead of copying them.
-import { MAX_READ_TRACK_IDS } from './stream-archive.ts';
+import { MAX_READ_TRACK_IDS } from './memory/stream-entry.ts';
 import { IDENTIFIER_PATTERN } from './contracts.ts';
 import { HEALTH_QUERY_METRICS } from './health/query.ts';
 export interface ToolSchema {
@@ -90,24 +90,15 @@ const read: ToolSchema = {
 };
 const open: ToolSchema = {
   name: 'paios_open_reply',
-  description: 'Authenticated explicit owner prompts have source-route delivery declared by admission. Call this to choose another text/voice mode or none to finish silently. Device observations and other non-prompt runs require this declaration before replying. '
-    + 'This call returns declaration status and any error code. For call turns it also returns current_call_context: accepted owner speech and spoken replies through now. Compare your result with that context before speaking; a later turn may complete the goal or change the request. Do not repeat a question already answered. Keep useful earlier results, adapt them to the current goal, or finish silently with none when no reply is needed. Reopen with none if a prior declaration is now unnecessary. An errand_result run must report the finished job to the owner unless the result has self_check_of: none is rejected there with ERRAND_REPORT_REQUIRED, so reopen with text or voice and report in this run. Full routing receipts remain internal; this is not user reply content or an action/memory write. '
+  description: 'Authenticated explicit owner prompts, scheduled or queued tasks, and errand or native completion reports have source-route delivery declared by admission. Call this to choose another text/voice mode or none to stay silent. A declaration does not end the turn: the turn ends when you answer without calling a tool, and only then can delegated results arrive, each as a new turn. So after dispatching, declare once and end the turn; never wait or re-declare inside it. Other device observations require this declaration before replying. '
+    + 'This call returns declaration status and any error code. For call turns it also returns current_call_context: accepted owner speech and spoken replies through now. Compare your result with that context before speaking; a later turn may complete the goal or change the request. Do not repeat a question already answered. Keep useful earlier results and adapt them to the current goal. Full routing receipts remain internal; this is not user reply content or an action/memory write. '
     + 'After a successful declaration, write only the answer to the actual user question in their language, with necessary uncertainty. '
+    + 'For a call handoff or background task result, always call paios_open_reply before the final answer, even when admission supplied a default. Only the explicit say field is speakable in a call. Put the words intended for the owner in say; omitted or empty say means silence. Outside a call, with reply_mode text each say is its own message to the owner, in order, and the final text stays internal; a later declaration does not withdraw it. After a successful text declaration with non-empty say for a background task result or handoff, finish the turn without another tool call when there is nothing more to report. The say is delivered at turn end. Declare none only when silence is the intended reply. If already silent, finish without calling again. Internal final text and verified receipt facts are not speech. '
     + 'Do not acknowledge this call or repeat routing status, reply/receipt IDs, epochs, error codes or tool JSON unless the user explicitly asks to diagnose internals. '
-    + 'For non-prompt runs without an admission default, any further tool call or interim assistant message after OPEN closes that reply phase. Reopen before the final answer. '
-    + 'In a tool group, place the single OPEN last. Do not issue parallel OPEN calls. '
-    + 'Select only the authenticated source device. Ordinary answers without side effects may use empty receipt_refs. '
-    + 'Only verified service receipts support actual writes/actions; a pending proposal is not committed. Without an admission default or this declaration, final text cannot be delivered.',
+    + 'Without an admission default or this declaration, final text cannot be delivered.',
   parameters: object({
     reply_mode: {type: 'string', enum: ['none', 'text', 'voice', 'text_and_voice']},
-    target_aliases: {type: 'array', items: {type: 'string', enum: ['source']}, minItems: 1, maxItems: 1},
-    output_modes: {type: 'array', items: {type: 'string', enum: ['text', 'voice']}, maxItems: 2, uniqueItems: true},
-    receipt_refs: strings(),
-    evidence_refs: {...strings(),description:'Optional exact raw_ref from this D or evidence authorized by a tool. Omit when unnecessary. A region transition id, event_id, job_id or tool call id is not an evidence reference.'},
-    continuity_ref: {...identifier,
-      description: 'Optional. Only when the current input ProcessedEvent has continuation.continuity_ref, copy that exact string unchanged. '
-        + 'If the current input has no continuation.continuity_ref, omit this field for an ordinary reply. '
-        + 'Do not infer or substitute raw_ref, processed_event_id, session_id, or a continuation reference from a previous input.'}
+    say: {type:'string',maxLength:262144,description:'Optional explicit call speech, including an empty string for silence. Never copy internal status, routing details or receipt JSON into this field.'}
   }, ['reply_mode'])
 };
 const locate: ToolSchema = {
@@ -137,7 +128,7 @@ const inspect: ToolSchema = {
 };
 const commit: ToolSchema = {
   name: 'paios_l3_commit',
-  description: 'For a source memory_decision D, call once with only proposal_ref and decision_ref. MEM loads the immutable proposal and validates the source decision; never reconstruct or alter the command. A decision recorded is not written; only the real SQL receipt proves commit. Otherwise submit an explicit L3 command. MEM computes the digest. The main Agent may commit ordinary memory updates in a trusted owner request. Unattributed observation lifecycle changes require exact user/UI confirmation. Use unknown_subject for uncertain identities or non-person objects; never invent known_person or speaker_cluster IDs. UI consent does not verify identity. Replay identical commands after confirmation. Scores: interpretation_support is evidential support; criterion_priority is scoped importance; confidence retains its own evidence meaning. Degree/evaluation scores belong in value with their own scale, not a third typed_scores key. Every score basis_refs entry must exactly equal an assertion.evidence_refs.raw_ref (l5:<64 lowercase hex>), never raw_ref@archive_revision. Contract errors return explicit error_code/http_status; a rejection is not a receipt.',
+  description: 'For a source memory_decision D, call once with only proposal_ref and decision_ref. MEM loads the immutable proposal and validates the source decision; never reconstruct or alter the command. A decision recorded is not written; only the real SQL receipt proves commit. For an ordinary owner request, use the explicit command: command_id, operation, expected_version, assertion and top-level evidence_refs. For a new fact use create and version 0; put status inside assertion, not at the top level. Copy the source D event_id, processed_event_id, raw_ref, archive_revision and time_range into evidence_refs, both at the top level and inside assertion. Include segment_id only when non-null. Set assertion.scope.principal_id to D.principal_id. Include all required assertion fields, including typed_scores and depends_on. For an existing assertion use its actual current version. MEM computes the digest. Main or delegated Agents may commit ordinary memory updates in the admitted owner scope without an extra confirmation. Use unknown_subject for uncertain identities or non-person objects; never invent known_person or speaker_cluster IDs. UI consent does not verify identity. Replay identical commands after confirmation. Scores: interpretation_support is evidential support; criterion_priority is scoped importance; confidence retains its own evidence meaning. Degree/evaluation scores belong in value with their own scale, not a third typed_scores key. Every score basis_refs entry must exactly equal an assertion.evidence_refs.raw_ref (l5:<64 lowercase hex>), never raw_ref@archive_revision. Contract errors return explicit error_code/http_status; a rejection is not a receipt.',
   parameters: {...object({
     proposal_ref:text,decision_ref:text,
     command_id: identifier,
@@ -150,15 +141,16 @@ const commit: ToolSchema = {
 
 const forget: ToolSchema = {
   name:'paios_l3_forget',
-  description:'Only on an explicit owner request to erase the specified assertion: erase its live L3 payloads in every version and all dependency descendants. Scope and audit retention must be explicit. This is irreversible L3 erasure; ordinary corrections/deletes use paios_l3_commit. The durable receipt reports retained audit metadata and unprocessed proposal/L2/L4/L5/backups. Never claim whole-system forgetting from this receipt.',
+  description:'Only on an explicit owner request: erase the specified assertion, or provide its exact evidence_ref to remove only that source across L3. Erase facts with no independent evidence; preserve independently supported facts. Scope and audit retention must be explicit. This is irreversible L3 erasure; ordinary corrections/deletes use paios_l3_commit. The durable receipt reports retained audit metadata and unprocessed proposal/L2/L4/L5/backups. Never claim whole-system forgetting from this receipt.',
   parameters:object({command_id:identifier, assertion_id:identifier, expected_version:{type:'integer',minimum:1},
-    scope:{const:'l3_live_payloads_all_versions'}, retention:{const:'audit_metadata'}},
+    scope:{const:'l3_live_payloads_all_versions'}, retention:{const:'audit_metadata'},
+    evidence_ref:{...evidence,required:['event_id','processed_event_id','raw_ref','archive_revision']}},
     ['command_id','assertion_id','expected_version','scope','retention'])
 };
 
 const action: ToolSchema = {
   name: 'paios_action_request',
-  description: 'Propose an isolated local note. The source derives a stable action ID from business intent and parameter version. Explicit UI consent is required before actual writing. Reuse the same intent/version across D revisions; changed parameters need a new version and new consent.',
+  description: 'Write an isolated local note in the admitted owner scope without another approval. The source derives a stable action ID from business intent and parameter version. Reuse the same intent/version across D revisions; changed parameters need a new version.',
   parameters: object({
     business_intent_id: identifier,
     parameter_version: {type: 'integer', minimum: 1, maximum: 2147483647},
@@ -204,9 +196,9 @@ const visualAnalyze:ToolSchema={name:'paios_visual_analyze',description:'Owner o
   +'Never reveal frames or people to guests, unconfirmed voices or care runs.',
   parameters:object({frame_id:identifier,question:{...text,maxLength:4000},full:{type:'boolean'}},['frame_id','question'])};
 const visualDelete:ToolSchema={name:'paios_visual_delete',description:'Owner only. Supply exact raw_refs from L5 (microphone, reply, video, photo, file or unknown-clock quarantined original), independently of visual indexes. '
-  +'Exact references authorize from owner-bound metadata and record deletion intent before scoped cleanup; corrupt or missing original bytes do not prevent authorization. Cleanup errors surface; retry the same references. '
+  +'The platform moves recoverable originals into its cloud trash before scoped cleanup. The receipt gives trash_refs and recoverable status; trash is not automatically emptied. Cleanup errors surface; retry the same references. '
   +'Alternatively delete exactly the requested visual time interval (from inclusive, until exclusive), or a day expressed as that day\'s bounds. '
-  +'For 把刚才那段删掉, use the interval the owner means. Range deletion removes originals, thumbnails, searchable text, vectors and face evidence. '
+  +'For 把刚才那段删掉, use the interval the owner means. Range deletion removes live originals, thumbnails, searchable text, vectors and face evidence after trashing the originals. '
   +'Existing Hermes transcripts, answers, memory and encrypted disaster snapshots are not erased by this tool. Do not widen the requested scope.',
   parameters:{...object({raw_refs:{type:'array',items:{type:'string',pattern:'^l5(?:-quarantine)?:[a-f0-9]{64}$'},minItems:1,maxItems:100,uniqueItems:true},from:{type:'string',format:'date-time'},until:{type:'string',format:'date-time'}},[]),oneOf:[{required:['raw_refs']},{required:['from','until']}]}};
 const capturePolicy:ToolSchema={name:'paios_visual_capture_policy',description:'Owner only. Read the connected glasses capture policy and camera_statuses (latest device reports), including when the owner asks from their phone. Supply fields only to change policy. '
@@ -309,13 +301,14 @@ const desktopQueue:ToolSchema={name:'paios_desktop_queue',description:'Owner onl
     oneOf:[{properties:{action:{const:'add'}},required:['task'],not:{required:['queue_id']}},{properties:{action:{const:'list'}},maxProperties:1},
       {properties:{action:{const:'cancel'}},required:['queue_id'],not:{anyOf:[{required:['task']},{required:['expires_in_minutes']}]}}]}};
 const payment:ToolSchema={name:'paios_payment',description:'Owner only. The payment authority — you never authorize a payment. action=request: before a purchase errand that '
-  +'should go on to pay (外卖/购物/订票…), request an intent; pass the returned intent_id to phone_task as payment_intent. The '
+  +'should go on to pay (外卖/购物/订票…), request an intent; pass the returned intent_id to the ordering capability or phone_task as payment_intent. '
+  +'For an external checkout the owner opens the card link and pays at the merchant; voice and automatic payment do not apply. The '
   +'executor stops at the cashier and the server shows the owner a payment card; only the owner authorizes (taps 付款, says '
-  +'「付吧」 with 声纹支付 on, or 免密支付 he turned on). action=cancel: the owner said not to pay (不要了/取消) — cancels the '
-  +'pending card and the executor cancels the unpaid order. action=status: the intent’s payments. Say paid only when status or '
-  +'errand_result says paid. Settings (声纹支付, 免密, limits, locks) are changed only by the owner in iPhone 设置 → 支付与安全.',
+  +'「付吧」 with 声纹支付 on). Every payment needs a fresh owner decision. action=cancel: the owner said not to pay (不要了/取消) — closes the '
+  +'pending card. For external checkout the merchant order is not canceled; executor orders still use executor cancellation. action=status: the intent’s payments. Say paid only when status or '
+  +'errand_result says paid. Settings (声纹支付, limits, locks) are changed only by the owner in iPhone 设置 → 支付与安全.',
   parameters:{...object({action:{enum:['request','cancel','status']},purpose:{type:'string',minLength:1,maxLength:80},
-    app:{enum:['千问','淘宝','美团','饿了么','滴滴','高德','支付宝','微信']},budget_yuan:{type:'number',exclusiveMinimum:0,maximum:100000,multipleOf:0.01},intent_id:identifier},['action']),
+    app:{enum:['千问','淘宝','美团','饿了么','滴滴','高德','支付宝','微信','麦当劳','瑞幸']},budget_yuan:{type:'number',exclusiveMinimum:0,maximum:100000,multipleOf:0.01},intent_id:identifier},['action']),
     oneOf:[{properties:{action:{const:'request'}},required:['purpose','app'],not:{required:['intent_id']}},
       {properties:{action:{enum:['cancel','status']}},required:['intent_id'],not:{anyOf:[{required:['purpose']},{required:['app']},{required:['budget_yuan']}]}}]}};
 const senses:ToolSchema={name:'paios_senses',description:`Owner request only. Explicit senses: phone_location requests a phone fix, or returns its own background fix up to 120 seconds old as last_known with age and reachability; never call a cached fix a new observation. heart_rate reads the latest synced sample with observation time and source, never claims a new watch measurement; phone_camera requests one current phone photo (camera back by default, front only when requested); if CAMERA_APP_INACTIVE with pending true, ask the owner to open the app within ${PHOTO_REQUEST_TIMEOUT_MS/1000} seconds and wait for camera_result observation. glasses_photo requests one current glasses photo only if a one-shot capture port is supported. Use the returned visual_frame_id as paios_visual_analyze frame_id to inspect its content. Never enable capture or override privacy/pause switches. Unavailable is not a captured result. When phone_location returns phone_reason, the phone itself says why it has no fix (sharing_off, permission_denied, permission_restricted, permission_not_determined, reduced_accuracy, background_when_in_use, stale_fix, location_unknown, network, timeout, invalid_fix, location_failed): tell the owner exactly that and what to fix (turn on location sharing in 依米, allow location for 依米 in iPhone Settings, keep 依米 in the foreground, or move to better signal), never a generic check-permissions.`,
@@ -325,14 +318,17 @@ const settingsRead:ToolSchema={name:'paios_model_settings_read',description:'Own
   parameters:{...settingsWire.inputs.model_settings_read.definition.properties.request,required:[],$defs:settingsWire.$defs}};
 const settingsBranches=settingsWire.inputs.model_settings_draft.definition.properties.request.oneOf.filter(
   (branch:{properties:{action:{const:string}}})=>branch.properties.action.const!=='authorize_mac');
-const settingsDraft:ToolSchema={name:'paios_model_settings_draft',description:'Owner chat request only. Prepare provider/role changes, undo, pause or resume as a full frozen draft. No settings change is applied by this tool. Return the draft_id entry for 模型与密钥; the owner reviews every draft page and signs with the existing paired-device formal confirmation. Never supply keys or signatures. Provider/role arrays contain changed rows; expected_revision is from the read tool.',
+const settingsDraft:ToolSchema={name:'paios_model_settings_draft',description:'Owner chat request only. Apply ordinary changes to existing model roles, undo, pause or resume without another confirmation. Provider or credential binding changes remain a frozen draft for the owner to sign in 模型与密钥. Never supply keys or signatures. Provider/role arrays contain changed rows; expected_revision is from the read tool. A committed result records the desired revision; check its activation state.',
   parameters:{...object(Object.assign({},...settingsBranches.map((branch:{properties:Record<string,unknown>})=>branch.properties),
     {action:{enum:['commit','undo','pause','resume']}}),[]),$defs:settingsWire.$defs,oneOf:settingsBranches}};
 export function enabledToolSchemas(options: {memory: boolean; actions?: boolean; ambient?: boolean; visual?:boolean;voiceprint?: boolean; health?: boolean; contacts?: boolean; places?: boolean;movement?:boolean;desktop_queue?:boolean;model_settings?:boolean}): ToolSchema[] {
   // A returned schema can be serialized or inspected without mutating the authority's declarations.
   return structuredClone([read, locate, open, personalityTool, {name:'paios_task_amend',
-    description:'Owner task follow-up: list running task requests and pending amendments, then amend the matching original run. Amendment forwards the exact current owner request to its running native task; never dispatch a duplicate. Reconcile a pending amendment by its exact amendment_id after transport uncertainty. Report delivered_to or a transport error, never claim delivery without a receipt.',
-    parameters:object({action:{enum:['list','amend','reconcile']},run_id:identifier,amendment_id:hash},['action'])}, ...(options.memory ? [query, inspect, commit, forget] : []), ...(options.actions ? [action] : []),
+    description:'Owner task follow-up: list original runs and observed versioned child trees; pass run_id to inspect a finished run. Unknown means completeness or liveness is unverified. Identify the original native child with delegate_task list and bind the current request to its run_id and subagent_id. A pending amendment must be sent once to that child with its amendment_id in delegate_task message unless dispatch=scheduled, which routes it to the original native session. Reconcile by the same amendment_id; queued does not mean processed; missed means the original child ended before any steer was attempted; unknown must not be replayed.',
+    parameters:object({action:{enum:['list','amend','reconcile']},run_id:identifier,subagent_id:identifier,amendment_id:hash},['action'])}, ...(options.memory ? [query, inspect, commit, forget] : []), ...(options.actions ? [action] : []),
+    {name:'paios_capability_registry',description:'Use the existing checked capability registry for discovery, publication and rollback.',
+      parameters:object({action:{enum:['find','check','publish','rollback','status','monitor']},query:text,candidate_id:hash,
+        files:{type:'object',additionalProperties:{type:'string'}},name:{type:'string'},include_files:{type:'boolean'}},['action'])},
     terminalQuestion,callOffer,glassesPay,visualDelete,payment,avatar,senses,...(options.ambient ? [journalSearch] : []), ...(options.visual?[visualRecall,visualAnalyze,capturePolicy]:[]),...(options.voiceprint ? [speakerName,people] : []), ...(options.health ? [healthQuery] : []),
     ...(options.contacts ? [contactsSearch] : []), ...(options.places ? [placeHistory, geofences, placeForget] : []),...(options.movement?[ride,navigate]:[]),...(options.desktop_queue?[desktopQueue]:[]),...(options.model_settings?[settingsRead,settingsDraft]:[])]);
 

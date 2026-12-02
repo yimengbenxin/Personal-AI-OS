@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import {readFileSync} from 'node:fs';
 const nativeVersionFixtures=JSON.parse(readFileSync(new URL('./fixtures/native-final-response/native-run-version-fixtures.json',import.meta.url),'utf8'));
 import test from 'node:test';
@@ -7,7 +8,6 @@ import {spawn} from 'node:child_process';
 import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {setTimeout as delay} from 'node:timers/promises';
 import {sha256} from '../src/contracts.ts';
 test('native CLI controlled text result/ACK and original App observation complete before normal SIGTERM lock cleanup',async t=>{
   const dir=await fs.mkdtemp(join(tmpdir(),'paios-close-cli-'));let completed=false,creates=0,modelInput='';
@@ -30,10 +30,10 @@ test('native CLI controlled text result/ACK and original App observation complet
   await Promise.race([ready.promise,exited.promise.then(()=>{throw new Error(output);})]);const base=`http://127.0.0.1:${address.port}`;
   async function call(path:string,body?:unknown,key=token){const response=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});return {status:response.status,body:await response.json() as any};}
   const sent=await call('/v1/prompts',{session_id:'session',event_id:'text-normal',captured_at:'2026-10-03T00:00:00.000Z',text:'original controlled text'});assert.equal(sent.status,202);const d=sent.body.processed_event;
-  let bound=false;for(let i=0;i<200;i++){const event=await call(`/v1/events/${d.processed_event_id}?session_id=session`);if(event.body.admission.run_id){bound=true;break;}await delay(10);}assert.equal(bound,true);assert.equal(creates,1);assert.equal(JSON.parse(modelInput).processed_event_id,d.processed_event_id);
-  const context={schema:'hermes.run.v2',profile_home:join(dir,'native-profile'),run_id:'controlled-run',session_id:'session',tool_call_id:'controlled-open'};assert.equal((await call('/internal/hermes/tools/paios_open_reply',{context,args:{reply_mode:'text',target_aliases:['source'],output_modes:['text']}},internal)).status,200);completed=true;
+  let bound=false;await waitForCondition(async()=>{const event=await call(`/v1/events/${d.processed_event_id}?session_id=session`);return bound=!!event.body.admission.run_id;});assert.equal(bound,true);assert.equal(creates,1);assert.equal(JSON.parse(modelInput).processed_event_id,d.processed_event_id);
+  const context={schema:'hermes.run.v2',profile_home:join(dir,'native-profile'),run_id:'controlled-run',session_id:'session',tool_call_id:'controlled-open'};assert.equal((await call('/internal/hermes/tools/paios_open_reply',{context,args:{reply_mode:'text'}},internal)).status,200);completed=true;
   const path=`/v1/events/${d.processed_event_id}/result?session_id=session`;let result:any;
-  for(let i=0;i<200;i++){const response=await call(path);if(response.body.result?.reply_text==='controlled final reply'){result=response.body;break;}await delay(10);}assert.ok(result,output);assert.equal(result.result.run_status,'completed');const chunk=result.chunks[0];assert.ok(chunk);
+  await waitForCondition(async()=>{const response=await call(path);if(response.body.result?.reply_text==='controlled final reply')result=response.body;return !!result;});assert.ok(result,output);assert.equal(result.result.run_status,'completed');const chunk=result.chunks[0];assert.ok(chunk);
   const ack=await call(path.replace('/result?','/ack?'),{output_id:chunk.output_id,reply_id:chunk.reply_id,reply_epoch:chunk.reply_epoch,target_device_id:chunk.target_device_id,route_version:chunk.route_version,highest_contiguous_seq:chunk.seq,status:'rendered',observed_at:'2026-10-03T00:00:01.000Z'});assert.equal(ack.status,200);assert.equal((await call(path)).body.result.delivery_status,'rendered');
   const original='{\n "application": "fixture", "value": 2\n}\n';const app=await call('/v1/observations',{session_id:'session',event_id:'app-normal',captured_at:'2026-10-03T00:00:00.000Z',app_event_json:original});assert.equal(app.status,202);assert.equal(app.body.processed_event.processing.path_id,'direct_app');assert.equal(app.body.processed_event.user_identity,'unknown');
   assert.equal(child.exitCode,null);child.kill('SIGTERM');assert.equal(await exited.promise,0,output);await assert.rejects(fs.readFile(config.lock_file),{code:'ENOENT'});

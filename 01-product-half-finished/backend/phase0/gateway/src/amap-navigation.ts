@@ -126,14 +126,11 @@ export function createAmapNavigation(options: {keyFile: string; fetch?: typeof f
       const body = await request('/v5/place/text', {keywords: query, page_size: '5',
         ...(near ? {location: location(near)} : {})});
       if (!Array.isArray(body.pois)) providerFailed('INVALID_RESPONSE', 'Missing AMap pois');
+      // The provider's relevance order is kept: a nearer homonym is not a better match.
       const places = body.pois.map(poi => {
         if (!poi || typeof poi.name !== 'string' || !poi.name.length) providerFailed('INVALID_RESPONSE', 'Invalid AMap poi.name');
         return {name: poi.name, ...(typeof poi.address === 'string' && poi.address ? {address: poi.address} : {}), ...point(poi.location)};
       });
-      if (near) {
-        const distance = (p: Point) => (p.lat-near.lat)**2 + ((p.lng-near.lng)*Math.cos(near.lat*Math.PI/180))**2;
-        places.sort((a, b) => distance(a)-distance(b));
-      }
       return places.slice(0, 5);
     },
     async plan(origin, destination, mode) {

@@ -17,7 +17,7 @@ export async function committedCount(storage:StoragePort){
 // Explicit HTTP boundary backed by an isolated local directory for cold lifecycle fixtures.
 export async function webdav(t:import('node:test').TestContext,root:string){
  const {createServer}=await import('node:http'),{promises:fs}=await import('node:fs'),{join}=await import('node:path');
- const directory=join(root,'cold'),password_file=join(root,'webdav-password'),state={corrupt:false,unavailable:false,reads:0,
+ const directory=join(root,'cold'),password_file=join(root,'webdav-password'),state={corrupt:false,unavailable:false,reads:0,gets:[] as string[],
    uploaded:0,onUpload:undefined as (()=>void)|undefined};
  await fs.mkdir(directory,{recursive:true});await fs.writeFile(password_file,'fixture-password');
  const server=createServer(async(req,res)=>{
@@ -29,7 +29,7 @@ export async function webdav(t:import('node:test').TestContext,root:string){
    if(req.method==='PUT'){const parts:Buffer[]=[];for await(const part of req){parts.push(part);state.uploaded+=part.length;state.onUpload?.();}
      await fs.writeFile(path,Buffer.concat(parts));res.writeHead(201).end();return;}
    if(req.method==='DELETE'){await fs.unlink(path).catch(e=>{if(e.code!=='ENOENT')throw e;});res.writeHead(204).end();return;}
-   state.reads++;let bytes=await fs.readFile(path);if(state.corrupt){bytes=Buffer.from(bytes);bytes[bytes.length-1]=bytes[bytes.length-1]!^1;}
+   state.reads++;state.gets.push(`${ref} ${req.headers.range??'full'}`);let bytes=await fs.readFile(path);if(state.corrupt){bytes=Buffer.from(bytes);bytes[bytes.length-1]=bytes[bytes.length-1]!^1;}
    const range=/^bytes=(\d+)-(\d+)$/u.exec(req.headers.range??'');
    if(range){const start=Number(range[1]),end=Number(range[2]);res.writeHead(206,{'Content-Range':`bytes ${start}-${end}/${bytes.length}`}).end(bytes.subarray(start,end+1));}
    else res.writeHead(200).end(bytes);

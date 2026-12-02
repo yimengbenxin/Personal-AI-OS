@@ -22,10 +22,18 @@
       "network": {
         "egress": []
       },
+      "send_applications": ["com.tencent.xinWeChat"],
       "scopes": [
         "owner"
       ],
       "tools": {
+        "wechat_open": {
+          "effect": "workspace",
+          "task_type": "wechat_open",
+          "retry": "allowed",
+          "check_with": "wechat_read_recent",
+          "context_inject": ["context", "idempotency_key"]
+        },
         "wechat_send_text": {
           "effect": "send",
           "target": "$.recipient",
@@ -137,6 +145,7 @@
         "workshop_run": null,
         "adapter_modules": [
           "server/server.py",
+          "server/application.py",
           "server/copies.py"
         ]
       }

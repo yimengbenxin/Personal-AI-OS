@@ -47,14 +47,21 @@ test('operator import CLI reads keys only from stdin and exports redacted projec
   try{
     const master=join(directory,'master.key');writeFileSync(master,Buffer.alloc(32,5),{mode:0o600});
     const cli=new URL('../../../../../deploy/cloud/model-settings-project.ts',import.meta.url);
+    const snapshot=loadModelSettingsImport(fixture);
+    snapshot.providers.push({id:'legacy-voice',display_name:'Voice',wire_protocol:'dashscope_realtime',
+      base_url:'wss://dashscope.aliyuncs.com/api-ws/v1/realtime',credential_ref:'dashscope',region:'cn-beijing'});
+    snapshot.roles.push({id:'voice.frontend',profile:'owner',provider_ref:'legacy-voice',model_id:'voice-model',
+      parameters:{voice:'Tina',extra_body:{dialect:'nested-audio',transcription_model:'asr'}},ordered_fallbacks:[],activation_boundary:'brain_idle'});
+    snapshot.roles.push({...snapshot.roles.at(-1)!,id:'call.qwen'});
+    const importFile=join(directory,'legacy-voice.json');writeFileSync(importFile,JSON.stringify(snapshot));
     const result=spawnSync(process.execPath,[cli.pathname,'--directory',join(directory,'db'),'--master',master,
       '--environment','staging-fixture','--output',join(directory,'output'),'--profile','owner','--revision','1',
-      '--group','brain','--import',fixture.pathname,'--keys-stdin'],{encoding:'utf8',
+      '--group','brain','--import',importFile,'--keys-stdin'],{encoding:'utf8',
       input:JSON.stringify({deepseek:'fake-deepseek-key',opencode:'fake-opencode-key',siliconflow:'fake-siliconflow-key',dashscope:'fake-dashscope-key'})});
     assert.equal(result.status,0,result.stderr);
     assert.ok(!result.stdout.includes('fake-')&&!result.stderr.includes('fake-'));
     assert.equal(JSON.parse(result.stdout).published,false);
-    const revision=join(directory,'output/revisions-v2/1/owner.json');
+    const revision=join(directory,'output/revisions-v5/1/owner.json');
     assert.throws(()=>statSync(join(directory,'output/revisions/1/owner.json')),
       'N16 leaves the N15 immutable namespace for the actual N15 reader');
     assert.equal(statSync(revision).mode&0o777,0o400);
@@ -71,6 +78,19 @@ test('authority projections preserve imported native facts and prepare immutable
     for(const [profile,group] of [['owner','brain'],['workshop','build'],['builder','build']] as const){
       const projection=projectModelSettings(authority,profile,1,group);
       const config=structuredClone(projection.config) as Record<string,any>;
+      for(const role of snapshot.roles.filter(role=>role.profile===profile&&role.inherit_from)){
+        const row=role.id==='cron'?config.cron:role.id==='build.repair'?config.workshop.repair:
+          config.auxiliary[role.id==='call.intent'?'call_intent':role.id.slice(10)];
+        if(!row)continue;
+        const field=role.id==='cron'||role.id==='build.repair'?'fallback_providers':'fallback_chain';
+        assert.deepEqual(row[field].map(({provider,model}:{provider:string;model:string})=>({provider,model})),
+          config.fallback_providers.map(({provider,model}:{provider:string;model:string})=>({provider,model})));
+        const original=role.id==='cron'?expected[profile].cron:role.id==='build.repair'?expected[profile].workshop.repair:
+          expected[profile].auxiliary[role.id==='call.intent'?'call_intent':role.id.slice(10)];
+        row[field]=original[field];
+        assert.deepEqual(authority.resolve('production',profile,role.id,1).parameters,role.parameters);
+        for(const value of [row,original]){delete value.context_length;delete value.extra_body;delete value.request_overrides;}
+      }
       const scrub=(value:any):any=>Array.isArray(value)?value.map(scrub):value&&typeof value==='object'?
         Object.fromEntries(Object.entries(value).filter(([key])=>key!=='key_env').map(([key,item])=>[key,scrub(item)])):value;
       assert.deepEqual(scrub(config),expected[profile]);

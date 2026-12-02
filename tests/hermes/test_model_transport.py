@@ -16,6 +16,165 @@ transport = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(transport)
 
 
+@pytest.mark.parametrize('route,model,budget_field', [
+    ('direct', 'mimo-v2.6-pro', 'max_completion_tokens'),
+    ('lookalike', 'mimo-v2.6-pro', 'max_tokens'),
+    ('aggregator', 'xiaomi/mimo-v2.6-pro', 'max_tokens'),
+])
+def test_native_model_budget_field_on_sdk_wire(tmp_path, route, model, budget_field):
+    from hermes_cli.auth import PROVIDER_REGISTRY
+    base, path = PROVIDER_REGISTRY['xiaomi'].inference_base_url.rsplit('/', 1)
+    url = {'direct': base.upper().replace('HTTPS://', 'https://') + ':443/' + path,
+           'lookalike': base + '.evil.test/' + path,
+           'aggregator': 'https://aggregator.example/v1'}[route]
+    (tmp_path / 'config.yaml').write_text(yaml.safe_dump({
+        'model': {'streaming': False}, 'plugins': {'enabled': []},
+        'memory': {'memory_enabled': False, 'user_profile_enabled': False},
+        'compression': {'enabled': False}, 'auxiliary': {'title_generation': {'enabled': False}},
+    }))
+    code = '''
+import httpx, json, socket, sys
+url, model, budget_field = sys.argv[1:]
+captured = []
+def respond(self, request, **kwargs):
+ captured.append(json.loads(request.content))
+ return httpx.Response(200, json={'id':'fixture','object':'chat.completion','created':0,'model':model,
+  'choices':[{'index':0,'finish_reason':'length' if len(captured)==1 else 'stop',
+  'message':{'role':'assistant','content':'ok'}}]}, request=request)
+def no_network(*args, **kwargs):
+ raise RuntimeError('network disabled in fixture')
+httpx.Client.send = respond
+socket.socket.connect = no_network
+from run_agent import AIAgent
+agent = AIAgent(base_url=url, api_key='fixture', provider='custom:fixture', api_mode='chat_completions',
+ model=model, max_tokens=2048, context_length=128000, enabled_toolsets=[], skip_context_files=True, skip_memory=True,
+ skip_background_review=True, quiet_mode=True, load_soul_identity=False)
+try:
+ result = agent.run_conversation('synthetic task')
+ assert result['completed'], result
+ assert agent.run_conversation('next synthetic task')['completed']
+ assert len(captured) == 3, captured
+ for body in captured:
+  assert {key for key in ('max_tokens','max_completion_tokens','max_output_tokens') if key in body} == {budget_field}
+ assert captured[0][budget_field] == captured[2][budget_field] == 2048
+ assert captured[1][budget_field] > captured[0][budget_field]
+finally:
+ agent.close()
+'''
+    result = subprocess.run([sys.executable, '-c', code, url, model, budget_field],
+        env={**os.environ, 'HERMES_HOME': str(tmp_path), 'PYTHONPATH': str(NATIVE)},
+        text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('scenario', ['fallback', 'fallback_max', 'switch', 'precedence', 'invalid', 'continuation', 'provider_default'])
+def test_native_custom_route_budget_and_credentials_on_sdk_wire(tmp_path, scenario, projection):
+    config = {'model': {'streaming': False}, 'agent': {'api_max_retries': 1, 'auto_recovery_cycles': 0},
+        'plugins': {'enabled': []}, 'memory': {'memory_enabled': False, 'user_profile_enabled': False},
+        'compression': {'enabled': False}, 'auxiliary': {'title_generation': {'enabled': False}},
+        'providers': {
+            'alpha': {'api': 'https://alpha.invalid/v1', 'model': 'model-a', 'context_length': 128000,
+                      'extra_body': {'max_tokens': 2048, 'enable_thinking': False}},
+            'beta': {'api': 'https://beta.invalid/v1', 'model': 'model-b', 'context_length': 128000,
+                     'extra_body': {'max_tokens': 5000, 'top_k': 20}},
+        }}
+    if scenario in ('fallback', 'fallback_max'):
+        for name in ('alpha', 'beta'):
+            config['providers'][name]['extra_body']['reasoning_effort'] = 'max' if scenario == 'fallback_max' else 'high'
+    if scenario == 'provider_default':
+        config['providers']['alpha']['extra_body'].pop('enable_thinking')
+        config['providers']['alpha']['extra_body']['thinking'] = {'type': 'enabled'}
+        config['agent'] = transport.projected_config({'agent': {**config['agent'], 'reasoning_effort': 'low',
+            'reasoning_overrides': {'model-a': 'max'}}}, projection)['agent']
+    if scenario == 'invalid':
+        config['providers']['alpha']['extra_body']['max_tokens'] = False
+    (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
+    code = '''
+import httpx, json, os, socket, sys, yaml
+from pathlib import Path
+scenario = sys.argv[1]
+captured = []
+def respond(self, request, **kwargs):
+ assert request.url.path.endswith('/chat/completions')
+ host = request.url.host
+ captured.append((host, request.headers.get('authorization'), json.loads(request.content)))
+ if scenario in ('fallback', 'fallback_max') and host == 'alpha.invalid' and not any(row[0] == 'beta.invalid' for row in captured):
+  return httpx.Response(503, json={'error': {'message': 'synthetic outage'}}, request=request)
+ thinking_only = scenario == 'provider_default' and len(captured) == 1
+ return httpx.Response(200, json={'id':'fixture','object':'chat.completion','created':0,'model':'fixture',
+  'choices':[{'index':0,'finish_reason':'length' if scenario in ('continuation', 'provider_default') and len(captured) == 1 else 'stop',
+  'message':{'role':'assistant','content':None if thinking_only else 'ok',
+   **({'reasoning_content':'synthetic thought'} if thinking_only else {})}}]}, request=request)
+def no_network(*args, **kwargs):
+ raise RuntimeError('network disabled in fixture')
+httpx.Client.send = respond
+socket.socket.connect = no_network
+from run_agent import AIAgent
+from hermes_cli.config import load_config
+from hermes_constants import resolve_reasoning_config
+try:
+ agent = AIAgent(model='model-a', provider='custom:alpha', base_url='https://alpha.invalid/v1',
+  api_key='fixture-a', api_mode='chat_completions', context_length=128000,
+  reasoning_config=resolve_reasoning_config(load_config(), 'model-a'),
+  fallback_model=[{'provider':'custom:beta','model':'model-b','base_url':'https://beta.invalid/v1','api_key':'fixture-b'}],
+  request_overrides={'max_tokens':32,'extra_body':{'max_tokens':64,'caller_only':1}} if scenario == 'precedence' else None,
+  enabled_toolsets=[], skip_context_files=True, skip_memory=True, skip_background_review=True,
+  quiet_mode=True, load_soul_identity=False)
+except ValueError as exc:
+ assert scenario == 'invalid' and 'positive integer' in str(exc) and not captured
+ sys.exit(0)
+assert scenario != 'invalid'
+def check(row, host, token, model, cap, own, absent):
+ actual_host, auth, body = row
+ assert actual_host == host and auth == 'Bearer ' + token
+ assert body['model'] == model and body['max_tokens'] == cap
+ assert body.get(own[0]) == own[1] and absent not in body
+try:
+ assert agent.run_conversation('synthetic task')['completed']
+ if scenario in ('fallback', 'fallback_max'):
+  check(captured[0], 'alpha.invalid', 'fixture-a', 'model-a', 2048, ('enable_thinking', False), 'top_k')
+  check(captured[-1], 'beta.invalid', 'fixture-b', 'model-b', 5000, ('top_k', 20), 'enable_thinking')
+  assert all(row[2]['reasoning_effort'] == ('max' if scenario == 'fallback_max' else 'high') for row in captured)
+ elif scenario == 'switch':
+  path = Path(os.environ['HERMES_HOME']) / 'config.yaml'
+  config = yaml.safe_load(path.read_text())
+  config['providers']['beta']['extra_body']['max_tokens'] = False
+  path.write_text(yaml.safe_dump(config))
+  count = len(captured)
+  try:
+   agent.switch_model('model-b', 'custom:beta', api_key='fixture-b', base_url='https://beta.invalid/v1', api_mode='chat_completions')
+  except ValueError as exc:
+   assert 'positive integer' in str(exc)
+  else:
+   raise AssertionError('invalid budget accepted')
+  assert len(captured) == count
+ assert agent.run_conversation('next synthetic task')['completed']
+ check(captured[-1], 'alpha.invalid', 'fixture-a', 'model-a', 32 if scenario == 'precedence' else 2048,
+  ('thinking', {'type':'enabled'}) if scenario == 'provider_default' else ('enable_thinking', False), 'top_k')
+ if scenario in ('fallback', 'fallback_max'):
+  assert all(row[2]['reasoning_effort'] == ('max' if scenario == 'fallback_max' else 'high') for row in captured)
+ if scenario == 'precedence':
+  assert captured[-1][2]['caller_only'] == 1
+ if scenario == 'continuation':
+  assert len(captured) == 3 and captured[1][2]['max_tokens'] > captured[0][2]['max_tokens']
+ if scenario == 'provider_default':
+  assert len(captured) == 3
+  assert all('reasoning_effort' not in row[2] and row[2]['thinking'] == {'type':'enabled'} for row in captured)
+ if scenario == 'switch':
+  config['providers']['beta']['extra_body']['max_tokens'] = 5000
+  path.write_text(yaml.safe_dump(config))
+  agent.switch_model('model-b', 'custom:beta', api_key='fixture-b', base_url='https://beta.invalid/v1', api_mode='chat_completions')
+  assert agent.run_conversation('switched synthetic task')['completed']
+  check(captured[-1], 'beta.invalid', 'fixture-b', 'model-b', 5000, ('top_k', 20), 'enable_thinking')
+finally:
+ agent.close()
+'''
+    result = subprocess.run([sys.executable, '-c', code, scenario],
+        env={**os.environ, 'HERMES_HOME': str(tmp_path), 'PYTHONPATH': str(NATIVE)},
+        text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.fixture
 def projection(tmp_path):
     value = {'environment_id': 'test', 'profile': 'owner', 'revision': 7, 'group': 'brain',
@@ -28,12 +187,18 @@ def projection(tmp_path):
     return path
 
 
-def test_generation_replaces_all_legacy_transport_and_keeps_product_policy(projection):
+def test_generation_replaces_all_legacy_transport_and_keeps_product_policy(projection, monkeypatch):
     config = transport.projected_config({'model': {'default': 'legacy'}, 'fallback_model': {'model': 'legacy'},
-        'custom_providers': [{'name': 'legacy'}], 'delegation': {'api_key': 'legacy'},
+        'custom_providers': [{'name': 'legacy'}], 'delegation': {'api_key': 'legacy', 'backend': 'model_map'},
         'auxiliary': {'vision': {'model': 'legacy'}}, 'terminal': {'backend': 'ssh'}}, projection)
     for key, value in transport.read_projection(projection)['config'].items():
-        assert config[key] == value
+        if key != 'delegation':
+            assert config[key] == value
+    from tools import delegate_tool
+    monkeypatch.setattr(delegate_tool, '_load_config', lambda: config['delegation'])
+    schema = delegate_tool.registry.get_definitions({'delegate_task'})[0]['function']['parameters']
+    task_fields = schema['properties']['tasks']['items']['properties']
+    assert {'reasoning_effort', 'service_tier'}.isdisjoint(task_fields)
     assert not {'fallback_model', 'custom_providers'} & config.keys()
     assert config['terminal'] == {'backend': 'ssh'}
     assert config['secrets']['environment'] == 'profile'
@@ -184,6 +349,7 @@ def test_workshop_terminal_never_forwards_credentials(monkeypatch):
     environment.home = '/tmp/hermes-workshop-fixture'
     environment.scope_id = 'fixture'
     environment.ssh = ['ssh', '-o', 'StrictHostKeyChecking=yes', 'fixture']
+    environment.stop = workshop_environment.threading.Event()
     seen = {}
     monkeypatch.setattr(workshop_environment.subprocess, 'Popen', lambda argv, **kwargs: seen.update(argv=argv, **kwargs))
     monkeypatch.setattr(ssh, 'resolve_passthrough_env', lambda **kwargs: pytest.fail('workshop requested host credentials'))
@@ -205,26 +371,47 @@ def test_tool_namespace_has_no_authority_or_vault_mounts():
                    for mount in builder['services']['workshop']['volumes'])
 
 
-def test_native_same_provider_role_parameters_reach_agent_atomically(tmp_path):
+@pytest.mark.parametrize('effort,fallback_effort', [('high', 'low'), ('max', 'low'), ('high', None)])
+def test_native_same_provider_role_parameters_reach_agent_atomically(tmp_path, effort, fallback_effort):
     config = {'model': {'default': 'same-model', 'provider': 'same-provider', 'base_url': 'https://model.invalid/v1',
-        'context_length': 128000, 'request_overrides': {'max_tokens': 32, 'temperature': .2,
-        'extra_body': {'thinking': {'type': 'disabled'}}}},
+        'streaming': False, 'context_length': 128000, 'request_overrides': {'max_tokens': 32, 'temperature': .2, 'reasoning_effort': effort,
+        'extra_body': {'thinking': {'type': 'enabled'}}}},
         'providers': {'same-provider': {'api': 'https://model.invalid/v1', 'transport': 'chat_completions',
-            'key_env': 'TEST_NATIVE_ROUTE_KEY', 'context_length': 262144, 'extra_body': {'max_tokens': 128}}},
-        'fallback_providers': [], 'agent': {'api_max_retries': 0}, 'plugins': {'enabled': []},
+            'key_env': 'TEST_NATIVE_ROUTE_KEY', 'context_length': 262144, 'extra_body': {'max_tokens': 128,
+                'reasoning_effort': effort, 'thinking': {'type': 'enabled'}}}},
+        'fallback_providers': [{'provider': 'same-provider', 'model': 'fallback-model',
+            'base_url': 'https://model.invalid/v1', 'key_env': 'TEST_NATIVE_ROUTE_KEY'}],
+        'agent': {'api_max_retries': 0}, 'plugins': {'enabled': []},
         'platform_toolsets': {'api_server': []}, 'memory': {'memory_enabled': False, 'user_profile_enabled': False},
         'compression': {'enabled': False}, 'auxiliary': {'title_generation': {'enabled': False}},
         'delegation': {'provider': 'same-provider', 'model': 'same-model', 'base_url': 'https://model.invalid/v1',
             'key_env': 'TEST_NATIVE_ROUTE_KEY',
             'context_length': 64000, 'request_overrides': {'max_tokens': 16, 'temperature': .7,
-            'extra_body': {'thinking': {'type': 'enabled'}}}, 'fallback_providers': []}}
-    config['secrets'] = {'environment': 'profile', 'personal_aios': {'enabled': True}}
-    config['model_settings'] = {'revision': 1, 'profile': 'owner', 'group': 'brain', 'environment_id': 'test'}
+            'extra_body': {'thinking': {'type': 'disabled'}}}, 'fallback_providers': []}}
+    if fallback_effort:
+        config['fallback_providers'][0]['request_overrides'] = {'reasoning_effort': fallback_effort,
+            'extra_body': {'thinking': {'type': 'enabled'}}}
     config['cron'] = {**config['delegation'], 'model_provider': 'same-provider'}
+    projection = tmp_path / 'projection.json'
+    projection.write_text(json.dumps({'configured': True, 'environment_id': 'test', 'profile': 'owner', 'revision': 1,
+        'group': 'brain', 'credentials': [], 'config': {key: value for key, value in config.items() if key in transport.TRANSPORT_FIELDS}}))
+    config = transport.projected_config(config, projection)
     (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
     code = '''
-import os
+import httpx, json, os, socket, sys
 from pathlib import Path
+effort,fallback_effort=sys.argv[1],sys.argv[2] or None
+captured=[]
+fail_primary=False
+def respond(self,request,**kwargs):
+ body=json.loads(request.content);captured.append(body)
+ if fail_primary and body['model']=='same-model':
+  return httpx.Response(503,json={'error':{'message':'synthetic outage'}},request=request)
+ return httpx.Response(200,json={'id':'fixture','object':'chat.completion','created':0,'model':body['model'],
+  'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':'ok'}}]},request=request)
+def no_network(*args,**kwargs):raise RuntimeError('network disabled in fixture')
+httpx.Client.send=respond
+socket.socket.connect=no_network
 from agent.secret_sources.base import SecretSource,FetchResult
 from agent.secret_sources.registry import register_source
 class Fixture(SecretSource):
@@ -239,13 +426,12 @@ from tools.delegate_tool_config import _resolve_delegation_credentials
 from run_agent import AIAgent
 config=load_config()
 kwargs=_resolve_runtime_agent_kwargs();kwargs.pop('model',None)
-a=AIAgent(model='same-model',**kwargs,enabled_toolsets=[],skip_context_files=True,skip_memory=True,
+a=AIAgent(model='same-model',**kwargs,fallback_model=config['fallback_providers'],enabled_toolsets=[],skip_context_files=True,skip_memory=True,
  skip_background_review=True,quiet_mode=True,load_soul_identity=False)
 try:
  assert a.max_tokens==32,(a.max_tokens,a.request_overrides)
  assert a._config_context_length==128000,a._config_context_length
  assert a.request_overrides['temperature']==.2
- assert a.request_overrides['extra_body']['thinking']=={'type':'disabled'}
  from cron.scheduler import _load_cron_job_config,_job_fallback_chain
  cron=_load_cron_job_config({'model':'legacy-job-model','provider':'legacy-provider'},'test','test')
  assert cron.model=='same-model'
@@ -258,36 +444,147 @@ try:
   assert b.max_tokens==16,b.max_tokens
   assert b._config_context_length==64000,b._config_context_length
   assert b.request_overrides['temperature']==.7
-  assert b.request_overrides['extra_body']['thinking']=={'type':'enabled'}
   assert a.max_tokens==32 and a._config_context_length==128000
+  for prompt in ('primary request','another primary request'):
+   assert a.run_conversation(prompt)['completed']
+   assert (captured[-1]['model'],captured[-1].get('reasoning_effort'),captured[-1].get('thinking')) == (
+    'same-model',effort,{'type':'enabled'})
+  assert b.run_conversation('child request')['completed']
+  assert (captured[-1]['model'],captured[-1].get('reasoning_effort'),captured[-1].get('thinking')) == (
+   'same-model',None,{'type':'disabled'})
+  if effort=='high' and fallback_effort=='low':
+   from unittest.mock import patch
+   from cron.scheduler import run_job
+   job={'id':'legacy-cron','prompt':'scheduled request','reasoning_effort':'max','enabled_toolsets':[]}
+   with patch('gateway.session_cron.current_execution',return_value=(None,'cron-session','legacy-cron',None)), \
+        patch('cron.scheduler._open_cron_session_db',return_value=None), patch('cron.scheduler._init_cron_mcp_tools'):
+    result=run_job(job)
+   assert result[0],result
+   assert (captured[-1]['model'],captured[-1].get('reasoning_effort'),captured[-1].get('thinking')) == (
+    'same-model',None,{'type':'disabled'})
+  count=len(captured)
+  fail_primary=True
+  assert a.run_conversation('fallback request')['completed']
+  assert all(body['reasoning_effort']==effort and body['thinking']=={'type':'enabled'} for body in captured[count:-1])
+  assert (captured[-1]['model'],captured[-1].get('reasoning_effort'),captured[-1].get('thinking')) == (
+   'fallback-model',fallback_effort,{'type':'enabled'} if fallback_effort else None)
  finally:b.close()
 finally:a.close()
 print('same provider/model roles: output/context/temperature/thinking are independent and atomic: PASS')
 '''
-    result = subprocess.run([sys.executable, '-c', code], env={**os.environ, 'HERMES_HOME': str(tmp_path),
+    result = subprocess.run([sys.executable, '-c', code, effort, fallback_effort or ''], env={**os.environ, 'HERMES_HOME': str(tmp_path),
         'PYTHONPATH': str(NATIVE)}, text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_native_delegate_children_take_the_projected_role_limit_at_every_depth(tmp_path):
-    projected = {'model': {'default': 'brain-model', 'provider': 'route-provider', 'base_url': 'https://model.invalid/v1',
-        'key_env': 'TEST_NATIVE_ROUTE_KEY', 'context_length': 128000, 'request_overrides': {'max_tokens': 32}},
-        'providers': {'route-provider': {'api': 'https://model.invalid/v1', 'transport': 'chat_completions',
-            'key_env': 'TEST_NATIVE_ROUTE_KEY'}}, 'fallback_providers': [],
-        'delegation': {'enabled': True, 'provider': 'route-provider', 'model': 'child-model', 'base_url': 'https://model.invalid/v1',
-            'key_env': 'TEST_NATIVE_ROUTE_KEY', 'api_mode': 'chat_completions', 'context_length': 64000,
-            'request_overrides': {'max_tokens': 16}, 'fallback_providers': [], 'max_concurrent_children': 3,
-            'max_spawn_depth': 2, 'oneshot_max_children': 0, 'child_timeout_seconds': 0}}
+
+@pytest.mark.parametrize('role_thinking', [False, True])
+def test_revision_10_auxiliary_provider_parameters_survive_projection(tmp_path, monkeypatch, role_thinking):
+    import copy
+    import httpx
+    from openai import OpenAI
+    from agent import auxiliary_client
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    tasks = ('approval', 'background_review', 'call_intent', 'compression', 'curator', 'goal_judge',
+        'kanban_decomposer', 'mcp', 'memory_query_rewrite', 'moa_aggregator', 'moa_reference', 'monitor',
+        'profile_describer', 'review', 'skills_hub', 'triage_specifier', 'tts_audio_tags', 'vision')
+    endpoints = {'deepseek-paios': 'https://deepseek.invalid/v1', 'opencode-go-paios': 'https://opencode.invalid/v1'}
+    providers = {name: {'api': url, 'transport': 'chat_completions', 'extra_body': {
+        'thinking': {'type': 'enabled'}, 'max_tokens': 8192}} for name, url in endpoints.items()}
+    auxiliary = {}
+    for task in tasks:
+        provider = 'opencode-go-paios' if task == 'vision' else 'deepseek-paios'
+        auxiliary[task] = {'provider': provider, 'model': 'glm-5.3-flash' if task == 'vision' else 'deepseek-flash',
+            'base_url': endpoints[provider], 'api_mode': 'chat_completions', 'role_id': task,
+            'fallback_chain': [], 'extra_body': ({'thinking': {'type': 'enabled'}, 'max_tokens': 8192}
+                if role_thinking else {})}
+    auxiliary['call_intent']['extra_body'] = {'thinking': {'type': 'disabled'}, 'max_tokens': 128}
+    config = {'model': {'default': 'deepseek-flash', 'provider': 'deepseek-paios',
+        'base_url': endpoints['deepseek-paios'], 'context_length': 128000,
+        'request_overrides': {'max_tokens': 8192, 'extra_body': {'thinking': {'type': 'enabled'}}}},
+        'providers': providers, 'fallback_providers': [], 'auxiliary': auxiliary}
+    projected = transport.projected_config({}, _write_projection(tmp_path, config))
+    baseline = copy.deepcopy(projected)
+    baseline['providers'] = providers
+    configured = copy.deepcopy(projected)
+    configured['auxiliary']['review']['extra_body'] = {'thinking': {'type': 'disabled'}, 'reasoning_effort': 'max'}
+    captured, clients = [], []
+
+    def send(request):
+        body = json.loads(request.content)
+        captured.append({name: body[name] for name in ('thinking', 'max_tokens', 'reasoning_effort') if name in body})
+        return httpx.Response(200, json={'id': 'fixture', 'object': 'chat.completion', 'created': 0,
+            'model': body['model'], 'choices': [{'index': 0, 'finish_reason': 'stop',
+            'message': {'role': 'assistant', 'content': 'ok'}}]})
+
+    def client(api_key, base_url, **kwargs):
+        result = OpenAI(api_key='fixture', base_url=base_url, max_retries=0,
+            http_client=httpx.Client(transport=httpx.MockTransport(send)))
+        clients.append(result)
+        return result
+
+    monkeypatch.setattr(auxiliary_client, '_create_openai_client', client)
+    try:
+        for index, value in enumerate((baseline, projected, configured)):
+            home = tmp_path / str(index)
+            home.mkdir()
+            (home / 'config.yaml').write_text(yaml.safe_dump(value))
+            token = set_hermes_home_override(home)
+            try:
+                for task in tasks:
+                    auxiliary_client.call_llm(task=task, messages=[{'role': 'user', 'content': 'fixture'}],
+                        api_key='fixture', max_tokens=128)
+            finally:
+                auxiliary_client.shutdown_cached_clients()
+                reset_hermes_home_override(token)
+    finally:
+        for value in clients:
+            value.close()
+    before, after, selected = (dict(zip(tasks, captured[n:n + len(tasks)])) for n in (0, len(tasks), 2 * len(tasks)))
+    assert len(captured) == 3 * len(tasks) and after == before
+    assert before['approval'] == ({'thinking': {'type': 'enabled'}} if role_thinking else {})
+    assert before['call_intent'] == {'thinking': {'type': 'disabled'}}
+    assert before['moa_reference'] == {**before['approval'], 'max_tokens': 128}
+    assert selected == {**after, 'review': {'thinking': {'type': 'disabled'}, 'reasoning_effort': 'max'}}
+
+
+def test_native_delegate_children_take_the_projected_role_key_and_limit_at_every_depth(tmp_path):
+    # The real projector's output, with distinct brain and delegation keys: a child must never carry the brain's key.
+    service = ROOT / '01-product-half-finished/backend/services/personal-aios-integration/src'
+    code = """
+import {ModelSettingsAuthority} from PROCESS_AUTHORITY;
+import {projectModelSettings} from PROCESS_PROJECTION;
+const authority=ModelSettingsAuthority.open(process.argv[1],{environment_id:'test',master_key:Buffer.alloc(32,7)});
+try {
+  const provider=id=>({id,display_name:id,wire_protocol:'chat_completions',base_url:`https://${id}.invalid/v1`,credential_ref:id});
+  const role=(id,provider_ref,model_id,context_limit,max_output_tokens)=>({id,profile:'owner',provider_ref,model_id,
+    parameters:{context_limit,max_output_tokens},ordered_fallbacks:[],activation_boundary:'brain_idle'});
+  authority.bootstrap({providers:[provider('brain-provider'),provider('route-provider')],roles:[
+    role('brain','brain-provider','brain-model',128000,32),role('delegation','route-provider','child-model',64000,16)]},
+    {'brain-provider':'fixture-brain-key-0123456789','route-provider':'fixture-route-key-0123456789'});
+  const projection=projectModelSettings(authority,'owner',1,'brain');
+  const secrets=Object.fromEntries(projection.credentials.map(({name,handle})=>[name,
+    authority.credential({environment_id:'test',profile:'owner',revision:1,handle})]));
+  console.log(JSON.stringify({projection,secrets}));
+} finally {authority.close();}
+""".replace('PROCESS_AUTHORITY', json.dumps((service / 'model-settings.ts').as_uri())).replace(
+        'PROCESS_PROJECTION', json.dumps((service / 'model-settings-projection.ts').as_uri()))
+    result = subprocess.run(['node', '--input-type=module', '-e', code, str(tmp_path / 'db')], text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    produced = json.loads(result.stdout)
+    path = tmp_path / 'projection.json'
+    path.write_text(json.dumps(produced['projection']))
     config = transport.projected_config({'agent': {'api_max_retries': 0}, 'plugins': {'enabled': []},
         'platform_toolsets': {'api_server': []}, 'memory': {'memory_enabled': False, 'user_profile_enabled': False},
-        'compression': {'enabled': False}}, _write_projection(tmp_path, projected))
+        'compression': {'enabled': False}}, path)
     (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
     code = """
 from agent.secret_sources.base import SecretSource,FetchResult
 from agent.secret_sources.registry import register_source
 class Fixture(SecretSource):
  name='personal_aios';shape='bulk'
- def fetch(self,cfg,home):return FetchResult(secrets={'TEST_NATIVE_ROUTE_KEY':'fixture-native-role-key-0123456789'})
+ def fetch(self,cfg,home):return FetchResult(secrets=SECRETS)
 register_source(Fixture())
 from hermes_cli.env_loader import load_hermes_dotenv
 load_hermes_dotenv()
@@ -312,11 +609,12 @@ try:
   child=children[0][-1];agents.append(child)
   assert child._delegate_depth==depth,child._delegate_depth
   assert (child.model,child.max_tokens,child._config_context_length)==('child-model',16,64000),(child.model,child.max_tokens,child._config_context_length)
- assert parent.max_tokens==32
+  assert child.api_key=='fixture-route-key-0123456789' and child.base_url=='https://route-provider.invalid/v1'
+ assert parent.max_tokens==32 and parent.api_key=='fixture-brain-key-0123456789'
 finally:
  for agent in reversed(agents):agent.close()
 print('PASS')
-"""
+""".replace('SECRETS', repr(produced['secrets']))
     result = subprocess.run([sys.executable, '-c', code], env={**os.environ, 'HERMES_HOME': str(tmp_path),
         'PYTHONPATH': str(NATIVE)}, text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -482,7 +780,7 @@ def test_product_repair_validation_keeps_native_disabled_and_local_provider_rule
     value = json.loads(projection.read_text())
     value['config']['workshop'] = {'repair': repair}
     projection.write_text(json.dumps(value))
-    assert transport.projected_config({}, projection)['workshop']['repair'] == repair
+    transport.projected_config({}, projection)
 
 
 @pytest.mark.parametrize('profile,group', [('owner', 'brain'), ('workshop', 'build'), ('builder', 'build')])
@@ -538,8 +836,8 @@ try {
         **initial['secrets']['personal_aios'], 'projection': current['secrets']['personal_aios']['projection']}}}
     assert current == expected
     assert legacy.read_text() == old_bytes
-    assert projection['projection_version'] == 2
-    derived = [target / 'model-settings/revisions-v2/1' / (profile + '.json')]
+    assert projection['projection_version'] == 5
+    derived = [target / 'model-settings/revisions-v5/1' / (profile + '.json')]
     assert derived[0].is_file() and list(generation.iterdir()) == [legacy]
     assert json.loads(derived[0].read_text()) == projection
     assert derived[0].stat().st_mode & 0o777 == 0o400

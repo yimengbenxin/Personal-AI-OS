@@ -5,7 +5,7 @@ import {pathToFileURL} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {createRequire} from 'node:module';
 import {check} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
-import {ColdStorage,type ColdConfig} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/cold-storage.ts';
+import {ColdStorage,type ColdConfig} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/memory/cold-entry.ts';
 import {readColdConfig} from './staging_snapshot_l5.ts';
 const {getLoadablePath}=createRequire(new URL('../../01-product-half-finished/backend/services/personal-aios-integration/package.json',import.meta.url))('sqlite-vec');
 

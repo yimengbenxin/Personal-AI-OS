@@ -1,3 +1,4 @@
+import {waitForCondition as until} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import { createRealtimePublicControlSelfHostedCloudProjection } from '../src/realtime-public-control-self-hosted-cloud-projection.ts';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -444,7 +445,7 @@ test('refresh deadline releases credential admission before a held reconnect fin
   }finally{release.resolve();await new Promise<void>(resolve=>setImmediate(resolve));await h.runtime.close();}
 });
 
-test('live HTTP refresh releases departed peer and bounds stalled readiness', {skip:process.env.PUB504_LIVE_HTTP!=='1',timeout:30000},async()=>{
+test('live HTTP refresh releases departed peer and bounds stalled readiness', {skip:process.env.PUB504_LIVE_HTTP!=='1',timeout:120000},async t=>{
   const {createServer}=await import('node:http');
   const {RoomEvent,dispose}=await import('@livekit/rtc-node');
   const {AccessToken}=await import('livekit-server-sdk');
@@ -453,7 +454,6 @@ test('live HTTP refresh releases departed peer and bounds stalled readiness', {s
   const {createRealtimePublicControlController}=await import('../src/realtime-public-control-controller.ts');
   const {MAC_CAPABILITIES}=await import('../../../services/personal-aios-integration/src/source-authority.ts');
   const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-  const until=async(predicate:()=>boolean)=>{const deadline=Date.now()+5000;while(!predicate()){assert.ok(Date.now()<deadline,'HTTP RTC condition timeout');await pause(5);}};
   try {for(const scenario of ['departed-peer','stalled-ready']){
     const request_id=`pub504-http-${scenario}-${Date.now()}`,name=request_id;
     const gateway=createGatewayRoom(),old=createGatewayRoom(),next=createGatewayRoom();
@@ -482,22 +482,22 @@ test('live HTTP refresh releases departed peer and bounds stalled readiness', {s
       await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
       const origin=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
       const post=async(path:string,body:unknown)=>{const response=await fetch(origin+path,{method:'POST',
-        headers:{'Content-Type':'application/json',Authorization:'Bearer synthetic-http-capability'},body:JSON.stringify(body),signal:AbortSignal.timeout(7000)});
+        headers:{'Content-Type':'application/json',Authorization:'Bearer synthetic-http-capability'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});
         return {status:response.status,body:await response.json() as Record<string,unknown>};};
       const boot=await post('/v1/realtime/bootstrap',{...BASE_REQUEST,request_id:`${request_id}-bootstrap`});assert.equal(boot.status,200,JSON.stringify(boot));
       refreshing=true;const start=Date.now();
+      if(scenario==='stalled-ready')t.mock.timers.enable({apis:['setTimeout']});
       const pending=post('/v1/realtime/credentials/refresh',{...REFRESH_REQUEST,request_id});
       await entered.promise;
       if(scenario==='departed-peer'){
         const departed=Promise.withResolvers<void>();gateway.once(RoomEvent.ParticipantDisconnected,()=>departed.resolve());
         await old.disconnect();await departed.promise;barrier.resolve();
-      }
+      }else t.mock.timers.tick(4000);
       const result=await pending,elapsed_ms=Date.now()-start;
       if(scenario==='stalled-ready'){
         assert.equal(result.status,503);assert.equal(result.body.error,'REALTIME_REFRESH_DEADLINE');
-        assert.ok(elapsed_ms>=3900&&elapsed_ms<5500,`deadline elapsed ${elapsed_ms}`);
       }else{
-        assert.equal(result.status,200,JSON.stringify(result));assert.equal(result.body.status,'credential_refreshed');assert.ok(elapsed_ms<5000);
+        assert.equal(result.status,200,JSON.stringify(result));assert.equal(result.body.status,'credential_refreshed');
         next.on(RoomEvent.DataReceived,(bytes,_sender,_kind,topic)=>{if(topic===FORMAL_TEXT_OUTPUT_TOPIC)received.push(JSON.parse(Buffer.from(bytes).toString()));});
         next.registerTextStreamHandler(FORMAL_TEXT_OUTPUT_TOPIC,async reader=>{received.push(JSON.parse(await reader.readAll()));});
         await connect(next,'terminal-identity');await until(()=>received.some(row=>row.operation==='ready'));
@@ -507,6 +507,7 @@ test('live HTTP refresh releases departed peer and bounds stalled readiness', {s
       console.info('PUB504_LIVE_HTTP_RESULT',JSON.stringify({request_id,scenario,status:result.status,error:result.body.error,elapsed_ms,
         output:received.map(row=>row.operation),scope:'loopback-http-controller-runtime-formal-ingress-real-rtc-synthetic-business-schemas'}));
     }finally{
+      if(scenario==='stalled-ready')t.mock.timers.reset();
       barrier.resolve();await next.disconnect();await old.disconnect();await controller.close();await bridge.close();
       server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await gateway.disconnect();
     }

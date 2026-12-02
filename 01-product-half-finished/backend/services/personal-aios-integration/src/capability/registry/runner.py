@@ -16,7 +16,7 @@ if not SDK.is_dir():
     SDK = HERE.parents[6] / 'capability'
 
 
-def run(package, command, requests, fixtures=None, dependencies=None):
+def run(package, command, requests, fixtures=None, dependencies=None, secret_canaries=None):
     for name in fixtures or {}:
         if Path(name).is_absolute() or any(part in ('..', '.') for part in name.split('/')):
             raise ValueError('fixture_path_invalid: files keys must be relative to /work (sample-a.pdf); tool args may use /work/sample-a.pdf')
@@ -26,7 +26,9 @@ def run(package, command, requests, fixtures=None, dependencies=None):
         launch = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
                   '--kill-child', '--mount-proc', sys.executable, '-B', str(HERE / 'isolate.py'), str(package),
                   str(scratch), str(SDK), json.dumps(command)]
-        if dependencies:
+        if secret_canaries:
+            launch.extend([str(dependencies) if dependencies else '', json.dumps(secret_canaries)])
+        elif dependencies:
             launch.append(str(dependencies))
         process = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
@@ -111,6 +113,9 @@ def check(package, dependencies=None, native_validation=True):
     if contract.get('version') != 1 or not contract.get('cases') or len(contract['cases']) > 32:
         raise ValueError('contract_cases_required')
     server = json.loads((package / 'mcp.json').read_text())['mcpServers'][cap['runtime']['server']]
+    canaries = {secret['name']: ('sk-synthetic_canary_3141592653589793' if index % 2 == 0
+                                  else 'synthetic_credential_2718281828459045')
+                for index, secret in enumerate(cap['secrets'])}
     evidence = {'success': True, 'cases': [], 'errors': []}
     for implementation, entry in [('fake', cap['staging']['fake']), ('server', server)]:
         command = [entry['command'], *entry['args']]
@@ -121,11 +126,14 @@ def check(package, dependencies=None, native_validation=True):
                       'clientInfo': {'name': 'registration', 'version': '1'}}),
                     {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, request(2, 'tools/list'),
                     request(3, 'tools/call', {'name': case['tool'], 'arguments': case.get('args', {})})]
-            messages, audit, code = run(package, command, rows, case.get('files'), dependencies)
+            messages, audit, code = run(package, command, rows, case.get('files'), dependencies, canaries)
             by_id = {row.get('id'): row for row in messages if 'id' in row}
             result = by_id.get(3, {}).get('result')
             if not isinstance(result, dict):
                 raise ValueError('mcp_tool_result_invalid')
+            if any(secret in json.dumps(result) for secret in canaries.values()):
+                evidence['errors'].append(implementation + ':contract_credential_canary_leaked')
+                continue
             evidence['cases'].append(dict(implementation=implementation, tool=case['tool'], args=case.get('args', {}),
                                           result=result, writes=audit['writes'], network=audit['network']))
             listed = by_id.get(2, {}).get('result', {}).get('tools', [])
@@ -149,7 +157,7 @@ def check(package, dependencies=None, native_validation=True):
                 evidence['errors'].append(implementation + ':assertion:' + ','.join(mismatches) +
                     ':status=' + json.dumps(body.get('status')) + ':unknowns=' + json.dumps(body.get('unknowns')))
     # A separate regression script must pass in the same isolated filesystem/network.
-    _, audit, code = run(package, ['python3', '/package/scripts/test.py'], [], dependencies=dependencies)
+    _, audit, code = run(package, ['python3', '/package/scripts/test.py'], [], dependencies=dependencies, secret_canaries=canaries)
     if code or audit['network']:
         evidence['errors'].append('regression_failed')
     evidence['success'] = not evidence['errors']

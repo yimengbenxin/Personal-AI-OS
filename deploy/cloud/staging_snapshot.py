@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+import release_checks
 from staging_snapshot_stack import Stack, WRITERS
 from staging_snapshot_transfer import encrypt, night, retain, local_time, transfer
 
@@ -89,7 +90,8 @@ def capture(settings, daytime=False, bwlimit=244, stop_seconds=DAYTIME_STOP_SECO
                     stack.tools(['python3', '/opt/paios/deploy/cloud/staging_snapshot_data.py', 'copy'], work,
                                 [(stack.volume('hermes-home'), '/source/home:ro'),
                                  (stack.volume('owner-data'), '/source/owner:ro'),
-                                 (stack.volume('errands'), '/source/errands:ro')])
+                                 (stack.volume('errands'), '/source/errands:ro'),
+                                 (stack.volume('core-profile'), '/source/profile:ro')])
                     stack.home_config(work)
                     if raw:
                         stack.l5(work, 'export', as_of)
@@ -132,6 +134,7 @@ def capture(settings, daytime=False, bwlimit=244, stop_seconds=DAYTIME_STOP_SECO
                     finally:
                         signal.signal(signal.SIGTERM, previous)
                         signal.signal(signal.SIGALRM, previous_alarm)
+            release_checks.wait_health(stack.run)
             stamp = datetime.fromisoformat(as_of.replace('Z', '+00:00')).strftime('%Y%m%dT%H%M%SZ')
             snapshot = spool / ('snapshot-' + stamp + '.age')
             encrypt(work, snapshot, settings['recipient_file'])
@@ -145,7 +148,7 @@ def capture(settings, daytime=False, bwlimit=244, stop_seconds=DAYTIME_STOP_SECO
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['capture', 'restore', 'retain'])
+    parser.add_argument('command', choices=['capture', 'restore', 'rehearse', 'retain'])
     parser.add_argument('--settings', type=Path, required=True)
     parser.add_argument('--snapshot', type=Path)
     parser.add_argument('--replace-staging', action='store_true')
@@ -167,6 +170,12 @@ def main():
     expected = 'production' if args.command == 'capture' else 'staging'
     if settings['role'] != expected:
         raise ValueError('This operation is restricted to the configured host role: ' + expected)
+    if args.command == 'rehearse':
+        from staging_snapshot_restore import rehearse
+        if not args.snapshot:
+            parser.error('rehearse requires --snapshot')
+        rehearse(settings, args.settings, args.snapshot)
+        return
     lock = Path(settings['lock'])
     with lock.open('a') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)

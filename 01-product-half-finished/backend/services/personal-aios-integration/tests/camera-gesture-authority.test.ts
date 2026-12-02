@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -64,6 +65,41 @@ test('choice cards bind option ids, reject ambiguous choices and retain their or
     {card: {...card,options:[{id:'shop-a',label:'同名店',lines:['实付 ¥20']},{id:'shop-b',label:'同名店',lines:['实付 ¥18'],recommended:true}]},
       session:'owner-session',owner:false,text:'就选第2项：同名店',answer:'shop-b'});
 });
+test('authenticated phone and Mac choices share pending-card authority and cannot borrow a different owner or connection',async()=>{
+  const cards=new TerminalCards(()=>100000);
+  for(const device_type of ['phone','mac']){
+    const device={...source,device_type,device_id:device_type,capabilities:['display','chat_ui']} as RegisteredDevice;
+    cards.connect(device,'owner-session');
+    const issue=()=>cards.issue(device,[{id:'allow',label:'允许',lines:[]},{id:'deny',label:'拒绝',lines:[]}],'owner-session');
+    const card=issue(),gesture={card_id:card.card_id,kind:'tap' as const,answer:'allow'};
+    let consumed=0;const submit=async(value:{owner:boolean;answer:string;session:string})=>{consumed++;assert.equal(value.owner,true);assert.equal(value.answer,'allow');assert.equal(value.session,'owner-session');};
+    await assert.rejects(cards.answer({...device,principal_id:'foreign'},gesture,submit),/CARD_REQUIRED/);
+    await assert.rejects(cards.answer(device,{...gesture,answer:'invented'},submit),/GESTURE_INVALID/);
+    await assert.rejects(cards.answer(device,{...gesture,kind:'nod'},submit),/DEVICE_REQUIRED/);
+    await cards.answer(device,gesture,submit);assert.equal(consumed,1);
+    await assert.rejects(cards.answer(device,gesture,submit),/CARD_REQUIRED/);
+    const stale=issue();cards.connect(device,'replacement-session');
+    await assert.rejects(cards.answer(device,{...gesture,card_id:stale.card_id},submit),/CARD_REQUIRED/);
+  }
+});
+test('ride card authority requires worn glasses and a verified owner voice, never a phone tap',async()=>{
+  const cards=new TerminalCards(()=>100000),options=[{id:'yes',label:'叫车',lines:[]},{id:'no',label:'不叫',lines:[]}];
+  const phone={...source,device_type:'phone',device_id:'phone',capabilities:['display','chat_ui']} as RegisteredDevice;
+  cards.connect(phone,'phone-session');cards.connect(source,'glasses-session');cards.wear(source,true);
+  const answer=async(device:RegisteredDevice,kind:'tap'|'nod')=>{
+    const card=cards.issue(device,options,'session','叫车吗','ride');
+    assert.match(card.question!,/^点“是”即叫车/);assert.equal(card.options.find(option=>option.id==='yes')!.label,'是，叫车');
+    return cards.answer(device,{card_id:card.card_id,kind,...(kind==='tap'?{answer:'yes'}:{})},async result=>result.owner);
+  };
+  assert.equal(await answer(phone,'tap'),false);
+  assert.equal(await answer(source,'nod'),false);
+  cards.verifiedVoice(source,{device_id:source.device_id,principal_id:source.principal_id,media_type:'audio',segment_basis:'wake_turn',
+    processing:{path_id:'voiceprint'},content:{transcript:{}},speakers:[{identity_scope:'local_voiceprint',voiceprint:'owner',speech_ms:1000}],
+    time_range:{timebase_id:'utc_epoch_ms',kind:'point',at_ms:100000}} as never);
+  assert.equal(await answer(source,'nod'),true);
+  cards.wear(source,false);cards.wear(source,true);
+  assert.equal(await answer(source,'tap'),false);
+});
 test('policy pause, disable, device privacy and unwear cancel an active model; actual store retains no frame bytes or index',async t=>{
   const {VisualMemory}=await import('../src/visual/store.ts'),{prepareVisualImage}=await import('../src/visual/image.ts');
   const root=await fs.mkdtemp(join(temporary,'capture-pause-'));
@@ -124,14 +160,15 @@ for(const indexed of [false,true])test(`glasses capture archives authenticated J
     await started.promise;let completed=false;
     const deleting=store.deleteRange('owner',{from:new Date(at+3).toISOString(),until:new Date(at+4).toISOString()}).then(value=>{completed=true;return value;});
     await new Promise(resolve=>setImmediate(resolve));assert.equal(completed,false,'range deletion waits for admitted archive cleanup');
-    release.resolve();assert.equal((await deleting).status,'deleted');await rejected;stalled.mock.restore();
+    release.resolve();const result=await deleting;assert.equal(result.status,'trashed');await rejected;stalled.mock.restore();
     const ref=`l5:${digest({principal_id:'owner',event_id:`visual:${digest(['glasses','pre-publication'])}`})}`;
+    assert.deepEqual(result.trash_refs,[digest(['manifest','owner',ref])]);
     await assert.rejects(archive.locate(ref,'owner'),/RAW_DELETED/);
     assert.equal((await store.recall('owner',{})).frames.length,2);
   }
 });
 
-test('a reason repeated within its window reaches the owner once, in words he can read',async t=>{
+test('repeated archive warnings stay in operational records and never reach the owner',async t=>{
   const {RawArchive}=await import('../src/archive.ts'),{OutputAuthority}=await import('../src/output.ts');
   const {PersonalAIOSRuntime,RunAdmission,sourceClient}=await import('./native-source-fixture.ts'),{sha256}=await import('../src/contracts.ts');
   const root=await fs.mkdtemp(join(temporary,'archive-alert-window-')),storage=new PosixStorage(root),token='owner-app-alert-window';
@@ -146,13 +183,13 @@ test('a reason repeated within its window reaches the owner once, in words he ca
   const stop=await runtime.watchCare(device,async(_id:string,text:string)=>{messages.push(text);return 'pending' as const;});
   await Promise.all(Array.from({length:24},()=>runtime.archiveAlert('FORMAL_PCM_APPEND_BACKLOG','owner')));
   await runtime.archiveAlert('FORMAL_PCM_APPEND_BACKLOG','owner');
-  assert.equal((await storage.list('archive-alerts')).length,1);assert.equal(messages.length,1,'one notice per reason window');
-  assert.match(messages[0]!,/原始录音没有存上/);assert.doesNotMatch(messages[0]!,/FORMAL_PCM/);
-  await runtime.archiveAlert('L5_DISK_RESERVE_EMERGENCY','owner');assert.equal(messages.length,2,'another reason is its own notice');
+  assert.equal((await storage.list('archive-alerts')).length,1);assert.equal(messages.length,0);
+  await runtime.archiveAlert('L5_DISK_RESERVE_EMERGENCY','owner');assert.equal((await storage.list('archive-alerts')).length,2);
+  assert.equal(messages.length,0);
   stop();
 });
 
-test('archive alerts persist offline and drain through owner app conversation once on reconnect',async t=>{
+test('archive alerts persist offline without being sent on reconnect or persistence failure',async t=>{
   const {RawArchive}=await import('../src/archive.ts'),{OutputAuthority}=await import('../src/output.ts');
   const {PersonalAIOSRuntime,RunAdmission,sourceClient}=await import('./native-source-fixture.ts'),{sha256}=await import('../src/contracts.ts');
   const root=await fs.mkdtemp(join(temporary,'archive-alert-')),storage=new PosixStorage(root),token='owner-app-alert-fixture';
@@ -166,8 +203,8 @@ test('archive alerts persist offline and drain through owner app conversation on
   await runtime.archiveAlert('disk reserve exhausted','owner');assert.equal((await storage.list('archive-alerts')).length,1);
   const device=await runtime.authenticate(token),messages:{id:string;text:string}[]=[];
   const show=async(id:string,text:string)=>{messages.push({id,text});return 'pending' as const;};
-  const stop=await runtime.watchCare(device,show);assert.equal(messages.length,1);assert.match(messages[0]!.text,/disk reserve exhausted/);stop();
-  const reconnected=await runtime.watchCare(device,show);assert.equal(messages.length,1);reconnected();assert.equal(bark,0);
+  const stop=await runtime.watchCare(device,show);assert.equal(messages.length,0);stop();
+  const reconnected=await runtime.watchCare(device,show);assert.equal(messages.length,0);reconnected();assert.equal(bark,0);
   const raw={schema_version:'paios.event.v1' as const,event_id:'delete-file',device_id:'phone',device_type:'phone' as const,captured_at:new Date().toISOString(),
     source:{channel:'formal'},media_type:'file' as const,mime:'application/octet-stream',representation:'uploaded_original' as const,payload:Buffer.from('owner file')};
   const file=await runtime.archiveUpload(raw,device),{captured_at:_capture,...unknown}=raw;
@@ -176,16 +213,19 @@ test('archive alerts persist offline and drain through owner app conversation on
       source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'unknown',start_ms:0,end_ms:100}},{fixture:'known-receive-permission'});
   const submitted=await runtime.submit({...raw,event_id:'delete-request',media_type:'text',mime:'text/plain;charset=utf-8',payload:Buffer.from('删除这个文件')},device,'session',true);
   await created.promise;
-  for(let n=0;n<100&&!(await admission.getAsync('owner','session',submitted.processed_event.processed_event_id))?.run_id;n++)await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(async()=>Boolean((await admission.getAsync('owner','session',submitted.processed_event.processed_event_id))?.run_id));
   await storage.replace('objects',file.payload_sha256,Buffer.from('corrupt original bytes'));
-  assert.deepEqual(await runtime.tool('paios_visual_delete',{context:{run_id:run.run_id,session_id:'session',tool_call_id:'delete-exact'},args:{raw_refs:[file.raw_ref,q.quarantine_ref]}}),{status:'deleted'});
+  const remove={context:{run_id:run.run_id,session_id:'session',tool_call_id:'delete-exact'},args:{raw_refs:[file.raw_ref,q.quarantine_ref]}};
+  await assert.rejects(runtime.tool('paios_visual_delete',remove),/ARCHIVE_OBJECT_INTEGRITY_FAILURE/);
+  await storage.replace('objects',file.payload_sha256,raw.payload);
+  const trashed=await runtime.tool('paios_visual_delete',remove) as {status:string;recoverable:boolean;trash_refs:string[]};
+  assert.equal(trashed.status,'trashed');assert.equal(trashed.recoverable,true);assert.equal(trashed.trash_refs.length,2);
   await assert.rejects(runtime.existingArchive().read(file.raw_ref,'owner',file.archive_revision),/RAW_DELETED/);
   await assert.rejects(runtime.existingArchive().readUnknownClock(q.quarantine_ref,'owner',q.archive_revision),/RAW_DELETED/);
   const live=await runtime.watchCare(device,show),failure=Object.assign(new Error('fixture disk full'),{code:'ENOSPC'});
   const meta=t.mock.method(storage,'publishIngressMeta',async()=>{throw failure;}),errors:unknown[][]=[];
   const logger=t.mock.method(console,'error',(...args:unknown[])=>{errors.push(args);});
   await assert.rejects(runtime.archiveAlert('capture paused','owner'),error=>error===failure);
-  assert.equal(messages.length,2,'actual app outreach still runs when metadata persistence fails');
-  assert.match(messages[1]!.text,/capture paused/);assert.equal(errors[0]![0],'ARCHIVE_ALERT_PERSISTENCE_FAILED');assert.equal(bark,0);
+  assert.equal(messages.length,0);assert.equal(errors[0]![0],'ARCHIVE_ALERT_PERSISTENCE_FAILED');assert.equal(bark,0);
   meta.mock.restore();logger.mock.restore();live();
 });

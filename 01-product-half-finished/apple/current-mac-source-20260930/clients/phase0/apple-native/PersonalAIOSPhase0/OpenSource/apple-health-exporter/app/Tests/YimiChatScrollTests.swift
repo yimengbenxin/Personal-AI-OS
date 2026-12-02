@@ -18,7 +18,7 @@ final class YimiChatScrollTests: XCTestCase {
     /// The field failure: the list sat at the bottom, replies from another device and from her kept arriving, and the
     /// view never followed. Following is the owner being at the bottom; the list growing is never read as the owner leaving.
     func testPinnedListFollowsReplyFromAnotherDeviceAndEveryLaterOne() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         var height: CGFloat = 2000
         _ = scroll.update(metrics(600 - height, 600))
         for _ in 0..<3 {
@@ -31,7 +31,7 @@ final class YimiChatScrollTests: XCTestCase {
     }
 
     func testPinnedListFollowsStreamingTypingDotsCardsAndKeyboard() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
         _ = scroll.update(metrics(-400, 640))
         XCTAssertTrue(scroll.pinned, "typing dots or a new card")
@@ -43,7 +43,7 @@ final class YimiChatScrollTests: XCTestCase {
     }
 
     func testKeyboardPositioningWithoutAHistoryGestureKeepsFollowing() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
         _ = scroll.update(metrics(-400, 600, 320))
         _ = scroll.update(metrics(-440, 560, 320))
@@ -54,30 +54,48 @@ final class YimiChatScrollTests: XCTestCase {
     }
 
     func testReplacingAnEqualHeightTailRowDoesNotReleaseFollowing() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
         _ = scroll.update(metrics(-300, 700))
         XCTAssertTrue(scroll.pinned, "a fixed-size tail can move before its new bottom target lands")
         _ = scroll.update(metrics(-400, 600))
         XCTAssertTrue(scroll.pinned)
-        _ = scroll.drag(towardHistory: true, began: true)
-        _ = scroll.update(metrics(-300, 700))
-        XCTAssertFalse(scroll.pinned, "the same geometry after an actual history drag releases following")
+        scroll.beginInteraction()
+        XCTAssertFalse(scroll.pinned, "the owner's own scrolling releases following")
     }
 
     func testScrollLandingWithinTheSlackStaysPinned() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
         _ = scroll.update(metrics(-400, 900))
         _ = scroll.update(metrics(-660, 640))
         XCTAssertTrue(scroll.pinned)
     }
 
+    /// The owner's freeze (02:21): dragging toward history with the keyboard up, lazy rows re-measured and the keyboard
+    /// moved on every frame, and each size change pulled the list back to the newest row against the finger.
+    func testNoSizeChangeFollowsWhileTheOwnerDragsWithTheKeyboardUp() {
+        var scroll = YimiChatScrollState()
+        _ = scroll.update(metrics(-1400, 320, 320))
+        XCTAssertTrue(scroll.pinned, "keyboard up at the bottom")
+        scroll.beginInteraction()
+        for frame in 1...20 {
+            let lift = CGFloat(frame) * 30, viewport = 320 + CGFloat(frame) * 12
+            _ = scroll.update(metrics(-1400 + lift + CGFloat(frame % 3) * 25, 320 + lift + CGFloat(frame) * 7, viewport))
+            XCTAssertFalse(scroll.pinned, "frame \(frame): no follow while the finger moves the list")
+        }
+        scroll.endInteraction()
+        XCTAssertFalse(scroll.pinned, "resting in history")
+        _ = scroll.update(metrics(-900, 1200, 560))
+        XCTAssertFalse(scroll.pinned, "a reply while reading does not move the list")
+    }
+
     func testReadingHistoryDoesNotJumpOnNewReplyOrKeyboardButSendingAlwaysFollows() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
-        XCTAssertFalse(scroll.drag(towardHistory: true, began: true))
-        _ = scroll.update(metrics(-100, 900))
+        scroll.beginInteraction()
+        XCTAssertFalse(scroll.update(metrics(-100, 900)))
+        scroll.endInteraction()
         XCTAssertFalse(scroll.pinned)
         _ = scroll.update(metrics(-100, 950))
         _ = scroll.update(metrics(-100, 950, 320))
@@ -88,66 +106,72 @@ final class YimiChatScrollTests: XCTestCase {
         XCTAssertTrue(scroll.pinned)
     }
 
-    func testFlickAwayFromBottomIsReleasedByTheScrollItself() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+    func testFlickAwayFromBottomStaysReleasedThroughItsMomentum() {
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
-        _ = scroll.drag(towardHistory: true, began: true)
-        scroll.endDrag()                                       // released while still near the bottom
-        _ = scroll.update(metrics(-370, 630))
-        XCTAssertTrue(scroll.pinned)
-        _ = scroll.update(metrics(100, 1100))                  // momentum carries on toward history
+        scroll.beginInteraction()
+        _ = scroll.update(metrics(-370, 630))                  // finger lifts near the bottom, momentum carries on
+        XCTAssertFalse(scroll.pinned)
+        _ = scroll.update(metrics(100, 1100))
+        scroll.endInteraction()
         XCTAssertFalse(scroll.pinned)
         _ = scroll.update(metrics(100, 1400))                  // a reply arrives while reading
         XCTAssertFalse(scroll.pinned)
     }
 
     func testDismissingTheKeyboardWithADragAtTheBottomStaysPinned() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
-        _ = scroll.update(metrics(-400, 600))
-        _ = scroll.drag(towardHistory: true, began: true)
+        var scroll = YimiChatScrollState()
+        _ = scroll.update(metrics(-400, 600, 320))
+        scroll.beginInteraction()
+        _ = scroll.update(metrics(-400, 610, 450))
         XCTAssertFalse(scroll.pinned)
-        scroll.endDrag()
+        _ = scroll.update(metrics(-400, 600, 600))
+        scroll.endInteraction()
         XCTAssertTrue(scroll.pinned)
     }
 
     func testReturningNearBottomResumesFollowingWithoutLoadingHistory() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-100, 900))
-        _ = scroll.drag(towardHistory: true, began: true)
-        _ = scroll.drag(towardHistory: false, began: true)
+        scroll.beginInteraction()
         XCTAssertFalse(scroll.update(metrics(-350, 650)))
+        scroll.endInteraction()
         XCTAssertTrue(scroll.pinned)
     }
 
-    func testNotificationAnchorStopsFollowingUntilTheOwnerReachesTheBottom() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+    func testNotificationAnchorStopsFollowingUntilTheListRestsAtTheBottom() {
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(-400, 600))
         scroll.readingHistory()
         _ = scroll.update(metrics(-150, 850))
         _ = scroll.update(metrics(-150, 900))
         XCTAssertFalse(scroll.pinned)
         _ = scroll.update(metrics(-400, 650))
-        XCTAssertTrue(scroll.pinned)
+        XCTAssertTrue(scroll.pinned, "an anchor on the newest reply lands at the bottom and later replies follow")
     }
 
     func testShortHistoryPullAndReleaseKeepsItsPositionWhenOlderRowsArrive() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         _ = scroll.update(metrics(0, 300))
-        XCTAssertTrue(scroll.drag(towardHistory: true, began: true))
-        scroll.endDrag()
-        _ = scroll.update(metrics(10, 310))
+        scroll.beginInteraction()
+        XCTAssertTrue(scroll.update(metrics(10, 310)))
+        scroll.endInteraction()
+        _ = scroll.update(metrics(0, 300))
         XCTAssertFalse(scroll.pinned, "bounce cannot erase explicit history intent")
         _ = scroll.update(metrics(0, 1500))
         XCTAssertFalse(scroll.pinned, "an older page above is not new content at the bottom")
     }
 
     func testLayoutAndPrependingNeverTriggerAnotherHistoryPage() {
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         XCTAssertFalse(scroll.update(metrics(0, 300)))
-        XCTAssertTrue(scroll.drag(towardHistory: true, began: true))
+        scroll.beginInteraction()
+        XCTAssertTrue(scroll.update(metrics(0, 300)))
         XCTAssertFalse(scroll.update(metrics(0, 1500)))
-        XCTAssertFalse(scroll.drag(towardHistory: true, began: false))
-        XCTAssertTrue(scroll.drag(towardHistory: true, began: true), "one more deliberate gesture")
+        XCTAssertFalse(scroll.update(metrics(10, 1510)))
+        scroll.endInteraction()
+        scroll.beginInteraction()
+        XCTAssertTrue(scroll.update(metrics(5, 1505)), "one more deliberate gesture")
     }
 
     private func rows(_ count: Int) -> [YimiItem] {
@@ -180,9 +204,20 @@ final class YimiChatScrollTests: XCTestCase {
         XCTAssertEqual(window.rows(rows(150)).count, 150, "the 30-row page that arrives is not hidden")
     }
 
+    func testSurfaceWindowWidensByItsOwnStepAndReturnsToLatest() {
+        var window = YimiChatWindow(recentRows: 20, olderStep: 10)
+        let history = rows(100)
+        XCTAssertEqual(window.rows(history).first?.seq, 81)
+        XCTAssertFalse(window.older(loaded: history.count))
+        XCTAssertEqual(window.rows(history).first?.seq, 71)
+        window.showLatest()
+        XCTAssertEqual(window.rows(history).first?.seq, 81)
+        XCTAssertEqual(window.rows(history).last?.seq, 100)
+    }
+
     func testNewReplyWhilePinnedKeepsFollowingThroughTheTailWindow() {
         var window = YimiChatWindow()
-        var scroll = YimiChatScrollState(tracksHistoryGestures: true)
+        var scroll = YimiChatScrollState()
         var all = rows(400)
         var height: CGFloat = 3600
         _ = scroll.update(metrics(600 - height, 600))

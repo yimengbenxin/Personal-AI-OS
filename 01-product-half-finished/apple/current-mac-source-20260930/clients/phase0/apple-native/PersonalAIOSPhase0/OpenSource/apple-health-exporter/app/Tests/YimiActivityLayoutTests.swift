@@ -11,7 +11,7 @@ final class YimiActivityLayoutTests: XCTestCase {
             elapsed_ms: 1000, completed_at: state == .running ? nil : at,
             counts: .init(total: 1, running: state == .running ? 1 : 0, succeeded: state == .succeeded ? 1 : 0,
                 failed: 0, cancelled: 0, partial: nil), items: [], omitted_items: 0, failure_reason: nil)
-        return ActivityPresentation(update: .init(operation: "activity_update", session_id: "test",
+        return ActivityPresentation(update: .init(schema_version: "paios.central.text-envelope.v1", operation: "activity_update", session_id: "test",
             processed_event_id: id, card: card), arrivedAt: arrivedAt)
     }
 
@@ -121,5 +121,22 @@ final class YimiActivityLayoutTests: XCTestCase {
         print("YIMI_ACTIVITY_PERF items=\(count) orphan_cards=1 wall_ms=\(elapsed * 1000) thread_cpu_ms=\(usedCPU * 1000)")
         XCTAssertEqual(orphaned.map(\.id), ["missing"])
         XCTAssertLessThan(usedCPU, 0.020, "one card must not repeatedly scan the full history")
+    }
+
+    func testErrandDisplayIsOneRuleForEveryClient() {
+        let now = Date(timeIntervalSinceReferenceDate: 1000), start = now.addingTimeInterval(-75)
+        func show(_ app: String?, _ state: String, _ step: Int, _ startedAt: Date?) -> YimiErrandDisplay {
+            YimiErrandDisplay(app: app, state: state, step: step, startedAt: startedAt, now: now)
+        }
+        XCTAssertEqual(show("美团", "waiting", 4, start).status, "排队中")
+        XCTAssertEqual(show("美团", "running", 0, nil).status, "准备中")
+        XCTAssertEqual(show("美团", "running", 3, nil).status, "第 3 步")
+        XCTAssertEqual(show("美团", "mystery", 3, nil).status, "第 3 步")
+        XCTAssertTrue(show("美团", "stopping", 3, nil).stopping)
+        XCTAssertFalse(show("美团", "running", 3, nil).stopping)
+        XCTAssertEqual(show("美团", "running", 3, start).detail, "美团 · 第 3 步 · 已用 01:15")
+        XCTAssertEqual(show("", "waiting", 0, nil).detail, "手机 · 排队中")
+        XCTAssertEqual(show(nil, "running", 0, start).detail, "准备中 · 已用 01:15")
+        XCTAssertEqual(show(nil, "running", 2, nil).detail, "第 2 步")
     }
 }

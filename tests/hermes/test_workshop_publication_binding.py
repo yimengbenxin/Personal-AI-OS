@@ -9,7 +9,6 @@ import pytest
 @pytest.fixture
 def bridge(tmp_path, monkeypatch):
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
-    from hermes_cli import config
     from integrations.hermes.personal_aios import workshop, call_context
     build = tmp_path / 'native-root' / 'profiles' / 'yimi-build'
     publication = tmp_path / 'authorized-destination'
@@ -17,7 +16,7 @@ def bridge(tmp_path, monkeypatch):
     publication.mkdir()
     binding = {'workshop': {'build_home': str(build), 'publication_home': str(publication)}}
     monkeypatch.setattr(call_context, 'tool_context', lambda provider: binding)
-    monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://builder.invalid'}})
+    monkeypatch.setenv('PAIOS_BUILDER_URL', 'https://builder.invalid')
     files = {'SKILL.md': '---\nname: bound-fixture\ndescription: Read a synthetic fixture.\nadapter_modules: []\n---\n\nRun the offline fixture script.\n',
              'scripts/run.py': 'print("fixture")\n'}
     calls = []

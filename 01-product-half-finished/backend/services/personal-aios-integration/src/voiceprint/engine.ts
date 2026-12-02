@@ -240,3 +240,4 @@ export function recoveringEngine<E extends {readonly failed:boolean;close():Prom
   return {current,async close(){closed=true;const settled=engine&&(await Promise.allSettled([engine]))[0]!;
     if(settled?.status==='fulfilled')await settled.value.close();}};
 }
+export {SpeechWorker} from './worker.ts';

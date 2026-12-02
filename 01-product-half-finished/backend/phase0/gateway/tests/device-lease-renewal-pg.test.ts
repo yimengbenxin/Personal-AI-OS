@@ -62,10 +62,10 @@ test('actual T02/T03 lease issuance update, standard cloud credential refresh, m
     const refresh=await publicProjection.connectedRefresh(refreshRequest);
     const credential=await cloud.connectedRefresh({request:refreshRequest,projection:refresh,owner:{userId:user,deviceId:device,purpose:T03_APPLE_CYCLING_PURPOSE,capabilities:['data'],occurredAt:at},governance:wireGovernance(governance)});
     const signer=new LiveKitCloudTokenSigner({projectUrl:'wss://ai.example.invalid',apiKeyRef:{name:'fixture-key'},apiSecretRef:{name:'fixture-secret'},secretResolver:{async resolve(ref){return {read:()=>ref.name==='fixture-key'?'isolated-fixture-api-key':'isolated-fixture-secret-with-at-least-32-bytes',release(){}};}}});
-    const signTime=Math.floor(Date.now()/1000);const token=await signer.sign(credential.credentialInput);
+    const signTime=Math.floor(Date.now()/1000);const token=await signer.sign(credential.credentialInput);const signedAt=Math.floor(Date.now()/1000);
     const tokenParts=token.split('.');assert.equal(createHmac('sha256','isolated-fixture-secret-with-at-least-32-bytes').update(tokenParts[0]+'.'+tokenParts[1]).digest('base64url'),tokenParts[2]);
     const jwt=JSON.parse(Buffer.from(tokenParts[1]!, 'base64url').toString());
-    assert.ok(Math.abs(jwt.exp-signTime-credential.credentialInput.ttlSeconds)<=2);assert.equal(jwt.video.canPublishData,true);
+    assert.ok(jwt.exp>=signTime+credential.credentialInput.ttlSeconds&&jwt.exp<=signedAt+credential.credentialInput.ttlSeconds);assert.equal(jwt.video.canPublishData,true);
     assert.ok(Date.parse(credential.credentialExpiresAt)>Date.parse(firstTokenExpiry));
     assert.deepEqual(await service.readCurrentBinding({realtimeSessionRef:started.realtimeSessionRef}),initialState);
     const fence=createRealtimeCredentialFence(pool);

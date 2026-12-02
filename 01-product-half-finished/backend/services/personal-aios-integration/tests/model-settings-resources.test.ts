@@ -56,7 +56,7 @@ test('empty authority publishes inert startup groups and first live brain setup 
     assert.equal(f.current().revision,0);assert.equal(f.current('build').revision,0);
     t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>{
       const body=JSON.parse(String(init.body));assert.equal(body.revision,2);assert.equal(body.projections[0].configured,true);
-      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions-v2/2/owner.json'),'utf8')).revision,2);
+      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions-v5/2/owner.json'),'utf8')).revision,2);
       entered.resolve();await ack.promise;return Response.json({status:'effective',revision:2});
     });
     // If activation settles before fetch, continue to the same final-state assertions below.
@@ -76,7 +76,7 @@ test('composition prepares an immutable projection, retains busy effective, then
       const body=JSON.parse(String(init.body));calls++;
       assert.equal(body.projections[0].config.model.default,'new-brain');assert.equal(body.projections[0].revision,2);
       assert.equal(f.current().revision,1);
-      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions-v2/2/owner.json'),'utf8')).revision,2);
+      assert.equal(JSON.parse(readFileSync(join(f.config.projection_dir,'revisions-v5/2/owner.json'),'utf8')).revision,2);
       assert.ok(!String(init.body).includes('fake-key-1234'));
       return Response.json({status:busy?'pending':'effective',revision:2},{status:busy?409:200});
     });

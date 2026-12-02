@@ -1,6 +1,6 @@
 import type {Pool} from 'pg';
 import {ContractError,isIdentifier} from '../../../services/personal-aios-integration/src/contracts.ts';
-import {AvatarProfileRepository, type AvatarCommandRecord, type AvatarProfileRecord, type AvatarProfileTransaction} from '../../../services/platform-data/src/avatar-profile-repository.ts';
+import {AvatarProfileRepository, type AvatarCommandRecord, type AvatarProfileRecord, type AvatarProfileTransaction} from '../../../services/platform-data/src/avatar-profile-entry.ts';
 import {ViduAvatarRequestRejected,type ViduAvatarAsset,type ViduAvatarAssets} from './vidu-avatar-assets.ts';
 
 export interface AvatarLook {

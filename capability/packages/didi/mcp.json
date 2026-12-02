@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "didi": {
+      "command": "python3",
+      "args": [
+        "server/server.py"
+      ],
+      "type": "stdio",
+      "env": {
+        "DIDI_MCP_KEY": "${DIDI_MCP_KEY}"
+      }
+    }
+  }
+}

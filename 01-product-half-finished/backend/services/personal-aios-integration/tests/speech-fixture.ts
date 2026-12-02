@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import type test from 'node:test';
 import {existsSync,promises as fs} from 'node:fs';
@@ -213,12 +214,10 @@ export async function realAmbientLane(t:test.TestContext,directory:string,engine
       source_timebase_id:'pcm',target_timebase_id:'utc_epoch_ms',offset_ms:t0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]})});
   t.after(()=>runtime.close());
   const glasses=await runtime.authenticate('glasses-token'),started=performance.now();
-  const waitRuns=async(count:number)=>{for(let i=0;i<2000&&bodies.length<count;i++)await new Promise(resolve=>setTimeout(resolve,10));};
   /** Opens the run's reply, completes it with `text` and waits until the glasses' session receives it. */
   const reply=async(run:{input:string;run_id:string},text:string)=>{
-    for(let i=0;;i++){const opened=await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:`open-${i}`},
-      args:{reply_mode:'text'}}) as {error_code?:string};if(opened.error_code!=='RUN_BINDING_PENDING')break;
-      assert.ok(i<400,'run binding did not settle');await new Promise(resolve=>setTimeout(resolve,5));}
+    let i=0;await waitForCondition(async()=>{const opened=await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:`open-${i++}`},
+      args:{reply_mode:'text'}}) as {error_code?:string};return opened.error_code!=='RUN_BINDING_PENDING';});
     answered.set(run.run_id,text);
     const delivered=Promise.withResolvers<void>();
     await runtime.subscribeResult(glasses,'continuity',(JSON.parse(run.input) as {processed_event_id:string}).processed_event_id,async value=>{
@@ -243,11 +242,11 @@ export async function realAmbientLane(t:test.TestContext,directory:string,engine
       await runtime.continuousMedia().drain();}
     lastChunk=frames.at(-1)!.chunk;
     if(phase===phases.length-1)break;
-    await runtime.continuousMedia().drain();await waitRuns(phase+1);assert.equal(bodies.length,phase+1,`phase ${phase} ends in one turn`);
+    await runtime.continuousMedia().drain();await waitForCondition(()=>bodies.length>=phase+1);assert.equal(bodies.length,phase+1,`phase ${phase} ends in one turn`);
     await reply(bodies[phase]!,replies[phase]!);
   }
   await runtime.finishContinuousMedia(last!.event,lastChunk!);await runtime.continuousMedia().drain();
-  await waitRuns(runs);
+  await waitForCondition(()=>bodies.length>=runs);
   assert.deepEqual(errors,[]);
   const seconds=(performance.now()-started)/1000,entries=journal.search({principal_id:'owner',limit:50}).entries.reverse();
   // Nothing writes after this returns, whatever order the caller's cleanup runs in.

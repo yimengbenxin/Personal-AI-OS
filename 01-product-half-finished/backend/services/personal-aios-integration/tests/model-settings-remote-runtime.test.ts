@@ -48,10 +48,9 @@ test('Vidu call pins settings and restart retirement uses its retained key after
   }finally{await journal.stop();authority.close();rmSync(directory,{recursive:true,force:true});}
 });
 
-test('unsupported inference probes reject embedding and billed video before outbound transport',async()=>{
-  for(const wire_protocol of ['dashscope_embedding','vidu_component'] as const){
-    const provider={id:'fixture',display_name:'fixture',wire_protocol,base_url:'https://never-resolve.invalid',credential_ref:null};
-    await assert.rejects(probeModelConnection({provider,model_id:'fixture',parameters:{},key:''}),/PROBE_PROTOCOL_UNSUPPORTED/);
-    assert.equal((await fetchModelCatalog({provider,key:''})).status,'unavailable');
-  }
+test('local ONNX inference probes are rejected before outbound transport',async()=>{
+  const wire_protocol='local_onnx' as const;
+  const provider={id:'fixture',display_name:'fixture',wire_protocol,base_url:'https://never-resolve.invalid',credential_ref:null};
+  await assert.rejects(probeModelConnection({provider,model_id:'fixture',parameters:{},key:''}),/PROBE_PROTOCOL_UNSUPPORTED/);
+  assert.equal((await fetchModelCatalog({provider,key:''})).status,'unavailable');
 });

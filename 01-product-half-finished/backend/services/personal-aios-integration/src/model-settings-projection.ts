@@ -12,7 +12,7 @@ const layout: {version:number;immutable_directories:Record<string,string>} = JSO
   new URL('../../../../../integrations/hermes/personal_aios/model-settings-projection-layout.json',import.meta.url),'utf8'));
 export const nativeModelSelectionFields:readonly string[] = JSON.parse(readFileSync(
   new URL('../../../../../integrations/hermes/personal_aios/model-settings-projection-fields.json',import.meta.url),'utf8'));
-function requestParameters(parameters:ModelParameters):Record<string,unknown> {
+export function requestParameters(parameters:ModelParameters):Record<string,unknown> {
   return {...parameters.extra_body,...(parameters.max_output_tokens===undefined?{}:{max_tokens:parameters.max_output_tokens}),
     ...(parameters.temperature===undefined?{}:{temperature:parameters.temperature}),
     ...(parameters.thinking?{thinking:{type:parameters.thinking.enabled?'enabled':'disabled',
@@ -47,7 +47,7 @@ export function projectModelSettings(authority:ModelSettingsAuthority,profile:st
     .map(role=>authority.resolve(authority.environment_id,profile,role.id,revision));
   const main=resolved.find(role=>role.role==='brain'||role.role==='build.workshop');
   const config:Record<string,unknown>={model:{enabled:false},providers,fallback_providers:[],
-    delegation:{enabled:false,max_concurrent_children:3,max_spawn_depth:2,oneshot_max_children:0,child_timeout_seconds:0},
+    delegation:{enabled:false,independent_completions:true,max_concurrent_children:3,max_spawn_depth:2,oneshot_max_children:0,child_timeout_seconds:0},
     auxiliary:{transient_retries:2,...Object.fromEntries([...auxiliaryModelRoles,'call_intent'].map(role=>[role,{enabled:false}])),
       title_generation:{enabled:false,model_upgrade_enabled:false}},
     cron:{enabled:false,failure_delivery:{personal_aios:'raw_always'},wrap_response:false,allowed_scripts:['personal-aios-reminder.py','personal-aios-task.py']}};
@@ -62,8 +62,11 @@ export function projectModelSettings(authority:ModelSettingsAuthority,profile:st
     for(const value of resolved.filter(value=>value!==main)){
       if(value.role.startsWith('auxiliary.')||value.role==='call.intent'){
         const auxiliary=(resolution:ModelResolution)=>{
-          const {request_overrides,fallback_providers,...selection}=native(resolution);
-          return {...selection,role_id:resolution.role,extra_body:requestParameters(resolution.parameters),fallback_chain:resolution.ordered_fallbacks.map(fallback=>{
+          const managed=resolution.role==='auxiliary.vision'&&resolution.provider?.wire_protocol==='chat_completions'&&
+            resolution.ordered_fallbacks.every(value=>value.provider.wire_protocol==='chat_completions');
+          const projected=managed?{...resolution,ordered_fallbacks:[]}:resolution;
+          const {request_overrides,fallback_providers,...selection}=native(projected);
+          return {...selection,role_id:resolution.role,...(managed?{platform_vision:true}:{}),extra_body:requestParameters(resolution.parameters),fallback_chain:projected.ordered_fallbacks.map(fallback=>{
             const {request_overrides,...selection}=route({provider:fallback.provider,model_id:fallback.model_id,parameters:fallback.parameters,
               ...(fallback.credential_handle?{credential_handle:fallback.credential_handle}:{}),...(fallback.credential_version===undefined?{}:{credential_version:fallback.credential_version})});
             return {...selection,extra_body:requestParameters(fallback.parameters)};})};
@@ -71,7 +74,11 @@ export function projectModelSettings(authority:ModelSettingsAuthority,profile:st
         (config.auxiliary as Record<string,unknown>)[value.role==='call.intent'?'call_intent':value.role.slice(10)]=value.disabled?
           {enabled:false,...(value.role==='auxiliary.title_generation'?{model_upgrade_enabled:false}:{})}:auxiliary(value);
       }
-      else if(value.role==='delegation')config.delegation={...config.delegation as object,...(value.disabled?{enabled:false}:{enabled:true,...native(value)})};
+      else if(value.role==='delegation'){
+        // Hermes routes a child only by provider/model fields; a direct base_url route loses key_env and sends the brain's key.
+        const {base_url,key_env,...route}=native(value);
+        config.delegation={...config.delegation as object,...(value.disabled?{enabled:false}:{enabled:true,...route})};
+      }
       else if(value.role==='cron')config.cron={...config.cron as object,...(value.disabled?{enabled:false}:{enabled:true,...native(value),model_provider:value.provider!.id})};
       else if(value.role==='build.repair'&&!value.disabled)config.workshop={repair:native(value)};
     }

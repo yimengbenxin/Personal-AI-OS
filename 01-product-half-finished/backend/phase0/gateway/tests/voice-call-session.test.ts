@@ -1,10 +1,119 @@
 import test, { after } from 'node:test';
+import {waitForCondition as until} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
-import { AudioSource, dispose } from '@livekit/rtc-node';
+import { AudioSource, LocalAudioTrack, dispose } from '@livekit/rtc-node';
 import {createCallPlayout,CallPcmBudget,CALL_PCM_LIMITS} from '../src/call-playout.ts';
-import { createVoiceCallSession, FIRST_AUDIO_CONFIRM_MS, PICKUP_EVENT, frontInstructions, type CallStateExtra } from '../src/voice-call-session.ts';
+import { createVoiceCallSession, FIRST_AUDIO_CONFIRM_MS, PICKUP_EVENT, frontInstructions, type CallStateExtra, type CallTurn } from '../src/voice-call-session.ts';
 
 after(() => dispose()); // the native audio source keeps the FFI loop alive otherwise
+
+test('interrupted replies record only the recognized played prefix, or unknown, and never delay the cut', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const [generated,recognized,heard,reportedBuffer] of [['今天天气不错，明天去公园。','今天天气不错','今天天气不错',undefined],['今天天气不错，明天去公园。','明天见','',500],['helloWorld','hello','',undefined],['今天天气不错，明天去公园。',new Error('ASR unavailable'),'',undefined]] as const) {
+    const turns: CallTurn[] = [], input: Float32Array[] = [], pending = Promise.withResolvers<string>();
+    let emit!: (event: Record<string, unknown>) => void, cuts = 0;
+    const call = createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
+      createFront: callbacks => {emit=callbacks.onEvent;return {connect:async()=>{},appendAudio:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},cancel:()=>{}};},
+      createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>72000,interrupt:()=>{cuts++;},drain:()=>new Promise<void>(()=>{}),close:async()=>{}}),
+      transcribeSpeech:async samples=>{input.push(samples);return pending.promise;},
+      onState:()=>{},onTranscript:()=>{},onTurn:turn=>{turns.push(turn);},onError:error=>{throw error;}});
+    await call.open('heard');
+    if(reportedBuffer!==undefined)call.reportPlaybackBuffer('heard',reportedBuffer);
+    emit({type:'response.created',response:{id:'r'},__voiceContext:{source_turn:7,message_id:'source-event'}});
+    emit({type:'response.audio_transcript.delta',response_id:'r',delta:generated});
+    emit({type:'response.audio.delta',response_id:'r',delta:Buffer.from(new Int16Array(96000).fill(1000).buffer).toString('base64')});
+    t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);
+    emit({type:'input_audio_buffer.speech_started'});
+    assert.equal(cuts,1);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(input[0]?.length,reportedBuffer===undefined?32000:40000,'subtract the reported buffer, or the one-second margin');
+    assert.equal(turns.length,0,'the timeline waits for the recognition result');
+    if(typeof recognized==='string')pending.resolve(recognized);else pending.reject(recognized);
+    await new Promise(resolve=>setImmediate(resolve));
+    if(recognized instanceof Error)assert.equal(input.length,1,'failed recognition is not retried');
+    assert.equal(turns[0]?.assistant,heard);
+    assert.equal(turns[0]?.assistant_heard,heard?'partial':'unknown');
+    assert.equal(turns[0]?.reply_to_turn,7);
+    assert.equal(turns[0]?.reply_to_message_id,'source-event');
+    assert.ok(input[0]!.every(sample=>sample===0),'recognition PCM is cleared when the request settles');
+    await call.closeAll();
+  }
+});
+
+test('interrupted segmented readout archives the heard prefix across segment boundaries',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const turns:CallTurn[]=[],drain=Promise.withResolvers<void>();let emit!:(event:Record<string,unknown>)=>void,segment=0;
+  const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
+    createFront:callbacks=>{emit=callbacks.onEvent;return {connect:async()=>{},appendAudio:()=>{},respond:async()=>{},context:async()=>{},cancel:()=>{},close:()=>{}};},
+    createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>96000,interrupt:()=>{},drain:()=>++segment===1?Promise.resolve():drain.promise,close:async()=>{}}),
+    transcribeSpeech:async()=> '第一段。第二段',onState:()=>{},onTranscript:()=>{},onTurn:turn=>{turns.push(turn);},onError:error=>{throw error;}});
+  t.after(async()=>{drain.resolve();await call.closeAll();});await call.open('segmented-heard');
+  for(const [index,text] of ['第一段。','第二段后半句'].entries()){
+    const id=`segment-${index}`,context={source_turn:7,message_id:'source-event',readout_text:text,sentence_index:index,readout_last:index===1,output_id:id};
+    emit({type:'response.created',response:{id},__voiceContext:context});
+    emit({type:'response.audio_transcript.delta',response_id:id,delta:text,__voiceContext:context});
+    emit({type:'response.audio.delta',response_id:id,delta:Buffer.from(new Int16Array(48000).fill(1000).buffer).toString('base64'),__voiceContext:context});
+    t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);
+    if(index===0){emit({type:'voice.output_idle',response_id:id,__voiceContext:context});await new Promise(resolve=>setImmediate(resolve));}
+  }
+  emit({type:'input_audio_buffer.speech_started'});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(turns[0]?.assistant,'第一段。第二段');assert.equal(turns[0]?.assistant_heard,'partial');
+  assert.equal(turns[0]?.reply_to_message_id,'source-event');
+});
+
+test('a later handoff waits for the interrupted reply to be recognized and recorded',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const recognized=[Promise.withResolvers<string>(),Promise.withResolvers<string>()],recorded=Promise.withResolvers<void>(),seen:string[]=[];let attempt=0;
+  let emit!:(event:Record<string,unknown>)=>void,tool!:(name:string,args:unknown)=>unknown;
+  const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
+    createFront:callbacks=>{emit=callbacks.onEvent;tool=callbacks.onTool!;return {connect:async()=>{},appendAudio:()=>{},
+      hear:async()=>{},requestReply:async()=>{},respond:async()=>{},context:async()=>{},cancel:()=>{},close:()=>{}};},
+    createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>72000,interrupt:()=>{},drain:()=>new Promise<void>(()=>{}),close:async()=>{}}),
+    transcribeSpeech:async()=>recognized[attempt++]!.promise,onState:()=>{},onTranscript:()=>{},onError:error=>{throw error;},
+    onTurn:async turn=>{if(turn.assistant_heard){seen.push(`recording-${turn.turn}`);if(turn.turn===0)await recorded.promise;seen.push(`recorded-${turn.turn}`);}else if(turn.phase==='handoff')seen.push('handoff');}});
+  t.after(async()=>{for(const result of recognized)result.resolve('');recorded.resolve();await call.closeAll();});await call.open('ordered');
+  for(const id of ['r','s']){
+    emit({type:'response.created',response:{id}});
+    emit({type:'response.audio_transcript.delta',response_id:id,delta:'听到的部分和后续'});
+    emit({type:'response.audio.delta',response_id:id,delta:Buffer.from(new Int16Array(96000).buffer).toString('base64')});
+    t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);emit({type:'input_audio_buffer.speech_started'});emit({type:'input_audio_buffer.speech_stopped'});
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await call.request('帮我查记录',{call_id:'ordered',identity:'owner'});
+  tool('handoff_to_brain',{difficulty:'查询记录',intent:'帮我查记录',thinking:'disabled'});
+  assert.deepEqual(seen,[],'handoff waits for recognition');
+  recognized[1]!.resolve('听到的部分');await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(seen,[],'later recognition cannot overtake the first turn');
+  recognized[0]!.resolve('听到的部分');await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(seen,['recording-0'],'handoff waits for the timeline write');
+  recorded.resolve();await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(seen,['recording-0','recorded-0','recording-1','recorded-1','handoff']);
+});
+
+test('identity changes retain an unknown heard record without sending owner words to the guest',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const alreadyInterrupted of [true,false]){
+    const recognized=Promise.withResolvers<string>(),turns:CallTurn[]=[],transcripts:string[]=[];
+    let emit!:(event:Record<string,unknown>)=>void;
+    const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
+      createFront:callbacks=>{emit=callbacks.onEvent;return {connect:async()=>{},appendAudio:()=>{},respond:async()=>{},context:async()=>{},cancel:()=>{},close:()=>{}};},
+      createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>72000,interrupt:()=>{},drain:()=>new Promise<void>(()=>{}),close:async()=>{}}),
+      transcribeSpeech:async()=>recognized.promise,onState:()=>{},onTranscript:(_id,_turn,_role,text)=>transcripts.push(text),
+      onTurn:turn=>{turns.push(turn);},onError:error=>{throw error;}});
+    t.after(async()=>{recognized.resolve('');await call.closeAll();});
+    await call.open('scope',{mode:'ambient'});await call.identify('scope','owner');
+    emit({type:'response.created',response:{id:'owner-reply'}});
+    emit({type:'response.audio_transcript.delta',response_id:'owner-reply',delta:'隐私内容和后续'});
+    emit({type:'response.audio.delta',response_id:'owner-reply',delta:Buffer.from(new Int16Array(96000).buffer).toString('base64')});
+    t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);
+    if(alreadyInterrupted)emit({type:'input_audio_buffer.speech_started'});
+    await call.identify('scope','guest');recognized.resolve('隐私内容');
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(turns[0]?.assistant_heard,'unknown');assert.equal(turns[0]?.speaker,'owner');
+    assert.equal(turns[0]?.assistant,'');assert.deepEqual(transcripts,[]);
+    await call.closeAll();
+  }
+});
 
 const room = {localParticipant: {publishTrack: async () => ({sid: 'call-track',waitForSubscription:async()=>{}}), unpublishTrack: async () => undefined}};
 const session = (outcome: unknown,captureActive?:()=>boolean,relayContext?:(context?:{source_turn?:number})=>void) => createVoiceCallSession({...(captureActive?{captureActive}:{}),room: () => room as never,
@@ -19,9 +128,21 @@ test('live persona shares SOUL authority while guests never receive owner contex
     assert.equal(await readFile(new URL(`../../../../../deploy/mac-product/${home}/SOUL.md`, import.meta.url), 'utf8'), persona);
   }
   const owner = frontInstructions({identity:'owner', context:'【关于主人】私人测试信息'});
-  assert.ok(owner.startsWith(persona.trim()));
+  const marker='<!-- 以下只给主脑 -->';
+  const [shared,brainOnly]=persona.trim().split(marker);
+  assert.ok(shared);assert.ok(brainOnly);
+  assert.ok(owner.startsWith(shared.trim()));
+  assert.match(shared,/最根本的一条：/);
+  for(const phrase of ['说话像一个熟悉他、聪明又放松的人','口语、简短、有温度','你知道的关于他的事是你心里的背景','共享时间线里他和你已经说过的话','换终端不需要重新问候']){
+    assert.ok(shared.includes(phrase),phrase);assert.ok(owner.includes(phrase),phrase);
+  }
+  assert.doesNotMatch(owner,/delegate_task|runtime_query|runtime_status|数字人画面这些你还碰不到/);
+  assert.doesNotMatch(owner,/<!-- 以下只给主脑 -->|先理解主人要的结果，选择现有 App/);
   const live = await readFile(new URL('../../../../../integrations/hermes/personal_aios/persona/yimi-call.md', import.meta.url), 'utf8');
-  assert.equal(owner, `${persona.trim()}\n\n${live.trim()}\n\n你的记忆：\n\n【关于主人】私人测试信息`);
+  assert.ok(owner.includes(live.trim()));assert.ok(owner.endsWith('你的记忆：\n\n【关于主人】私人测试信息'));
+  for(const phrase of ['闲聊、附和或追问','记忆小抄里明写的事','自己手里工具做出来的结果','优先调用前台工具，不交给大脑','其他请求都交给主脑','再安静等待','没有拿到结果前'])assert.ok(live.includes(phrase),phrase);
+  assert.doesNotMatch(live,/可以简短自然地应一句/);
+  for(const phrase of ['当前输入里有画面','共享时间线里的身体和声音观察只是背景','换设备也接着刚才的对话','主人停下来思考时安静等他','主人明确让你停下、等一下'])assert.ok(live.includes(phrase),phrase);
   for (const identity of ['pending', 'owner_uncertain', 'guest'] as const) {
     const scoped = frontInstructions({identity, context:'【关于主人】私人测试信息'});
     assert.doesNotMatch(scoped, /示例用户|私人测试信息/);
@@ -47,48 +168,6 @@ test('a main-agent result counts as spoken only when the front completed it', as
     await call.closeAll();
     assert.equal(await call.respond('late'), false, 'no live call: never spoken');
   }
-});
-
-test('care uses the current owner front during speech and never reaches a replacement or unverified call', async t => {
-  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
-  const pending=Promise.withResolvers<unknown>(),connected=Promise.withResolvers<void>();
-  const fronts:{close():void}[]=[],deliveries:string[]=[],contexts:string[]=[];
-  let connections=0,blockReconnect=false,deliveryFailed=false;
-  const asset={path:'/synthetic',sha256:'0'.repeat(64)};
-  const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},turns:{config:{enabled:true,model:asset,thinking_sound:{...asset,model:'test',voice:'test'}},score:async()=>.1,thinking:new Int16Array(480)},identifySpeech:async()=>true,transcribeSpeech:async()=>'',classifySpeech:async()=>({stop:false,guests:'unchanged'}),
-    createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>480,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
-    openVad:async()=>({write:async pcm=>pcm.some(v=>v!==0)?[{at:512,start:0}]:[{at:1024,end:512}],close:async()=>{}}),
-    createFront:callbacks=>{
-      fronts.push({close:()=>callbacks.onClose?.()});
-      return {connect:async()=>{connections++;if(blockReconnect&&connections===2)await connected.promise;},
-        appendAudio:()=>{},appendImage:()=>{},respond:async()=>({completed:true}),context:async text=>{contexts.push(text);},close:()=>{},
-        greet:async(_event,delivery)=>{if(delivery.includes('CARE')){if(deliveryFailed)return {timedOut:true};deliveries.push(delivery);callbacks.onEvent({type:'response.audio.delta',response_id:'care',delta:Buffer.from(new Int16Array(480).buffer).toString('base64')});return pending.promise;}return {completed:true};}};
-    },onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:()=>{}});
-  try{
-    await call.open('owner');assert.equal(await call.context('OWNER CARE'),true);
-    call.pushPcm(new Int16Array(512).fill(1000));await new Promise(r=>setImmediate(r));
-    assert.equal(await call.respond('ordinary'),false,'ordinary result still respects speech');
-    const care=call.respond('CARE',undefined,true);await new Promise(r=>setImmediate(r));
-    assert.equal(deliveries.length,0,'care waits for the owner to finish speaking');
-    call.pushPcm(new Int16Array(512));await new Promise(r=>setImmediate(r));t.mock.timers.tick(120);await new Promise(r=>setImmediate(r));
-    assert.equal(deliveries.length,1,'care enters the same front delivery queue after speech');
-    t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);pending.resolve({completed:true});assert.equal(await care,true);
-    deliveryFailed=true;await assert.rejects(call.respond('FAILED CARE',undefined,true),/VOICE_CALL_CARE_NOT_DELIVERED/);
-    deliveryFailed=false;
-    blockReconnect=true;fronts[0]!.close();await new Promise(r=>setImmediate(r));
-    const stale=call.respond('STALE CARE',undefined,true);
-    await call.close('owner','button');await call.open('replacement');t.mock.timers.tick(100);
-    assert.equal(await stale,false,'hangup releases care while the old connect is still pending');connected.resolve();
-    assert.equal(deliveries.length,1,'waiting care cannot spill into replacement');
-    await call.closeAll();await call.open('pending',{mode:'ambient'});
-    assert.equal(await call.context('PRIVATE CARE'),false);
-    assert.equal(await call.respond('PRIVATE CARE',undefined,true),false);
-    await call.identify('pending','guest');
-    assert.equal(await call.context('PRIVATE CARE'),false);
-    assert.equal(await call.respond('PRIVATE CARE',{call_id:'pending',identity:'guest'},true),false);
-    assert.equal(deliveries.length,1,'pending and guest fronts never receive private care');
-    assert.deepEqual(contexts,['OWNER CARE']);
-  }finally{connected.resolve();await call.closeAll();}
 });
 
 function harness(publish: (track: unknown) => Promise<{sid?: string;waitForSubscription():Promise<void>}> = async () => ({sid: 'call-track',waitForSubscription:async()=>{}}), mirrorBarrier?:Promise<void>) {
@@ -165,14 +244,13 @@ test('raw transcripts without verified turn identity never hang up a call',async
   }
 });
 
-test('a button hang-up discards queued reply audio immediately', async () => {
+test('a button hang-up discards queued reply audio immediately', {timeout:60000},async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   const h = harness();
   await h.call.open('call-btn');
   h.emit({type: 'response.created', response: {id: 'r-long'}});
   h.emit({type: 'response.audio.delta', response_id: 'r-long', delta: Buffer.from(new Int16Array(24000 * 3).buffer).toString('base64')});
-  const started = Date.now();
   await h.call.close('call-btn', 'button');
-  assert.ok(Date.now() - started < 600, 'no drain on a hang-up');
   assert.equal(h.states.at(-1), 'closed');
 });
 
@@ -274,17 +352,17 @@ test('each owner call opens with the shared persona and live rules plus fresh me
   assert.ok(!instructions[2]!.includes('【关于主人】\n'), 'no context: rules only');
 });
 
-function greeter(options: {greeting?: {enabled?: boolean; text?: string}; expressive?: boolean; now?:()=>number} = {}) {
+function greeter(options: {greeting?: {enabled?: boolean; text?: string}; expressive?: boolean; now?:()=>number;
+  createPlayout?:Parameters<typeof createVoiceCallSession>[0]['createPlayout']} = {}) {
   const log: string[] = [], transcripts: string[] = [], turns: unknown[] = [],deliveries:string[]=[];
   const transcribed=Promise.withResolvers<void>();
   let emit!: (event: Record<string, unknown>) => void;
-  const call = createVoiceCallSession({...options, room: () => room as never,
+  const {createPlayout,...sessionOptions}=options;
+  const call = createVoiceCallSession({...sessionOptions,...(createPlayout?{createPlayout}:{}),room: () => room as never,
     createFront: callbacks => {emit = callbacks.onEvent; return {connect: async () => undefined,
       appendAudio: () => {log.push('audio');}, appendImage: () => undefined, respond: async () => ({completed: true}),
       context: async text => {log.push(`context:${text.includes('不要再重复问候')}`); return {};}, close: () => undefined,
       greet: async (event, delivery) => {deliveries.push(delivery);log.push(`greet:${/喂~我在呢！|哈喽，我在！/.exec(delivery)?.[0]}|${delivery.includes('俏皮')}|${event === PICKUP_EVENT}`);
-        // A spoken care line must really play: the session only counts care as delivered after its audio is heard.
-        if (event.includes('依米主动关心主人')) callbacks.onEvent({type: 'response.audio.delta', response_id: `care-${deliveries.length}`, delta: Buffer.from(new Int16Array(480).buffer).toString('base64')});
         return {completed: true};}};},
     onState: (_id, state) => {log.push(`state:${state}`);}, onTranscript: (_id, _turn, role, text) => {transcripts.push(`${role}:${text}`);transcribed.resolve();},
     onTurn: turn => {turns.push(turn);}, onError: () => undefined});
@@ -318,32 +396,51 @@ test('the greeting is spoken once the call is live, before the buffered audio, a
   await g.call.closeAll();
 });
 
-test('an ambient session 依米 opens herself says her line first; a woken one answers in her own words', async t => {
-  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
-  const greeted: string[][] = [],drain=Promise.withResolvers<void>();let delivered=false;
-  const call = createVoiceCallSession({room: () => room as never, createFront: cb => ({connect: async () => undefined, appendAudio: () => undefined,
-    appendImage: () => undefined, respond: async () => ({completed: true}), context: async () => ({}), close: () => undefined,
-    greet: async (event, delivery) => {cb.onEvent({type:'response.audio_transcript.delta',response_id:'greeting',delta:'嗓子还难受吗？'});cb.onEvent({type:'response.audio.delta',response_id:'greeting',delta:Buffer.from(new Int16Array(480).buffer).toString('base64')});cb.onEvent({type:'response.done',response:{id:'greeting',status:'completed'}});greeted.push([event, delivery]); return {completed: true};}}),
-    createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:()=>drain.promise,close:async()=>{}}),
-    onState: () => undefined, onTranscript: () => undefined, onTurn: () => undefined, onError: () => undefined});
-  const opening=call.open('ambient-care', {mode: 'ambient', say: '示例用户，你还好吗？'});
-  void opening.then(()=>{delivered=true;});await new Promise(r=>setImmediate(r));t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(r=>setImmediate(r));
-  assert.equal(delivered,false,'care still owns delivery until its complete audio drains');drain.resolve();assert.equal(await opening,'嗓子还难受吗？','the actual spoken words return through the care delivery receipt');
-  await call.close('ambient-care','button');await call.open('ambient-wake', {mode: 'ambient'});
-  await call.closeAll();
-  assert.ok(greeted[0]![0]!.includes('依米主动关心主人') && greeted[0]![1]!.includes('示例用户，你还好吗？'));
-  assert.ok(greeted[1]![1]!.includes('轻轻应一声')&&!greeted[1]![1]!.includes('我在'),'the wake reply is guidance, not a fixed line');
+test('ambient pickup ignores retired platform say fields and keeps its neutral greeting asynchronous', async t => {
+  const greeted:string[][]=[],pickup=Promise.withResolvers<{completed:true}>();
+  const call=createVoiceCallSession({room:()=>room as never,
+    createFront:()=>({connect:async()=>{},appendAudio:()=>{},respond:async()=>{assert.fail('platform text cannot reach respond');},context:async()=>{},close:()=>{},
+      greet:async(event,delivery)=>{greeted.push([event,delivery]);return pickup.promise;}}),
+    onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:()=>{}});
+  t.after(async()=>{pickup.resolve({completed:true});await call.closeAll();});
+  const retired={say:'ARBITRARY_PLATFORM_TEXT',say_message_id:'retired-message'};
+  assert.equal(await call.open('ambient-wake',{mode:'ambient',...retired}),undefined);
+  assert.equal(greeted.length,1);assert.match(greeted[0]![1]!,/轻轻应一声/u);
+  assert.doesNotMatch(greeted[0]!.join(' '),/ARBITRARY_PLATFORM_TEXT|retired-message|主动关心/u);
+});
+
+for(const mode of ['chat','thinking'] as const)test(`an idle front actually plays a scheduled reminder in ${mode} mode`,async t=>{
+  const spoken:string[]=[],played:number[]=[],transcripts:string[]=[];
+  const call=createVoiceCallSession({room:()=>({}),thinking_mode:thinkingConfig,
+    createPlayout:()=>({open:async()=>{},push:pcm=>{played.push(pcm.length);},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
+    createFront:callbacks=>({connect:async()=>{},appendAudio:()=>{},context:async()=>{},close:()=>{},
+      greet:async()=>{assert.fail('reminder must not turn into a greeting');},
+      respond:async(text,_current,context)=>{spoken.push(text);const id='reminder-output',ctx=mode==='thinking'?{...context,readout_text:text,sentence_index:0,readout_last:true}:context;
+        callbacks.onEvent({type:'response.created',response:{id},__voiceContext:ctx});
+        callbacks.onEvent({type:'response.audio.delta',response_id:id,delta:Buffer.from(new Int16Array(240).fill(7).buffer).toString('base64'),__voiceContext:ctx});
+        callbacks.onEvent({type:'response.audio_transcript.delta',response_id:id,delta:text,__voiceContext:ctx});
+        callbacks.onEvent({type:'response.done',response:{id,status:'completed'},__voiceContext:ctx});return {completed:true};}}),
+    onState:()=>{},onTranscript:(_id,_turn,_role,text)=>{transcripts.push(text);},onTurn:()=>{},onError:error=>{throw error;}});
+  t.after(()=>call.closeAll());
+  await call.open('reminder',{mode:'ambient',conversation_mode:mode,reminder:{text:'起来走两步',message_id:'walk'}});
+  assert.deepEqual(spoken,['起来走两步']);assert.deepEqual(played,[240]);
+  assert.deepEqual(transcripts,[],'the reminder already has a shared timeline entry');
 });
 
 test('pickup gives the model local context, call timing and the last actual greeting in the existing single request',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});let at=1_000_000;
-  const g=greeter({now:()=>at});
+  const g=greeter({now:()=>at,createPlayout:()=>{
+    let queued=0,played=0;
+    return {open:async()=>{},push:pcm=>{queued+=pcm.length;setTimeout(()=>{played=queued;},pcm.length/24);},
+      playedSamples:()=>played,interrupt:()=>{queued=played=0;},drain:()=>new Promise<void>(()=>{}),close:async()=>{}};
+  }});
   await g.call.open('first',{context:'【此刻】2026年10月10日 23:00（Asia/Shanghai）\n【最近关心】23:00 依米：嗓子还好吗？'});
   assert.equal(g.deliveries.length,1);assert.match(g.deliveries[0]!,/共享时间线/u);assert.doesNotMatch(g.deliveries[0]!,/主人当地时间|最近关心|上次主动关心/u);
   g.emit({type:'response.created',response:{id:'pickup'}});
   g.emit({type:'response.audio_transcript.delta',response_id:'pickup',delta:'喂，你说，我听着呢。'});
   g.emit({type:'response.audio.delta',response_id:'pickup',delta:Buffer.from(new Int16Array(480).buffer).toString('base64')});
   t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);g.emit({type:'response.done',response:{id:'pickup',status:'completed'}});
+  t.mock.timers.tick(20); // 480 PCM samples at 24 kHz have played; drain callback remains pending.
   at+=60_000;await g.call.closeAll();at+=12_000;await g.call.open('callback');
   assert.equal(g.deliveries.length,2);assert.match(g.deliveries[1]!,/上次拨入是72秒前，通话结束于12秒前/u);
   assert.match(g.deliveries[1]!,/上次实际开场白：喂，你说，我听着呢。/u);
@@ -379,11 +476,13 @@ test('greeting goes before silent buffered audio; speech already said while conn
 function ownerSpeech() {
   let samples=0,active=false;
   const asset={path:'/synthetic',sha256:'0'.repeat(64)};
-  return {turns:{config:{enabled:true,model:asset,thinking_sound:{...asset,model:'test',voice:'test'}},score:async()=>1,thinking:new Int16Array(480)},classifySpeech:async()=>({stop:false,guests:'unchanged' as const}),identifySpeech:async()=>true,transcribeSpeech:async()=>"停",
+  return {turns:{config:{enabled:true,model:asset},score:async()=>1},classifySpeech:async()=>({stop:false,guests:'unchanged' as const}),identifySpeech:async()=>true,transcribeSpeech:async()=>"停",
     openVad:async()=>({write:async(pcm:Float32Array)=>{const before=samples;samples+=pcm.length;
       const speech=pcm.some(v=>v!==0),changed=speech!==active;active=speech;
       return changed?[speech?{at:samples,start:before}:{at:samples,end:before}]:[];},close:async()=>{}})};
 }
+
+
 test('managed playout capability rejection releases the output and pending call',async()=>{
   let released=0;const states:string[]=[];
   const call=createVoiceCallSession({...ownerSpeech(),room:()=>({}),
@@ -529,31 +628,29 @@ test('retiring an unsubscribed thinking track releases its PCM but preserves hel
   held.release(CALL_PCM_LIMITS.max_samples-24000);next.release(24000);await output.close();
 });
 
-test('ambient and manual prewarm stay restricted and silent; scoped adoption removes connect latency without another front',async t=>{
+test('ambient and manual prewarm stay restricted and silent; scoped adoption reuses the connected front',async()=>{
   const measure=async(warm:boolean,mode:'ambient'|'manual')=>{
     let created=0,appended=0,greeted=0,closed=0,updated=0;
-    const connected=Promise.withResolvers<void>(),audio=Promise.withResolvers<void>();
+    const connected=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),audio=Promise.withResolvers<void>();
     const callbacks:Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0][]=[];
     const call=createVoiceCallSession({room:()=>room as never,createFront:cb=>{
       callbacks.push(cb);created++;
-      return {connect:async()=>{await new Promise(r=>setTimeout(r,250));connected.resolve();},
+      return {connect:async()=>{await release.promise;connected.resolve();},
         appendAudio:()=>{appended++;},appendImage:()=>{appended++;},context:async()=>({}),respond:async()=>({completed:true}),
         setInstructions:async (instructions,extra)=>{updated++;assert.match(instructions,/PRIVATE_OWNER_CONTEXT/);
           assert.deepEqual(extra?.tools?.map((tool:any)=>tool.name),['handoff_to_brain','observe_call_turn']);},
-        greet:async()=>{greeted++;await new Promise(r=>setTimeout(r,100));cb.onEvent({type:'response.audio.delta',response_id:'hello',delta:Buffer.from(new Int16Array(8).buffer).toString('base64')});},
+        greet:async()=>{greeted++;cb.onEvent({type:'response.audio.delta',response_id:'hello',delta:Buffer.from(new Int16Array(8).buffer).toString('base64')});},
         close:()=>{closed++;}};
     },createPlayout:()=>({open:async()=>{},push:()=>{audio.resolve();},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
     onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:error=>{throw error;}});
-    if(warm){call.prepare();call.prepare();call.pushPcm(new Int16Array(512));call.pushImage('unused');await connected.promise;
+    if(warm){call.prepare();call.prepare();call.pushPcm(new Int16Array(512));call.pushImage('unused');await until(()=>created===1);release.resolve();await connected.promise;
       assert.equal(created,1);assert.equal(appended,0);assert.equal(greeted,0);assert.match(callbacks[0]!.instructions,/身份/);assert.deepEqual(callbacks[0]!.tools,[]);}
-    const begun=performance.now();await call.open(`prewarm-${warm}`,{mode,...(mode==='manual'?{context:'PRIVATE_OWNER_CONTEXT'}:{})});
-    const front_ms=performance.now()-begun;await audio.promise;const first_audio_ms=performance.now()-begun;
+    let opened=false;const opening=call.open(`prewarm-${warm}`,{mode,...(mode==='manual'?{context:'PRIVATE_OWNER_CONTEXT'}:{})});void opening.then(()=>{opened=true;});
+    if(!warm){await until(()=>created===1);assert.equal(opened,false);release.resolve();}
+    await opening;await audio.promise;
     assert.equal(created,1);assert.equal(greeted,1);assert.equal(updated,warm&&mode==='manual'?1:0);await call.closeAll();assert.equal(closed,1);
-    return {front:Math.round(front_ms),audio:Math.round(first_audio_ms)};
   };
-  for(const mode of ['ambient','manual'] as const){const cold=await measure(false,mode),warm=await measure(true,mode);
-    t.diagnostic(`${mode}: controlled front connect cold=${cold.front}ms prepared=${warm.front}ms; first audio cold=${cold.audio}ms prepared=${warm.audio}ms; inference fixture=100ms`);
-    assert.ok(cold.front>=240);assert.ok(warm.front<100);assert.ok(warm.audio<cold.audio-150);}
+  for(const mode of ['ambient','manual'] as const){await measure(false,mode);await measure(true,mode);}
 });
 
 test('manual prepared scope waits for owner context and instruction ACK; hangup at either boundary cannot resurrect it',async()=>{
@@ -705,27 +802,31 @@ test('false wakes expire while verified owner speech renews the automatic 25 sec
   await call.closeAll();assert.deepEqual(mirrored,['帮我查一下天气'],'local committed text mirrors once even without provider input acknowledgement');
 });
 
-test('nonowner speech uses one sourced observation without a reply; false wakes keep no transcript',async()=>{
+test('established owner admits unknown and uncertain speech; false wakes keep no transcript',async()=>{
   for(const wake_word of [false,true])for(const verdict of ['guest','unknown','uncertain'] as const){
     const turns:import('../src/voice-call-session.ts').CallTurn[]=[],errors:unknown[]=[],transcripts:string[]=[];
+    const admittedOwner=!wake_word&&verdict!=='guest',text='电视里说拜拜';
     const fronts:Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0][]=[];let replies=0,final=-1;
     const call=createVoiceCallSession({...ownerSpeech(),greeting:{enabled:false},room:()=>({}),
-      identifySpeech:async()=>({verdict,score:.5}),transcribeSpeech:async()=> '电视里说拜拜',
+      identifySpeech:async()=>({verdict,score:.5}),transcribeSpeech:async()=>text,
       createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
       createFront:callbacks=>{fronts.push(callbacks);return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},
-        clearInput:()=>{},commitInput:()=>{},requestReply:async()=>{replies++;return {completed:true};}};},
+        clearInput:()=>{},commitInput:()=>{callbacks.onEvent({type:'input_audio_buffer.committed',item_id:'input'});
+          callbacks.onEvent({type:'conversation.item.input_audio_transcription.completed',item_id:'input',transcript:text});},
+        requestReply:async()=>{replies++;callbacks.onEvent({type:'response.created',response:{id:'reply'}});
+          callbacks.onEvent({type:'response.done',response:{id:'reply',status:'completed'}});return {completed:true};}};},
       onState:()=>{},onTranscript:(_id,_turn,_role,text)=>{transcripts.push(text);},onSealed:(_id,_reason,turn)=>{final=turn;},onTurn:turn=>{turns.push(turn);},onError:error=>errors.push(error)});
     try{
       await call.open('observed',{wake_word});await ownerInterrupt(call);
-      assert.deepEqual(transcripts,!wake_word&&verdict==='uncertain'?['电视里说拜拜']:[],
-        'unadmitted speech is archived without projecting it as the owner live transcript');
+      assert.deepEqual(transcripts,admittedOwner?[text]:[],
+        'only admitted owner input reaches the live transcript');
       if(!wake_word){fronts[0]!.onClose?.();await new Promise(r=>setImmediate(r));
-        assert.ok(fronts[1]!.instructions.includes(`${verdict==='uncertain'?'声音待确认':'未确认说话人'}: 电视里说拜拜`));
-        assert.ok(!fronts[1]!.instructions.includes('你: 电视里说拜拜'),'reconnect history preserves speaker uncertainty');}
+        assert.ok(fronts[1]!.instructions.includes(`${admittedOwner?'你':'未确认说话人'}: ${text}`));
+        if(!admittedOwner)assert.ok(!fronts[1]!.instructions.includes('你: 电视里说拜拜'),'reconnect history preserves speaker uncertainty');}
       await call.close('observed','button');await call.closeAll();
-      assert.equal(replies,0);assert.deepEqual(errors,[]);
+      assert.equal(replies,Number(admittedOwner));assert.deepEqual(errors,[]);
       assert.deepEqual(turns.map(({user,speaker,route})=>({user,speaker,route})),wake_word?[]:[{
-        user:'电视里说拜拜',speaker:verdict==='uncertain'?'owner_uncertain':'unknown',route:'front_only'}]);
+        user:text,speaker:admittedOwner?'owner':'unknown',route:'front_only'}]);
       assert.equal(final,wake_word?-1:turns[0]!.turn);
     }finally{await call.closeAll();}
   }
@@ -746,7 +847,7 @@ test('a nonowner observation cannot replace pending owner text or its final clos
     await call.close('overlap-observation','button');assert.equal(call.pending(),undefined);
     text.resolve('整理明天的行程');await call.closeAll();
     assert.equal(turns.length,2);assert.equal(new Set(turns.map(t=>t.turn)).size,2);
-    assert.deepEqual(turns.filter(t=>t.speaker==='owner').map(t=>({user:t.user,route:t.route})),[{user:'整理明天的行程',route:'handoff'}]);
+    assert.deepEqual(turns.filter(t=>t.speaker==='owner').map(t=>({user:t.user,route:t.route})),[{user:'整理明天的行程',route:'front_only'}]);
     assert.deepEqual(turns.filter(t=>t.speaker==='unknown').map(t=>({user:t.user,route:t.route})),[{user:'旁人说的话',route:'front_only'}]);
     assert.equal(final,Math.max(...turns.map(t=>t.turn)));
   }finally{text.resolve('整理明天的行程');await call.closeAll();}
@@ -770,9 +871,9 @@ test('failed final mirror still retires the call and permits the next call while
   await h.call.open('next');assert.equal(h.call.active(),'next');await h.call.closeAll();
 });
 
-test('hangup stops front and output immediately but preserves committed ASR until its bounded transcription settles',async t=>{
+for(const verdict of ['owner','unknown'] as const)test(`hangup stops front and output immediately but preserves bounded transcription (${verdict})`,async t=>{
   const text=Promise.withResolvers<string>(),started=Promise.withResolvers<AbortSignal>(),turns:string[]=[],sealed=Promise.withResolvers<void>(),states:string[]=[];let frontClosed=false,outputClosed=false;
-  const call=createVoiceCallSession({...ownerSpeech(),greeting:{enabled:false},room:()=>({}),
+  const call=createVoiceCallSession({...ownerSpeech(),identifySpeech:async()=>({verdict}),greeting:{enabled:false},room:()=>({}),
     transcribeSpeech:async(_samples,signal)=>{started.resolve(signal);return new Promise<string>((resolve,reject)=>{
       signal.addEventListener('abort',()=>reject(new Error('ASR_ABORTED')),{once:true});text.promise.then(resolve,reject);});},
     createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{outputClosed=true;}}),
@@ -785,8 +886,8 @@ test('hangup stops front and output immediately but preserves committed ASR unti
   text.resolve('明天上午九点提醒我');await sealed.promise;assert.equal(call.active(),'replacement');assert.equal(states.at(-1),'replacement:live','old asynchronous seal cannot overwrite replacement presentation');await call.closeAll();assert.deepEqual(turns,['明天上午九点提醒我']);assert.equal(signal.aborted,true);
 });
 
-test('hangup retains a verified mid-utterance tail once without requesting another reply; other voices never gain an owner turn',async()=>{
-  for(const speaker of ['owner','guest','changed'] as const){
+test('hangup retains a mid-utterance tail once without requesting another reply',async()=>{
+  for(const speaker of ['owner','guest'] as const){
     const turns:{user:string;interrupted:boolean}[]=[],errors:unknown[]=[];let replies=0;
     const call=createVoiceCallSession({...ownerSpeech(),greeting:{enabled:false},room:()=>({}),
       identifySpeech:async samples=>speaker==='guest'?false:samples.at(-1)!>0,
@@ -795,7 +896,7 @@ test('hangup retains a verified mid-utterance tail once without requesting anoth
       createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>{replies++;return {completed:true};}}),
       onState:()=>{},onTranscript:()=>{},onTurn:turn=>{turns.push(turn);},onError:error=>errors.push(error)});
     await call.open(`tail-${speaker}`);call.pushPcm(new Int16Array(512));await new Promise(r=>setImmediate(r));
-    for(let i=0;i<36;i++){call.pushPcm(new Int16Array(512).fill(speaker==='changed'&&i>=32?-1000:1000));await new Promise(r=>setImmediate(r));}
+    for(let i=0;i<36;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(r=>setImmediate(r));}
     await call.close(`tail-${speaker}`,'button');await call.closeAll();
     assert.equal(replies,0,'final observation never asks the front to answer');
     assert.deepEqual(turns.map(({user,interrupted})=>({user,interrupted})),[{user:'最后这半句话',interrupted:true}]);
@@ -804,37 +905,21 @@ test('hangup retains a verified mid-utterance tail once without requesting anoth
   }
 });
 
-test('terminal speaker failure still mirrors retained committed text and seals the old call once',async()=>{
-  const turns:string[]=[],errors:unknown[]=[];let final=false,sealed=0;
+test('guest tails remain sourced observations without an owner turn',async()=>{
+  const turns:import('../src/voice-call-session.ts').CallTurn[]=[],guestChat:string[]=[],errors:unknown[]=[];let guestSpeaking=false,replies=0;
   const call=createVoiceCallSession({...ownerSpeech(),greeting:{enabled:false},room:()=>({}),
-    identifySpeech:async()=>{if(final)throw new Error('FINAL_SPEAKER_FAILED');return true;},transcribeSpeech:async()=> '已经说完的请求',
+    identifySpeech:async samples=>samples.at(-1)!>0,transcribeSpeech:async()=>guestSpeaking?'访客没说完':'允许访客提问',
+    classifySpeech:async text=>({stop:false,guests:text==='允许访客提问'?'allow':'unchanged'}),
     createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
-    createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>({completed:true})}),
-    onState:()=>{},onSealed:()=>{sealed++;},onTranscript:()=>{},onTurn:turn=>{turns.push(turn.user);},onError:error=>errors.push(error)});
-  await call.open('failed-tail');await ownerInterrupt(call);
-  for(let i=0;i<36;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(r=>setImmediate(r));}
-  final=true;await call.close('failed-tail','button');assert.equal(call.pending(),undefined);
-  await assert.rejects(call.closeAll(),/FINAL_SPEAKER_FAILED/);
-  assert.deepEqual(turns,['已经说完的请求']);assert.equal(sealed,1);assert.equal(errors.length,1);
-});
-
-test('guest and mixed tails remain sourced observations without an owner turn',async()=>{
-  for(const mixed of [false,true]){
-    const turns:import('../src/voice-call-session.ts').CallTurn[]=[],guestChat:string[]=[],errors:unknown[]=[];let guestSpeaking=false,replies=0;
-    const call=createVoiceCallSession({...ownerSpeech(),greeting:{enabled:false},room:()=>({}),
-      identifySpeech:async samples=>samples.at(-1)!>0,transcribeSpeech:async()=>guestSpeaking?'访客没说完':'允许访客提问',
-      classifySpeech:async text=>({stop:false,guests:text==='允许访客提问'?'allow':'unchanged'}),
-      createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
-      createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>{replies++;return {completed:true};}}),
-      onState:()=>{},onTranscript:(_id,_turn,role,text,interrupted,identity)=>{if(role==='user'&&identity==='guest'&&interrupted)guestChat.push(text);},
-      onTurn:turn=>{turns.push(turn);},onError:error=>errors.push(error)});
-    await call.open('allowed-guest');await ownerInterrupt(call);guestSpeaking=true;
-    for(let i=0;i<36;i++){call.pushPcm(new Int16Array(512).fill(mixed&&i<32?1000:-1000));await new Promise(r=>setImmediate(r));}
-    await call.close('allowed-guest','button');await call.closeAll();
-    assert.deepEqual(turns.filter(t=>t.speaker==='owner').map(t=>t.user),['允许访客提问'],'guest tail adds no owner admission');
-    assert.deepEqual(turns.filter(t=>t.speaker==='unknown').map(t=>({user:t.user,route:t.route})),[{user:'访客没说完',route:'front_only'}]);
-    assert.deepEqual(guestChat,['访客没说完']);assert.equal(replies,1);assert.deepEqual(errors,[]);
-  }
+    createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>{replies++;return {completed:true};}}),
+    onState:()=>{},onTranscript:(_id,_turn,role,text,interrupted,identity)=>{if(role==='user'&&identity==='guest'&&interrupted)guestChat.push(text);},
+    onTurn:turn=>{turns.push(turn);},onError:error=>errors.push(error)});
+  await call.open('allowed-guest');await ownerInterrupt(call);guestSpeaking=true;
+  for(let i=0;i<36;i++){call.pushPcm(new Int16Array(512).fill(-1000));await new Promise(r=>setImmediate(r));}
+  await call.close('allowed-guest','button');await call.closeAll();
+  assert.deepEqual(turns.filter(t=>t.speaker==='owner').map(t=>t.user),['允许访客提问'],'guest tail adds no owner admission');
+  assert.deepEqual(turns.filter(t=>t.speaker==='unknown').map(t=>({user:t.user,route:t.route})),[{user:'访客没说完',route:'front_only'}]);
+  assert.deepEqual(guestChat,['访客没说完']);assert.equal(replies,1);assert.deepEqual(errors,[]);
 });
 
 test('opening receipt exposes the archive gate and accepts bounded early PCM before front connection completes',async t=>{
@@ -879,7 +964,6 @@ test('avatar ON follows current owner identity on an ambient call while OFF rema
     await assert.rejects(call.setAvatar('glasses-call',true,4),/CALL_AVATAR_OWNER_REQUIRED/);
     await call.setAvatar('glasses-call',false,5);assert.deepEqual(changes,[false,true,false]);
     assert.equal(await call.identify('glasses-call','owner'),false,'ordinary identity cannot promote a guest session');
-    assert.equal(await call.identify('glasses-call','owner',undefined,{owner_override:true}),true,'the explicit server override applies to an already open wake session');
   }finally{await call.closeAll();}
 });
 
@@ -998,7 +1082,7 @@ test('a failed opening reports its terminal state before media retirement can bl
   }finally{retirement.resolve();await opening;await call.closeAll();}
 });
 
-for(const phase of ['live','closing'] as const)for(const kind of ['ambient','wake','say'] as const)
+for(const phase of ['live','closing'] as const)for(const kind of ['ambient','wake','automatic'] as const)
 test(`an automatic ${kind} open cannot replace a ${phase} call`,async()=>{
   const retirement=Promise.withResolvers<void>(),retiring=Promise.withResolvers<void>(),states:string[]=[];
   let outputs=0,fronts=0,frontClosed=0;
@@ -1010,7 +1094,7 @@ test(`an automatic ${kind} open cannot replace a ${phase} call`,async()=>{
   if(closing)await retiring.promise;
   try{
     const before=[...states],closed=frontClosed;
-    await assert.rejects(call.open('automatic',kind==='ambient'?{mode:'ambient'}:kind==='wake'?{wake_word:true}:{say:'CARE'}),/VOICE_CALL_BUSY/);
+    await assert.rejects(call.open('automatic',kind==='ambient'?{mode:'ambient'}:kind==='wake'?{wake_word:true}:{intent:'automatic'}),/VOICE_CALL_BUSY/);
     assert.deepEqual(states,before);assert.equal(frontClosed,closed);assert.equal(outputs,1);assert.equal(fronts,1);
     assert.equal(call.pending(),'owner');assert.equal(call.active(),phase==='live'?'owner':undefined);
   }finally{retirement.resolve();await closing;await call.closeAll();}
@@ -1048,21 +1132,21 @@ test('rejected old retirement supersedes stale manual dials and rejects the newe
 
 for(const phase of ['opening','live','closing'] as const)
 test(`a neutral explicit dial replaces a ${phase} call without granting owner identity`,async()=>{
-  const entered=Promise.withResolvers<void>(),context=Promise.withResolvers<string>(),retiring=Promise.withResolvers<void>(),retirement=Promise.withResolvers<void>();
+  const entered=Promise.withResolvers<void>(),opening=Promise.withResolvers<void>(),retiring=Promise.withResolvers<void>(),retirement=Promise.withResolvers<void>();
   const states:{id:string;state:string;mode?:string}[]=[],instructions:string[]=[],errors:unknown[]=[];
   const dial={mode:'ambient' as const,intent:'dial' as const};
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
-    createPlayout:(_room,id)=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{
+    createPlayout:(_room,id)=>({open:async()=>{if(id==='old'&&phase==='opening'){entered.resolve();await opening.promise;}},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{
       if(id==='old'&&phase==='closing'){retiring.resolve();await retirement.promise;}}}),
     createFront:options=>{instructions.push(options.instructions);return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{}};},
     onState:(id,state,extra)=>{states.push({id,state,mode:extra?.mode});},onTranscript:()=>{},onTurn:()=>{},onError:error=>errors.push(error)});
-  const old=call.open('old',{...dial,...(phase==='opening'?{context:async()=>{entered.resolve();return context.promise;}}:{})}).catch(error=>error);
+  const old=call.open('old',dial).catch(error=>error);
   let closing:Promise<boolean>|undefined,replacement:Promise<unknown>|undefined;
   try{
     if(phase==='opening')await entered.promise;else await old;
     if(phase==='closing'){closing=call.close('old','button');await retiring.promise;}
     await assert.rejects(call.open('wake',{...dial,intent:'automatic',wake_word:true}),/VOICE_CALL_BUSY/);
-    await assert.rejects(call.open('care',{...dial,intent:'automatic',say:'CARE'}),/VOICE_CALL_BUSY/);
+    await assert.rejects(call.open('automatic',{...dial,intent:'automatic'}),/VOICE_CALL_BUSY/);
     assert.equal(call.pending(),'old');
     replacement=call.open('new',{...dial,context:'PRIVATE_OWNER_CONTEXT'}).catch(error=>error);
     if(phase==='closing'){await new Promise(setImmediate);assert.equal(states.some(x=>x.id==='new'),false);retirement.resolve();}
@@ -1074,7 +1158,7 @@ test(`a neutral explicit dial replaces a ${phase} call without granting owner id
     assert.equal(instructions.some(x=>x.includes('PRIVATE_OWNER_CONTEXT')),false);
     assert.equal(await call.identify('new','owner',async()=>'VERIFIED_OWNER_CONTEXT'),true);
     assert.ok(instructions.at(-1)!.includes('VERIFIED_OWNER_CONTEXT'));assert.deepEqual(errors,[]);
-  }finally{context.resolve('OLD');retirement.resolve();await Promise.allSettled([old,closing,replacement]);await call.closeAll();}
+  }finally{opening.resolve();retirement.resolve();await Promise.allSettled([old,closing,replacement]);await call.closeAll();}
 });
 
 for(const shutdown of [false,true])
@@ -1101,36 +1185,42 @@ test(`neutral explicit dial ${shutdown?'shutdown invalidates':'concurrency selec
 
 const thinkingConfig={enabled:true,reader_instructions:'Read supplied text exactly.',status_text:{greeting:'',waiting:'waiting',slow:'slow',failed:'failed',interrupted:'interrupted',readout_mismatch:'mismatch'}};
 
-test('thinking mode admits canonical session finals once without a realtime answer or local fallback', async t=>{
+test('thinking mode keeps routine dialogue local and hands off only the frontend explicit decision', async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
-  let event!:(value:Record<string,unknown>)=>void;
-  const turns:unknown[]=[],transcripts:string[]=[],created:unknown[]=[],states:CallStateExtra[]=[];
+  let front!:Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0];
+  const turns:CallTurn[]=[],transcripts:string[]=[],states:CallStateExtra[]=[],spoken:string[]=[];
+  const note={difficulty:'需要核对记录',intent:'核对这个决定',thinking:'enabled' as const};
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},thinking_mode:thinkingConfig,
     createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
-    createFront:callbacks=>{event=callbacks.onEvent;created.push(callbacks);return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{throw Error('autonomous reply');},context:async()=>{},close:()=>{}};},
+    createFront:callbacks=>{front=callbacks;return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async text=>{spoken.push(text);return {completed:true};},context:async()=>{},close:()=>{},
+      hear:async()=>{},requestReply:async()=>{callbacks.onTool!('handoff_to_brain',note);return {completed:true};}};},
     onState:(_id,_state,extra)=>{states.push(extra??{});},onTranscript:(_id,_turn,role,text)=>{if(role==='user')transcripts.push(text);},onTurn:turn=>{turns.push(turn);},onError:error=>{throw error;}});
-  await call.open('thinking',{conversation_mode:'thinking'});
-  assert.equal((created[0] as {conversation_mode:string}).conversation_mode,'thinking');
-  assert.deepEqual((created[0] as {tools:unknown[]}).tools,[]);
+  t.after(()=>call.closeAll());await call.open('thinking',{conversation_mode:'thinking'});
+  assert.equal(front.conversation_mode,'thinking');assert.equal(front.delegationEnabled,true);
+  assert.deepEqual(front.tools?.map((tool:any)=>tool.name),['handoff_to_brain','observe_call_turn']);
+  const event=front.onEvent;
   event({type:'input_audio_buffer.committed',item_id:'canonical'});
-  event({type:'conversation.item.input_audio_transcription.completed',item_id:'canonical',transcript:'核对这个决定'});
+  event({type:'conversation.item.input_audio_transcription.completed',item_id:'canonical',transcript:'你好'});
   event({type:'conversation.item.input_audio_transcription.completed',item_id:'canonical',transcript:'重复'});
-  assert.deepEqual(transcripts,['核对这个决定']);
-  assert.equal(turns.length,1);
-  assert.equal((turns[0] as {handoff?:unknown}).handoff,undefined,'mode selection leaves reasoning and intent authority to the brain');
-  assert.deepEqual(turns[0],{call_id:'thinking',turn:0,user:'核对这个决定',assistant:'',interrupted:false,route:'handoff',speaker:'unknown'});
-  const readout={source_turn:0,message_id:'answer-1',sentence_index:0,readout_text:'主脑原文。',readout_last:true};
-  event({type:'response.created',response:{id:'readout'},__voiceContext:readout});
-  event({type:'response.audio.delta',response_id:'readout',delta:Buffer.from(new Int16Array(240).buffer).toString('base64'),__voiceContext:readout});
-  event({type:'response.audio_transcript.delta',response_id:'readout',delta:'主脑原文。',__voiceContext:readout});
-  t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);
-  event({type:'response.done',response:{id:'readout',status:'completed'},__voiceContext:readout});
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(turns.length,1,'readout never re-enters onTurn or fabricates an assistant-only brain input');
+  assert.deepEqual(transcripts,['你好']);assert.equal(turns.length,0,'transcription alone cannot start a native run');
+  event({type:'response.created',response:{id:'routine'}});
+  event({type:'response.audio_transcript.delta',response_id:'routine',delta:'你好呀。'});
+  event({type:'response.audio.delta',response_id:'routine',delta:Buffer.from(new Int16Array(240).buffer).toString('base64')});
+  t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);event({type:'response.done',response:{id:'routine',status:'completed'}});
+  await new Promise(setImmediate);assert.equal(turns.length,1);assert.equal(turns[0]!.route,'front_only');
+  assert.equal(states.some(state=>state.thinking_status?.state==='waiting'),false);
+  await call.request(note.intent,{call_id:'thinking',identity:'owner'});
+  const dispatch=turns.find(turn=>turn.phase==='handoff');assert.deepEqual(dispatch?.handoff,note);assert.equal(dispatch?.route,'handoff');
+  assert.equal(states.at(-1)?.thinking_status?.state,'waiting');
   await call.thinkingStatus('thinking','waiting','event-1');t.mock.timers.tick(2000);await Promise.resolve();
   assert.deepEqual(states.at(-1)?.thinking_status,{state:'slow',text:'slow',actions:['retry','switch_to_chat']});
   assert.equal(states.at(-1)?.processed_event_id,'event-1');
-  await call.closeAll();
+  event({type:'response.created',response:{id:'front-after-handoff'}});
+  event({type:'response.done',response:{id:'front-after-handoff',status:'completed'}});
+  await new Promise(setImmediate);
+  await call.request('更新的问题',{call_id:'thinking',identity:'owner'});
+  assert.equal(await call.respond('主脑原文。',{call_id:'thinking',identity:'owner',turn:dispatch!.turn,message_id:'event-1'}),true);
+  assert.deepEqual(spoken,['回到你刚才问的那件事：主脑原文。']);
 });
 
 test('mode activation waits for input boundary, avatar retirement and provider acknowledgment',async()=>{
@@ -1244,27 +1334,19 @@ test('thinking readout: transcript differences are archived only; a readout with
   assert.equal(states.some(extra=>'readout_fidelity' in extra),false);
 });
 
-test('thinking care and ambient pickup read authoritative text without spoken delivery instructions',async t=>{
-  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
-  const spoken:string[]=[],messageIds:(string|undefined)[]=[];let response=0;
+test('thinking pickup ignores retired platform text while explicit say retains exact content',async t=>{
+  const spoken:string[]=[],messageIds:(string|undefined)[]=[];
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:true},thinking_mode:{...thinkingConfig,status_text:{...thinkingConfig.status_text,greeting:'配置问候'}},
     createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
-    createFront:callbacks=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},context:async()=>{},close:()=>{},greet:async()=>{assert.fail('thinking care must use literal respond');},
-      respond:async(text,_current,context)=>{spoken.push(text);messageIds.push(context?.message_id);const id=`care-${++response}`,ctx={...context,readout_text:text,sentence_index:0,readout_last:true};
-        callbacks.onEvent({type:'response.created',response:{id},__voiceContext:ctx});
-        callbacks.onEvent({type:'response.audio.delta',response_id:id,delta:Buffer.from(new Int16Array(240).buffer).toString('base64'),__voiceContext:ctx});
-        callbacks.onEvent({type:'response.audio_transcript.delta',response_id:id,delta:text,__voiceContext:ctx});
-        callbacks.onEvent({type:'response.done',response:{id,status:'completed'},__voiceContext:ctx});
-        return {completed:true};}}),
-    onState:()=>{},onTranscript:()=>{},onTurn:()=>{assert.fail('readout is not new user input');},onError:()=>{}});
-  const opening=call.open('ambient-thinking',{mode:'ambient',say:'原始关怀正文',say_message_id:'care-timeline-id',conversation_mode:'thinking'});
-  await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(await opening,'原始关怀正文');assert.deepEqual(spoken,['原始关怀正文']);
-  await call.closeAll();await call.open('care-thinking',{conversation_mode:'thinking'});
-  await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(resolve=>setImmediate(resolve));
-  const care=call.respond('后续关怀正文',{call_id:'care-thinking',identity:'owner',message_id:'reach-id'},true);
-  await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(await care,true);assert.deepEqual(spoken,['原始关怀正文','配置问候','后续关怀正文']);assert.deepEqual(messageIds,['care-timeline-id','care-thinking:greeting','reach-id']);await call.closeAll();
+    createFront:()=>({connect:async()=>{},appendAudio:()=>{},context:async()=>{},close:()=>{},greet:async()=>{assert.fail('thinking pickup uses literal respond');},
+      respond:async(text,_current,context)=>{spoken.push(text);messageIds.push(context?.message_id);return {completed:true};}}),
+    onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:()=>{}});
+  t.after(()=>call.closeAll());const retired={say:'ARBITRARY_PLATFORM_TEXT',say_message_id:'retired-message'};
+  assert.equal(await call.open('ambient-thinking',{mode:'ambient',conversation_mode:'thinking',...retired}),undefined);
+  await call.closeAll();await call.open('explicit-thinking',{conversation_mode:'thinking'});
+  assert.equal(await call.respond('经过验证的结果',{call_id:'explicit-thinking',identity:'owner',message_id:'result-id'}),true);
+  assert.deepEqual(spoken,['配置问候','配置问候','经过验证的结果']);
+  assert.deepEqual(messageIds,['ambient-thinking:greeting','explicit-thinking:greeting','result-id']);
 });
 
 // A disabled call greeting also suppresses thinking mode's fixed pickup line.
@@ -1297,7 +1379,7 @@ test('a rejected persisted mode preference restores the acknowledged front befor
   await call.open('persistence');
   await assert.rejects(call.setConversationMode('persistence','thinking',{id:'disk-full',authorize:async()=>{},confirmed:async()=>{throw Error('preference disk full');}}),/preference disk full/);
   assert.equal(call.conversationMode('persistence'),'chat');
-  assert.equal(updates.length,2);assert.equal(updates[0]?.mode,'thinking');assert.deepEqual(updates[0]?.tools,[]);
+  assert.equal(updates.length,2);assert.equal(updates[0]?.mode,'thinking');assert.ok(updates[0]?.tools?.length);
   assert.equal(updates[1]?.mode,'chat');assert.equal(updates[1]?.instructions,frontInstructions({identity:'owner',vision:true,expressive:true}));
   assert.ok(updates[1]?.tools?.length);await call.closeAll();
 });

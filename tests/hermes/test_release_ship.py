@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import tarfile
 from types import SimpleNamespace
 
@@ -29,6 +30,15 @@ def oci(path, members):
             archive.addfile(item, io.BytesIO(data))
 
 
+def test_delta_does_not_write_below_disk_guard(tmp_path):
+    base, candidate, output = (tmp_path / name for name in ('base.tar', 'candidate.tar', 'delta.tar'))
+    oci(base, {'blobs/sha256/base': b'base'})
+    oci(candidate, {'blobs/sha256/new': b'new'})
+    with pytest.raises(RuntimeError, match='DISK_GUARD'):
+        release_transfer.delta(candidate, output, shutil.disk_usage(tmp_path).free + 1, ['blobs/sha256/base'])
+    assert not output.exists()
+
+
 def test_package_round_trip_reuses_production_layers_and_loads_only_verified_ids(tmp_path, repo, monkeypatch):
     """Build host: delta against production's images. Production: digest, merge from its own images, ID check."""
     (repo.work / 'integrations/tool.py').write_text('x = 3\n')
@@ -38,17 +48,23 @@ def test_package_round_trip_reuses_production_layers_and_loads_only_verified_ids
     exchange = tmp_path / 'exchange'
     exchange.mkdir()
     production_images = {'gateway': 'sha256:' + '1' * 64}
-    (exchange / 'production.json').write_text(json.dumps({'commit': repo.base, 'release': 'base', 'images': production_images}))
+    (exchange / 'sync').mkdir()
+    production_archive = exchange / 'sync/images.tar'
+    oci(production_archive, {'blobs/sha256/shared': b'L' * 4096, 'index.json': b'{"old":1}'})
+    (exchange / 'production.json').write_text(json.dumps({'commit': repo.base, 'release': 'base', 'images': production_images,
+                                                         'service_images': production_images,
+                                                         'sync': {'files': ['sync/images.tar']}}))
     cand = tmp_path / 'cand'
     (cand / '.release').mkdir(parents=True)
     release_build.write(cand / '.release/accepted.json', {'commit': commit, 'images': IMAGE})
     release_build.write(cand / '.release/build.json', {'images': {r: {'id': IMAGE[r], 'tag': f'paios-{r}:r-x'} for r in IMAGE}})
-    shared, new = b'L' * 4096, b'N' * 512
+    shared, local_only, new = b'L' * 4096, b'B' * 512, b'N' * 512
     def fake_save(refs, output, guard):
         if refs == sorted(production_images.values()):
-            oci(output, {'blobs/sha256/shared': shared, 'index.json': b'{"old":1}'})
+            oci(output, {'blobs/sha256/shared': shared, 'blobs/sha256/local-only': local_only, 'index.json': b'{"old":1}'})
         else:
-            oci(output, {'blobs/sha256/shared': shared, 'blobs/sha256/new': new, 'index.json': b'{"new":1}'})
+            oci(output, {'blobs/sha256/shared': shared, 'blobs/sha256/local-only': local_only,
+                         'blobs/sha256/new': new, 'index.json': b'{"new":1}'})
     monkeypatch.setattr(release_transfer, 'save', fake_save)
     monkeypatch.setattr(release_transfer, 'present', lambda image: image in production_images.values())
     config = {'exchange': str(exchange), 'exchange_owner': pwd.getpwuid(os.getuid()).pw_name, 'repo': str(repo.bare),
@@ -58,7 +74,8 @@ def test_package_round_trip_reuses_production_layers_and_loads_only_verified_ids
     package = Path(exported['package'])
     assert exported['reused_bytes'] == len(shared)
     with tarfile.open(package / 'delta.tar') as delta:
-        assert 'blobs/sha256/shared' not in delta.getnames() and 'blobs/sha256/new' in delta.getnames()
+        assert 'blobs/sha256/shared' not in delta.getnames()
+        assert {'blobs/sha256/local-only', 'blobs/sha256/new'} <= set(delta.getnames())
     assert not list(exchange.glob('candidates/.*')), 'a package appears atomically'
     with pytest.raises(ValueError, match='PRESERVE_EXISTING_PACKAGE'):
         release_transfer.export(config, cand, result, 'again')
@@ -74,12 +91,14 @@ def test_package_round_trip_reuses_production_layers_and_loads_only_verified_ids
             return 0
     state = {'loaded': False}
     monkeypatch.setattr(release_transfer.subprocess, 'Popen', Load)
+    monkeypatch.setattr(release_transfer, 'save', lambda refs, output, guard: shutil.copyfile(production_archive, output))
     monkeypatch.setattr(release_transfer, 'present', lambda image: image in production_images.values() or state['loaded'])
     assert release_transfer.load(config, package)['loaded'] is True
     loaded.seek(0)
     with tarfile.open(fileobj=loaded) as merged:
         assert {m.name: merged.extractfile(m).read() for m in merged} == {
-            'blobs/sha256/shared': shared, 'blobs/sha256/new': new, 'index.json': b'{"new":1}'}
+            'blobs/sha256/shared': shared, 'blobs/sha256/local-only': local_only,
+            'blobs/sha256/new': new, 'index.json': b'{"new":1}'}
     # A changed byte, a forged manifest or a different loaded ID never passes.
     manifest = json.loads((package / 'manifest.json').read_text())
     (package / 'manifest.json').write_text(json.dumps({**manifest, 'images': {**IMAGE, 'gateway': 'sha256:' + 'f' * 64}}))

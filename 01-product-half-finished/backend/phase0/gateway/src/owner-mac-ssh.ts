@@ -3,7 +3,7 @@ import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {check} from '../../../services/personal-aios-integration/src/contracts.ts';
-import type {PersonalAIOSRuntime} from '../../../services/personal-aios-integration/src/runtime.ts';
+import type {PersonalAIOSRuntime} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
 import {readActivePairedDevices} from './paired-device-authority.ts';
 import {revokePairedDevice} from './paired-device-registration.ts';
 import type {JsonRecord,RealtimeBearerContext} from './realtime-public-control-runtime.ts';
@@ -12,7 +12,7 @@ export interface MacRelayConfiguration {
   server_addr:string;server_port:number;token:string;admin_port:number;admin_password:string;
   visitor_port_start:number;visitor_port_end:number;
 }
-interface Binding {device_id:string;user_id:string;ssh_user:string;home:string;host_public_key:string;visitor_port:number;proxy_name:string;secret_key:string}
+interface Binding {device_id:string;user_id:string;ssh_user:string;home:string;host_public_key:string;visitor_port:number;proxy_name:string;secret_key:string;exec_scope_identity?:string}
 const read=<T>(path:string):T=>JSON.parse(readFileSync(path,'utf8')) as T;
 const text=(value:unknown):value is string=>typeof value==='string'&&!/[\x00-\x1f\x7f]/u.test(value);
 const key=(value:unknown):value is string=>text(value)&&/^ssh-ed25519 [A-Za-z0-9+/]{68}$/u.test(value)&&
@@ -29,15 +29,19 @@ export function createOwnerMacSsh(options:{pool:Parameters<typeof revokePairedDe
       headers:{authorization:'Basic '+Buffer.from('paios:'+relay.admin_password).toString('base64')},signal:AbortSignal.timeout(10000)});
     check(response.ok,'OWNER_MAC_RELAY_RELOAD_FAILED',503);
   });
+  let stale=true; // frp is told only when a visitor file changed (or after a failed/unknown reload, e.g. process start)
+  const sync=async()=>{if(!stale)return;await reload();stale=false;};
   const locked=async<T>(run:(client:Parameters<typeof readActivePairedDevices>[0])=>Promise<T>):Promise<T>=>{
     const client=await options.pool.connect();
     try {await client.query("SELECT pg_advisory_lock(hashtext('paios.owner-mac-ssh'))");return await run(client);}
     finally {try{await client.query("SELECT pg_advisory_unlock(hashtext('paios.owner-mac-ssh'))");}finally{client.release();}}
   };
   const provision=async(bearer:RealtimeBearerContext,input:JsonRecord)=>locked(async(client)=>{
-    check(Object.keys(input).sort().join(',')==='device_id,home,host_public_key,ssh_user'&&
+    check(Object.keys(input).every(k=>['device_id','home','host_public_key','ssh_user','exec_scope_identity'].includes(k))&&
       input.device_id===bearer.deviceId&&text(input.ssh_user)&&/^[A-Za-z_][A-Za-z0-9_.-]*$/u.test(input.ssh_user)&&
-      text(input.home)&&input.home.startsWith('/')&&key(input.host_public_key),'OWNER_MAC_PROVISION_INVALID',422);
+      text(input.home)&&input.home.startsWith('/')&&key(input.host_public_key)&&
+      (input.exec_scope_identity===undefined||typeof input.exec_scope_identity==='string'&&/^[0-9a-f]{32}$/u.test(input.exec_scope_identity)),
+      'OWNER_MAC_PROVISION_INVALID',422);
     const device=(await readActivePairedDevices(client)).find(row=>row.deviceId===bearer.deviceId&&row.userId===bearer.principal&&row.deviceType==='mac');
     check(device,'OWNER_MAC_PAIRING_REQUIRED',403);
     const directory=path(device.deviceId),bindingFile=join(directory,'binding.json');
@@ -47,6 +51,10 @@ export function createOwnerMacSsh(options:{pool:Parameters<typeof revokePairedDe
       binding=read<Binding>(bindingFile);
       check(binding.host_public_key===input.host_public_key&&binding.ssh_user===input.ssh_user&&binding.home===input.home,
         'OWNER_MAC_BINDING_CHANGED_REPAIR_REQUIRED',409);
+      if(input.exec_scope_identity!==undefined){
+        check(!binding.exec_scope_identity||binding.exec_scope_identity===input.exec_scope_identity,'OWNER_MAC_BINDING_CHANGED_REPAIR_REQUIRED',409);
+        if(!binding.exec_scope_identity){binding.exec_scope_identity=input.exec_scope_identity as string;put(bindingFile,JSON.stringify(binding)+'\n');}
+      }
     }else{
       const used=new Set(readdirSync(root).filter(name=>existsSync(join(root,name,'binding.json')))
         .map(name=>read<Binding>(join(root,name,'binding.json')).visitor_port));
@@ -54,16 +62,17 @@ export function createOwnerMacSsh(options:{pool:Parameters<typeof revokePairedDe
       check(port<=relay.visitor_port_end,'OWNER_MAC_PORTS_EXHAUSTED',503);
       execFileSync('ssh-keygen',['-q','-t','ed25519','-N','','-C',`owner-mac-${device.deviceId}`,'-f',join(directory,'client_key')]);
       binding={device_id:device.deviceId,user_id:device.userId,ssh_user:input.ssh_user as string,home:input.home as string,
-        host_public_key:input.host_public_key as string,visitor_port:port,proxy_name:`owner-mac-${device.deviceId}`,secret_key:randomBytes(32).toString('base64url')};
+        host_public_key:input.host_public_key as string,visitor_port:port,proxy_name:`owner-mac-${device.deviceId}`,secret_key:randomBytes(32).toString('base64url'),
+        ...(input.exec_scope_identity===undefined?{}:{exec_scope_identity:input.exec_scope_identity as string})};
       put(join(directory,'known_hosts'),`owner-mac-${device.deviceId} ${binding.host_public_key}\n`);
       put(bindingFile,JSON.stringify(binding)+'\n');
     }
     const paused=options.paused(device.deviceId)===true;
     const visitor=join(root,'visitors',device.deviceId+'.toml');
     const config=`[[visitors]]\nname = ${q(binding.proxy_name+'-visitor')}\ntype = "stcp"\nserverName = ${q(binding.proxy_name)}\nsecretKey = ${q(binding.secret_key)}\nbindAddr = "127.0.0.1"\nbindPort = ${binding.visitor_port}\n`;
-    if(paused){if(existsSync(visitor))rmSync(visitor);}
-    else if(!existsSync(visitor)||readFileSync(visitor,'utf8')!==config)put(visitor,config);
-    await reload();
+    if(paused){if(existsSync(visitor)){rmSync(visitor);stale=true;}}
+    else if(!existsSync(visitor)||readFileSync(visitor,'utf8')!==config){put(visitor,config);stale=true;}
+    await sync();
     return {schema:'paios.owner-mac-ssh.v1',device_id:device.deviceId,paused,
       authorized_key:readFileSync(join(directory,'client_key.pub'),'utf8').trim(),
       relay:{server_addr:relay.server_addr,server_port:relay.server_port,token:relay.token,proxy_name:binding.proxy_name,secret_key:binding.secret_key}};
@@ -72,7 +81,7 @@ export function createOwnerMacSsh(options:{pool:Parameters<typeof revokePairedDe
     const directory=path(deviceId),visitor=join(root,'visitors',deviceId+'.toml');
     if(existsSync(visitor))rmSync(visitor);
     if(revoke)rmSync(directory,{recursive:true,force:true});
-    await reload();
+    stale=true;await sync();
   });
   return {
     provision,
@@ -96,7 +105,8 @@ export function createOwnerMacSsh(options:{pool:Parameters<typeof revokePairedDe
       const device=devices[0]!;
       check(options.paused(device.deviceId)!==true&&existsSync(join(root,'visitors',device.deviceId+'.toml')),'OWNER_MAC_UNAVAILABLE',409);
       const binding=read<Binding>(join(path(device.deviceId),'binding.json'));
-      return {device_id:binding.device_id,ssh_user:binding.ssh_user,home:binding.home,visitor_port:binding.visitor_port};
+      return {device_id:binding.device_id,ssh_user:binding.ssh_user,home:binding.home,visitor_port:binding.visitor_port,
+        ...(binding.exec_scope_identity?{exec_scope_identity:binding.exec_scope_identity}:{})};
     },
   };
 }

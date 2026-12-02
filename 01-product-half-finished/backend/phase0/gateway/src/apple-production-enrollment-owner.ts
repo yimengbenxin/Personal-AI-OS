@@ -1,6 +1,6 @@
 import { configuredPublicApiOrigin } from './public-api-origins.ts';
-import { assertAppleFormalWatchBindingReceipt, createApplePhysicalCanaryBindingPostgres, type AppleFormalWatchPairState, type AppleFormalWatchBindingReceipt } from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
-import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../../../services/platform-data/src/realtime-canonical-device-issuer.ts';
+import { assertAppleFormalWatchBindingReceipt, createApplePhysicalCanaryBindingPostgres, type AppleFormalWatchPairState, type AppleFormalWatchBindingReceipt } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
+import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
@@ -25,10 +25,10 @@ import {
   closePostgresPool,
   createPostgresPool,
   type PostgresPoolOptions,
-} from '../../../services/platform-data/src/postgres-pool.ts';
-import { createRealtimeAuthorityRepository } from '../../../services/platform-data/src/realtime-authority-repository.ts';
-import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-issuer.ts';
-import { withTransaction } from '../../../services/platform-data/src/transaction.ts';
+} from '../../../services/platform-data/src/postgres-pool-entry.ts';
+import { createRealtimeAuthorityRepository } from '../../../services/platform-data/src/realtime-authority-entry.ts';
+import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-entry.ts';
+import { withTransaction } from '../../../services/platform-data/src/transaction-entry.ts';
 import type { RealtimeIdentityPort } from '../../../services/realtime-core/src/ports.ts';
 import { assertCanonicalTimestamp } from '../../../services/realtime-core/src/types.ts';
 
@@ -154,7 +154,7 @@ export interface AppleAuthorityHashPort extends T03AppleCyclingExpectedRecordSha
  * adapters that document the same transaction contract.
  */
 export interface AppleCurrentBindingSnapshotProvider {
-  readonly readCurrentBindingSnapshotInAdmission?: (client: import('../../../services/platform-data/src/realtime-credential-fence.ts').CredentialFenceAdmissionClient) => Promise<AppleCurrentBindingSnapshotEnvelope | undefined>;
+  readonly readCurrentBindingSnapshotInAdmission?: (client: import('../../../services/platform-data/src/realtime-credential-fence-entry.ts').CredentialFenceAdmissionClient) => Promise<AppleCurrentBindingSnapshotEnvelope | undefined>;
   readonly readCurrentBindingSnapshot?: (lookup?: { readonly continuityId: string }) =>
     Promise<AppleCurrentBindingSnapshotResult | readonly AppleCurrentBindingSnapshotResult[] | undefined>;
   readonly readCurrentBinding?: (lookup?: { readonly continuityId: string }) =>
@@ -1912,7 +1912,7 @@ export function createRuntimeCurrentBindingProvider(
   const companion = createApplePhysicalCanaryBindingPostgres({ pool: repositoryPool,
     identity: createProductionRealtimeIdentityPort({ clock: { now: () => assertCanonicalTimestamp(new Date().toISOString()) } }),
     canonicalDeviceIssuer: createProductionRealtimeCanonicalDeviceIdentityIssuer() });
-  const readSnapshot = async (client: import('../../../services/platform-data/src/realtime-credential-fence.ts').CredentialFenceAdmissionClient): Promise<AppleCurrentBindingSnapshotEnvelope | undefined> => {
+  const readSnapshot = async (client: import('../../../services/platform-data/src/realtime-credential-fence-entry.ts').CredentialFenceAdmissionClient): Promise<AppleCurrentBindingSnapshotEnvelope | undefined> => {
         const result = await client.query([
           'SELECT',
           's.realtime_session_ref AS s_realtime_session_ref, s.user_id AS s_user_id,',

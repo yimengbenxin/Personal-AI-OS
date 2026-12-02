@@ -200,28 +200,29 @@ extension RealtimeDevicePairingStoring {
 final class RealtimePairingSessionIdentity: @unchecked Sendable {
     struct Snapshot: Equatable, Sendable {
         let identity: String?
+        let principal: String?
         let generation: UInt64
     }
     static let shared = RealtimePairingSessionIdentity()
     static let didChange = Notification.Name("paios.realtime-pairing-session-identity-changed")
     static let snapshotKey = "snapshot"
     private let lock = NSLock()
-    private var state = Snapshot(identity: nil, generation: 0)
+    private var state = Snapshot(identity: nil, principal: nil, generation: 0)
 
     func snapshot() -> Snapshot { lock.lock(); defer { lock.unlock() }; return state }
 
-    func authenticate(_ pairing: RealtimeDevicePairing) { update(CentralOwnerDataIdentity.pairing(pairing)) }
-    func invalidate() { update(nil) }
+    func authenticate(_ pairing: RealtimeDevicePairing) { update(CentralOwnerDataIdentity.pairing(pairing), principal: pairing.userID) }
+    func invalidate() { update(nil, principal: nil) }
 
     func matches(_ owner: String?) -> Bool {
         let current = snapshot()
         return owner != nil && owner == current.identity
     }
 
-    private func update(_ identity: String?) {
+    private func update(_ identity: String?, principal: String?) {
         lock.lock()
-        guard state.identity != identity else { lock.unlock(); return }
-        state = Snapshot(identity: identity, generation: state.generation &+ 1)
+        guard state.identity != identity || state.principal != principal else { lock.unlock(); return }
+        state = Snapshot(identity: identity, principal: principal, generation: state.generation &+ 1)
         let change = state
         lock.unlock()
         NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: [Self.snapshotKey: change])

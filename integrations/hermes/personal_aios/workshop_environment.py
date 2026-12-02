@@ -39,6 +39,9 @@ class WorkshopEnvironment(BaseEnvironment):
     _stdin_mode = 'heredoc'
     isolated = True
 
+    def get_temp_dir(self):
+        return self.home
+
     def __init__(self, config, *, cwd='~', timeout=60):
         if type(config.get('owner_out')) is not bool:
             raise ValueError('terminal.owner_out must explicitly select owner or build mode')
@@ -76,7 +79,12 @@ class WorkshopEnvironment(BaseEnvironment):
             if self.stop.wait(5):
                 return
 
+    def _ensure_open(self):
+        if self.stop.is_set():
+            raise EnvironmentConnectionError('Workshop environment is closed')
+
     def _argv(self, command):
+        self._ensure_open()
         return self.ssh + ['workshop-scope exec ' + self.scope_id + ' ' + shlex.quote(command)]
 
     def _checked(self, command, *, stdin=None, timeout=30):
@@ -138,6 +146,7 @@ class WorkshopEnvironment(BaseEnvironment):
                 raise EnvironmentConnectionError('Published workshop skills do not match staged host files')
 
     def _before_execute(self):
+        self._ensure_open()
         self._sync_skills()
 
     def _run_bash(self, cmd_string, *, login=False, timeout=120, stdin_data=None):

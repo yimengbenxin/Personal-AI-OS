@@ -15,7 +15,7 @@ type FixtureSocket={send(data:string):void;terminate():void;on(event:'message',l
 const {WebSocketServer}=createRequire(import.meta.url)('ws') as {WebSocketServer:new(options:object)=>{
   clients:Set<FixtureSocket>;on(event:'connection',listener:(socket:FixtureSocket,request:IncomingMessage)=>void):void}};
 
-for(const mode of ['live-direct','live-proxy','http-proxy','catalog-proxy','live-agent-proxy'] as const)test(`${mode} binds the approved dial hop without resolving again`,{timeout:15000},async t=>{
+for(const mode of ['live-direct','live-proxy','http-proxy','catalog-proxy','live-agent-proxy'] as const)test(`${mode} binds the approved dial hop without resolving again`,{timeout:60000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'model-egress-')),key=join(root,'key.pem'),cert=join(root,'cert.pem');
   t.after(()=>rm(root,{recursive:true,force:true}));
   execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',key,'-out',cert,

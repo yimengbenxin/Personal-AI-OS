@@ -1,6 +1,7 @@
 import Foundation
 import DesktopKit
 import XCTest
+import LocalAuthentication
 
 @MainActor final class DesktopUserFacingErrorTests: XCTestCase {
     func testKnownInputAndPairingErrorsKeepSafeGuidance() {
@@ -20,10 +21,19 @@ import XCTest
         for code in ["VOICE_CONFIRMATION_APP_UPDATE_REQUIRED", "VOICE_CONFIRMATION_BIOMETRIC_INVALID", "FORMAL_VOICE_CONFIRM_INPUT_INVALID"] {
             let message = DesktopUserFacingError.message(CentralVoiceprintFailure(code: code))
             XCTAssertTrue(message.contains("更新") || message.contains("升级"))
-            XCTAssertTrue(message.contains("已配对的手机上打字")); XCTAssertFalse(message.contains(code))
+            XCTAssertTrue(message.contains("Mac")); XCTAssertFalse(message.contains("手机")); XCTAssertFalse(message.contains(code))
         }
-        XCTAssertTrue(DesktopUserFacingError.message(CentralVoiceprintFailure(code: "VOICE_CONFIRMATION_EXPIRED")).contains("已过期"))
+        for (code, word) in [("VOICE_CONFIRMATION_ALREADY_DECIDED", "已处理"), ("VOICE_CONFIRMATION_EXPIRED", "已过期")] {
+            let message = DesktopUserFacingError.message(CentralVoiceprintFailure(code: code))
+            XCTAssertTrue(message.contains(word)); XCTAssertFalse(message.contains("重试"), "the card leaves with the server's next snapshot")
+        }
         XCTAssertTrue(DesktopUserFacingError.message(CentralVoiceprintFailure(code: "VOICE_CONFIRMATION_TIMEOUT")).contains("还没收到"))
+    }
+    func testTouchIDCancellationAndFailureDoNotClaimAConfirmationWasSubmitted() {
+        for code in [LAError.Code.userCancel, .systemCancel, .appCancel, .authenticationFailed] {
+            XCTAssertTrue(DesktopUserFacingError.message(LAError(code)).contains("没有提交确认"))
+        }
+        XCTAssertTrue(DesktopUserFacingError.message(LAError(.biometryNotAvailable)).contains("这台 Mac"))
     }
     func testUnknownErrorsAndCodesNeverExposeRawDescriptions() {
         struct Untrusted: LocalizedError { var errorDescription: String? { "secret-token /private/file raw_failure" } }

@@ -25,7 +25,7 @@ class FakePlatform:
         if args['target_id'] != self.demo['snapshot']['target']['target_id']:
             return receipt('failed', status={'reason_code': 'PRESENTATION_TARGET_MISMATCH'})
         plan = self.demo['plan']
-        at = self.demo['snapshot']['captured_at']
+        at = self.demo['snapshot']['observed_at']
         if tool == 'read_deck':
             return receipt('succeeded', values=[value('slide_number', 2, '页', 'observed', 'fixture:Keynote', at)],
                            content=[{'key': 'snapshot:demo', 'text': json.dumps(self.demo['snapshot'], ensure_ascii=False),

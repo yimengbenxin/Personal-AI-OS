@@ -22,6 +22,10 @@ export function terminalCapabilities(device: {device_type: string; capabilities?
 export function hasTerminalCapability(device: {device_type: string; capabilities?: readonly TerminalCapability[]|undefined}, capability: TerminalCapability): boolean {
   return terminalCapabilities(device).includes(capability);
 }
+/** Owner decisions use the paired phone's unlock surface or the paired Mac's local confirmation UI. */
+export function hasOwnerConfirmationSurface(device: {device_type: string; capabilities?: readonly TerminalCapability[]|undefined}): boolean {
+  return hasTerminalCapability(device,'owner_unlock') || device.device_type==='mac' && hasTerminalCapability(device,'chat_ui');
+}
 /** First-person capture (visual memory policy, frames, capture targets) needs a worn camera, never a phone's call camera. */
 export function hasFirstPersonCamera(device: {device_type: string; capabilities?: readonly TerminalCapability[]|undefined}): boolean {
   const capabilities = terminalCapabilities(device);

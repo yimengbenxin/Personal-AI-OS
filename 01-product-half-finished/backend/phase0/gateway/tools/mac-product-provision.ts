@@ -11,9 +11,9 @@ import { PRODUCT_RESOURCE_KEYS, PRODUCT_RESOURCE_OPTIONAL_KEYS } from '../src/pr
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { closePostgresPool, createPostgresPool } from '../../../services/platform-data/src/postgres-pool.ts';
-import { migrateDatabase } from '../../../services/platform-data/src/schema-migrator.ts';
-import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-issuer.ts';
+import { closePostgresPool, createPostgresPool } from '../../../services/platform-data/src/postgres-pool-entry.ts';
+import { migrateDatabase } from '../../../services/platform-data/src/schema-migrator-entry.ts';
+import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-entry.ts';
 import { assertCanonicalTimestamp } from '../../../services/realtime-core/src/types.ts';
 import { loadHostConfiguration } from '../../../services/personal-aios-integration/src/host-configuration.ts';
 import type { ProductResourceConfiguration } from '../src/rayneo-persistent-production-entrypoint.ts';
@@ -142,17 +142,27 @@ async function revoke(configPath:string,deviceId:string|undefined) {
 }
 
 const parsed = args(process.argv.slice(2));
+let phase = 'migrations';
 try {
 const result = parsed.command === 'init' ? await init(parsed.root, parsed.configPath)
-  : parsed.command === 'migrate' ? {...await migrate(parsed.configPath), core_profile: await releaseCoreProfile(parsed.configPath, 'migrate'),
-      send_consents:await releaseSendConsents(parsed.configPath)}
+  : parsed.command === 'migrate' || parsed.command === 'migrate-offline' ? await (async () => {
+      const migrations = await migrate(parsed.configPath);
+      phase = 'core_profile';
+      const core_profile = await releaseCoreProfile(parsed.configPath, 'migrate');
+      phase = 'send_consents';
+      return {...migrations, core_profile, ...(parsed.command==='migrate'?{send_consents:await releaseSendConsents(parsed.configPath)}:{})};
+    })()
+  : parsed.command === 'send-consents' ? await releaseSendConsents(parsed.configPath)
   : parsed.command === 'config' ? config(parsed.configPath)
   : parsed.command === 'pair' ? await pair(parsed.root, parsed.configPath, parsed.registration)
   : parsed.command === 'revoke' ? await revoke(parsed.configPath,parsed.deviceId)
   : (() => { throw new Error('MAC_PROVISION_COMMAND_INVALID'); })();
 process.stdout.write(JSON.stringify(result) + '\n');
 } catch (error) {
-  if (parsed.command !== 'migrate') throw error;
-  process.stdout.write(JSON.stringify({core_profile: coreProfileReleaseFailure(error)}) + '\n');
+  if (parsed.command !== 'migrate' && parsed.command !== 'migrate-offline') throw error;
+  const failure = error as {code?:string;message?:string};
+  const code = failure.code ?? failure.message?.split(':', 1)[0];
+  process.stdout.write(JSON.stringify(phase === 'core_profile' ? {core_profile: coreProfileReleaseFailure(error)} :
+    {status:'failed',phase,code:code && /^[A-Z0-9][A-Z0-9_]*$/u.test(code) ? code : 'MAC_PROVISION_FAILED'}) + '\n');
   process.exitCode = 1;
 }

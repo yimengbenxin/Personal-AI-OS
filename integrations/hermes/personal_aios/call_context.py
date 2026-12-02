@@ -1,15 +1,10 @@
 """Transport public native-call identities to the platform admission authority."""
 from uuid import uuid4
-
-
-PUBLIC_IDS = ('session_id', 'task_id', 'turn_id', 'tool_call_id', 'api_request_id')
+from integrations.hermes.capability_entry import HermesCapabilityEntry, PUBLIC_IDS
 
 
 def tool_context(provider, call=None):
-    if call is None or not all(call.get(key) for key in PUBLIC_IDS):
-        from integrations.hermes.yimi_call_context import current_call
-        call = current_call(call)
-    return provider._gateway_request('tool-context', {key: call.get(key) for key in PUBLIC_IDS})
+    return HermesCapabilityEntry(provider).context(call)
 
 
 def dispatch_nested_tool(tool, args):

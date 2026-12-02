@@ -45,21 +45,30 @@ test('source policy regeneration preserves old immutable revision bytes and publ
   const root=mkdtempSync(join(tmpdir(),'model-source-generation-'));
   const authority=ModelSettingsAuthority.open(join(root,'db'),{environment_id:'test',master_key:Buffer.alloc(32,7)});
   try{
-    authority.bootstrap(seed);
-    const directory=join(root,'projections'),generation=join(directory,'revisions/1');
+    const snapshot=structuredClone(seed);snapshot.providers[0]!.models=[{id:'fixture-initial',purpose:'text'}];
+    snapshot.roles.push({...snapshot.roles[0]!,id:'build.workshop',profile:'workshop',activation_boundary:'build_idle'});
+    authority.bootstrap(snapshot);
+    const directory=join(root,'projections'),generation=join(directory,'revisions/1'),previous=join(directory,'revisions-v2/1');
     mkdirSync(generation,{recursive:true});
+    mkdirSync(previous,{recursive:true});
     const legacy=join(generation,'owner.json'),old='legacy immutable source bytes\n';
-    writeFileSync(legacy,old,{mode:0o400});writeFileSync(join(directory,'current.json'),old);
+    writeFileSync(legacy,old,{mode:0o400});writeFileSync(join(previous,'owner.json'),old,{mode:0o400});writeFileSync(join(directory,'current.json'),old);
     const prepared=writeModelSettingsProjection(authority,directory,'owner',1,'brain',false);
-    // The N16 projection version has its own immutable directory under the shared layout; N15's stays untouched.
-    const bytes=canonical(prepared)+'\n',derived=join(directory,'revisions-v2/1/owner.json');
+    // A new projection leaves both earlier versions untouched, even at the same settings revision.
+    const bytes=canonical(prepared)+'\n',derived=join(directory,'revisions-v5/1/owner.json');
     assert.equal(readFileSync(legacy,'utf8'),old);
+    assert.equal(readFileSync(join(previous,'owner.json'),'utf8'),old);
     assert.equal(readFileSync(join(directory,'current.json'),'utf8'),old);
     assert.equal(readFileSync(derived,'utf8'),bytes);assert.equal(statSync(derived).mode&0o777,0o400);
     writeModelSettingsProjection(authority,directory,'owner',1,'brain',false);
-    assert.deepEqual(readdirSync(generation),['owner.json']);assert.deepEqual(readdirSync(join(directory,'revisions-v2/1')),['owner.json']);
+    assert.deepEqual(readdirSync(generation),['owner.json']);assert.deepEqual(readdirSync(join(directory,'revisions-v5/1')),['owner.json']);
     writeModelSettingsProjection(authority,directory,'owner',1,'brain',true);
     assert.equal(readFileSync(join(directory,'current.json'),'utf8'),bytes);
+    writeModelSettingsProjection(authority,directory,'workshop',1,'build',true);
+    for(const name of ['current.json','build-current.json']){
+      const projected=JSON.parse(readFileSync(join(directory,name),'utf8'));
+      assert.equal(Object.hasOwn(projected.config.providers.fixture,'models'),false);
+    }
     assert.equal(readFileSync(legacy,'utf8'),old);
     assert.equal(authority.read().groups.brain.effective,1);
     chmodSync(derived,0o600);writeFileSync(derived,'corrupted derived cache');

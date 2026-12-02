@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
-import {existsSync} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,32 +37,9 @@ test('config keeps every resource the entrypoint reads (errands, Bark) and drops
   assert.equal(await readFile(legacyPath,'utf8'),'legacy configuration untouched');
  });
 
-test('native Hermes MCP config uses an env reference, preserves existing config and unregisters without a key', async t => {
-  const runtime=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT??'/opt/personal-aios-runtime/hermes-agent', python=process.env.PAIOS_HERMES_PYTHON??join(runtime,'.venv/bin/python');
-  if(!existsSync(python)){t.skip('Hermes native Python unavailable');return;}
-  const home=await mkdtemp(join(tmpdir(),'amap-mcp-')); t.after(()=>rm(home,{recursive:true,force:true}));
-  const file=join(home,'amap.key'), product=join(home,'product.json'), KEY='synthetic-amap-secret-never-a-real-key';
-  await writeFile(file,KEY,{mode:0o600});
-  await writeFile(product,JSON.stringify({product_resources:{amap_key_file:'${NV1_KEY_FILE}'}}));
-  await writeFile(join(home,'config.yaml'),'model: {default: fixture-model}\nplatform_toolsets: {api_server: [memory]}\nmcp_servers: {existing: {command: fixture}}\n');
-  execFileSync(python,['-c',`
-import importlib.util,json,os,sys,yaml
-from pathlib import Path
-home,product,source=map(Path,sys.argv[1:])
-spec=importlib.util.spec_from_file_location('amap_config',source); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-module.configure_amap(home,product)
-from tools.mcp_tool_config import _load_mcp_config
-assert _load_mcp_config()['amap']['url']=='https://mcp.amap.com/mcp?key='+os.environ['PAIOS_AMAP_KEY']
-text=(home/'config.yaml').read_text(); config=yaml.safe_load(text)
-assert os.environ['PAIOS_AMAP_KEY'] not in text and '\u0024{PAIOS_AMAP_KEY}' in text
-assert config['model']['default']=='fixture-model' and config['mcp_servers']['existing']=={'command':'fixture'}
-assert 'amap' in config['platform_toolsets']['api_server']
-for resources in [{},{'amap_key_file':str(home/'missing.key')},{'amap_key_file':os.environ['NV1_KEY_FILE']}]:
-    Path(os.environ['NV1_KEY_FILE']).write_text('  ')
-    product.write_text(json.dumps({'product_resources':resources})); module.configure_amap(home,product)
-    assert 'amap' not in _load_mcp_config() and 'PAIOS_AMAP_KEY' not in os.environ
-    assert 'amap' not in yaml.safe_load((home/'config.yaml').read_text())['platform_toolsets']['api_server']
-` ,home,product,fileURLToPath(new URL('../../../../../integrations/hermes/personal_aios/run_api.py',import.meta.url))],
-    {env:{...process.env,HERMES_HOME:home,PYTHONPATH:runtime,PYTHONDONTWRITEBYTECODE:'1',NV1_KEY_FILE:file},stdio:'pipe'});
-  assert.ok(!(await readFile(join(home,'config.yaml'),'utf8')).includes(KEY));
+test('migration setup errors retain their original code without becoming core-profile failures',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'mac-provision-error-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const result=spawnSync(process.execPath,[tool,'migrate','--root',root],{encoding:'utf8'});
+  assert.equal(result.status,1);
+  assert.deepEqual(JSON.parse(result.stdout),{status:'failed',phase:'migrations',code:'ENOENT'});
 });

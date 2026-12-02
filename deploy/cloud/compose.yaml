@@ -38,7 +38,7 @@ x-hermes-env: &hermes-env
   PAIOS_APP_ROOT: /opt/paios
   PAIOS_INTEGRATION_PORT: ${PAIOS_INTEGRATION_PORT:-18661}
   PAIOS_HERMES_PORT: ${PAIOS_HERMES_PORT:-18662}
-  PAIOS_PHONE_PROVIDER: ${PAIOS_PHONE_PROVIDER:-agentbay}
+  PAIOS_PHONE_PROVIDER: ${PAIOS_PHONE_PROVIDER:-off}
   HERMES_HOME: /opt/data
   HERMES_UID: "10000"
   HERMES_GID: "10000"
@@ -56,6 +56,63 @@ x-hermes-env: &hermes-env
 services:
   cold-webdav:
     extends: {file: compose.archive.yaml, service: cold-webdav}
+  task-watchdog-token: &task-watchdog-token
+    profiles: [task-watchdog-setup]
+    image: ${PAIOS_GATEWAY_IMAGE:?}
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    entrypoint:
+      - node
+      - --input-type=module
+      - -e
+      - >-
+        import{readFileSync,writeFileSync}from'node:fs';
+        import{watchdogKey}from'/opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/watchdog.ts';
+        writeFileSync('/run/task-watchdog/token',watchdogKey(readFileSync('/run/secrets/hermes-internal.key','utf8').trim()),{mode:0o444});
+    volumes:
+      - ${PAIOS_SECRETS_DIR:?}/hermes-internal.key:/run/secrets/hermes-internal.key:ro
+      - task-watchdog-token:/run/task-watchdog
+  task-watchdog-token-staging:
+    <<: *task-watchdog-token
+    volumes:
+      - ${PAIOS_STAGING_SECRETS_DIR:?}/hermes-internal.key:/run/secrets/hermes-internal.key:ro
+      - task-watchdog-token-staging:/run/task-watchdog
+  task-watchdog: &task-watchdog
+    <<: *common
+    profiles: [production]
+    image: ${PAIOS_GATEWAY_IMAGE:?}
+    user: "10002:10002"
+    init: false
+    network_mode: service:front
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    pids_limit: 32
+    environment:
+      PAIOS_INTEGRATION_PORT: ${PAIOS_INTEGRATION_PORT:-18661}
+    entrypoint: [/bin/sh, -c]
+    command:
+      - >-
+        exec 3</run/task-watchdog/token;
+        exec node /opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/watchdog-main.ts
+        http://127.0.0.1:${PAIOS_INTEGRATION_PORT:-18661}/
+    volumes:
+      - task-watchdog-token:/run/task-watchdog:ro
+  task-watchdog-staging:
+    <<: *task-watchdog
+    profiles: [staging]
+    network_mode: service:front-staging
+    volumes:
+      - task-watchdog-token-staging:/run/task-watchdog:ro
   release-watchdog: &release-watchdog
     <<: *common
     profiles: [production]
@@ -154,6 +211,7 @@ services:
       # glibc gives each native thread (ONNX, WebRTC, tokio) its own ~64 MiB arena that is never returned:
       # accumulated arenas can drive the gateway to its limit. Two arenas bound it.
       MALLOC_ARENA_MAX: "2"
+      PAIOS_OWNER_CONFIRMATION: auto # Set to ask to restore confirmation for new requests.
     # 2304m: two calls, camera and archive can exceed 1728m. 3 CPUs: at 2.0 a video call alone
     # was CFS-throttled several times a second on an otherwise idle 4-vCPU host, stalling every thread, the call's
     # paced audio included, for tens of ms.
@@ -206,14 +264,15 @@ services:
     network_mode: service:front
     environment:
       <<: *hermes-env
+      PAIOS_PHONE_PROVIDER: mac-android
       PAIOS_AGENTBAY_IMAGE: ${PAIOS_AGENTBAY_IMAGE:-}
       PAIOS_AGENTBAY_CONTEXT_PREFIX: ${PAIOS_AGENTBAY_CONTEXT_PREFIX:-paios-app-}
       # 依米's 「改回去」 requests and production's repair receipts (release.py ship); production only.
       PAIOS_RELEASE_SPOOL: /srv/release-spool
     # 1024m: a 768m limit exhausted its 256 MiB swap; allow room for
     # up to three in-process delegations. Background service: it may swap, and a host-wide OOM may pick it first.
-    mem_limit: 1024m
-    memswap_limit: 1280m # RAM + 256 MiB swap; background agent state
+    mem_limit: 1536m # 1024m was OOM-killed 11-08 01:45: four or five delegations with background review and self-check (RQ-275)
+    memswap_limit: 1792m # RAM + 256 MiB swap; background agent state
     cpus: 1.0
     volumes:
       - ${PAIOS_SECRETS_DIR:?}/owner-mac:/run/owner-mac:ro
@@ -224,7 +283,7 @@ services:
       - workshop-access:/run/workshop-access
       - errands:/var/lib/paios/state/errands
       - ./.build/production.json:/etc/paios/cloud.json:ro
-      - ${PAIOS_SECRETS_DIR:?}/amap.key:/run/secrets/amap.key:ro
+      - ${PAIOS_SECRETS_DIR:?}-capability:/run/secrets/capability:ro
       - ${PAIOS_SECRETS_DIR:?}/hermes-api.key:/run/secrets/hermes-api.key:ro
       - ${PAIOS_SECRETS_DIR:?}/hermes-internal.key:/run/secrets/hermes-internal.key:ro
       - ${PAIOS_SECRETS_DIR:?}/payment-executor.key:/run/secrets/payment-executor.key:ro
@@ -375,6 +434,7 @@ services:
     environment:
       <<: *env
       PAIOS_STAGE: staging
+      PAIOS_OWNER_CONFIRMATION: ask
       PAIOS_MODEL_SETTINGS_ENVIRONMENT: ${PAIOS_STAGING_MODEL_SETTINGS_ENVIRONMENT:?}
       PAIOS_PUBLIC_API_URL: ${PAIOS_STAGING_PUBLIC_API_URL:?render production.public.env first}
       PAIOS_LEGACY_PUBLIC_API_URLS: ""
@@ -437,7 +497,7 @@ services:
       - workshop-access-staging:/run/workshop-access
       - errands-staging:/var/lib/paios/state/errands
       - ./.build/staging.json:/etc/paios/cloud.json:ro
-      - ${PAIOS_STAGING_SECRETS_DIR:?}/amap.key:/run/secrets/amap.key:ro
+      - ${PAIOS_STAGING_SECRETS_DIR:?}-capability:/run/secrets/capability:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/hermes-api.key:/run/secrets/hermes-api.key:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/hermes-internal.key:/run/secrets/hermes-internal.key:ro
       - ${PAIOS_STAGING_SECRETS_DIR:?}/payment-executor.key:/run/secrets/payment-executor.key:ro
@@ -534,6 +594,8 @@ networks:
   workshop:
   workshop-staging:
 volumes:
+  task-watchdog-token:
+  task-watchdog-token-staging:
   model-settings-authority:
   model-settings-authority-staging:
   model-settings-projections:

@@ -12,7 +12,7 @@ export interface TerminalPersonHint {person_ref:string;name:string}
 /** Ephemeral connection/wear authority. Taking off or reconnecting ends voice trust and pending interactions. */
 export class TerminalCards {
   private readonly connections=new Map<string,{worn:boolean;since:number;owner:boolean;wear:object;lock_cycle?:number;lease?:TerminalLease}>();
-  private readonly cards=new Map<string,{source:string;session:string;connection:object;kind:'question'|'call';card:TerminalQuestion|TerminalCallOffer;answering?:boolean}>();
+  private readonly cards=new Map<string,{source:string;session:string;connection:object;kind:'question'|'call';card:TerminalQuestion|TerminalCallOffer;answering?:boolean;onAnswer?:(answer:{card:TerminalQuestion;session:string;owner:boolean;text:string;answer:string},current:()=>void)=>Promise<void>}>();
   private readonly now:()=>number;
   constructor(now:()=>number=()=>Date.now()) {this.now=now;}
   private source(source:RegisteredDevice):string {
@@ -84,7 +84,7 @@ export class TerminalCards {
     for(const [id,value] of this.cards)if(Date.parse(value.card.expires_at)<=this.now()||value.source===key)this.cards.delete(id);
     this.cards.set('card_id' in card?card.card_id:card.offer_id,{source:key,session,connection,kind,card});
   }
-  issue(source:RegisteredDevice,options:TerminalOption[],session:string,question?:string,intent?:'ride'):TerminalQuestion {
+  issue(source:RegisteredDevice,options:TerminalOption[],session:string,question?:string,intent?:'ride',onAnswer?:(answer:{card:TerminalQuestion;session:string;owner:boolean;text:string;answer:string},current:()=>void)=>Promise<void>):TerminalQuestion {
     check(intent===undefined||intent==='ride','GLASSES_GESTURE_SCOPE_DENIED',403);
     const short=(text:unknown,max:number)=>typeof text==='string'&&text.trim().length>0&&!/[\r\n]/.test(text)&&Array.from(text).length<=max;
     check(Array.isArray(options)&&options.length>=2&&options.length<=5&&options.every(option=>option&&
@@ -95,28 +95,33 @@ export class TerminalCards {
     check(new Set(options.map(option=>option.id)).size===options.length&&options.filter(option=>option.recommended).length<=1,'TERMINAL_OPTIONS_INVALID');
     check(question===undefined||short(question,200),'GLASSES_GESTURE_TEXT_INVALID');
     check(intent===undefined||options.length===2&&options.some(option=>option.id==='yes')&&options.some(option=>option.id==='no'),'GLASSES_GESTURE_SCOPE_DENIED',403);
-    const card:TerminalQuestion={card_id:`gesture:${randomUUID()}`,options:structuredClone(options),...(question===undefined?{}:{question}),...(intent===undefined?{}:{intent}),expires_at:new Date(this.now()+30000).toISOString()};
-    this.store(source,session,'question',card);return structuredClone(card);
+    const cardOptions=intent==='ride'?options.map(option=>({...option,label:option.id==='yes'?'是，叫车':'不叫车'})):options;
+    const cardQuestion=intent==='ride'?Array.from(`点“是”即叫车：${question??''}`).slice(0,200).join(''):question;
+    const card:TerminalQuestion={card_id:`gesture:${randomUUID()}`,options:structuredClone(cardOptions),...(cardQuestion===undefined?{}:{question:cardQuestion}),...(intent===undefined?{}:{intent}),expires_at:new Date(this.now()+30000).toISOString()};
+    this.store(source,session,'question',card);if(onAnswer)this.cards.get(card.card_id)!.onAnswer=onAnswer;return structuredClone(card);
   }
   private pending(source:RegisteredDevice,id:string,kind:'question'|'call') {
     const key=this.source(source),pending=this.cards.get(id),connection=this.connections.get(key);
     check(pending&&pending.source===key&&pending.kind===kind&&pending.connection===connection,'GLASSES_GESTURE_CARD_REQUIRED',403);
     check(Date.parse(pending.card.expires_at)>this.now(),'GLASSES_GESTURE_CARD_EXPIRED',410);
     check(this.available(source),'TERMINAL_NOT_AVAILABLE',409);
-    return {pending,owner:connection!.owner};
+    return {pending,owner:hasTerminalCapability(source,'chat_ui')||connection!.owner};
   }
   async answer<T>(source:RegisteredDevice,gesture:TerminalGesture,submit:(answer:{card:TerminalQuestion;session:string;owner:boolean;text:string;answer:string})=>Promise<T>):Promise<T> {
-    check(!hasTerminalCapability(source,'chat_ui'),'GLASSES_GESTURE_DEVICE_REQUIRED',403);
+    check(!hasTerminalCapability(source,'chat_ui')||gesture.kind==='tap','GLASSES_GESTURE_DEVICE_REQUIRED',403);
     check(gesture && Object.keys(gesture).every(k=>['card_id','kind','answer'].includes(k)) &&
       (gesture.kind==='nod'&&(gesture.answer===undefined||gesture.answer==='yes')||gesture.kind==='shake'&&(gesture.answer===undefined||gesture.answer==='no')||
         gesture.kind==='tap'&&typeof gesture.answer==='string'),
       'GLASSES_GESTURE_INVALID');
-    const {pending,owner}=this.pending(source,gesture.card_id,'question'),card=pending.card as TerminalQuestion,
+    const {pending,owner:attributed}=this.pending(source,gesture.card_id,'question'),card=pending.card as TerminalQuestion,
+      owner=card.intent==='ride'?source.device_type==='glasses'&&hasTerminalCapability(source,'wear_state')&&
+        this.connections.get(this.source(source))!.owner:attributed,
       answer=gesture.answer??(gesture.kind==='nod'?'yes':'no');
     const option=card.options.find(option=>option.id===answer),binary=card.options.length===2&&card.options.some(option=>option.id==='yes')&&card.options.some(option=>option.id==='no');
     check(option&&(gesture.kind==='tap'||binary),'GLASSES_GESTURE_INVALID');
     check(!pending.answering,'GLASSES_GESTURE_PENDING',409);pending.answering=true;
-    try {const result=await submit({card,session:pending.session,owner,text:binary?option.label:`就选第${card.options.indexOf(option)+1}项：${option.label}`,answer});
+    try {const selection={card,session:pending.session,owner,text:binary?option.label:`就选第${card.options.indexOf(option)+1}项：${option.label}`,answer};
+      await pending.onAnswer?.(selection,()=>{check(this.pending(source,gesture.card_id,'question').pending===pending,'GLASSES_GESTURE_CARD_REQUIRED',403);});const result=await submit(selection);
       if(this.cards.get(gesture.card_id)===pending)this.cards.delete(gesture.card_id);return result;
     }finally{pending.answering=false;}
   }

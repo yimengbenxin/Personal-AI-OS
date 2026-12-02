@@ -6,7 +6,7 @@ export interface TtsAudio {
   channels: number; duration_ms: number; sha256: string;
 }
 export interface TtsPort {
-  /** Same configured provider/model, using its existing live-call voice selection. No fallback voice. */
+  /** Same configured TTS route; DashScope uses call.qwen voice, Breeze uses its selected reply.tts voice. */
   forCall?():TtsPort;
   synthesize(text: string, requestId: string, signal?: AbortSignal): Promise<TtsAudio>;
   stream?(text: string, requestId: string, signal?: AbortSignal): AsyncIterable<TtsAudio>;
@@ -103,7 +103,94 @@ export async function* coalesceTts(source: AsyncIterable<TtsAudio>): AsyncIterab
 }
 
 type SynthesisConfiguration={model:string;voice:string;sample_rate:number;endpoint?:string;instruction?:string};
-export interface TtsSelection {generation:number;configuration:QwenVoiceConfiguration;synthesis:SynthesisConfiguration}
+export interface BreezeVoiceConfiguration {
+  provider:'breeze';endpoint:string;apiKey?:string|undefined;transport:'hosted'|'vllm_omni';
+}
+export interface TtsSelection {
+  generation:number;configuration:QwenVoiceConfiguration|BreezeVoiceConfiguration;synthesis:SynthesisConfiguration;
+}
+
+/** Breeze's hosted stream and vLLM-Omni's self-hosted OpenAI-compatible PCM stream share this TtsPort contract. */
+export class BreezeTts implements TtsPort {
+  private closed=false;
+  private readonly active=new Set<AbortController>();
+  private readonly config:BreezeVoiceConfiguration&SynthesisConfiguration;
+  private readonly http:typeof fetch;
+  constructor(config:BreezeVoiceConfiguration&SynthesisConfiguration,http:typeof fetch=fetch){
+    this.config=config;this.http=http;
+    check(config.endpoint&&config.model&&config.voice&&
+      (config.transport==='hosted'||config.transport==='vllm_omni')&&
+      (config.transport!=='hosted'||config.apiKey),'TTS_PROVIDER_NOT_CONFIGURED');
+    check(config.sample_rate===24000,'TTS_UNSUPPORTED_SAMPLE_RATE');
+  }
+  forCall():TtsPort{return this;}
+  close():void{
+    this.closed=true;
+    for(const controller of this.active)controller.abort(new Error('TTS_CLOSED'));
+    this.active.clear();
+  }
+  async synthesize(text:string,requestId:string,signal?:AbortSignal):Promise<TtsAudio>{
+    const chunks:Buffer[]=[];
+    for await(const audio of this.stream(text,requestId,signal))chunks.push(Buffer.from(audio.bytes).subarray(44));
+    return pcmWav(Buffer.concat(chunks),this.config.sample_rate);
+  }
+  async *stream(text:string,_requestId:string,signal?:AbortSignal):AsyncIterable<TtsAudio>{
+    check(typeof text==='string'&&text.trim().length>0&&text.length<=200000,'TTS_TEXT_INVALID');
+    signal?.throwIfAborted();
+    check(!this.closed,'TTS_CLOSED');
+    const own=new AbortController();
+    this.active.add(own);
+    const abort=AbortSignal.any([own.signal,AbortSignal.timeout(60000),...(signal?[signal]:[])]);
+    const url=new URL(this.config.endpoint);
+    const root=url.pathname.replace(/\/+$/u,'').replace(/\/v1$/u,'');
+    url.pathname=root+(this.config.transport==='hosted'
+      ?'/v1/text-to-speech/'+encodeURIComponent(this.config.voice)+'/stream'
+      :'/v1/audio/speech');
+    url.search=this.config.transport==='hosted'?'output_format=pcm':'';
+    const headers:Record<string,string>={'Content-Type':'application/json'};
+    const hosted=this.config.transport==='hosted';
+    if(hosted)check(Array.from(text).length<=1000,'TTS_TEXT_TOO_LONG');
+    if(hosted)headers['xi-api-key']=this.config.apiKey!;
+    else if(this.config.apiKey)headers.Authorization='Bearer '+this.config.apiKey;
+    const body=hosted
+      ?{text,model_id:this.config.model,...(this.config.instruction?{instructions:this.config.instruction}:{})}
+      :{input:text,model:this.config.model,voice:this.config.voice,stream:true,stream_format:'audio',
+          response_format:'pcm',sample_rate:this.config.sample_rate,
+          ...(this.config.instruction?{instructions:this.config.instruction}:{})};
+    try{
+      let response:Response;
+      try{
+        response=await this.http(url,{method:'POST',headers,body:JSON.stringify(body),signal:abort});
+      }catch(error){
+        if(abort.aborted)throw abort.reason;
+        throw new Error('TTS_PROVIDER_FAILED',{cause:error});
+      }
+      if(!response.ok)throw new Error('TTS_PROVIDER_FAILED: HTTP '+response.status);
+      check(!response.headers.get('content-type')?.includes('json'),'TTS_PROVIDER_FAILED');
+      check(response.body,'TTS_INVALID_AUDIO');
+      const reader=response.body.getReader();
+      let pending=Buffer.alloc(0),size=0,done=false;
+      try{
+        while(true){
+          const part=await reader.read().catch(error=>{
+            if(abort.aborted)throw abort.reason;
+            throw new Error('TTS_PROVIDER_FAILED',{cause:error});
+          });
+          if(part.done){done=true;break;}
+          size+=part.value.length;check(size<=33554432,'TTS_AUDIO_TOO_LARGE');
+          const pcm=Buffer.concat([pending,Buffer.from(part.value)]);
+          const aligned=pcm.length-pcm.length%2;
+          if(aligned)yield pcmWav(pcm.subarray(0,aligned),this.config.sample_rate);
+          pending=Buffer.from(pcm.subarray(aligned));
+        }
+        check(!pending.length&&size>0,'TTS_INVALID_AUDIO');
+      }finally{
+        if(!done)own.abort();
+        reader.releaseLock();
+      }
+    }finally{this.active.delete(own);}
+  }
+}
 
 // One provider owner serializes both APIs and reuses completed-task connections.
 export class DashScopeTts implements TtsPort {
@@ -114,34 +201,46 @@ export class DashScopeTts implements TtsPort {
   instruction: string | undefined;
   private readonly callTts:()=>TtsPort;private readonly callPorts=new Map<string,DashScopeTts>();
   private createSocket: () => QwenTtsSocket;
+  private breeze:BreezeTts|undefined;
   private generation:number|undefined;
   private readonly selection:(()=>TtsSelection)|undefined;
   private socket: QwenTtsSocket | undefined;
   private tail: Promise<void> = Promise.resolve();
   private closed = false;
   private stop: ((error: unknown) => void) | undefined;
-  constructor(configuration: QwenVoiceConfiguration, synthesis:SynthesisConfiguration,
+  constructor(configuration: QwenVoiceConfiguration|BreezeVoiceConfiguration, synthesis:SynthesisConfiguration,
     selection?:()=>TtsSelection,callSelection?:()=>TtsSelection) {
     this.selection=selection;
     this.callTts=()=>{if(callSelection){let port=this.callPorts.get('authority-call');
       if(!port){const selected=callSelection();port=new DashScopeTts(selected.configuration,selected.synthesis,callSelection);this.callPorts.set('authority-call',port);}return port;}
-      const voice=configuration.call?.voice??configuration.voice;check(voice,'TTS_CALL_VOICE_UNAVAILABLE');
+      const voice=configuration.provider==='breeze'?synthesis.voice:configuration.call?.voice??configuration.voice;
+      check(voice,'TTS_CALL_VOICE_UNAVAILABLE');
       if(voice===this.voice)return this;let port=this.callPorts.get(voice);if(!port){port=new DashScopeTts(configuration,{...synthesis,voice});this.callPorts.set(voice,port);}return port;};
-    this.model = synthesis.model; this.voice = synthesis.voice; this.sampleRate = synthesis.sample_rate; this.instruction = synthesis.instruction;
-    this.createSocket = createQwenTtsTransport(configuration, synthesis.endpoint);
+    this.model=synthesis.model;this.voice=synthesis.voice;this.sampleRate=synthesis.sample_rate;
+    this.instruction=synthesis.instruction;
+    this.createSocket=()=>{throw new Error('TTS_PROVIDER_NOT_CONFIGURED');};
+    this.configure(configuration,synthesis);
   }
-  private refresh():void {
-    if(!this.selection)return;const selected=this.selection();if(this.generation===selected.generation)return;
+  private configure(configuration:QwenVoiceConfiguration|BreezeVoiceConfiguration,synthesis:SynthesisConfiguration):void{
     this.socket?.terminate();this.socket=undefined;
-    this.model=selected.synthesis.model;this.voice=selected.synthesis.voice;this.sampleRate=selected.synthesis.sample_rate;
-    this.instruction=selected.synthesis.instruction;
-    this.createSocket=createQwenTtsTransport(selected.configuration,selected.synthesis.endpoint);this.generation=selected.generation;
+    this.breeze?.close();this.breeze=undefined;
+    this.model=synthesis.model;this.voice=synthesis.voice;this.sampleRate=synthesis.sample_rate;
+    this.instruction=synthesis.instruction;
+    if(configuration.provider==='breeze')
+      this.breeze=new BreezeTts({...configuration,...synthesis});
+    else this.createSocket=createQwenTtsTransport(configuration,synthesis.endpoint);
+  }
+  private refresh():void{
+    if(!this.selection)return;
+    const selected=this.selection();if(this.generation===selected.generation)return;
+    this.configure(selected.configuration,selected.synthesis);this.generation=selected.generation;
   }
   forCall():TtsPort {return this.callTts();}
   close(): void {
     for(const port of this.callPorts.values())port.close();this.callPorts.clear();
     this.closed = true;
     this.stop?.(new Error('TTS_CLOSED'));
+    this.breeze?.close();this.breeze=undefined;
     this.socket?.terminate(); this.socket = undefined;
   }
   async synthesize(text: string, requestId: string, signal?: AbortSignal): Promise<TtsAudio> {
@@ -164,6 +263,11 @@ export class DashScopeTts implements TtsPort {
     let socket: QwenTtsSocket;
     try {
       this.refresh();
+      if(this.breeze){
+        try{yield* this.breeze.stream(text,_requestId,abort);}
+        finally{gate.resolve();}
+        return;
+      }
       socket = this.socket?.readyState === 1 ? this.socket : this.createSocket();
       if (socket !== this.socket) socket.on('error', error => {
         if (this.socket === socket) {this.stop?.(error); socket.terminate(); this.socket = undefined;}

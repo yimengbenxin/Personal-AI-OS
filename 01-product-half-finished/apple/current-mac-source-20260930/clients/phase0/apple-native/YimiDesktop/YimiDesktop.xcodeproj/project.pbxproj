@@ -14,7 +14,10 @@
         };
         "AC7100000000000000000002" = { "isa" = "PBXBuildFile"; "fileRef" = "AC7100000000000000000001"; };
         "AC7100000000000000000003" = { "isa" = "PBXBuildFile"; "fileRef" = "AC7100000000000000000001"; };
-        "A01955000000000000000001" = { "isa" = "PBXShellScriptBuildPhase"; "buildActionMask" = "2147483647"; "files" = (); "inputPaths" = ("$(SRCROOT)/Helpers/OwnerSSHAudit.swift", "$(SRCROOT)/Helpers/AndroidControl.swift", "$(SRCROOT)/Helpers/AndroidProcessGuard.swift", "$(SRCROOT)/DesktopKit/Sources/DesktopKit/AndroidControlSocket.swift", "$(SRCROOT)/scripts/package-owner-ssh.sh", "$(SRCROOT)/../../../../../../../integrations/connectors/phone_executor/phone-apks.json"); "name" = "Bundle owner SSH executables"; "outputPaths" = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/owner-ssh-audit", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/android-control", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/android-process-guard", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/frpc", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/phone-apks.json"); "runOnlyForDeploymentPostprocessing" = "0"; "shellPath" = "/bin/sh"; "shellScript" = "\"$SRCROOT/scripts/package-owner-ssh.sh\""; };
+        "AC7200000000000000000001" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "../PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiExternalCheckoutCard.swift"; "sourceTree" = "SOURCE_ROOT"; };
+        "AC7200000000000000000002" = { "isa" = "PBXBuildFile"; "fileRef" = "AC7200000000000000000001"; };
+        "AC7200000000000000000003" = { "isa" = "PBXBuildFile"; "fileRef" = "AC7200000000000000000001"; };
+        "A01955000000000000000001" = { "isa" = "PBXShellScriptBuildPhase"; "buildActionMask" = "2147483647"; "files" = (); "inputPaths" = ("$(SRCROOT)/Helpers/OwnerSSHAudit.swift", "$(SRCROOT)/Helpers/OwnerExecScope.swift", "$(SRCROOT)/Helpers/AndroidControl.swift", "$(SRCROOT)/Helpers/AndroidProcessGuard.swift", "$(SRCROOT)/DesktopKit/Sources/DesktopKit/AndroidControlSocket.swift", "$(SRCROOT)/scripts/package-owner-ssh.sh", "$(SRCROOT)/../../../../../../../integrations/connectors/phone_executor/phone-apks.json"); "name" = "Bundle owner SSH executables"; "outputPaths" = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/owner-ssh-audit", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/owner-ssh-bin/rm", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/android-control", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/android-process-guard", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/frpc", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/phone-apks.json"); "runOnlyForDeploymentPostprocessing" = "0"; "shellPath" = "/bin/sh"; "shellScript" = "\"$SRCROOT/scripts/package-owner-ssh.sh\""; };
 
         "F01240000000000000000001" = { "isa" = "XCLocalSwiftPackageReference"; "relativePath" = "../VoiceWake"; };
         "F01250000000000000000001" = { "isa" = "XCSwiftPackageProductDependency"; "package" = "F01240000000000000000001"; "productName" = "VoiceWake"; };
@@ -149,6 +152,7 @@
 			"files" = (
 				"EC506883F2B447AD98561D86",
                 "AC7100000000000000000002",
+                "AC7200000000000000000002",
 			);
 			"runOnlyForDeploymentPostprocessing" = "0";
 		};
@@ -474,7 +478,6 @@
 			"membershipExceptions" = (
 				"DesktopSpike.swift",
 				"DesktopStreamSpike.swift",
-				"DesktopMain.swift",
 			);
 			"target" = "C0B4868593E64FBC8A652F58";
 		};
@@ -617,6 +620,7 @@
 			"files" = (
 				"3CE4B70FF97D4AE18F2F47B1",
                 "AC7100000000000000000003",
+                "AC7200000000000000000003",
 			);
 			"runOnlyForDeploymentPostprocessing" = "0";
 		};

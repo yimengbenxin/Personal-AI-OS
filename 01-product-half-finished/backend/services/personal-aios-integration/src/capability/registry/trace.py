@@ -62,7 +62,7 @@ def drop_privileges():
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
 
 
-def trace(command, root, audit):
+def trace(command, root, audit, secret_env=None):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.ptrace.restype = ctypes.c_long
     seccomp = ctypes.CDLL('libseccomp.so.2')
@@ -110,6 +110,7 @@ def trace(command, root, audit):
                 'PATH': '/opt/node/bin:/usr/local/bin:/usr/bin:/bin', 'HOME': '/work',
                 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': '/opt/yimi:/opt/deps',
                 'LANG': 'C.UTF-8', 'OUT': '/work', 'TMPDIR': '/work',
+                **(secret_env or {}),
             })
         except BaseException:
             os._exit(127)

@@ -11,7 +11,7 @@ import { UnifiedIngress } from '../src/ingress.ts';
 import { L3Service } from '../src/memory/l3.ts';
 import { MemoryArgumentError, MemoryToolAuthority, type TrustedMemoryContext, type TrustedMemoryAuthorization } from '../src/memory/tools.ts';
 import { commandDigest, type AssertionInput, type EvidenceRef, type L3Command, type L3Receipt } from '../src/memory/contracts.ts';
-import { ContractError, type ProcessedEvent, type TimeRange } from '../src/contracts.ts';
+import { canonical, digest, ContractError, type ProcessedEvent, type TimeRange } from '../src/contracts.ts';
 
 const require = createRequire(new URL('../../platform-data/package.json', import.meta.url));
 const {Pool} = require('pg') as {Pool: new(config: Record<string, unknown>) => ConstructorParameters<typeof L3Service>[0]};
@@ -71,16 +71,22 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
     session_id: 'native-session', tool_call_id: 'native-tool-call', d});
   const authorization = (c: L3Command): TrustedMemoryAuthorization => ({authenticated: true,
     principal_id: 'owner', source: 'explicit_user_ui', consent_ref: 'ui-consent', scope: c.assertion.scope});
-  async function confirm(c: L3Command, source = tools): Promise<void> {
-    const d=processed.get(c.evidence_refs[0]!.processed_event_id)!;
-    const proposal=await source.commit(ctx(d),c);
-    assert.equal(proposal.status,'pending_approval');
-    if(proposal.status!=='pending_approval')throw Error('expected original pending proposal');
+  async function stageLegacy(c: L3Command) {
+    const d=processed.get(c.evidence_refs[0]!.processed_event_id)!, origin=ctx(d);
+    const namespace=`mp-${digest({principal_id:origin.principal_id,session_id:origin.session_id,run_id:origin.run_id}).slice(0,32)}`;
+    const key=digest({principal_id:origin.principal_id,command_id:c.command_id});
+    await storage.publish(namespace,key,Buffer.from(canonical({principal_id:origin.principal_id,command:c,context_ref:'legacy',
+      origin:{run_id:origin.run_id,session_id:origin.session_id,tool_call_id:origin.tool_call_id,processed_event_id:d.processed_event_id}})));
+    return {status:'pending_approval' as const,proposal_ref:`l3-proposal:${namespace}:${key}`,payload_sha256:c.payload_sha256};
+  }
+  async function confirm(c: L3Command): Promise<void> {
+    const proposal=await stageLegacy(c);
     assert.equal((await tools.confirm({...c,proposal_ref:proposal.proposal_ref}, authorization(c))).status, 'confirmed');
   }
   try {
     await pool.query(await readFile(new URL('../../../migrations/0009_hermes_l3.up.sql', import.meta.url), 'utf8'));
     await pool.query(await readFile(new URL('../../../migrations/0012_l3_payload_audit_split.up.sql', import.meta.url), 'utf8'));
+    await pool.query(await readFile(new URL('../../../migrations/0018_l3_forget_dependency_closure.up.sql', import.meta.url), 'utf8'));
     const d = await input('explicit', true); const context = ctx(d);
     await t.test('candidate create commits once; actual candidate / active and scope filters', async () => {
       const c = command('candidate-command', assertion(d, 'candidate'));
@@ -118,21 +124,28 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
       assert.equal((await tools.inspect(ownerContext,{assertion_id:'owner-direct'})).status,'erased');
       assert.deepEqual(await tools.forget({...ownerContext,d:{...ownerD,raw_ref:`l5:${'0'.repeat(64)}`}},erase),forgotten);
     });
-    await t.test('active create requires exact proposal then UI confirmation; confirmation survives tool restart', async () => {
+    await t.test('one fact remains forgotten after reopening memory authority', async () => {
+      const source=await input('forget-reopen'),owner=ctx(source);
+      const fact={...assertion(source,'forget-reopen'),status:'active' as const};
+      committed(await tools.commit(owner,command('forget-reopen-create',fact)));
+      assert.equal((await tools.query(owner,{assertion_id:fact.assertion_id})).assertions.length,1);
+      const receipt=await tools.forget(owner,{command_id:'forget-reopen-erase',assertion_id:fact.assertion_id,
+        expected_version:1,scope:'l3_live_payloads_all_versions',retention:'audit_metadata'});
+      const reopened=makeTools();
+      assert.deepEqual((await reopened.query(owner,{assertion_id:fact.assertion_id})).assertions,[]);
+      assert.equal((await reopened.inspect(owner,{assertion_id:fact.assertion_id})).status,'erased');
+      assert.equal(receipt.residual.l4,'not_run');
+    });
+    await t.test('owner-scope observation commits and replays without a confirmation card', async () => {
+      // 主人 11-03：只有付款和首次发送确认；身份和原始证据仍须核验。
       const c = command('active-command', {...assertion(d, 'active'), status: 'active'});
-      const pending = await tools.commit(context, c);
-      assert.equal(pending.status, 'pending_approval');
-      assert.deepEqual((await tools.query(context, {assertion_id: 'active'})).assertions, []);
-      assert.equal((await pool.query('SELECT count(*)::int AS n FROM paios_l3_receipts WHERE command_id=$1', [c.command_id])).rows[0].n, 0);
-      await confirm(c);
-      const receipt = await makeTools().commit(context, c); committed(receipt);
-      assert.equal(((await tools.query(context, {assertion_id: 'active', status: 'active'})).assertions).length, 1);
-      assert.equal((await tools.confirm(c, {...authorization(c), scope: {...c.assertion.scope, purpose: 'now-unrelated'}})).status,
-        'already_committed');
+      const receipt=await tools.commit(context,c); committed(receipt);
+      assert.deepEqual(await makeTools().commit(context,c),receipt);
+      assert.equal(((await tools.query(context, {assertion_id:'active',status:'active'})).assertions).length,1);
     });
     await t.test('concurrent decisions preserve one immutable source winner without a transaction write',async()=>{
       const c=command('decision-race',{...assertion(d,'decision-race'),status:'active'});
-      const proposal=await tools.commit(context,c);assert.equal(proposal.status,'pending_approval');
+      const proposal=await stageLegacy(c);assert.equal(proposal.status,'pending_approval');
       const actor={authenticated:true,principal_id:'owner',source:'explicit_user_ui' as const,consent_ref:'ui',
         device_id:'device',session_id:context.session_id,run_id:context.run_id};
       const base={command_id:c.command_id,payload_sha256:c.payload_sha256,control_id:'race'};
@@ -143,7 +156,7 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
     });
     await t.test('explicit words or JSON claims cannot authorize promotion', async () => {
       const c = command('promotion', {...assertion(d, 'candidate'), status: 'active'}, 'review', 1);
-      assert.equal((await tools.commit(context, c)).status, 'pending_approval');
+      assert.equal((await stageLegacy(c)).status, 'pending_approval');
       assert.equal(((await tools.query(context, {assertion_id: 'candidate', status: 'candidate'})).assertions).length, 1);
       await assert.rejects(tools.confirm(c, {...authorization(c), source: 'model_json' as 'explicit_user_ui'}), /USER_CONFIRMATION_REQUIRED/);
       await assert.rejects(tools.confirm(c, {...authorization(c), authenticated: false}), /USER_CONFIRMATION_REQUIRED/);
@@ -152,8 +165,7 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
     });
     await t.test('scope, command digest and caller ownership cannot be forged', async () => {
       const c = command('scope-proposal', {...assertion(d, 'scope'), status: 'active'});
-      const proposal=await tools.commit(context,c);
-      if(proposal.status!=='pending_approval')throw Error('expected original proposal');
+      const proposal=await stageLegacy(c);
       const request={...c,proposal_ref:proposal.proposal_ref};
       await assert.rejects(tools.confirm({...request, payload_sha256: '0'.repeat(64)}, authorization(c)), /DIGEST_MISMATCH/);
       await assert.rejects(tools.confirm(request, {...authorization(c), scope: {...c.assertion.scope, role: 'other'}}), /SCOPE_DENIED/);
@@ -263,8 +275,8 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
       await assert.rejects(tools.resolveReceipt({...context, principal_id: 'other'}, receipt.receipt_ref), /RECEIPT_SCOPE_DENIED/);
       const active = command('registered-active', {...assertion(d, 'registered-active'), status: 'active',
         subject_ref: registered.subject_ref});
-      assert.equal((await authority.commit(context, active)).status, 'pending_approval');
-      await confirm(active,authority);
+      assert.equal((await stageLegacy(active)).status, 'pending_approval');
+      await confirm(active);
       await assert.rejects(tools.commit(context, active), (error: unknown) => error instanceof ContractError &&
         error.code === 'MEM_SUBJECT_UNRESOLVED' && error.status === 422);
       assert.equal(await tools.receipt(context, active), undefined);
@@ -286,13 +298,10 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
         depends_on: [{assertion_id: 'role', version: 1, dependency_kind: 'role_basis'}]});
       committed(await tools.commit(context, dependent));
       const corrected = command('role-correct', {...assertion(d, 'role'), value: 'coordinator'}, 'correct', 1);
-      assert.equal((await tools.commit(context, corrected)).status, 'pending_approval');
-      await confirm(corrected);
       const correction = await tools.commit(context, corrected); committed(correction);
       assert.deepEqual(correction.invalidated, ['dependent']);
       assert.deepEqual((await tools.query(context, {assertion_id: 'dependent'})).assertions, []);
       const deny = command('role-deny', {...assertion(d, 'role'), value: 'coordinator'}, 'deny', 2);
-      assert.equal((await tools.commit(context, deny)).status, 'pending_approval'); await confirm(deny);
       committed(await tools.commit(context, deny));
       assert.deepEqual((await tools.query(context, {assertion_id: 'role'})).assertions, []);
       assert.equal(((await tools.query(context, {assertion_id: 'interval'})).assertions).length, 1);
@@ -301,8 +310,7 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
       const c = command('delete-candidate-create', assertion(d, 'delete-candidate'));
       const original = await tools.commit(context, c); committed(original);
       const deletion = command('delete-candidate', assertion(d, 'delete-candidate'), 'delete', 1);
-      assert.equal((await tools.commit(context, deletion)).status, 'pending_approval');
-      await confirm(deletion); committed(await tools.commit(context, deletion));
+      committed(await tools.commit(context, deletion));
       assert.deepEqual((await tools.query(context, {assertion_id: 'delete-candidate'})).assertions, []);
       processed.delete(d.processed_event_id);
       const afterRestart = makeTools();
@@ -316,15 +324,26 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
       await assert.rejects(afterRestart.commit(context, newUnavailable), /EVIDENCE_UNAVAILABLE/);
       processed.set(d.processed_event_id, d);
       const revive = command('candidate-revive', {...assertion(d, 'delete-candidate'), status: 'active'}, 'review', 2);
-      await tools.commit(context, revive);
+      await stageLegacy(revive);
       await assert.rejects(confirm(revive), /MEM_PROPOSAL_TARGET_UNAVAILABLE/);
       await assert.rejects(tools.commit(await input('revive-owner').then(ctx),command('candidate-revive-direct',revive.assertion,'review',2)), /TOMBSTONE/);
+    });
+    await t.test('forget one sourced observation without erasing independently supported memory',async()=>{
+      const first=await input('forget-source'),second=await input('independent-source'),unrelated=await input('unrelated-source');
+      const owner=ctx(first),base={...assertion(first,'source-specific'),status:'active' as const,evidence_refs:[ref(first),ref(second)]};
+      committed(await tools.commit(owner,command('source-specific-create',base)));
+      const request={command_id:'source-specific-forget',assertion_id:base.assertion_id,expected_version:1,
+        evidence_ref:ref(first),scope:'l3_live_payloads_all_versions' as const,retention:'audit_metadata' as const};
+      await assert.rejects(tools.forget(owner,{...request,evidence_ref:ref(unrelated)}),/L3_EVIDENCE_NOT_FOUND/);
+      const receipt=await tools.forget(owner,request);
+      assert.deepEqual((await tools.query(owner,{assertion_id:base.assertion_id})).assertions[0]?.evidence_refs,[ref(second)]);
+      assert.deepEqual(await makeTools().forget(owner,request),receipt);
     });
     await t.test('proposal bodies and new approvals obey current L3 deletion, erasure and dependency invalidation',async()=>{
       const ownerD=await input('proposal-owner');const ownerContext=ctx(ownerD);
       const pending=command('pending-no-head',{...assertion(d,'pending-no-head'),status:'active'});
-      assert.equal((await tools.commit(context,pending)).status,'pending_approval');
-      assert.ok((await tools.proposals('owner',context.session_id,context.run_id)).some(v=>v.command.command_id===pending.command_id));
+      assert.equal((await stageLegacy(pending)).status,'pending_approval');
+      assert.ok(!(await tools.proposals('owner',context.session_id,context.run_id)).some(v=>v.command.command_id===pending.command_id));
       for(const lifecycle of ['delete','retract','forget','invalidated'] as const){
         const assertion_id=`proposal-${lifecycle}`;
         const base={...assertion(d,assertion_id),status:'active' as const};
@@ -335,9 +354,9 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
         }
         committed(await tools.commit(ownerContext,command(`base-${lifecycle}`,base)));
         const c=command(`stale-${lifecycle}`,{...base,value:'sensitive proposal body'},'correct',1);
-        const proposal=await tools.commit(context,c);assert.equal(proposal.status,'pending_approval');
+        const proposal=await stageLegacy(c);assert.equal(proposal.status,'pending_approval');
         if(proposal.status!=='pending_approval')throw Error('expected pending');
-        assert.ok((await tools.proposals('owner',context.session_id,context.run_id)).some(v=>v.command.command_id===c.command_id));
+        assert.ok(!(await tools.proposals('owner',context.session_id,context.run_id)).some(v=>v.command.command_id===c.command_id));
         if(lifecycle==='forget')await tools.forget(ownerContext,{command_id:'erase-proposal',assertion_id,expected_version:1,
           scope:'l3_live_payloads_all_versions',retention:'audit_metadata'});
         else if(lifecycle==='invalidated')committed(await tools.commit(ownerContext,command('change-parent',
@@ -382,7 +401,6 @@ test('actual L5 → immutable D lookup → memory tools → isolated PostgreSQL'
     });
     await t.test('concurrent same confirmed command creates one version and identical receipts', async () => {
       const c = command('same-concurrent-command', {...assertion(d, 'same-concurrent'), status: 'active'});
-      await tools.commit(context, c); await confirm(c);
       const results = await Promise.all(Array.from({length: 5}, () => makeTools().commit(context, c)));
       for (const result of results) assert.deepEqual(result, results[0]);
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM paios_l3_versions WHERE assertion_id=$1',

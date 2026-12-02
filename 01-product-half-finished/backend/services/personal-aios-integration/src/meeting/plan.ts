@@ -1,6 +1,6 @@
 import {canonical,check,digest} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
-import type {TextPlan} from '../../../../../../capability/contracts/presentation.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
+import type {TextPlan} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {textPlanHash,validateTextPlan} from '../presentation-validate.ts';
 import type {MeetingWorkspace,SnapshotRecord,PageRecord} from './ports.ts';
 

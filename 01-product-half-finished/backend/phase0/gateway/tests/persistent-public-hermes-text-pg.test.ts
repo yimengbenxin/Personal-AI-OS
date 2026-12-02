@@ -1,3 +1,4 @@
+import {waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import {sourceClient} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import test,{after} from 'node:test';
 import { canonical } from '../../../services/personal-aios-integration/src/contracts.ts';
@@ -65,7 +66,7 @@ test('production execution assembly: PG/T03 same central HTTP/runtime directed O
     const fixtureBase=join(process.cwd(),'../../../../.task-output');await mkdir(fixtureBase,{recursive:true});
     const root=await mkdtemp(join(fixtureBase,'paios-central-assembly-'));
     const listeners=new Map<string,(...args:readonly unknown[])=>void>(), publications:{body:any;options:any}[]=[], errors:unknown[]=[];
-    const room={isConnected:true,remoteParticipants:new Map([['actual-terminal',{identity:'actual-terminal',trackPublications:new Map()}]]),on:(name:string,fn:(...args:readonly unknown[])=>void)=>listeners.set(name,fn),off:(name:string)=>listeners.delete(name),
+    const room={isConnected:true,remoteParticipants:new Map([['actual-terminal',{identity:'actual-terminal',info:{state:2},trackPublications:new Map()}]]),on:(name:string,fn:(...args:readonly unknown[])=>void)=>listeners.set(name,fn),off:(name:string)=>listeners.delete(name),
       localParticipant:{publishData:async(bytes:Uint8Array,options:unknown)=>{publications.push({body:JSON.parse(Buffer.from(bytes).toString()),options});},
         // Formal text sends `ready` as a text stream (lk-2); record it like a data packet.
         sendText:async(text:string,options:unknown)=>{publications.push({body:JSON.parse(text),options});}}};
@@ -78,7 +79,6 @@ test('production execution assembly: PG/T03 same central HTTP/runtime directed O
         skill:'source-owned hermes text',max_event_bytes:8192,max_read_bytes:8192,l3:new L3Service(pool),
         http:{internal_token:'isolated-internal-provider-token-20261001',max_request_bytes:8192,request_timeout_ms:10000}}});
     if(owned.executionOwner!=='hermes_text')throw new Error('BAD_MODE');const {runtime,server}=owned.assembly;
-    const eventually=async(predicate:()=>boolean)=>{for(let i=0;i<200;i++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('ASSEMBLY_TIMEOUT');};
     try {
       await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));const port=(server.address() as {port:number}).port;
       const tool=async(name:string,args:unknown,toolID:string)=>{const response=await fetch(`http://127.0.0.1:${port}/internal/hermes/tools/${name}`,{method:'POST',headers:{Authorization:'Bearer isolated-internal-provider-token-20261001','Content-Type':'application/json'},
@@ -93,7 +93,7 @@ test('production execution assembly: PG/T03 same central HTTP/runtime directed O
       assert.equal(d.principal_id,user);assert.equal(d.device_id,device);assert.equal(d.origin,'explicit_user_prompt');
       const read=await tool('paios_l5_read',{},'read');assert.equal(read.status,200);assert.equal(read.body.content,text);
       const memory=await tool('paios_l3_query',{},'memory');assert.equal(memory.status,200);
-      const open=await tool('paios_open_reply',{reply_mode:'text',target_aliases:['source'],output_modes:['text'],receipt_refs:[],evidence_refs:[]},'open');assert.equal(open.status,200);assert.equal(open.body.status,'opened');
+      const open=await tool('paios_open_reply',{reply_mode:'text',target_aliases:['source'],output_modes:['text']},'open');assert.equal(open.status,200);assert.equal(open.body.status,'opened');
       runs.get('assembly-run-1')!.output='sealed same runtime output';runs.get('assembly-run-1')!.status='completed';
       // Existing admission terminal owner publishes the first result; no client result request.
       await eventually(()=>publications.some(packet=>packet.body.operation==='text_chunk'));
@@ -147,7 +147,6 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
   let control:Awaited<ReturnType<typeof createRayneoPersistentPublicControl>>|undefined;
   let server:ReturnType<typeof createServer>|undefined;
   const errors:unknown[]=[],storage=new PosixStorage(join(root,'central'));
-  const eventually=async(predicate:()=>boolean|Promise<boolean>)=>{for(let i=0;i<300;i++){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,10));}throw new Error('PAIRED_PUBLIC_TIMEOUT');};
   try {
     const migrations=new URL('../../../migrations/',import.meta.url);
     for(const file of (await readdir(migrations)).filter(file=>file.endsWith('.up.sql')).sort())await pool.query(await readFile(new URL(file,migrations),'utf8'));
@@ -188,7 +187,7 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
           'X-PAIOS-Proxy-Attestation':Buffer.alloc(32,3).toString('base64url')}},res=>{const chunks:Buffer[]=[];res.on('data',data=>chunks.push(Buffer.from(data)));
           res.on('end',()=>{const answer=JSON.parse(Buffer.concat(chunks).toString());try{assert.equal(res.statusCode,200,JSON.stringify(answer));resolve({...answer,identity:JSON.parse(Buffer.from(answer.livekit.participant_token.split('.')[1],'base64url').toString()).sub});}catch(error){reject(error);}});});
         req.removeHeader('Connection');req.on('error',reject);req.end(bytes);});
-      const connected=rooms.at(-1)!,peer={identity:answer.identity,trackPublications:new Map()};
+      const connected=rooms.at(-1)!,peer={identity:answer.identity,info:{state:2},trackPublications:new Map()};
       connected.room.remoteParticipants.set(answer.identity,peer as never);
       connected.room.emit(RoomEvent.ParticipantConnected,peer as never);
       await eventually(()=>connected.publications.some(packet=>packet.body.operation==='ready'));
@@ -217,6 +216,20 @@ test('paired public gateway bootstraps phone and glasses into one Hermes owner w
     await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'paired-run-1',session_id:glassBoot.continuity_id,tool_call_id:'reply'},args:{reply_mode:'text'}}) as {status:string}).status==='opened');
     send(0,phoneBoot,'手机输入');await eventually(()=>runs.size===2);
     assert.deepEqual(nativeInputs.map(input=>[input.principal_id,input.device_id,input.device_type]),[[phone.user_id,glasses.device_id,'glasses'],[phone.user_id,phone.device_id,'phone']]);
+    await runtime.configureTimeline({directory:join(root,'timeline')});
+    const cronServer=owner.centralTextAssembly!.server;
+    await new Promise<void>(resolve=>cronServer.listen(0,'127.0.0.1',resolve));
+    const cronPort=(cronServer.address() as {port:number}).port;
+    const cron=await fetch(`http://127.0.0.1:${cronPort}/internal/hermes/scheduled-task`,{method:'POST',
+      headers:{Authorization:'Bearer paired-public-controlled-token','Content-Type':'application/json'},body:JSON.stringify({
+        principal_id:phone.user_id,device_id:phone.device_id,job_id:'paired-cron',occurrence_id:'once',
+        captured_at:new Date().toISOString(),prompt:'请回复收到',skills:[]})});
+    assert.equal(cron.status,200);
+    const cronEvent=await cron.json() as {processed_event:{processed_event_id:string}};
+    await eventually(()=>runs.size===3);Object.assign(runs.get('paired-run-3')!,{status:'completed',output:'收到'});
+    const cronItem=`her-${cronEvent.processed_event.processed_event_id}`;
+    await eventually(()=>runtime.timeline!.page(phone.user_id).items.some(item=>item.item_id===cronItem));
+    assert.deepEqual(runtime.timeline!.page(phone.user_id).items.filter(item=>item.item_id===cronItem).map(item=>[item.kind,item.text]),[['yimi','收到']]);
     const care={captured_at:new Date().toISOString(),principal_id:phone.user_id,device_id:glasses.device_id,id:'paired-care',text:'当前手机提醒'};
     await runtime.scheduledDelivery(care);await runtime.scheduledDelivery(care);
     assert.equal(rooms[0]!.publications.filter(packet=>packet.body.operation==='ambient_reply'&&packet.body.text==='当前手机提醒').length,1);

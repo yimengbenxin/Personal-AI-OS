@@ -1,0 +1,5 @@
+fixtures:
+  - {name: query, tool: didi_query, args: {operation: maps_textsearch, arguments: {}}, state: succeeded}
+  - {name: app_link, tool: didi_query, args: {operation: taxi_generate_ride_app_link, arguments: {}}, state: succeeded}
+  - {name: prepare_ride, tool: didi_query, args: {operation: prepare_ride, arguments: {}}, state: waiting}
+  - {name: forbidden_order, tool: didi_query, args: {operation: taxi_create_order, arguments: {}}, state: failed}

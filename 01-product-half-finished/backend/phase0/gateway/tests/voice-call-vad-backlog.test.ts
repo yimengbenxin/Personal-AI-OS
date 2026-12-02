@@ -11,7 +11,7 @@ test('VAD backlog drops the oldest PCM, keeps unverified PCM local, and neither 
   const fronts:{emit:(event:Record<string,unknown>)=>void;audio:number[];cancelled:number;closed:number}[]=[];
   let detectors=0,aborts=0,writes=0,played=0,resets=0,outputsClosed=0,samples=0;
   const session=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
-    turns:{config:{enabled:true,model:{path:'/synthetic',sha256:'0'.repeat(64)},thinking_sound:{path:'/synthetic',sha256:'0'.repeat(64),model:'test',voice:'test'}},score:async()=>1,thinking:new Int16Array(480)},
+    turns:{config:{enabled:true,model:{path:'/synthetic',sha256:'0'.repeat(64)}},score:async()=>1},
     identifySpeech:async()=>false,transcribeSpeech:async()=>'',classifySpeech:async()=>({stop:false,guests:'unchanged'}),
     createFront:callbacks=>{
       const front={emit:callbacks.onEvent,audio:[] as number[],cancelled:0,closed:0};fronts.push(front);

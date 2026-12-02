@@ -1,7 +1,7 @@
 import AppKit
 import UserNotifications
 
-/// Only final local Mac text replies and phone confirmations produce notifications.
+/// Final local Mac text replies and pending owner confirmations produce notifications.
 @MainActor final class DesktopNotifications: NSObject, UNUserNotificationCenterDelegate {
     private let center: UNUserNotificationCenter
     private let deduper = AssistantNotificationDeduper()
@@ -31,7 +31,7 @@ import UserNotifications
         snapshot += 1
         let version = snapshot
         let now = Date()
-        let active = items.filter { $0.expires_in_ms > 0 && $0.answer_on == "phone"
+        let active = items.filter { $0.expires_in_ms > 0 && ["phone", "mac"].contains($0.answer_on)
             && ["native_approval", "voice"].contains($0.kind) }
         let next = Dictionary(uniqueKeysWithValues: active.map {
             (Self.confirmationPrefix + $0.id, now.addingTimeInterval(Double($0.expires_in_ms) / 1000))
@@ -59,7 +59,7 @@ import UserNotifications
         guard version == snapshot else { return }
         for id in delivered + pending where deadlines[id] != nil { _ = await deduper.reserve(id) }
         for id in next.keys {
-            try await deliver(identifier: id, title: "等你在手机上确认", body: "有件事等你回答，请在手机上查看。",
+            try await deliver(identifier: id, title: "等你确认", body: "有件事等你回答，请打开依米查看。",
                               eligible: { [weak self] in self.map { $0.snapshot == version && ($0.deadlines[id].map { $0 > Date() } ?? false) } ?? false })
         }
     }

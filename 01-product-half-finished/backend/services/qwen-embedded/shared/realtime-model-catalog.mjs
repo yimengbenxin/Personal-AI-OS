@@ -19,7 +19,9 @@ export const DASHSCOPE_DIALECTS = Object.freeze({
   'nested-audio': Object.freeze({nestedAudio: true, imageBufferInput: true,
     speechEmotion: false, conversationItemIdEcho: false, turnDetection: Object.freeze({type: 'semantic_vad'})}),
   'flat-smart-turn': Object.freeze({nestedAudio: false, imageBufferInput: false,
-    speechEmotion: true, conversationItemIdEcho: true, turnDetection: Object.freeze({type: 'smart_turn'})}),
+    speechEmotion: true, conversationItemIdEcho: true, conversationItemDelete: true, turnDetection: Object.freeze({type: 'smart_turn'})}),
+  'flat-smart-turn-internal-asr': Object.freeze({nestedAudio: false, imageBufferInput: false,
+    speechEmotion: true, internalTranscription: true, conversationItemIdEcho: true, conversationItemDelete: true, turnDetection: Object.freeze({type: 'smart_turn'})}),
   'flat-semantic-vad': Object.freeze({nestedAudio: false, imageBufferInput: true,
     speechEmotion: false, conversationItemIdEcho: false, turnDetection: Object.freeze({type: 'semantic_vad'})}),
 })

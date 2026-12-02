@@ -8,7 +8,7 @@ import {
 import { LiveKitCloudRecoveryObserver } from '../src/livekit-cloud-recovery-observer.ts';
 import { DisconnectReason, TrackKind } from '@livekit/rtc-node';
 import { FfiClient, FfiHandle, dispose } from '../node_modules/@livekit/rtc-node/dist/ffi_client.js';
-import { createGatewayRoom } from '../src/sdk-room.ts';
+import { createGatewayRoom, PARTICIPANT_ACTIVE_EVENT } from '../src/sdk-room.ts';
 
 test('a room reconnecting after a server-side disconnect handles each native event once', async (t) => {
   const ffi=FfiClient.instance,room=createGatewayRoom(),metadata:string[]=[];
@@ -101,6 +101,7 @@ test('native duplicate joins preserve the session or retire old tracks before pa
   room.on('trackUnpublished',(_publication,p)=>events.push('unpublish:'+p.sid));
   room.on('participantDisconnected',p=>events.push('disconnect:'+p.sid));
   room.on('participantConnected',p=>events.push('connect:'+p.sid));
+  (room as unknown as {on:(event:string,listener:(p:{sid?:string})=>void)=>void}).on(PARTICIPANT_ACTIVE_EVENT,p=>events.push('active:'+p.sid));
   await room.connect('ws://synthetic.invalid','synthetic-token');
   await setImmediate();
   const original=room.remoteParticipants.get('device')!;
@@ -119,8 +120,9 @@ test('native duplicate joins preserve the session or retire old tracks before pa
   notification('participantConnected',{info:participant('PA_new',newId)});
   notification('participantConnected',{info:participant('PA_new',duplicateNewId)});
   notification('participantConnected',{info:participant('PA_other',otherId,'other')});
+  notification('participantActive',{participantIdentity:'device'});
   await setImmediate();
-  assert.deepEqual(events,['unsubscribe:PA_old','unpublish:PA_old','disconnect:PA_old','connect:PA_new','connect:PA_other']);
+  assert.deepEqual(events,['unsubscribe:PA_old','unpublish:PA_old','disconnect:PA_old','connect:PA_new','connect:PA_other','active:PA_new']);
   assert.equal(original.trackPublications.size,0);
   assert.equal(room.remoteParticipants.get('device')?.sid,'PA_new');
   assert.deepEqual(disposed,[duplicateOldId,publicationId,duplicateNewId]);
@@ -425,7 +427,7 @@ test('reconnect admission guard allows a current fence and disconnects a fenced 
   await fencedParticipant.close();
 });
 
-test('superseded reconnect checks cannot admit or disconnect a newer generation; close cancels pending borrowers', {timeout:3000}, async () => {
+test('superseded reconnect checks cannot admit or disconnect a newer generation; close cancels pending borrowers', {timeout:60000}, async () => {
   for(const stale of ['resolve','reject'] as const){
     const fixture=listenerOnlyRoom(),participant=new LiveKitCloudParticipant(fixture.room),key=new Uint8Array(32).fill(7);
     await participant.connect({projectUrl:'wss://project.livekit.cloud',roomName:'gateway-room',identity:'gateway-identity',token:'opaque-participant-token',

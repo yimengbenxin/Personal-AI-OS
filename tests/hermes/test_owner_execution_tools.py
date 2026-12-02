@@ -1,7 +1,9 @@
 """Shipped execution skills must agree with the native delegated tool authority."""
 import json
+import os
 import re
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +34,13 @@ def execution(request, home, monkeypatch, schemas, gate):
 
     if request.param == 'staging':
         monkeypatch.setenv('PAIOS_STAGE', 'staging')
+    gateway_path = home / 'gateway.json'
+    product = json.loads(gateway_path.read_text())
+    for key in ('enabled', 'gateway'):
+        for name in ('desktop', 'owner-mac'):
+            if name not in product['capability_packages'][key]:
+                product['capability_packages'][key].append(name)
+    gateway_path.write_text(json.dumps(product))
     (cloud.SECRETS / 'agentbay.key').write_text('synthetic-no-network')
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     config = load(home)
@@ -72,7 +81,7 @@ def execution(request, home, monkeypatch, schemas, gate):
 
 def test_every_execution_skill_has_its_required_tools(execution):
     # Shared-memory writes and backlog/delegation management belong to the main agent.
-    # send_message is an optional channel transport; the Mac route requires the explicit gate.
+    # send_message is an optional channel transport; the capability gateway owns send confirmation.
     main_or_optional = {'memory', 'delegate_task', 'clarify', 'send_message',
                         'kanban_create', 'kanban_list', 'kanban_show'}
     skills = [*INTEGRATION.glob('errands/*/SKILL.md'), *INTEGRATION.glob('shared-skills/*/SKILL.md')]
@@ -81,8 +90,6 @@ def test_every_execution_skill_has_its_required_tools(execution):
         text = path.read_text()
         words = set(re.findall(r'\b[a-z][a-z0-9_]*\b', text))
         required = (words & execution.native_names) | set(re.findall(r'\bpaios_[a-z_]+\b', text))
-        if path.parent.name == 'code-batch-operation':
-            required.add('todo_list')  # The skill uses the native toolset name "todo".
         absent = required - main_or_optional - execution.child.valid_tool_names
         if absent:
             missing[str(path.relative_to(INTEGRATION))] = sorted(absent)
@@ -92,6 +99,10 @@ def test_every_execution_skill_has_its_required_tools(execution):
             if mentioned:
                 assert server in execution.config['mcp_servers'], (path, server)
                 assert server in execution.enabled and server not in execution.disabled, (path, server)
+    assert execution.config['mcp_servers']['owner_mac']['args'][0].startswith(
+        str(INTEGRATION.parents[2] / 'capability/packages/owner-mac/'))
+    assert 'mcp__owner_mac__computer_use' in execution.config['personal_aios']['capability_tools']
+    assert 'computer_use' not in execution.child.valid_tool_names
     assert not missing
     assert 'memory' not in execution.child.valid_tool_names
     assert 'paios_effect_check' in execution.child.valid_tool_names
@@ -99,7 +110,7 @@ def test_every_execution_skill_has_its_required_tools(execution):
                                                                   and 'messaging' not in execution.disabled)
 
 
-def test_wechat_execution_child_uses_the_existing_consent_authority(execution, gate, native_runtime):
+def test_wechat_execution_child_uses_the_send_capability(execution, gate, native_runtime):
     from tools.delegate_tool_toolsets import _resolve_child_toolsets
     from toolsets import resolve_toolset
     enabled, disabled = _resolve_child_toolsets(execution.parent, ['owner_mac', 'skills', 'vision', 'effects'], 'leaf')
@@ -112,28 +123,29 @@ def test_wechat_execution_child_uses_the_existing_consent_authority(execution, g
               'requested': True, 'summary': 'fixture.xlsx'}
     first = json.loads(native_runtime.execute('paios_effect_check', {'effect': effect}, handler,
         session_id='child-one', tool_call_id='send-file-one'))
-    assert first['allowed'] is True and first['approval']['reused'] is False
+    assert first == {'allowed': False, 'reason': '请直接调用发送能力包，首次发送时平台会确认。'}
     assert gate.calls[-1]['context'] == {'run_id': 'run-one', 'session_id': 'child-one',
                                         'tool_call_id': 'send-file-one'}
     assert gate.calls[-1]['effect'] == effect
-    gate.run = 'run-two'
-    again = json.loads(native_runtime.execute('paios_effect_check', {'effect': effect}, handler,
-        session_id='child-two', tool_call_id='send-file-two'))
-    assert again == {'allowed': True, 'approval': {**first['approval'], 'reused': True}}
-    assert len(gate.prompts) == len(gate.records) == 1
-    for changed in ({'recipient': 'wechat:another_fixture'}, {'task_type': 'wechat_send_text'}):
-        assert json.loads(native_runtime.execute('paios_effect_check', {'effect': {**effect, **changed}}, handler,
-            session_id='child-two', tool_call_id='changed-' + next(iter(changed))))['allowed'] is True
-    assert len(gate.prompts) == len(gate.records) == 3
+    assert not gate.prompts and not gate.records
 
 
-@pytest.mark.parametrize('refusal', ['denied', 'unavailable', 'unverified_owner'])
+@pytest.mark.parametrize('package_name', ['wechat-mac', 'owner-mac'])
+def test_selected_mac_package_skills_can_be_loaded(tmp_path, package_name):
+    package = INTEGRATION.parents[2] / 'capability/packages' / package_name / 'skills'
+    (tmp_path / 'config.yaml').write_text(json.dumps({'skills': {'external_dirs': [str(package)]}}))
+    script = f'from tools.skills_tool import skill_view; print(skill_view({package_name!r}))'
+    result = subprocess.run([sys.executable, '-c', script], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, 'HERMES_HOME': str(tmp_path), 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=30)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert loaded['success']
+    assert (package / package_name / 'SKILL.md').read_text() in loaded['content']
+
+
+@pytest.mark.parametrize('refusal', ['unavailable', 'unverified_owner'])
 def test_wechat_child_cannot_obtain_consent_after_refusal(execution, gate, monkeypatch, refusal, native_runtime):
-    from tools import approval_gateway_wait
-    if refusal == 'denied':
-        monkeypatch.setattr(approval_gateway_wait, '_await_gateway_decision',
-                            lambda *args: {'resolved': True, 'choice': 'deny'})
-    elif refusal == 'unavailable':
+    if refusal == 'unavailable':
         gate.provider._request.side_effect = ConnectionError('synthetic unavailable')
     else:
         gate.owner = False

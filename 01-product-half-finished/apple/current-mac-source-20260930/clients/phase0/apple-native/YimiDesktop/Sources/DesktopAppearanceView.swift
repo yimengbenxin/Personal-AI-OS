@@ -37,8 +37,10 @@ struct DesktopAppearanceView: View {
                         Text("照片和视频里的她长得一样。")
                         Text(avatar.loadedVersion.map { "这台 Mac 已换好 · 第 \($0) 版" } ?? "正在载入她的样子。")
                             .font(.caption).foregroundStyle(Yimi.ink2)
-                        Text(model.connected ? "这台 Mac 已连接。" : "这台 Mac 未连接 · 连上后会换成她最新的样子。")
-                            .font(.caption).foregroundStyle(Yimi.ink2)
+                        if model.connected || !model.connectionLabel.isEmpty {
+                            Text(model.connected ? "这台 Mac 已连接。" : model.connectionLabel + " · 连上后会换成她最新的样子。")
+                                .font(.caption).foregroundStyle(Yimi.ink2)
+                        }
                     }
                 }
                 Text("新的数字人准备好后，静态头像会一起更换。正在进行的通话仍用原来的她，下一通才用新样子。")

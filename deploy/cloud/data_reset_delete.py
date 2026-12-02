@@ -351,7 +351,7 @@ def project(settings, value, row, original):
             reset_payment(stage, settings['state_dir'])
         else:
             from data_reset_inventory import voice
-            voice(stage, settings, apply=True, override=row['action'] == 'override')
+            voice(stage, settings, apply=True)
         if os.geteuid() == 0:
             os.chown(stage, row['uid'], row['gid'])
         with stage.open('rb') as stream:

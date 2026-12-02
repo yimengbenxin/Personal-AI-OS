@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -18,6 +19,7 @@ import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
 import {sourceClient} from './native-source-fixture.ts';
 import {PaymentAuthority} from '../src/payment/authority.ts';
+import {watchdogAlerts,type WatchdogAlert} from '../src/watchdog.ts';
 
 test('persisted parent run proof permits configured auxiliary routes without owner reserve',async t=>{
   const root=await mkdtemp(join(tmpdir(),'model-usage-auxiliary-')),storage=new PosixStorage(root),archive=new RawArchive(storage,8192);
@@ -38,7 +40,7 @@ test('persisted parent run proof permits configured auxiliary routes without own
     {principal_id:'owner',device_id:'phone',device_type:'phone',consent_ref:'fixture',channel:'fixture',submission:'explicit_text'});
   await storage.publish('processed-events',digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),Buffer.from(canonical(d)));
   await admission.admit(d,run.session_id,'test');
-  for(let n=0;n<100&&!(await admission.readOnly('owner',run.session_id,d.processed_event_id))?.run_id;n++)await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(async()=>Boolean((await admission.readOnly('owner',run.session_id,d.processed_event_id))?.run_id));
   assert.equal((await admission.readOnly('owner',run.session_id,d.processed_event_id))?.run_id,run.run_id);
   const start={attempt_id:'compression-attempt',request_id:'compression-request',environment:'test',profile:'owner',revision:1,provider_id:'provider',
     model_id:'model',role:'auxiliary.compression',base_url:'https://model.invalid/v1',run_id:run.run_id,session_id:run.session_id,captured_at:new Date().toISOString(),
@@ -61,6 +63,12 @@ test('persisted parent run proof permits configured auxiliary routes without own
   assert.equal(recorded.run_id,run.run_id);assert.deepEqual(recorded.provider_usage,report);assert.equal(recorded.cache_read_tokens,256);
   usage.pause('test','owner');await assert.rejects(runtime.recordModelWireAttempt({...start,attempt_id:'paused'}),/MODEL_USAGE_PAUSED/);
   assert.equal(usage.summary('test','owner').attempts,2);
+  const view=await runtime.watchdogSnapshot(),observed=view.admission?.runs.find(row=>row.run_id===run.run_id);
+  assert.equal(observed?.native?.status,'running');assert.equal(observed?.principal_id,'owner');
+  assert.equal(view.usage?.find(row=>row.owner==='owner')?.known_cny,0);
+  assert.equal(view.phone,undefined,'a deployment without a phone source is not reported as unreadable');
+  runtime.setWatchdogPhoneSource(async()=>new Promise(()=>{}));
+  assert.equal((await runtime.watchdogSnapshot()).phone,null);
 });
 
 test('budget event reaches timeline and phone text with broken brain; offline retry deduplicates',async t=>{
@@ -82,6 +90,12 @@ test('budget event reaches timeline and phone text with broken brain; offline re
   t.after(async()=>{await runtime.close();db.close();await rm(root,{recursive:true,force:true});});
   await runtime.configureTimeline({directory:join(root,'timeline')});
   const phone=await runtime.authenticate('fake-phone-token');
+  const idle=await runtime.watchdogSnapshot();
+  assert.equal(watchdogAlerts(idle,idle.observed_at_ms,idle.known_owners).some(alert=>alert.scope==='phone'),false);
+  runtime.setWatchdogPhoneSource(async()=>null);
+  const unreadable=await runtime.watchdogSnapshot();
+  assert.ok(watchdogAlerts(unreadable,unreadable.observed_at_ms,unreadable.known_owners).some(alert=>
+    alert.principal_id==='owner'&&alert.kind==='unknown'&&alert.scope==='phone'), 'an unreadable phone source is reported');
   const usage=new ModelUsage(db,{notify:notice=>runtime.modelUsageNotice(notice),resumeWork:()=>runtime.resumeModelUsageWork()});
   runtime.installModelUsage(usage,'staging');
   await assert.rejects(runtime.modelUsageRecord({attempt_id:'wire-1',request_id:'request-1',environment:'staging',owner:'owner',
@@ -97,6 +111,65 @@ test('budget event reaches timeline and phone text with broken brain; offline re
   assert.equal(delivered.length,1);const delivery=delivered[0];assert.ok(delivery);assert.match(delivery.text,/已知消费 10.10 元/);
   assert.equal((await storage.list('system-events')).length,1);
   assert.equal((await storage.list('system-notice-deliveries')).length,1);
+  const alert={principal_id:'owner',id:`watchdog:${'a'.repeat(64)}`,kind:'cost' as const,at_ms:Date.now(),suggestion:'check' as const,scope:'usage'};
+  await runtime.watchdogNotify(alert);await runtime.watchdogNotify({...alert,at_ms:alert.at_ms+1000});
+  assert.equal(delivered.length,1,'watchdog reuses the original budget notice');
+  const observations:(WatchdogAlert&{event:string})[]=[];
+  t.mock.method(console,'info',(line:string)=>{observations.push(JSON.parse(line));});
+  const stuck={...alert,id:`watchdog:${'b'.repeat(64)}`,kind:'stuck' as const,scope:'run:one'};
+  await storage.publish('watchdog-notices',digest(['owner',stuck.id]),Buffer.from(canonical({...stuck,device_id:'phone'})));
+  await runtime.watchdogNotify(stuck);await runtime.watchdogNotify({...stuck,at_ms:stuck.at_ms+1000});
+  assert.equal(delivered.length,1,'internal observations cannot replay a legacy user notification');
+  const offline={...alert,id:`watchdog:${'c'.repeat(64)}`,kind:'unknown' as const,suggestion:'none' as const,scope:'phone'};
+  const device=inventory.pop()!;
+  await Promise.all((['unknown','stuck','backlog','stop_pending','release_pending','repeat','phone_timeout','phone_interrupted'] as const)
+    .map(kind=>runtime.watchdogNotify({...offline,kind})));
+  assert.deepEqual(observations.slice(-8).map(row=>row.kind),['unknown','stuck','backlog','stop_pending','release_pending','repeat','phone_timeout','phone_interrupted']);
+  assert.ok(observations.every(row=>row.event==='watchdog_observation'));
+  inventory.push(device);await runtime.watchdogNotify({...offline,at_ms:offline.at_ms+1000});
+  assert.equal(delivered.length,1,'internal observations need no notification device');
+  assert.equal(runtime.timeline!.page('owner').items.length,1,'only the budget notice enters the user timeline');
+  assert.deepEqual(await storage.list('scheduled-deliveries'),[]);
+  const start=delivered.length,runStuck={...stuck,id:`watchdog:${'e'.repeat(64)}`},runUnknown={...offline,id:`watchdog:${'f'.repeat(64)}`,scope:runStuck.scope};
+  const incidentStart=observations.length;
+  await runtime.watchdogSync(['owner'],[runStuck]);
+  await runtime.watchdogSync(['owner'],[runUnknown]);
+  await runtime.watchdogSync(['owner'],[runStuck]);
+  assert.equal(observations[incidentStart]!.id,observations[incidentStart+2]!.id,'an unreadable run does not resolve its earlier incident');
+  await runtime.watchdogSync(['owner'],[]);await runtime.watchdogSync(['owner'],[runStuck]);
+  assert.notEqual(observations.at(-1)!.id,observations[incidentStart]!.id,'recovery followed by a new stall is recorded');
+  const outage={...offline,id:`watchdog:${'d'.repeat(64)}`};
+  await Promise.all([runtime.watchdogSync(['owner'],[outage]),runtime.watchdogSync(['owner'],[outage])]);
+  assert.equal(observations.at(-1)!.id,observations.at(-2)!.id,'concurrent observations preserve one outage episode');
+  const outageId=observations.at(-1)!.id;
+  await runtime.watchdogSync(['owner'],[]);
+  await runtime.watchdogSync(['owner'],[outage]);
+  assert.notEqual(observations.at(-1)!.id,outageId,'a new outage after recovery is recorded');
+  assert.equal(delivered.length,start,'concurrent sync and recovery never deliver internal diagnostics');
+  const interrupted=new ModelUsage(db,{notify:async()=>{}});
+  await interrupted.record({attempt_id:'other-wire',request_id:'other-request',environment:'other',owner:'owner',
+    provider_id:'fixture',model_id:'fixture',role:'main',revision:'1',owner_chat:false,captured_at:new Date().toISOString(),
+    status:'completed',input_tokens:1,output_tokens:1,cost:{kind:'known',amount:11,currency:'CNY'}});
+  runtime.installModelUsage(interrupted,'other');inventory.pop();
+  await assert.rejects(runtime.watchdogNotify(alert),/MODEL_USAGE_DEVICE_REQUIRED/);
+  assert.ok(runtime.timeline!.page('owner').items.some(item=>item.text.includes('11.00 元')));
+  inventory.push(device);await runtime.watchdogNotify(alert);assert.equal(delivered.length,start+1);
+  await runtime.close();
+  const reopened=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),
+    admission:new RunAdmission(storage,native,{max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:10000,
+      poll_interval_ms:1000,native_idempotency_retention_ms:86400000,policy_version:'budget-test'}),
+    native,output:new OutputAuthority(storage),payment_devices:async()=>inventory,skill:'test',max_read_bytes:8192,
+    devices:[{principal_id:'owner',device_id:'phone',device_type:'phone',capabilities:PHONE_CAPABILITIES,channel:'fixture',
+      consent_ref:'fixture',route_version:'r1',output_modes:['text','voice'],token_sha256:sha256('fake-phone-token')}]});
+  try{
+    await reopened.watchdogNotify({...stuck,at_ms:Date.now()});
+    await reopened.configureTimeline({directory:join(root,'timeline')});
+    const source=await reopened.authenticate('fake-phone-token');
+    const stop=await reopened.watchCare(source,async(id,text)=>{delivered.push({id,text});return true;});
+    await reopened.watchdogSync(['owner'],[outage]);stop();
+    assert.equal(delivered.length,start+1,'a restarted monitor cannot deliver internal diagnostics');
+    assert.equal(reopened.timeline!.page('owner').items.length,2,'restarts retain only genuine budget notices');
+  }finally{await reopened.close();}
   assert.equal(modelCalls,0);assert.equal(ttsCalls,0);
 });
 
@@ -126,10 +199,10 @@ test('the terminal run snapshot replays journaled usage after admission retired 
     {principal_id:'owner',device_id:'phone',device_type:'phone',consent_ref:'fixture',channel:'fixture',submission:'observation'});
   await storage.publish('processed-events',digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),Buffer.from(canonical(d)));
   await admission.admit(d,session,'test');
-  for(let n=0;n<200&&usage.summary('test','owner').attempts===0;n++)await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(()=>!(usage.summary('test','owner').attempts===0));
   assert.equal(usage.summary('test','owner').attempts,1,'the live journal records the attempt while the run is admitted');
   status='completed';
-  for(let n=0;n<400&&(await admission.readOnly('owner',session,d.processed_event_id))?.state!=='completed';n++)await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(async()=>!((await admission.readOnly('owner',session,d.processed_event_id))?.state!=='completed'));
   assert.equal((await admission.readOnly('owner',session,d.processed_event_id))?.state,'completed');
   await new Promise(resolve=>setTimeout(resolve,100));
   assert.deepEqual(errors.filter(code=>code.includes('MODEL_USAGE')),[]);

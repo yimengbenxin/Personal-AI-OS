@@ -73,7 +73,7 @@ test('paired call identity forwards the device and call to the registry and resp
   const source={principal_id:'owner',device_id:'phone',device_type:'phone'},samples=new Float32Array(3200).fill(.02),signal=new AbortController().signal;
   const observed_at='2026-10-18T10:00:00.000Z';
   const registry={owner:async()=>({enrolled:false}) as never,identify:async(_embedding:Float32Array,input:unknown)=>{
-    assert.deepEqual(input,{speech_ms:200,signal,mode:'call',channel:'video',observed_at,principal_id:source.principal_id,device_id:source.device_id,call_id:'call-1',quality:1});
+    assert.deepEqual(input,{speech_ms:200,signal,mode:'call',channel:'video',observed_at,principal_id:source.principal_id,device_id:source.device_id,call_id:'call-1',learning_call_id:'call-1',quality:1});
     return {kind:'owner',band:'verified',score:.2,call_only:true} as const;
   }};
   assert.deepEqual(await identifyPairedCallSpeech(registry,async()=>new Float32Array([1,0]),samples,200,signal,observed_at,'video',undefined,{source,call_id:'call-1',trust_call:true}),
@@ -96,20 +96,18 @@ test('terminal paired speech preserves device scope and channel while forbidding
   const source={principal_id:'owner',device_id:'phone',device_type:'phone'},samples=new Float32Array(3200).fill(.02),signal=new AbortController().signal;
   const observed_at='2026-10-18T10:00:00.000Z';
   const registry={owner:async()=>({enrolled:false}) as never,identify:async(_embedding:Float32Array,input:IdentifyInput)=>{
-    assert.deepEqual(input,{speech_ms:200,signal,mode:'call',channel:'video',observed_at,principal_id:'owner',device_id:'phone',learning:false,quality:1});
+    assert.deepEqual(input,{speech_ms:200,signal,mode:'call',channel:'video',observed_at,principal_id:'owner',device_id:'phone',learning_call_id:'closing-call',learning:false,quality:1});
     return {kind:'owner',band:'verified',score:.2,call_only:true,trust_window:true} as const;
   }};
   assert.deepEqual(await identifyPairedCallSpeech(registry,async()=>new Float32Array([1,0]),samples,200,signal,observed_at,'video',undefined,{source,call_id:'closing-call',trust_call:true,learning:false}),
     {verdict:'owner',score:.2,call_only:true,trust_window:true,embedding:new Float32Array([1,0])});
 });
 
-test('owner override admits paired call speech before embedding and keeps guest authorization restricted',async()=>{
-  let active=true,embeddings=0,identifications=0;
-  const registry={owner:async()=>({enrolled:true}) as never,identify:async()=>{identifications++;return {kind:'unknown',reason:'unmatched'} as const;}};
-  const embed=async()=>{embeddings++;return new Float32Array([1,0]);},samples=new Float32Array(1600),signal=new AbortController().signal;
-  for(const ms of [100,600,1200])assert.deepEqual(await identifyPairedCallSpeech(registry,embed,samples,ms,signal,undefined,'call',undefined,undefined,{active:async()=>active}),{verdict:'owner',call_only:true});
-  assert.equal(embeddings,0);assert.equal(identifications,0);active=false;
-  assert.equal(await identifyPairedCallSpeech(registry,embed,samples,100,signal,undefined,'call',undefined,undefined,{active:async()=>active}),undefined);
-  assert.deepEqual(await identifyPairedCallSpeech(registry,embed,samples,1200,signal,undefined,'call',undefined,undefined,{active:async()=>active}),{verdict:'unknown',embedding:new Float32Array([1,0])});
-  assert.equal(embeddings,1);assert.equal(identifications,1);
+test('playback interruption asks the registry for independent short voiceprint evidence',async()=>{
+  const modes:string[]=[],signal=new AbortController().signal,samples=new Float32Array(5120).fill(.1);
+  const registry={owner:async()=>({enrolled:true}) as never,identify:async(_embedding:Float32Array,input:IdentifyInput)=>{
+    modes.push(input.mode);return {kind:'owner',band:'verified',score:.8} as const;}};
+  const result=await identifyPairedCallSpeech(registry,async()=>new Float32Array([1,0]),samples,320,signal,undefined,'call',undefined,
+    {source:undefined,call_id:'call',trust_call:true,interrupt:true});
+  assert.equal(result?.verdict,'owner');assert.deepEqual(modes,['interrupt']);
 });

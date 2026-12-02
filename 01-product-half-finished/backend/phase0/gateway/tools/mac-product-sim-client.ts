@@ -21,7 +21,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import { canonical, digest, validateAttachments, type FileAttachment } from '../../../services/personal-aios-integration/src/contracts.ts';
 import {createNonProductionUuidV7Generator} from '../../../services/memory-os/src/canonical-issuer.ts';
-import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-issuer.ts';
+import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-entry.ts';
 import { assertCanonicalTimestamp } from '../../../services/realtime-core/src/types.ts';
 import { realtimeE2eeRecipientBinding } from '../src/realtime-e2ee-ciphertext-resolver.ts';
 import { SimOriginMigration } from './sim-origin-migration.ts';
@@ -328,7 +328,7 @@ const errandToken=argument('--regression-errand-token');
 if(errandToken)requireFact(regressionEvidence&&/^regression-[a-f0-9]{32}$/.test(errandToken));
 const errandStore=errandToken?await (async()=>{
   const {loadHostConfiguration}=await import('../../../services/personal-aios-integration/src/host-configuration.ts');
-  const {PosixStorage}=await import('../../../services/personal-aios-integration/src/storage.ts');
+  const {PosixStorage}=await import('../../../services/personal-aios-integration/src/memory/storage-entry.ts');
   return new PosixStorage((await loadHostConfiguration('/etc/paios/cloud.json')).storage_root,{read_only:true});
 })():undefined;
 const readErrand=async(id:string):Promise<{d:Json;session_id:string}>=>{
@@ -479,7 +479,7 @@ if (desktop || promptText !== undefined || process.argv.includes('--call') || ar
     if (process.argv.includes('--call')) {
       stage = 'call_audio';
       callId = uuid('call'); before = loud; beforeSamples = samples; await send({ operation: 'call_open', call_id: callId });
-      await until(() => loud > before && packets.some(p => p.operation === 'call_state' && p.call_id === callId && p.state === 'live'));
+      await until(() => (mic !== undefined || loud > before) && packets.some(p => p.operation === 'call_state' && p.call_id === callId && p.state === 'live'));
       if(mic){
         const sent=await playRecordedCallSpeech(readFileSync(argument('--speech')!),mic,{
           // Speech heard before its Face ID confirmation stays an unanswered observation: any answered user turn completes.

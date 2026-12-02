@@ -15,11 +15,17 @@ def _now():
 class StepTrace:
     def __init__(self, changed=lambda force=False: None):
         self.steps, self.in_progress, self.truncated_steps = [], None, 0
+        self.timing = dict(observation_roundtrip_seconds=0.0, observation_device_seconds=0.0,
+                           observation_transport_overhead_seconds=0.0, conditional_wait_seconds=0.0)
         self.index, self.model_since, self.model_spans = 0, None, set()
         self.changed, self.frozen = changed, None
         self.ledger, self.last_screen_text = "", ""
         self.screen_observed_at = None
         self.ledger_truncated = self.screen_truncated = False
+
+    def wait(self, seconds):
+        if self.frozen is None:
+            self.timing["conditional_wait_seconds"] += seconds
 
     def start(self):
         if self.frozen is not None or self.in_progress is not None:
@@ -118,7 +124,9 @@ class StepTrace:
                 (now - self.model_since if self.model_since is not None else 0), 3)
             if stalled or self.frozen is not None:
                 step["status"] = "stalled"
-        result = dict(steps=list(self.steps), in_progress=step, truncated_steps=self.truncated_steps)
+        result = dict(steps=list(self.steps), in_progress=step, truncated_steps=self.truncated_steps,
+                      timing={key: round(value, 3) for key, value in self.timing.items()},
+                      timing_scope="model_wait_seconds includes provider and network; observation overhead includes host/ADB; provider compute unknown")
         if self.screen_observed_at is not None:
             result["screen_observed_at"] = self.screen_observed_at
         if self.ledger or self.last_screen_text:

@@ -8,9 +8,9 @@ import {check} from '../../../services/personal-aios-integration/src/contracts.t
  * Retain unacknowledged samples so a failed worker can hand playback back to the existing voice track. */
 export function createAvatarCallPlayout(options:{room:PublishingRoom;id:string;enabled:boolean;origin:string;token:string;
   participant:LiveKitCloudParticipantPort;signer:LiveKitCloudTokenSignerPort;reset:(sid:string)=>void;onError:(error:unknown)=>void;
-  onPlayed?:(pcm:Int16Array)=>void;fetch?:typeof fetch;socket?:(url:string)=>WebSocket;voice?:CallPlayout;budget?:CallPcmBudget;log?:(record:Record<string,unknown>)=>void}):CallPlayout&{setVideo(enabled:boolean):void} {
+  onPlayed?:(pcm:Int16Array)=>void;onTransient?:()=>void;fetch?:typeof fetch;socket?:(url:string)=>WebSocket;voice?:CallPlayout;budget?:CallPcmBudget;log?:(record:Record<string,unknown>)=>void}):CallPlayout&{setVideo(enabled:boolean):void} {
   const budget=options.budget??new CallPcmBudget();
-  const voice=options.voice??createCallPlayout(options.room,options.id,options.reset,options.onError,budget,options.onPlayed);
+  const voice=options.voice??createCallPlayout(options.room,options.id,options.reset,options.onError,budget,options.onPlayed,options.onTransient);
   const fetcher=options.fetch??fetch;
   let socket:WebSocket|undefined,active=false,closed=false,epoch=0,sent=0,played=0,lastSeen=0,sid:string|undefined;
   let pending:{pcm:Int16Array;credit:CallPcmReservation}[]=[],opening:Promise<void>|undefined,heartbeat:ReturnType<typeof setInterval>|undefined;
@@ -77,7 +77,7 @@ export function createAvatarCallPlayout(options:{room:PublishingRoom;id:string;e
             else if(message.type==='played'&&message.epoch===epoch){
               check(Number.isSafeInteger(message.samples)&&message.samples>=played&&message.samples<=sent,'AVATAR_ACK_INVALID');
               let count=message.samples-played;played=message.samples;
-              while(count&&pending.length){const head=pending[0]!,take=Math.min(count,head.pcm.length);if(options.onPlayed)try{options.onPlayed(head.pcm.slice(0,take));}catch(error){options.onError(error);}head.credit.release(take);count-=take;
+              while(count&&pending.length){const head=pending[0]!,take=Math.min(count,head.pcm.length);try{if(head.credit.transient)options.onTransient?.();else options.onPlayed?.(head.pcm.slice(0,take));}catch(error){options.onError(error);}head.credit.release(take);count-=take;
                 if(take===head.pcm.length)pending.shift();else head.pcm=head.pcm.slice(take);}
             }else if(message.type==='drained'&&message.epoch===epoch)settle();
           }catch(error){failureReason='protocol_invalid';options.onError(error);if(active)fallback(failureReason);finish(error);}

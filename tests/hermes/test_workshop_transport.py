@@ -81,29 +81,28 @@ def test_pinned_certificate_and_https_required(bridge):
 
 def test_registry_build_carries_admitted_context_through_tls(bridge, monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT.parent))
-    from personal_aios import workshop, model_task_admission, workshop_capability
-    from hermes_cli import config as native_config
-    from integrations.hermes import yimi_call_context as yimi_gateway
+    from personal_aios import workshop, model_task_admission, call_context
     builder, _, config, _, _ = bridge
-    monkeypatch.setattr(native_config, 'load_config', lambda: {'personal_aios': config})
+    for field in ('url', 'token_file', 'ca_file'):
+        monkeypatch.setenv('PAIOS_BUILDER_' + field.upper(), config['builder_' + field])
     ids = {'session_id': 'session-a', 'task_id': 'task-a', 'turn_id': 'turn-a',
            'tool_call_id': 'call-a', 'api_request_id': 'request-a'}
-    context = {'run_id': 'run-a', 'session_id': 'session-a', 'tool_call_id': 'call-a'}
-    monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
     # Production enables admission with a model projection and binds the native run.
     projection = tmp_path / 'projection.json'
     projection.write_text('{}')
     monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', str(projection))
     from gateway.session_context import bind_api_run_conversation, reset_api_run_conversation
-    admitted, registered, handlers, rpc_calls = [], [], {}, []
+    admitted, registered, handlers = [], [], {}
     monkeypatch.setattr(model_task_admission, 'preflight', lambda role: admitted.append(role))
-    def gateway_request(action, body, **kwargs):
-        rpc_calls.append((action, body))
-        if action == 'tool-context':
-            return {'context': dict(context)}
-        registered.append((action, body))
-        return {'files': {'plugin.json': '{}'}} if action == 'status' else {'candidate_id': 'b' * 64}
-    provider = SimpleNamespace(_gateway_request=gateway_request)
+    def dispatch(name, args):
+        assert name == 'mcp__platform_ts__paios_capability_registry'
+        action = args['action']
+        registered.append((action, {key: value for key, value in args.items() if key != 'action'}))
+        data = {'files': {'plugin.json': '{}'}} if action == 'status' else {'candidate_id': 'b' * 64}
+        receipt = {'status': {'state': 'succeeded'}, 'content': [{'text': json.dumps({'data': data})}]}
+        return json.dumps({'result': 'ok', 'structuredContent': receipt})
+    monkeypatch.setattr(call_context, 'dispatch_nested_tool', dispatch)
+    provider = SimpleNamespace()
     files = {'plugin.json': '{}'}
     def build(body):
         from gateway.session_context import current_api_run_conversation
@@ -112,7 +111,7 @@ def test_registry_build_carries_admitted_context_through_tls(bridge, monkeypatch
         return {'name': 'sample', 'files': files}
     monkeypatch.setattr(builder, 'build_capability', build)
     workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})),
-                      provider, registry_factory=lambda kwargs: workshop_capability.registry_client(provider, kwargs))
+                      provider, registry=workshop.registry_call)
     token = bind_api_run_conversation('run-a', 'session-a')
     try:
         result = json.loads(handlers['skills_hub']({'action': 'build', 'name': 'sample', 'value': 'Build sample'},
@@ -121,9 +120,7 @@ def test_registry_build_carries_admitted_context_through_tls(bridge, monkeypatch
         reset_api_run_conversation(token)
     assert result['pending_id'] == 'b' * 64
     assert admitted == ['build']
-    assert registered == [('status', {'name': 'sample', 'include_files': True, **ids, 'context': context}),
-                          ('check', {'files': files, **ids, 'context': context})]
-    assert rpc_calls == [('tool-context', ids), *registered]
+    assert registered == [('status', {'name': 'sample', 'include_files': True}), ('check', {'files': files})]
 
 
 def test_native_tls_injection_preserves_server_and_pinned_client(request):

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -21,7 +22,6 @@ async function fixture(t:test.TestContext,timeout_ms=5000,kws=false) {
       kws:{encoder:await file('enc.onnx'),decoder:await file('dec.onnx'),joiner:await file('join.onnx'),tokens:await file('kws-tokens.txt')}}).kws!}:{})};
   const seen:Seen[]=[],channel=new BroadcastChannel('paios-speech-fake');
   channel.onmessage=event=>seen.push((event as MessageEvent).data as Seen);t.after(()=>channel.close());
-  const until=async(predicate:()=>boolean)=>{for(let n=0;n<1000&&!predicate();n++)await new Promise(r=>setTimeout(r,5));assert.ok(predicate());};
   const dispatched=()=>seen.filter(e=>e.kind==='dispatched').map(e=>`${e.op}${e.length===undefined?'':':'+e.length}`);
   return {root,config,seen,until,dispatched,file};
 }

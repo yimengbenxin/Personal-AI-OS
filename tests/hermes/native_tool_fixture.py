@@ -9,7 +9,7 @@ PUBLIC_IDS = {'session_id': 'cron-native-session', 'task_id': 'cron-native-task'
 
 def register_cron(ctx, provider):
     from personal_aios import cron
-    from yimi_gateway import register
+    from integrations.hermes.yimi_gateway import register
 
     callbacks = {}
     register(SimpleNamespace(get_config=lambda key: None,

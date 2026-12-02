@@ -1,0 +1,5 @@
+fixtures:
+  - {name: synthetic_order_list, tool: mcd_query, args: {operation: order-list, arguments: {}}, state: succeeded}
+  - {name: query, tool: mcd_query, args: {operation: query-meals, arguments: {}}, state: succeeded}
+  - {name: forbidden_order, tool: mcd_query, args: {operation: create-order, arguments: {}}, state: failed}
+  - {name: prepare_order, tool: mcd_query, args: {operation: prepare-order, arguments: {}}, state: waiting}

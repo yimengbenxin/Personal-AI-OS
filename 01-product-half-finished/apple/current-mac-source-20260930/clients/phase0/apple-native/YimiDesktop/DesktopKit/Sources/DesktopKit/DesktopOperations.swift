@@ -4,6 +4,10 @@ import MCP
 
 extension Desktop {
     func perform(id: Value, name: String, arguments args: [String: Value], record: inout AuditRecord) async throws -> Value {
+        if name.hasPrefix("presentation_") {
+            try policy.charge(kind: record.toolClass, count: 1, upload: 0)
+            return try await presentation(id: id, name: name, args: args)
+        }
         var caps: [String: FileCapability] = [:]
         let write = record.toolClass != "read" && name != "upload_to_workshop"
         for key in ["path", "source", "destination", "folder"] {
@@ -29,7 +33,7 @@ extension Desktop {
             let fd = try path!.requireFile(); let value = try await Self.offActor { try await NativeTools.extract(args, fd: fd) }; try checkCommit(epoch); return try ToolContract.result(value)
         case "upload_to_workshop": return try await uploadFile(path!, request: id, expectedSize: upload, epoch: epoch)
         case "save_from_workshop": return try await saveFile(args, request: id, record: &record, epoch: epoch)
-        case "trash": return try await trash(trashCaps, id: id, record: &record, epoch: epoch)
+        case "trash": return try await trash(trashCaps, record: &record, epoch: epoch)
         case "read_text_file":
             let cap = path!, fd = try cap.requireFile()
             let text = try await Self.offActor { try FileText.read(fd: fd, size: cap.info!.st_size, args: args) }; try checkCommit(epoch); return try textResult(text)
@@ -117,35 +121,24 @@ extension Desktop {
         try await task.value
     }
 
-    func trash(_ caps: [FileCapability], id: Value, record: inout AuditRecord, epoch: UInt64) async throws -> Value {
-        if policy.config.consents["trash"] == nil {
-            record.decision = "consent_requested"; try recordAudit(record)
-            guard let host else { throw ToolFailure("GUARD_CONSENT_DENIED", "主人没有同意") }
-            let suffix = caps.count > 1 ? "等\(caps.count)个" : ""
-            let message = "依米第一次要把电脑上的文件移到废纸篓：\((caps[0].path as NSString).lastPathComponent)\(suffix)。以后你明确让她删的文件会直接移到废纸篓，可在电脑的“活动”里恢复。允许吗？"
-            guard try await host.consent(related: id, message: String(message.prefix(200))) else { throw ToolFailure("GUARD_CONSENT_DENIED", "主人没有同意") }
-            try checkCommit(epoch); var next = policy.config; next.consents["trash"] = .init(granted_at: Date()); try policy.install(next)
-        }
+    func trash(_ caps: [FileCapability], record: inout AuditRecord, epoch: UInt64) async throws -> Value {
         var files: [Value] = []
         for cap in caps {
             try await Self.offActor { try NativeFileExecutor.validateTree(cap) }; try checkCommit(epoch); try cap.validate()
             var item = record; item.id = auditID(); item.paths = [cap.path]; item.names = [(cap.path as NSString).lastPathComponent]; item.count = 1
             item.undo = UndoRecord(kind: "trash", originalPath: cap.path); try recordAudit(item)
-            let target = try trashCapability(cap, record: &item)
+            let target = try trashCapability(cap)
             item.undo?.trashPath = target.path; bind(&item, info: cap.info!, path: cap.path); item.result = "ok"; try recordAudit(item)
-            files.append(["path": .string(cap.path), "trash_path": .string(target.path)])
+            files.append(["path": .string(cap.path), "trash_path": .string(target.path), "recoverable": .bool(true)])
         }
         record.undo = nil; return try ToolContract.result(["files": .array(files)])
     }
-    func trashCapability(_ cap: FileCapability, record: inout AuditRecord) throws -> URL {
+    func trashCapability(_ cap: FileCapability) throws -> URL {
         if let trashHandler { return try trashHandler(URL(fileURLWithPath: cap.path)) }
-        let directory = try FileManager.default.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: URL(fileURLWithPath: cap.path), create: true)
-        let target = directory.appendingPathComponent((cap.path as NSString).lastPathComponent + "-" + UUID().uuidString)
-        // Internal recoverable Trash destination; it is never an authorized resource root.
-        let destination = try FileCapability.open(root: directory.path, path: target.path)
-        record.undo?.trashPath = target.path
-        _ = try moveCapability(cap, to: destination, record: &record)
-        return target
+        var target: NSURL?
+        try FileManager.default.trashItem(at: URL(fileURLWithPath: cap.path), resultingItemURL: &target)
+        guard let target else { throw ToolFailure("GUARD_NOT_FOUND", "无法确认废纸篓中的文件") }
+        return target as URL
     }
     public func undo(_ entry: AuditEntry.ID) async throws {
         let ticket = UUID(); try await writes.acquire(ticket)
@@ -166,7 +159,7 @@ extension Desktop {
                 case "create":
                     try await Self.offActor { try NativeFileExecutor.validateTree(current) }; try checkCommit(epoch)
                     row.undo = UndoRecord(kind: "trash", originalPath: current.path)
-                    _ = try trashCapability(current, record: &row)
+                    _ = try trashCapability(current)
                 case "overwrite":
                     let backup = try FileCapability.open(root: (undo.backupPath! as NSString).deletingLastPathComponent, path: undo.backupPath!)
                     row.undo = try await prepareWrite(current, audit: row.id); try recordAudit(row)

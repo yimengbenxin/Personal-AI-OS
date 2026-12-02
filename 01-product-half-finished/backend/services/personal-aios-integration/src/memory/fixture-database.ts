@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { promises as fs } from 'node:fs';
 import { check, sha256 } from '../contracts.ts';
-import {BACKUP_MIGRATION_SHA256} from '../../../platform-data/src/backup-authority-contract.ts';
+import {BACKUP_MIGRATION_SHA256} from '../../../platform-data/src/backup-authority-entry.ts';
 import { L3Service } from './l3.ts';
 
 const require = createRequire(new URL('../../../platform-data/package.json', import.meta.url));
@@ -33,7 +33,7 @@ export async function openFixtureDatabase(config: {url: string; schema: string; 
     {version:'0012_l3_payload_audit_split',sql:body,hash:sha256(split)},
     {version:'0018_l3_forget_dependency_closure',sql:closure.slice(0,closureStart)+closure.slice(closureStart+7,-suffix.length),hash:sha256(closure)}];
   const admin = new PoolConstructor({connectionString: config.url});
-  let client: Parameters<Parameters<typeof import('../../../platform-data/src/transaction.ts').withTransaction>[1]>[0] | undefined;
+  let client: Parameters<Parameters<typeof import('../../../platform-data/src/transaction-entry.ts').withTransaction>[1]>[0] | undefined;
   const errors: unknown[] = [];
   try {
     client = await admin.connect();

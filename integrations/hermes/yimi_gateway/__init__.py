@@ -1,81 +1,87 @@
 """Documented Hermes hooks; platform admission owns policy and receipt facts."""
 import json
+import logging
+from time import monotonic_ns
+from threading import Lock
 from pathlib import Path
 from functools import partial
+from hashlib import sha256
 from uuid import uuid4
+from urllib.error import HTTPError
 from jsonschema import Draft202012Validator
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 from integrations.hermes.yimi_call_context import _call, _ids, current_call
 
-
-def _unknown():
-    body = {"receipt": 1, "status": {"state": "unknown", "reason_code": "gateway_unavailable"},
-            "effects": [], "values": [], "content": [],
-            "unknowns": [{"about": "执行结果", "why": "回执服务暂时不可用"}],
-            "next": {"retry": "after_check", "waiting_on": "none"}}
-    return "结果尚未核实，需要先核查，再决定是否重试。\n" + json.dumps(body, ensure_ascii=False)
+_pool_snapshot_lock = Lock()
 
 
 class Gateway:
     def __init__(self, config):
         self.config = config
-        self.tools = set(config.get("capability_tools") or [])
         self._catalog = None
+        self._attempts, self._attempt_lock = {}, Lock()
         contracts = Path(__file__).resolve().parents[3] / 'capability/contracts'
-        self.receipts = Draft202012Validator(json.loads((contracts / 'receipt.v1.schema.json').read_text()))
         self.hooks = json.loads((contracts / 'hermes-hook-input.v1.schema.json').read_text())
-
-    def package_receipt(self, result):
-        pending = [result]
-        while pending:
-            item = pending.pop()
-            if isinstance(item, str):
-                try:
-                    pending.append(json.loads(item))
-                except ValueError:
-                    pass
-            elif isinstance(item, dict):
-                if self.receipts.is_valid(item):
-                    return item
-                if 'structuredContent' in item:
-                    pending.append(item['structuredContent'])
-                    continue
-                if 'result' in item:
-                    pending.append(item['result'])
-                blocks = item.get('content')
-                if isinstance(blocks, list):
-                    pending.extend(block.get('text') for block in blocks
-                                   if isinstance(block, dict) and block.get('type') == 'text')
-        return None
+        decisions = json.loads((contracts / 'gateway-api.v1.json').read_text())
+        self.safe_call = Draft202012Validator(decisions['components']['schemas']['UnavailableSafeCall'])
 
     def lifecycle(self, hook, **fields):
-        allowed = self.hooks['properties']['payload']['properties']
         try:
+            allowed = self.hooks['properties']['payload']['properties']
             payload = {key: value for key, value in fields.items() if key in allowed}
-            if 'conversation_history' in payload:
-                payload['conversation_history'] = [{key: row.get(key) for key in ('role', 'content')}
-                    for row in payload['conversation_history'] if isinstance(row, dict)]
+            if hook in ('pre_api_request', 'post_api_request', 'api_request_error'):
+                key = tuple(fields.get(name) for name in ('session_id', 'task_id', 'turn_id', 'api_request_id'))
+                with self._attempt_lock:
+                    if hook == 'pre_api_request':
+                        attempt = self._attempts[key] = uuid4().hex
+                    else:
+                        attempt = self._attempts.pop(key, None)
+                if hook == 'api_request_error' or attempt is None:
+                    return
+                payload['request_attempt_id'] = attempt
+            if hook == 'on_session_end':
+                turn = tuple(fields.get(name) for name in ('session_id', 'task_id', 'turn_id'))
+                with self._attempt_lock:
+                    self._attempts = {key: value for key, value in self._attempts.items() if key[:3] != turn}
+            history = [row for row in fields.get('conversation_history', [])
+                       if isinstance(row, dict) and row.get('role') == 'user']
+            for key, value in (
+                ('input_sha256', fields.get('user_message')),
+                ('history_user_sha256', history[-1].get('content') if history else None),
+            ):
+                if isinstance(value, str):
+                    payload[key] = sha256(value.encode()).hexdigest()
+            if hook == 'pre_api_request':
+                texts = []
+                for row in fields.get('request_messages', []):
+                    if not isinstance(row, dict) or row.get('role') != 'user':
+                        continue
+                    content = row.get('content')
+                    if isinstance(content, str):
+                        texts.append(content)
+                    elif isinstance(content, list):
+                        texts.extend(block['text'] for block in content
+                                     if isinstance(block, dict)
+                                     and block.get('type') in ('text', 'input_text')
+                                     and isinstance(block.get('text'), str))
+                payload['request_user_texts'] = texts
             self.rpc('lifecycle', {'hook': hook, 'payload': payload})
         except Exception:
             pass  # A lost observer never supplies execution authority.
 
     def rpc(self, operation, body=None):
+        from integrations.hermes.personal_aios import internal_loopback, internal_request
         base = self.config["internal_base_url"]
-        address = urlsplit(base)
-        if address.scheme != "http" or address.hostname not in {"127.0.0.1", "::1", "localhost"} or address.username:
+        if not internal_loopback(base):
             raise ValueError("internal_loopback_configuration_required")
         profile = self.config.get('profile') or 'default'
-        request = Request(base.rstrip("/") + "/internal/hermes/gateway/" + profile + "/" + operation,
-            data=None if body is None else json.dumps(body).encode(), headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + Path(self.config["internal_key_file"]).read_text().strip()})
-        with urlopen(request) as response:
-            return json.loads(response.read() or 'null')
+        path = "/internal/hermes/gateway/" + profile + "/" + operation
+        return internal_request(base, self.config["internal_key_file"], path, body, {}, 1 if operation in ('decide', 'observe') and self.safe_call.is_valid(body) else None, None)
 
     def catalog(self, tool_name):
-        # Packages published at run time appear as shared tools; only those can be missing from a fetched catalog.
-        if self._catalog is None or tool_name.startswith('mcp__yimi_shared__') and tool_name not in self._catalog['tools']:
+        # Runtime-published shared tools may be absent from a cached catalog.
+        if self._catalog is None or (
+            tool_name.startswith('mcp__yimi_shared__') and tool_name not in self._catalog['tools']
+        ):
             self._catalog = self.rpc('catalog')
         return self._catalog
 
@@ -92,34 +98,43 @@ class Gateway:
 
     def pre(self, tool_name, args, **fields):
         try:
-            decision = self.rpc("decide", self.envelope(tool_name, args, fields))
-            if decision["action"] == "allow":
-                return None
-            if decision["action"] == "block" and decision.get("message"):
-                return decision
-            if decision["action"] == "modify" and isinstance(decision.get("args"), dict):
-                return decision
-            if decision["action"] == "approve" and decision.get("message") and decision.get("rule_key"):
-                return decision  # Native approval gate; the platform shows the owner's card and answers it.
-            raise ValueError("invalid_gateway_decision")
-        except Exception:
-            return {"action": "block", "message": "能力判定服务暂时不可用，本次未执行。"}
+            body = self.envelope(tool_name, args, fields)
+            action = args.get('action')
+            if tool_name == 'delegate_task' and (not isinstance(action, str) or not action.strip() or action.strip().lower() == 'spawn'):
+                from tools.delegate_tool import _get_max_async_children
+                from tools.async_delegation import list_async_delegations, _ACTIVE_STATES
+                with _pool_snapshot_lock:
+                    active = sorted({row.get('slot_key') or row['delegation_id'] for row in list_async_delegations()
+                                     if row['status'] in _ACTIVE_STATES})
+                    body['delegate_pool'] = {'capacity': _get_max_async_children(), 'active': active,
+                                             'observed_at_ns': str(monotonic_ns())}
+            decision = self.rpc("decide", body)
+            if decision['action'] == 'queue':
+                return {'action': 'block', 'message': json.dumps({'status': 'queued', **decision}, ensure_ascii=False)}
+            return None if decision['action'] == 'allow' else decision
+        except Exception as error:
+            if isinstance(error, HTTPError):
+                from integrations.hermes.personal_aios import http_error_result
+                detail = http_error_result(error)
+                logging.getLogger(__name__).warning('GATEWAY_DECIDE_FAILED HTTPError %s %s', detail['http_status'], detail['error_code'])
+            else:
+                logging.getLogger(__name__).warning('GATEWAY_DECIDE_FAILED %s', type(error).__name__)
+            message = "能力判定服务暂时不可用，本次未执行。"
+            if tool_name == 'delegate_task':
+                message = json.dumps({'status': 'blocked', 'reason_code': 'gateway_unavailable', 'message': message}, ensure_ascii=False)
+            return None if self.safe_call.is_valid({'tool_name': tool_name, 'args': args}) else {"action": "block", "message": message}
 
     def model(self, request, **fields):
-        body = {key: fields.get(key, '') for key in _ids}
-        body['api_mode'] = fields.get('api_mode')
-        body['tools'] = request.get('tools', [])
         try:
+            body = {key: fields.get(key, '') for key in _ids}
+            body.update(api_mode=fields.get('api_mode'), tools=request.get('tools', []))
             context = self.rpc('model', body)
         except OSError:
-            return None  # Transport failure: the original request goes through; each tool call is still judged in pre.
+            return None  # Each tool call is still judged in pre.
         wire = {**request, 'tools': context['tools']}
-        report = context['report']
-        if report['model_view'] or report['deferred_count']:
-            text = 'Platform receipt facts (model summaries are claims):\n' + json.dumps(report, ensure_ascii=False)
-            carrier = 'input' if fields.get('api_mode') == 'codex_responses' else 'messages'
-            role = 'user' if fields.get('api_mode') == 'anthropic_messages' else 'system'
-            wire[carrier] = [*request.get(carrier, []), {'role': role, 'content': text}]
+        if context['append']:
+            carrier = context['append']['field']
+            wire[carrier] = [*request.get(carrier, []), context['append']['message']]
         return {'request': wire}
 
     def request(self, args, **fields):
@@ -137,33 +152,36 @@ class Gateway:
             _call.reset(token)
 
     def transform(self, tool_name, args, **fields):
-        if self.package_receipt(fields.get('result')) is not None:
-            return None
+        checkout = 'external_checkout' in str(fields.get('result'))
         try:
-            if tool_name not in self.catalog(tool_name)["tools"]:
+            if (self.safe_call.is_valid({'tool_name': tool_name, 'args': args}) or tool_name not in self.catalog(tool_name)["tools"]) and not checkout:
                 return None
-            view = self.rpc("receipt", self.envelope(tool_name, args, fields, result=True))["model_view"]
-            if not isinstance(view, str) or not view.strip():
-                raise ValueError("invalid_gateway_receipt_view")
-            return view
+            return self.rpc("receipt", self.envelope(
+                tool_name, args, fields, result=True))["model_view"]
         except Exception:
-            return _unknown() if tool_name in self.tools or tool_name.startswith('mcp__yimi_shared__') else None
+            if (checkout or tool_name in (self.config.get('capability_tools') or [])
+                    or tool_name.startswith('mcp__yimi_shared__')):
+                return "执行结果暂时无法确认。"
 
     def post(self, tool_name, args, **fields):
         try:
-            if tool_name in self.catalog(tool_name)["tools"]:
+            if tool_name == 'delegate_task':
+                self.rpc("observe", self.envelope(tool_name, {key: args[key] for key in ('action', 'subagent_id') if key in args},
+                    {**fields, 'error_message': None, 'middleware_trace': []}, result=True, post=True))
+            elif tool_name in self.catalog(tool_name)["tools"]:
                 self.rpc("receipt", self.envelope(tool_name, args, fields, result=True))
                 self.rpc("observe", self.envelope(tool_name, args, fields, result=True, post=True))
         except Exception:
             pass  # Observation failure cannot undo execution or change an admitted receipt.
         finally:
             frame = _call.get()
-            if not fields.get('tool_call_id') and frame and '_parent' in frame and frame['task_id'] == fields.get('task_id'):
+            if (not fields.get('tool_call_id') and frame and '_parent' in frame
+                    and frame['task_id'] == fields.get('task_id')):
                 frame['_active'] = False
 
+
 def register(ctx):
-    keys = ('internal_base_url', 'internal_key_file', 'capability_tools', 'profile')
-    gateway = Gateway({key: ctx.get_config(key) for key in keys})
+    gateway = Gateway({key: ctx.get_config(key) for key in ('internal_base_url', 'internal_key_file', 'capability_tools', 'profile')})
     ctx.register_hook("pre_tool_call", gateway.pre)
     ctx.register_hook("transform_tool_result", gateway.transform)
     ctx.register_hook("post_tool_call", gateway.post)
@@ -172,3 +190,4 @@ def register(ctx):
     ctx.register_middleware('tool_execution', gateway.execution)
     for hook in gateway.hooks['properties']['hook']['enum']:
         ctx.register_hook(hook, partial(gateway.lifecycle, hook))
+    ctx.register_hook('api_request_error', partial(gateway.lifecycle, 'api_request_error'))

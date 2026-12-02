@@ -57,14 +57,6 @@ struct YimiHomeView: View {
     var body: some View {
         VStack(spacing: 0) {
             hero
-            if vm.ownerOverride.status?.enabled == true {
-                HStack {
-                    Image(systemName: "person.crop.circle.badge.checkmark")
-                    Text("最高权限")
-                    YimiOwnerOverrideStatus(status: vm.ownerOverride.status)
-                }
-                    .font(.footnote).foregroundStyle(Yimi.klein).padding(.top, 8)
-            }
             if vm.payment.available {
                 YimiPaymentSummaryRow(payment: vm.payment, onOpen: { actions.openChat() })
                     .padding(.horizontal, 12).padding(.top, 10)
@@ -384,11 +376,11 @@ struct YimiErrandCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(errand.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(Yimi.ink).lineLimit(1)
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(detail(at: context.date)).font(.system(size: 13).monospacedDigit()).foregroundStyle(Yimi.ink2).lineLimit(1)
+                    Text(display(at: context.date).detail).font(.system(size: 13).monospacedDigit()).foregroundStyle(Yimi.ink2).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
-            if errand.state == "stopping" {
+            if display(at: .now).stopping {
                 Text("正在停下").font(.system(size: 13)).foregroundStyle(Yimi.ink3)
             } else {
                 Button(action: stop) {
@@ -404,11 +396,8 @@ struct YimiErrandCard: View {
         .background(Yimi.paper, in: RoundedRectangle(cornerRadius: Yimi.Radius.card, style: .continuous))
     }
 
-    private func detail(at now: Date) -> String {
-        var parts = [errand.app.isEmpty ? "手机" : errand.app]
-        parts.append(errand.state == "waiting" ? "排队中" : errand.step > 0 ? "第 \(errand.step) 步" : "准备中")
-        if let start = errand.startedAt { parts.append("已用 " + yimiClock(max(0, Int(now.timeIntervalSince(start))))) }
-        return parts.joined(separator: " · ")
+    private func display(at now: Date) -> YimiErrandDisplay {
+        YimiErrandDisplay(app: errand.app, state: errand.state, step: errand.step, startedAt: errand.startedAt, now: now)
     }
 }
 

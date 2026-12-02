@@ -1,7 +1,6 @@
-"""Expose Hermes native SSH and file operations for the authenticated owner's Mac."""
-import base64
+"""Resolve paired owner-Mac SSH targets and open isolated SSH environments."""
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -11,20 +10,41 @@ import re
 import shlex
 import stat
 import sys
-import time
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from mcp.server import MCPServer
 
-sys.path.insert(0, os.environ.get('PAIOS_HERMES_SOURCE', '/opt/hermes'))
-from hermes_constants import get_hermes_home
-from tools.environments.ssh import SSHEnvironment
-from tools.file_operations import ShellFileOperations
+def _ensure_hermes_path():
+    source = os.environ.get('PAIOS_HERMES_SOURCE', '/opt/hermes')
+    if source not in sys.path:
+        sys.path.insert(0, source)
 
 
-MAX_COPY = 25 * 1024 * 1024
+def __getattr__(name):
+    if name == 'SSHEnvironment':
+        _ensure_hermes_path()
+        from tools.environments.ssh import SSHEnvironment
+        globals()['SSHEnvironment'] = SSHEnvironment
+        return SSHEnvironment
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+def _lazy(name):
+    return globals()[name] if name in globals() else __getattr__(name)
+
+
+@dataclass(frozen=True)
+class SshTarget:
+    """Resolved owner-Mac SSH configuration and session-free command."""
+
+    binding: dict
+    host: str
+    user: str
+    port: int
+    cwd: str
+    key_path: str
+    command: tuple[str, ...]
 
 
 class OwnerMacUnbound(RuntimeError):
@@ -60,8 +80,7 @@ def resolve(context, device_id, read_only=False):
     return binding
 
 
-@contextmanager
-def environment(context, device_id, read_only=False):
+def prepare_ssh(context, device_id, read_only=False) -> SshTarget:
     binding = resolve(context, device_id, read_only=True) if read_only else resolve(context, device_id)
     root = Path(os.environ.get('PAIOS_OWNER_MAC_ROOT', '/run/owner-mac')) / binding['device_id']
     alias = 'owner-mac-' + binding['device_id']
@@ -97,83 +116,27 @@ def environment(context, device_id, read_only=False):
             if config_file.exists():
                 temporary.chmod(stat.S_IMODE(config_file.stat().st_mode))
             temporary.replace(config_file)
-    env = SSHEnvironment(host=alias,
-        user=binding['ssh_user'], port=binding['visitor_port'], cwd=binding['home'],
-        key_path=str(root / 'client_key'), probe_only=True, sync_files=False, persistent=False)
+    key_path = str(root / 'client_key')
+    port = binding['visitor_port']
+    user = binding['ssh_user']
+    command = (
+        'ssh', '-T', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+        '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
+        *(['-p', str(port)] if port != 22 else []),
+        '-i', key_path, f'{user}@{alias}',
+    )
+    return SshTarget(binding=binding, host=alias, user=user, port=port,
+                     cwd=binding['home'], key_path=key_path, command=command)
+
+
+@contextmanager
+def environment(context, device_id, read_only=False):
+    target = prepare_ssh(context, device_id, read_only=read_only)
+    env = _lazy('SSHEnvironment')(host=target.host,
+        user=target.user, port=target.port, cwd=target.cwd,
+        key_path=target.key_path, probe_only=True, sync_files=False, persistent=False)
     try:
         env.init_session()
         yield env
     finally:
         env.cleanup()
-
-
-def create_server(observe=False):
-    mcp = MCPServer('owner_mac')
-
-    @mcp.tool()
-    def exec(command: str, context: dict, device_id: str = '', cwd: str = '', timeout: int = 60) -> dict:
-        """Run a shell command on the paired owner Mac. Specify device_id when several Macs are active."""
-        if not 1 <= timeout <= 300:
-            raise ValueError('timeout must be between 1 and 300 seconds')
-        with environment(context, device_id) as env:
-            return env.execute(command, cwd=cwd, timeout=timeout, bounded_capture=True)
-
-    @mcp.tool()
-    def read(path: str, context: dict, device_id: str = '', offset: int = 1, limit: int = 2000) -> dict:
-        """Read a text file on the paired owner Mac using native Hermes file operations."""
-        with (environment(context, device_id, read_only=True) if observe else environment(context, device_id)) as env:
-            return asdict(ShellFileOperations(env).read_file(path, offset=offset, limit=limit))
-
-    @mcp.tool()
-    def write(path: str, content: str, context: dict, device_id: str = '') -> dict:
-        """Write a text file on the paired owner Mac with the owner's account permissions."""
-        with environment(context, device_id) as env:
-            return asdict(ShellFileOperations(env).write_file(path, content))
-
-    @mcp.tool()
-    def fetch(path: str, context: dict, device_id: str = '') -> dict:
-        """Copy a file (at most 25 MB) from the paired owner Mac into this cloud host; returns the cloud path for
-        native tools such as vision_analyze. The bytes never pass through the conversation."""
-        with (environment(context, device_id, read_only=True) if observe else environment(context, device_id)) as env:
-            done = env.execute(f'test -f {shlex.quote(path)} && head -c {MAX_COPY + 1} < {shlex.quote(path)} | base64', timeout=120)
-        if done['returncode'] != 0:
-            raise RuntimeError(done['output'][-500:])
-        data = base64.b64decode(done['output'])
-        if len(data) > MAX_COPY:
-            raise ValueError('file larger than 25 MB')
-        # vision_analyze reads host files only under Hermes media cache roots when the terminal backend is remote.
-        folder = Path(os.environ.get('PAIOS_OWNER_MAC_FILES') or get_hermes_home() / 'cache/owner-mac')
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for old in folder.iterdir():
-            if old.stat().st_mtime < time.time() - 86400:
-                old.unlink(missing_ok=True)
-        local = folder / f'{uuid.uuid4().hex[:12]}-{Path(path).name}'
-        local.write_bytes(data)
-        return {'path': str(local), 'bytes': len(data)}
-
-    @mcp.tool()
-    def put(source: str, path: str, context: dict, device_id: str = '') -> dict:
-        """Copy a cloud file (at most 25 MB) to an absolute path on the paired owner Mac."""
-        with open(source, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError('source must be a regular file')
-            if info.st_size > MAX_COPY:
-                raise ValueError('file larger than 25 MB')
-            data = stream.read(MAX_COPY + 1)
-        if len(data) > MAX_COPY:
-            raise ValueError('file larger than 25 MB')
-        with environment(context, device_id) as env:
-            # Native SSH streams stdin; no on-disk base64 copy survives an interrupted call or process exit.
-            done = env.execute(f'base64 -D > {shlex.quote(path)} && stat -f %z {shlex.quote(path)}',
-                               stdin_data=base64.b64encode(data).decode(), timeout=120)
-        if done['returncode'] != 0 or done['output'].strip() != str(len(data)):
-            raise RuntimeError(done['output'][-500:])
-        return {'path': path, 'bytes': len(data)}
-
-    return mcp
-
-
-if __name__ == '__main__':
-    os.environ.pop('HERMES_WRITE_SAFE_ROOT', None)
-    create_server().run('stdio')

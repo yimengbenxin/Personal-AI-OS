@@ -3,9 +3,9 @@ import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {randomBytes,randomUUID} from 'node:crypto';
-import {RawArchive} from '../src/archive.ts';
-import {PosixStorage} from '../src/storage.ts';
-import type {ColdConfig} from '../src/cold-storage.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
+import type {ColdConfig} from '../src/memory/cold-entry.ts';
 
 // Run against the isolated local OpenList staging mount, never a real cloud account.
 // node tools/cold-tier-proof.ts /path/to/staging-config.json

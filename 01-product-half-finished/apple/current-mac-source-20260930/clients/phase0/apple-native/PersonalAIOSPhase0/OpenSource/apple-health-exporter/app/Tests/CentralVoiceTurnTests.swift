@@ -88,12 +88,11 @@ final class CentralVoiceTurnTests: XCTestCase {
         XCTAssertFalse(prompt.isNativeApproval, "speaker identity uses the 确认是我 card")
         XCTAssertGreaterThanOrEqual(prompt.deadline, receivedAfter.addingTimeInterval(118))
         XCTAssertLessThanOrEqual(prompt.deadline, Date().addingTimeInterval(118))
-        XCTAssertNil(value.ownerVoice.confirmable(id, now: prompt.deadline), "the expired card cannot be tapped")
         try value.accept(status("voice-1", "confirmation_recorded"))
         try value.accept(packet(accepted))
         XCTAssertEqual(value.voiceTurn.phase, .sent)
         XCTAssertEqual(value.ownerVoice.confirmations, [prompt], "native admission does not decide speaker identity")
-        XCTAssertEqual(try body(value.confirmVoice(id, auth: "face_id")) as NSDictionary,
+        XCTAssertEqual(try body(value.confirmVoice(prompt, auth: "face_id")) as NSDictionary,
                        ["operation": "voice_confirm", "confirmation_id": id, "auth": "face_id"])
         XCTAssertEqual(value.ownerVoice.confirming, [id: "voice-confirm:" + id])
         var cleared = snapshot

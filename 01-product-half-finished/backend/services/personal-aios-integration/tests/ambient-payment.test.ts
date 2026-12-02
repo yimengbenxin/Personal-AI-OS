@@ -17,12 +17,12 @@ async function fixture(t: test.TestContext) {
   t.after(async () => {journal.close(); await rm(root, {recursive: true, force: true});});
   let now = T0, serial = 0;
   const lane = new AmbientLane<null>(journal, {now: () => now});
-  const line = (text: string, options: {principal?: string; device?: string; type?: string; at?: number; speaker?: string; wake?: true} = {}) => {
+  const line = (text: string, options: {principal?: string; device?: string; type?: string; at?: number; speaker?: string; wake?: true; microphone?:string} = {}) => {
     const start_ms = options.at ?? now, end_ms = start_ms + 640;
     // Only the producer-owned fields the lane consumes; the real journal still validates and persists each utterance.
     return {principal_id: options.principal ?? 'owner', device_id: options.device ?? 'glasses', device_type: options.type ?? 'glasses',
       processed_event_id: `payment-observation-${serial++}`, raw_ref: `l5:${'a'.repeat(64)}`, archive_revision: 'b'.repeat(64),
-      segment_id: 'segment-payment', captured_at: new Date(start_ms).toISOString(),
+      segment_id: 'segment-payment', captured_at: new Date(start_ms).toISOString(),source:{channel:'livekit',...(options.microphone?{microphone_id:options.microphone}:{})},
       time_range: {kind: 'interval', timebase_id: 'utc_epoch_ms', start_ms, end_ms}, speakers: [],
       content: {audio_observations: [{observation_kind: 'sample_transcription', segments: [{text, speaker: options.speaker ?? 'owner',
         identity_scope: 'local_voiceprint', speaker_score: 0.9, start_sample: 0, end_sample_exclusive: 10240,
@@ -38,12 +38,12 @@ async function fixture(t: test.TestContext) {
 test('A6.4 routing: ambient hits carry exact L5 references and open no immediate Hermes turn', async t => {
   const f = await fixture(t), heard: Heard[] = [];
   f.open(u => heard.push(u));
-  const d = f.line('依米， 付 吧！', {wake: true});
+  const d = f.line('依米， 付 吧！', {wake: true,microphone:'headset'});
   assert.deepEqual(f.lane.observe(d, null), []);
   assert.equal(heard.length, 1);
   assert.deepEqual(heard[0], {device_id: 'glasses', device_type: 'glasses', raw_ref: d.raw_ref, archive_revision: d.archive_revision,
     start_ms: T0, end_ms: T0 + 640, captured_at: new Date(T0).toISOString(), processed_event_id: d.processed_event_id,
-    transcript: '依米， 付 吧！', text: '依米， 付 吧！', speaker: 'owner'});
+    transcript: '依米， 付 吧！', text: '依米， 付 吧！', speaker: 'owner',microphone_id:'headset'});
   assert.deepEqual(f.lane.silence('owner', 'glasses', T0 + 1000, true), []);
   let offers = 0;
   f.advance(1000);

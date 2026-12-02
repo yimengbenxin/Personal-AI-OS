@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -97,7 +98,7 @@ test('source-owned span shares immutable L5 while clocks and track epochs remain
 });
 test('slow controlled model does not hold raw append fence; delayed visual and new epoch cannot contaminate pinned audio revision',async t=>{
   const f=await fixture(t),a=await f.append(audio());const release=Promise.withResolvers<void>();f.hold(release.promise);
-  const work=f.process(a.event);while(f.requests.length===0)await new Promise(resolve=>setTimeout(resolve,1));
+  const work=f.process(a.event);await waitForCondition(()=>f.requests.length>0);
   const v=await f.append(visual()),v2=await f.append(visual('video-2',950));await f.append(audio(1));
   assert.equal((await f.record(a.event)).manifest.chunks.length,1);assert.equal((await f.maps(a.event)).length,1);
   await assert.rejects(f.clock.authorizeClockMaps('owner',await f.maps(v.event),a.event,(await f.record(a.event)).manifest),/MEDIA_CLOCK_BASIS_DENIED/);

@@ -1,8 +1,11 @@
 """Capture the still-running model consumers before the release can stop them."""
+from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 
 
 def _result(run, command, *, payload):
@@ -51,37 +54,46 @@ def prepare(host, current, candidate, receipt):
         value = running['config'].get(kind)
         if value:
             keys.add(value['key_file'])
-    bindings = ['-v', str(current) + ':/opt/paios-previous:ro']
-    for key in sorted(keys):
-        choices = [mount for mount in mounts if mount['type'] == 'bind'
-                   and (key == mount['target'] or key.startswith(mount['target'].rstrip('/') + '/'))]
-        if not choices:
-            raise RuntimeError('MODEL_SETTINGS_ACTUAL_CREDENTIAL_MOUNT_REQUIRED: ' + key)
-        mount = max(choices, key=lambda item: len(item['target']))
-        actual = Path(mount['source']) / Path(key).relative_to(mount['target'])
-        bindings.extend(['-v', str(actual) + ':' + key + ':ro'])
-    command = ['run', '--rm', '--no-deps', '-T', '--pull', 'never', *bindings, 'gateway' + host.suffix,
-               'node', 'deploy/cloud/model-settings-migrate.ts', '--config', '/etc/paios/cloud.json',
-               '--legacy-root', '/opt/paios-previous', '--input-stdin', '--source-commit', host.commit(candidate)]
-    run = host.runner(candidate)
-    payload = json.dumps(running)
-    receipt['model_settings_preflight'] = _result(run, command, payload=payload)
-    if legacy:
-        # A later rollback to this release restores these consumers; its receipt lists them against the saved choices.
-        consumers = {'previous_release': str(current), **{key: running[key] for key in ('phone', 'ocr', 'config') if key in running}}
-        consumers_record(candidate).write_text(json.dumps(consumers, sort_keys=True))
+    with ExitStack() as resources:
+        integration = '01-product-half-finished/backend/services/personal-aios-integration'
+        previous = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix='paios-previous-source-'))) / 'integration'
+        shutil.copytree(Path(current) / integration, previous, symlinks=True)
+        gateway = old(['ps', '-q', 'gateway' + host.suffix], capture_output=True, text=True).stdout.strip()
+        subprocess.run(['docker', 'cp', gateway + ':/opt/paios/' + integration + '/node_modules',
+                        str(previous / 'node_modules')], check=True, capture_output=True)
+        bindings = ['-v', str(current) + ':/opt/paios-previous:ro',
+                    '-v', str(previous) + ':/opt/paios-previous/' + integration + ':ro']
+        for key in sorted(keys):
+            choices = [mount for mount in mounts if mount['type'] == 'bind'
+                       and (key == mount['target'] or key.startswith(mount['target'].rstrip('/') + '/'))]
+            if not choices:
+                raise RuntimeError('MODEL_SETTINGS_ACTUAL_CREDENTIAL_MOUNT_REQUIRED: ' + key)
+            mount = max(choices, key=lambda item: len(item['target']))
+            actual = Path(mount['source']) / Path(key).relative_to(mount['target'])
+            bindings.extend(['-v', str(actual) + ':' + key + ':ro'])
+        command = ['run', '--rm', '--no-deps', '-T', '--pull', 'never', *bindings, 'gateway' + host.suffix,
+                   'node', 'deploy/cloud/model-settings-migrate.ts', '--config', '/etc/paios/cloud.json',
+                   '--legacy-root', '/opt/paios-previous', '--input-stdin', '--source-commit', host.commit(candidate)]
+        run = host.runner(candidate)
+        payload = json.dumps(running)
+        receipt['model_settings_preflight'] = _result(run, command, payload=payload)
+        if legacy:
+            # A later rollback to this release restores these consumers; its receipt lists them against the saved choices.
+            consumers = {'previous_release': str(current), **{key: running[key] for key in ('phone', 'ocr', 'config') if key in running}}
+            consumers_record(candidate).write_text(json.dumps(consumers, sort_keys=True))
 
-    def apply():
-        receipt['model_settings_migration'] = _result(run, command + ['--apply', '--stopped'], payload=payload)
+        def apply():
+            receipt['model_settings_migration'] = _result(run, command + ['--apply', '--stopped'], payload=payload)
 
-    def verify_before_stop():
-        paths = _changed(running, capture())
-        if paths:
-            raise RuntimeError('MODEL_SETTINGS_RUNNING_SOURCE_CHANGED: ' + json.dumps(paths))
-        receipt['model_settings_stop_preflight'] = _result(run, command, payload=payload)
+        def verify_before_stop():
+            paths = _changed(running, capture())
+            if paths:
+                raise RuntimeError('MODEL_SETTINGS_RUNNING_SOURCE_CHANGED: ' + json.dumps(paths))
+            receipt['model_settings_stop_preflight'] = _result(run, command, payload=payload)
 
-    apply.verify_before_stop = verify_before_stop
-    return apply
+        apply.verify_before_stop = verify_before_stop
+        apply.cleanup = resources.pop_all().close
+        return apply
 
 
 def consumers_record(release):

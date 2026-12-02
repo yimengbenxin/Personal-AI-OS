@@ -8,7 +8,7 @@ test('model settings uses paired formal ingress, typed receipt and a connection-
   const handlers=new Map<string,(...args:unknown[])=>void>(),published:Record<string,unknown>[]=[],errors:unknown[]=[];
   const source={principal_id:'owner',device_id:'mac',device_type:'mac',capabilities:[],output_modes:['text']};
   const received:Record<string,unknown>[]=[],waiters=new Map<string,()=>void>();let stops=0,notify:((state:Record<string,unknown>)=>Promise<void>)|undefined;
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal'}]]),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2}}]]),
     on:(event:string,fn:(...args:unknown[])=>void)=>handlers.set(event,fn),off:(event:string)=>handlers.delete(event),
     localParticipant:{publishData:async(bytes:Uint8Array)=>{const body=JSON.parse(Buffer.from(bytes).toString());published.push(body);waiters.get(String(body.control_id??body.operation))?.();},sendText:async()=>{}}};
   const snapshot={providers:[],roles:Array.from({length:52},(_,index)=>({id:`role-${index}`,profile:'owner',parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}))};

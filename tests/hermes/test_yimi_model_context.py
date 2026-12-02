@@ -1,5 +1,6 @@
 """Public request/execution middleware transports platform-owned policy and facts."""
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -58,8 +59,11 @@ def test_model_request_uses_platform_catalog_and_bounded_receipt_projection_with
     def rpc(operation, body=None):
         assert operation == 'model'
         seen.append(body)
-        return {'tools': original['tools'][:1], 'report': {'model_view': 'receipt fact',
-            'refs': [{'receipt_ref': 'receipt:exact', 'job_revision': 2}], 'deferred_count': 0}}
+        report = {'model_view': 'receipt fact',
+                  'refs': [{'receipt_ref': 'receipt:exact', 'job_revision': 2}], 'deferred_count': 0}
+        return {'tools': original['tools'][:1], 'report': report,
+                'append': {'field': 'messages', 'message': {'role': 'system',
+                    'content': 'Platform receipt facts (model summaries are claims):\n' + json.dumps(report)}}}
     monkeypatch.setattr(gateway, 'rpc', rpc)
     wire = gateway.model(request=original, api_mode='chat_completions', **IDS)['request']
     assert wire['tools'] == original['tools'][:1]
@@ -103,7 +107,7 @@ def test_model_middleware_transports_exact_producer_mode_and_wire(monkeypatch, m
     def rpc(operation, body):
         assert operation == 'model'
         seen.append(body)
-        return {'tools': body['tools'], 'report': {'model_view': '', 'deferred_count': 0}}
+        return {'tools': body['tools'], 'report': {'model_view': '', 'deferred_count': 0}, 'append': None}
     monkeypatch.setattr(gateway, 'rpc', rpc)
     carrier = 'input' if mode == 'codex_responses' else 'messages'
     for definitions in (tools, [], tools):

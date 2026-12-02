@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "name": "yimi-official-flyai",
+  "version": "0.1.7",
+  "description": "Pinned official FlyAI CLI for Personal AI OS capability",
+  "dependencies": {
+    "@fly-ai/flyai-cli": "1.0.16"
+  }
+}

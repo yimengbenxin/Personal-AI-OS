@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -9,21 +10,24 @@ class Socket extends EventEmitter {
  send(wire:string){const event=JSON.parse(wire);this.sent.push(event);if(event.type==='session.update'&&this.acknowledgeUpdates)queueMicrotask(()=>this.incoming({type:'session.updated'}));}
  close(){this.readyState=3;queueMicrotask(()=>this.emit('close'));}terminate(){this.close();}
 }
-async function until(predicate:()=>boolean){for(let i=0;i<100;i++){if(predicate())return;await new Promise(r=>setImmediate(r));}assert.fail('did not settle');}
 function fixture(t:test.TestContext,mode='thinking'){
- const events:Record<string,any>[]=[],diagnostics:Record<string,any>[]=[],tools=[{type:'function',name:'handoff_to_brain',parameters:{type:'object'}}];
+ const events:Record<string,any>[]=[],diagnostics:Record<string,any>[]=[],calls:unknown[]=[],tools=[{type:'function',name:'handoff_to_brain',parameters:{type:'object'}}];
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'test-asr',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'unchanged-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
-  conversation_mode:mode,instructions:'reader',session_options:{enable_search:true},tools,onTool:()=>assert.fail('thinking cannot execute tools'),
+  conversation_mode:mode,instructions:'reader',session_options:{enable_search:true},tools,onTool:(name:string,args:unknown)=>{calls.push({name,args});return {accepted:true};},
   onEvent:(event:Record<string,any>)=>events.push(event),onDiagnostic:(event:Record<string,any>)=>diagnostics.push(event)});
- t.after(async()=>{front.close();await front.join();});return {front,events,diagnostics,tools};
+ t.after(async()=>{front.close();await front.join();});return {front,events,diagnostics,tools,calls};
 }
-test('thinking source disables autonomous answers and tools without changing voice or ASR',async t=>{
- const {front}=fixture(t);await front.connect();const socket=Socket.sockets.at(-1)!;
+test('thinking source keeps frontend dialogue and tool authority without changing voice or ASR',async t=>{
+ const {front,tools,calls}=fixture(t);await front.connect();const socket=Socket.sockets.at(-1)!;
  const session=socket.sent.find(event=>event.type==='session.update')!.session;
- assert.equal(session.turn_detection,null);assert.equal(session.enable_search,false);assert.deepEqual(session.tools,[]);
+ assert.equal(session.turn_detection,null);assert.equal(session.enable_search,false);assert.deepEqual(session.tools,tools);
  assert.deepEqual(session.input_audio_transcription,{model:'test-asr'});assert.equal(session.audio.output.voice,'unchanged-voice');
- assert.equal((await front.requestReply()).skipped,true);assert.equal(socket.sent.some(event=>event.type==='response.create'),false);
+ const pending=front.requestReply();await until(()=>socket.sent.some(event=>event.type==='response.create'));
+ socket.incoming({type:'response.created',response:{id:'front-decision'}});
+ socket.incoming({type:'response.function_call_arguments.done',response_id:'front-decision',name:'handoff_to_brain',call_id:'handoff-1',arguments:'{"intent":"查记录"}'});
+ assert.deepEqual(calls,[{name:'handoff_to_brain',args:{intent:'查记录'}}]);
+ socket.incoming({type:'response.done',response:{id:'front-decision',status:'completed'}});assert.equal((await pending).completed,true);
 });
 test('mode commits only after acknowledgement and failed update preserves previous configuration',async t=>{
  const {front,tools}=fixture(t,'chat');await front.connect();const socket=Socket.sockets.at(-1)!;
@@ -38,7 +42,7 @@ test('mode commits only after acknowledgement and failed update preserves previo
  assert.equal(restored.instructions,'still chat');assert.deepEqual(restored.tools,tools);assert.notEqual(restored.turn_detection,null);
  await front.setInstructions('reader',{conversation_mode:'thinking'});
  const thinking=socket.sent.filter(event=>event.type==='session.update').at(-1)!.session;
- assert.deepEqual(thinking.tools,[]);assert.equal(thinking.enable_search,false);assert.equal(thinking.turn_detection,null);
+ assert.deepEqual(thinking.tools,tools);assert.equal(thinking.enable_search,false);assert.equal(thinking.turn_detection,null);
 });
 const audio=Buffer.from(new Int16Array(240).buffer).toString('base64');
 async function readSentence(socket:Socket,index:number,sentence:string,{transcript=sentence as string|null,spoken=true}={}){

@@ -24,7 +24,7 @@ struct CentralTerminalReceipt: Codable, Equatable, Sendable {
     let control_id: String; let ok: Bool; let error_code: String?
 }
 struct CentralTimelineCall: Codable, Equatable, Sendable {
-    let id: String; let turn: Int?; let role: String?; let duration_ms: Int?
+    let id: String; let turn: Int?; let role: String?; let duration_ms: Int?; let media: String?
 }
 struct CentralTimelineItem: Codable, Equatable, Sendable {
     let seq: Int; let item_id: String; let kind: String; let via: String; var text: String; let at: String
@@ -285,7 +285,7 @@ extension YimiConversationTimeline {
             date: fractional ?? formatter.date(from: item.at) ?? .distantPast, via: item.via,
             callID: item.call?.id, turn: item.call?.turn, role: item.call?.role, seq: item.seq,
             attachments: item.attachments, ownerIdentity: ownerIdentity,
-            sourceClass: item.source_class, callDuration: item.call?.duration_ms))
+            sourceClass: item.source_class, callDuration: item.call?.duration_ms, callMedia: item.call?.media))
     }
 }
 

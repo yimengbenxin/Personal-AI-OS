@@ -7,7 +7,7 @@ from pathlib import Path
 
 from mcp.server.lowlevel import Server, NotificationOptions
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, ListToolsResult, Tool
+from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, Tool
 
 from capability.sdk.python.yimi_receipt import to_mcp_result
 
@@ -27,7 +27,7 @@ class Host:
         self.tools[name] = (function, Tool(name=name, description=description,
             inputSchema=parameters, outputSchema=self.schema))
 
-    def server(self):
+    def server(self, name='yimi-shared'):
         async def tools(context, params):
             self.refresh()
             self.session = context.session
@@ -39,7 +39,16 @@ class Host:
             result = await asyncio.to_thread(self.tools[params.name][0], **arguments)
             return CallToolResult(**(result if 'structuredContent' in result else to_mcp_result(result)))
 
-        return Server('yimi-shared', on_list_tools=tools, on_call_tool=call)
+        if hasattr(Server, 'list_tools'):  # MCP 1.x uses decorators; MCP 2.x accepts callbacks.
+            server = Server(name)
+            @server.list_tools()
+            async def list_tools():
+                return (await tools(server.request_context, None)).tools
+            @server.call_tool()
+            async def call_tool(tool_name, arguments):
+                return await call(server.request_context, CallToolRequestParams(name=tool_name, arguments=arguments))
+            return server
+        return Server(name, on_list_tools=tools, on_call_tool=call)
 
     async def watch(self):
         while True:

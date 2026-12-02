@@ -41,43 +41,34 @@ def initialize_desktop(origin, key):
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": {"name": "paios-staging-exam", "version": "1"}}}
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    session = None
-    try:
-        with opener.open(Request(url, json.dumps(body).encode(), headers), timeout=10) as response:
-            session = response.headers.get("mcp-session-id")
-            if response.headers.get_content_type() == "text/event-stream":
-                reply = json.loads(next(line[5:] for line in response if line.startswith(b"data:")))
-            else:
-                reply = json.load(response)
-        result = reply.get("result", {})
-        if (reply.get("jsonrpc") != "2.0" or reply.get("id") != 1 or "error" in reply
-                or result.get("serverInfo", {}).get("name") != "paios-desktop"
-                or "tools" not in result.get("capabilities", {}) or not result.get("protocolVersion")):
-            raise ValueError("Desktop MCP initialize did not return the desktop relay capabilities")
-        if not session:
-            raise ValueError("Desktop MCP initialize did not return a session")
-        headers.update({"Mcp-Session-Id": session, "MCP-Protocol-Version": result["protocolVersion"]})
-        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        with opener.open(Request(url, json.dumps(notification).encode(), headers), timeout=10):
-            pass
-        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "list_allowed_directories", "arguments": {}}}
-        with opener.open(Request(url, json.dumps(call).encode(), headers), timeout=10) as response:
-            if response.headers.get_content_type() == "text/event-stream":
-                reply = json.loads(next(line[5:] for line in response if line.startswith(b"data:")))
-            else:
-                reply = json.load(response)
-        tool = reply.get("result", {})
-        if (reply.get("jsonrpc") != "2.0" or reply.get("id") != 2 or "error" in reply
-                or tool.get("isError") or not isinstance(tool.get("structuredContent", {}).get("directories"), list)):
-            code = tool.get("structuredContent", {}).get("error", {}).get("code")
-            raise ValueError("Desktop MCP list_allowed_directories failed" + (": " + str(code) if code else ""))
-        return {"serverInfo": result["serverInfo"], "protocolVersion": result["protocolVersion"],
-                "capabilities": result["capabilities"], "list_allowed_directories": tool}
-    finally:
-        if session:
-            with opener.open(Request(url, headers={**headers, "Mcp-Session-Id": session}, method="DELETE"), timeout=10):
-                pass
+    with opener.open(Request(url, json.dumps(body).encode(), headers), timeout=10) as response:
+        if response.headers.get_content_type() == "text/event-stream":
+            reply = json.loads(next(line[5:] for line in response if line.startswith(b"data:")))
+        else:
+            reply = json.load(response)
+    result = reply.get("result", {})
+    if (reply.get("jsonrpc") != "2.0" or reply.get("id") != 1 or "error" in reply
+            or result.get("serverInfo", {}).get("name") != "paios-desktop"
+            or "tools" not in result.get("capabilities", {}) or not result.get("protocolVersion")):
+        raise ValueError("Desktop MCP initialize did not return the desktop relay capabilities")
+    headers.update({"MCP-Protocol-Version": result["protocolVersion"]})
+    notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    with opener.open(Request(url, json.dumps(notification).encode(), headers), timeout=10):
+        pass
+    call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "list_allowed_directories", "arguments": {}}}
+    with opener.open(Request(url, json.dumps(call).encode(), headers), timeout=10) as response:
+        if response.headers.get_content_type() == "text/event-stream":
+            reply = json.loads(next(line[5:] for line in response if line.startswith(b"data:")))
+        else:
+            reply = json.load(response)
+    tool = reply.get("result", {})
+    if (reply.get("jsonrpc") != "2.0" or reply.get("id") != 2 or "error" in reply
+            or tool.get("isError") or not isinstance(tool.get("structuredContent", {}).get("directories"), list)):
+        code = tool.get("structuredContent", {}).get("error", {}).get("code")
+        raise ValueError("Desktop MCP list_allowed_directories failed" + (": " + str(code) if code else ""))
+    return {"serverInfo": result["serverInfo"], "protocolVersion": result["protocolVersion"],
+            "capabilities": result["capabilities"], "list_allowed_directories": tool}
 
 
 class Hermes:

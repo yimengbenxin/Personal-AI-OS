@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
@@ -36,7 +37,7 @@ async function fixture(t:test.TestContext,realPayment=false,enabled=true,pollInt
     status:async run_id=>({run_id,session_id:`native-${run_id.slice(4)}`,conversation_session_id:nativeInputs[Number(run_id.slice(4))-1]!.session_id,status:completed.has(run_id)?'completed':'running',...(detached.has(run_id)?{turn_exit_reason:'delegation_waiting'}:{}),...(completed.has(run_id)?{output:completed.get(run_id)!}:{})}),cancel:async()=>{throw Error('not used');}};
   const admission=new RunAdmission(storage,native,{max_pending_events:10,max_pending_bytes:100000,max_event_age_ms:10000,
     poll_interval_ms:pollInterval,native_idempotency_retention_ms:10000,policy_version:'payment-test'});
-  const mockPayment={recordReplySource:(_p:string,session:string)=>{privacy.add(session);},replyPrivacy:(_p:string,session:string)=>privacy.has(session)?{private:'payment'}:{},paymentErrand:()=>false,config:{...DEFAULT_PAYMENT_CONFIG,enabled},setTerminals:()=>{},attach:(value:PaymentPorts)=>{ports=value;},close:()=>{},
+  const mockPayment={recordReplySource:(_p:string,session:string)=>{privacy.add(session);},replyPrivacy:(_p:string,session:string)=>privacy.has(session)?{private:'payment'}:{},paymentErrand:()=>false,config:{...DEFAULT_PAYMENT_CONFIG,enabled},setTerminals:()=>{},bindLedger:()=>{},attach:(value:PaymentPorts)=>{ports=value;},close:()=>{},
     initiating:async(source:{device_id:string;device_type:string},d:{captured_at:string}):Promise<Initiating>=>({kind:'text',...source,captured_at_ms:Date.parse(d.captured_at),lease_at_capture:lease}),
     request:async(input:Record<string,unknown>,eligible:boolean)=>{requests.push({input,eligible});return eligible?{status:'accepted',intent_id:'pi-test'}:{status:'rejected',error_code:'PAYMENT_SOURCE_NOT_OWNER'};},
     sourceRejected:(source:unknown,error:unknown)=>{rejections.push({source,error});},
@@ -63,7 +64,7 @@ async function fixture(t:test.TestContext,realPayment=false,enabled=true,pollInt
     const accepted=await (call?runtime.submitCallTurn(raw,source,'session'):runtime.submit(raw,source,'session',prompt));
     assert.ok(accepted.admission);
     let record=accepted.admission;
-    for(let n=0;!record.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));record=(await runtime.event(source,'session',accepted.processed_event.processed_event_id)).admission;}
+    await waitForCondition(async()=>{if(!record.run_id)record=(await runtime.event(source,'session',accepted.processed_event.processed_event_id)).admission;return !!record.run_id;});
     assert.ok(record.run_id);events.set(record.run_id,accepted.processed_event.processed_event_id);return record.run_id;
   }
   return {runtime,admission,payment,storage,directory,nativeInputs,detach:(run:string)=>detached.add(run),settle:(run:string)=>runtime.reconcile(source,'session',events.get(run)!),complete:(run:string,text:string)=>completed.set(run,text),result:(run:string,sealed=false)=>runtime.result(source,'session',events.get(run)!,sealed?{text_replay:'sealed'}:{}),requests,source,submit,rejections,setPaired:(devices:typeof paired)=>{paired=devices;},rejectHandle:(s:object)=>rejectedSources.add(s),authorityCalls:()=>({input:authorityInputs,watch:authorityWatches}),terminalChanges:()=>terminalChanges,ports:()=>ports!,relock:()=>{lease=false;}};
@@ -129,8 +130,8 @@ test('request uses the admitted D capture and fen budget; model cannot supply in
   assert.equal(f.requests[0]!.eligible,true);assert.equal(f.requests[0]!.input.budget_fen,1660);
   assert.equal((f.requests[0]!.input.initiating as Initiating).lease_at_capture,true);
   await assert.rejects(f.runtime.tool('paios_payment',{...call,args:{...args,initiating:{lease_at_capture:true}}}),/UNKNOWN_TOOL_ARGUMENT/);
-  assert.equal(f.runtime.paymentSource(run,'pi-test').allowed,true);
-  assert.equal(f.runtime.paymentSource(run,'pi-foreign').allowed,false);
+  assert.equal(f.runtime.paymentSource(run,'pi-test',null,'owner').allowed,true);
+  assert.equal(f.runtime.paymentSource(run,'pi-foreign',null,'owner').allowed,false);
 });
 test('observation run cannot create an intent; payment inventory contains paired descriptors',async t=>{
   const f=await fixture(t),run=await f.submit('payment-observation',false);
@@ -261,8 +262,9 @@ test('I5 I15: authoritative paired inventory is principal scoped and includes of
 });
 test('A8.3 payment source delegates to the intent owner without requiring active admission; ride policy stays separate',async t=>{
   const f=await fixture(t);
-  assert.deepEqual(f.runtime.paymentSource('run-from-prior-admission','pi-test'),{allowed:true,ride_allowed:false});
-  assert.deepEqual(f.runtime.paymentSource('run-from-prior-admission','pi-foreign'),{allowed:false,ride_allowed:false});
+  assert.deepEqual(f.runtime.paymentSource('run-from-prior-admission','pi-test',null,'owner'),{allowed:true,ride_allowed:false});
+  assert.deepEqual(f.runtime.paymentSource('run-from-prior-admission','pi-test'),{allowed:false,ride_allowed:false});
+  assert.deepEqual(f.runtime.paymentSource('run-from-prior-admission','pi-foreign',null,'owner'),{allowed:false,ride_allowed:false});
 });
 
 test('payment source lineage survives sealed replay and later conversation replies without inspecting wording',async t=>{
@@ -335,7 +337,7 @@ test('a spoken pay phrase without a card reaches native unchanged and may reques
     device_type:f.source.device_type,captured_at:new Date(now-250).toISOString(),source:{channel:f.source.channel},media_type:'audio',mime:'audio/pcm',
     representation:'received_decoded_sample',payload:Buffer.alloc(8000),time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:now-250,end_ms:now}},
     {...f.source,submission:'observation'});
-  const turn={kind:'voice_turn',call_id:'recovery-call',turn:1,speaker:'owner',user:phrase,assistant:'',
+  const turn={kind:'voice_turn',call_id:'recovery-call',turn:1,speaker:'owner',user:phrase,assistant:'',route:'handoff',
     audio:{raw_ref:original.raw_ref,archive_revision:original.archive_revision,start_ms:now-250,end_ms:now}};
   const run=await f.submit('recovery-owner-reply',false,turn,true);
   const native=f.nativeInputs[0]!,d=JSON.parse(native.input);
@@ -352,7 +354,7 @@ test('a spoken pay phrase without a card reaches native unchanged and may reques
   assert.equal(request.status,'accepted');
   const intent=f.payment.store.getIntent(request.intent_id)!;
   assert.equal(intent.initiating_text,phrase);assert.equal(intent.initiating.kind,'voice');
-  assert.equal(intent.run_id,run);assert.equal(f.runtime.paymentSource(run,request.intent_id).allowed,true);
+  assert.equal(intent.run_id,run);assert.equal(f.runtime.paymentSource(run,request.intent_id,null,'owner').allowed,true);
   const card=await f.payment.checkpoint({intent_id:request.intent_id,job_id:'reconciled-order-job',seq:1,app:'千问',checkout:'cashier',
     amount_fen:1660,payee:'shop-A',items:['tea'],screen_sha256:'a'.repeat(64),read_at:new Date().toISOString()});
   assert.equal(card.state,'awaiting_owner');assert.equal(f.payment.store.getGrant(String(card.payment_id)),undefined);
@@ -367,7 +369,7 @@ test('four cross-conversation spools stay private through D, sealed replay, late
     assert.equal(parsed.payment_intent,undefined);
     assert.equal(f.payment.store.getIntent(provenance.intent_id),undefined,'receiving conversation has no matching intent or payment');
     const run=await f.submit('reconciliation-'+parsed.job_id,false,{kind:'errand_result',...parsed});
-    assert.deepEqual(JSON.parse(f.nativeInputs[0]!.input).content.app_event,{kind:'errand_result',...parsed,execution:{success:parsed.success,terminal_reason:parsed.terminal_reason??null},...(parsed.success===true?{task_retry_allowed:false}:{})});
+    assert.deepEqual(JSON.parse(f.nativeInputs[0]!.input).content.app_event,{kind:'errand_result',...parsed});
     const source=f.payment.store.events().filter(e=>e.kind==='reply_source');
     assert.equal(source.length,1);assert.deepEqual(source[0]!.data,{session_id:'session',kind:'payment_reconciliation',job_id:parsed.job_id,of_job:provenance.of_job});
     await f.runtime.tool('paios_open_reply',{context:{run_id:run,session_id:'session',tool_call_id:'reply'},args:{reply_mode:'text'}});
@@ -377,7 +379,7 @@ test('four cross-conversation spools stay private through D, sealed replay, late
     await f.runtime.tool('paios_open_reply',{context:{run_id:later,session_id:'session',tool_call_id:'later-reply'},args:{reply_mode:'text'}});
     f.complete(later,'核对结束');assert.equal((await f.result(later)).result.private,'payment');
     assert.equal(f.payment.store.principalPayments('owner').length,0);assert.equal(f.payment.store.events().filter(e=>e.kind==='intent_requested'||e.kind==='grant_issued').length,0);
-    assert.equal(f.runtime.paymentSource(run,provenance.intent_id).allowed,false);
+    assert.equal(f.runtime.paymentSource(run,provenance.intent_id,null,'owner').allowed,false);
     assert.deepEqual(f.payment.replyPrivacy('owner','original-conversation'),{});assert.deepEqual(f.payment.replyPrivacy('other-owner','session'),{});
     assert.equal(errandNotice(parsed).body,'解锁依米查看金额和收款方。');
     await f.runtime.close();const restored=PaymentAuthority.open(join(f.directory,'payments'));
@@ -408,7 +410,7 @@ test('exact shared fixture and all terminal paths retain privacy with payments d
     const f=await fixture(t,true,false),parsed=parseErrandResult(terminal_reason==='completed'?reconciliationFixture:
       {...reconciliationFixture,success:false,terminal_reason,retryable:false,answer:'订单 A 一点点 奶茶 ¥16.60'});
     const run=await f.submit('disabled-reconciliation',false,{kind:'errand_result',...parsed});
-    assert.deepEqual(JSON.parse(f.nativeInputs[0]!.input).content.app_event,{kind:'errand_result',...parsed,execution:{success:parsed.success,terminal_reason:parsed.terminal_reason??null},...(parsed.success===true?{task_retry_allowed:false}:{})});
+    assert.deepEqual(JSON.parse(f.nativeInputs[0]!.input).content.app_event,{kind:'errand_result',...parsed});
     await f.runtime.tool('paios_open_reply',{context:{run_id:run,session_id:'session',tool_call_id:'reply'},args:{reply_mode:'text'}});
     f.complete(run,'订单 A 一点点 奶茶 ¥16.60');assert.equal((await f.result(run)).result.private,'payment');
     assert.equal((await f.result(run,true)).result.private,'payment');await f.settle(run);
@@ -417,7 +419,7 @@ test('exact shared fixture and all terminal paths retain privacy with payments d
     await f.runtime.tool('paios_open_reply',{context:{run_id:next,session_id:'session',tool_call_id:'next-reply'},args:{reply_mode:'text'}});
     f.complete(next,'普通后续回复');assert.equal((await f.result(next)).result.private,'payment');
     assert.equal(f.payment.store.principalPayments('owner').length,0);assert.equal(f.payment.store.events().filter(e=>e.kind==='intent_requested'||e.kind==='grant_issued').length,0);
-    assert.equal(f.runtime.paymentSource(run,parsed.payment_reconciliation!.intent_id).allowed,false);
+    assert.equal(f.runtime.paymentSource(run,parsed.payment_reconciliation!.intent_id,null,'owner').allowed,false);
     assert.equal(errandNotice(parsed).body,'解锁依米查看金额和收款方。');
   });
 });
@@ -455,7 +457,7 @@ test('uncertain directed phone PTT cannot request a payment intent before Face I
  const admit=f.runtime as unknown as {admitProcessed:(...args:[typeof d,typeof f.source,string])=>ReturnType<PersonalAIOSRuntime['submit']>};
  const accepted=await admit.admitProcessed(d,f.source,'session');
  let run=accepted.admission;
- for(let n=0;!run.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));run=(await f.runtime.event(f.source,'session',d.processed_event_id)).admission;}
+ await waitForCondition(async()=>{if(!run.run_id)run=(await f.runtime.event(f.source,'session',d.processed_event_id)).admission;return !!run.run_id;});
  assert.ok(run.run_id);assert.deepEqual((await f.admission.getNativeBinding(f.source.principal_id,'session',d.processed_event_id))?.grant_toolsets,[]);assert.equal(Object.hasOwn(f.nativeInputs[0]!,'memory_write'),false);
  assert.deepEqual(await f.runtime.tool('paios_payment',{context:{run_id:run.run_id,session_id:'session',tool_call_id:'unverified-purchase'},args}),{status:'rejected',error_code:'PAYMENT_SOURCE_NOT_OWNER'});
  assert.equal(f.requests.length,0,'unverified PTT never reaches the payment intent producer');
@@ -466,7 +468,7 @@ test('uncertain directed phone PTT cannot request a payment intent before Face I
  const confirmed=await f.runtime.confirmVoice(f.source,{confirmation_id:pending.confirmation_id,auth:'face_id'});
  assert.equal(runScope(confirmed.processed_event),'owner');
  let owner=confirmed.admission;
- for(let n=0;!owner.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));owner=(await f.runtime.event(f.source,'session',confirmed.processed_event.processed_event_id)).admission;}
+ await waitForCondition(async()=>{if(!owner.run_id)owner=(await f.runtime.event(f.source,'session',confirmed.processed_event.processed_event_id)).admission;return !!owner.run_id;});
  assert.ok(owner.run_id);
  assert.deepEqual(await f.runtime.tool('paios_payment',{context:{run_id:owner.run_id,session_id:'session',tool_call_id:'confirmed-purchase'},args}),{status:'accepted',intent_id:'pi-test'});
  assert.equal(f.requests.length,1);assert.equal(f.requests[0]!.eligible,true);
@@ -484,15 +486,16 @@ test('owner errand lineage permits work but cannot request or inherit a payment'
     captured_at:app.finished_at,source:{channel:'fixture'},media_type:'app_event',mime:'application/json',representation:'uploaded_original',
     payload:Buffer.from(JSON.stringify(app))},f.source,'session');
   let record=accepted.admission;
-  for(let n=0;!record.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));record=(await f.runtime.event(f.source,'session',accepted.processed_event.processed_event_id)).admission;}
+  await waitForCondition(async()=>{if(!record.run_id)record=(await f.runtime.event(f.source,'session',accepted.processed_event.processed_event_id)).admission;return !!record.run_id;});
   assert.ok(record.run_id);
   const context={run_id:record.run_id!,session_id:'session',tool_call_id:'payment-retry'};
   assert.deepEqual(await f.runtime.effectConsent(context,{kind:'read',task_type:'reconcile_order',requested:true}),{status:'allowed'});
   assert.deepEqual(await f.runtime.tool('paios_payment',{context,args}),{status:'rejected',error_code:'PAYMENT_SOURCE_NOT_OWNER'});
-  assert.deepEqual(f.runtime.paymentSource(record.run_id!,requested.intent_id),{allowed:false,ride_allowed:false});
+  assert.deepEqual(f.runtime.paymentSource(record.run_id!,requested.intent_id,null,'owner'),{allowed:false,ride_allowed:false});
 });
 
-for(const missing of [false,true])test(`early call payment source follows validated final audio without another intent or decision: gap=${missing}`,async t=>{
+for(const scenario of ['matched','missing','changed'] as const)test(`early call payment source follows validated final audio without another intent or decision: ${scenario}`,async t=>{
+  const missing=scenario==='missing',changed=scenario==='changed';
   const f=await fixture(t,true),call={kind:'voice_turn',call_id:'payment-call',turn:0,speaker:'owner',user:'帮我买午饭',assistant:'',route:'handoff',
     handoff:{difficulty:'complex',intent:'买午饭',thinking:'disabled'}};
   const run=await f.submit('payment-call:handoff',false,{...call,phase:'handoff'},true);
@@ -507,21 +510,45 @@ for(const missing of [false,true])test(`early call payment source follows valida
     {...f.source,submission:'observation'});
   const finalRaw:RawEvent={schema_version:EVENT_SCHEMA,event_id:'payment-call-final',device_id:f.source.device_id,device_type:'phone',
     captured_at:new Date(start).toISOString(),source:{channel:f.source.channel},media_type:'app_event',mime:'application/json',representation:'uploaded_original',
-    payload:Buffer.from(JSON.stringify({...call,assistant:'我来处理',phase:'complete',handoff_event_id:'payment-call:handoff',
-      ...(missing?{audio_gap:{reason:'CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE'}}:{audio:{raw_ref:audio.raw_ref,archive_revision:audio.archive_revision,start_ms:start,end_ms:end}})}))};
-  const final=await f.runtime.submitCallTurn(finalRaw,f.source,'session');assert.equal(final.admission,null);
+    payload:Buffer.from(JSON.stringify({...call,...(changed?{user:'我补充另一句话'}:{}),assistant:'我来处理',phase:'complete',handoff_event_id:'payment-call:handoff',audio_gap:{reason:'unknown'}}))};
+  let final:Awaited<ReturnType<typeof f.runtime.submitCallTurn>>;
+  if(missing){
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),publish=f.storage.publish.bind(f.storage);
+    t.after(()=>release.resolve());
+    f.storage.publish=async(namespace,key,bytes)=>{
+      const saved=await publish(namespace,key,bytes);
+      if(namespace==='call-handoff-completions'){entered.resolve();await release.promise;}
+      return saved;
+    };
+    const pending=f.runtime.submitCallTurn(finalRaw,f.source,'session');
+    await entered.promise;
+    const during=await request('while-completing');
+    assert.equal(f.payment.store.getIntent(during.intent_id)!.initiating.kind,'other_voice');
+    release.resolve();final=await pending;f.storage.publish=publish;
+  }else final=await f.runtime.submitCallTurn(finalRaw,f.source,'session');
+  assert.equal(final.admission,null);
+  assert.equal(f.payment.store.getIntent(before.intent_id)!.initiating.kind,'other_voice');
+  const evidence={raw_ref:audio.raw_ref,archive_revision:audio.archive_revision,start_ms:start,end_ms:end};
+  if(!missing){
+    const capture=await f.runtime.captureCall(f.source,'session','payment-call');
+    const supplement=(value:typeof evidence)=>({...finalRaw,payload:Buffer.from(JSON.stringify({kind:'voice_turn_audio',processed_event_id:final.processed_event.processed_event_id,audio:value}))});
+    await assert.rejects(capture.turn(supplement({...evidence,start_ms:start-1})),/CALL_AUDIO_RANGE_INVALID/);
+    await assert.rejects((await f.runtime.captureCall(f.source,'other-session','payment-call')).turn(supplement(evidence)),/CALL_TURN_BINDING_DENIED/);
+    await capture.turn(supplement(evidence));await capture.turn(supplement(evidence));
+  }
+  assert.deepEqual(await f.runtime.existingArchive().callTurnAudio(final.processed_event),missing?undefined:evidence);
   const upgraded=f.payment.store.getIntent(before.intent_id)!;
   assert.equal(upgraded.intent_id,original.intent_id);assert.equal(upgraded.state,original.state);
-  assert.equal(upgraded.processed_event_id,early.processed_event_id);assert.equal(upgraded.initiating.kind,missing?'other_voice':'voice');
-  if(!missing){assert.equal(upgraded.initiating.utterance!.raw_ref,audio.raw_ref);assert.equal(upgraded.initiating.utterance!.processed_event_id,final.processed_event.processed_event_id);}
+  assert.equal(upgraded.processed_event_id,early.processed_event_id);assert.equal(upgraded.initiating.kind,missing||changed?'other_voice':'voice');
+  if(!missing&&!changed){assert.equal(upgraded.initiating.utterance!.raw_ref,audio.raw_ref);assert.equal(upgraded.initiating.utterance!.processed_event_id,final.processed_event.processed_event_id);}
   const replay=await request('before-audio');assert.equal(replay.intent_id,before.intent_id);
   const after=await request('after-audio'),late=f.payment.store.getIntent(after.intent_id)!;
-  assert.equal(late.initiating.kind,missing?'other_voice':'voice');
+  assert.equal(late.initiating.kind,missing||changed?'other_voice':'voice');
   assert.equal(f.payment.store.principalPayments('owner').length,0);
   assert.equal(f.payment.store.events().filter(event=>event.kind==='grant_issued').length,0);
   assert.equal(f.nativeInputs.length,1);assert.equal((await f.storage.list('call-handoff-completions')).length,1);
   await assert.rejects(f.runtime.submitCallTurn({...finalRaw,event_id:'conflicting-final',payload:Buffer.from(JSON.stringify({...call,speaker:'unknown',
     phase:'complete',handoff_event_id:'payment-call:handoff'}))},f.source,'session'),/CALL_HANDOFF_CONFLICT/);
-  if(!missing)await assert.rejects(f.payment.refreshCallInitiating('owner',early.processed_event_id,{...upgraded.initiating,device_id:'foreign'}),/PAYMENT_SOURCE_CONFLICT/);
+  if(!missing&&!changed)await assert.rejects(f.payment.refreshCallInitiating('owner',early.processed_event_id,{...upgraded.initiating,device_id:'foreign'}),/PAYMENT_SOURCE_CONFLICT/);
   assert.equal((await f.storage.list('call-handoff-completions')).length,1);
 });

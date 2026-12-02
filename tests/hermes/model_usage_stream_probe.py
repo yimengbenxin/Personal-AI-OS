@@ -31,7 +31,8 @@ try:
         for index, role in enumerate(('brain', 'delegation', 'auxiliary.compression')):
             with usage_role(role, f'observer-request-{index}'):
                 with sdk.chat.completions.create(model='fake-model', messages=[{'role': 'user', 'content': 'test'}],
-                        stream=True, stream_options={'include_usage': True}) as stream:
+                        stream=True, stream_options={'include_usage': True}, reasoning_effort='high',
+                        extra_body={'thinking': {'type': 'enabled'}}) as stream:
                     chunks = list(stream)
                     sdk_usage.append(chunks[-1].usage.model_dump(exclude_none=True))
     assert len(facts) == 3

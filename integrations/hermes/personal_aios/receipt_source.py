@@ -2,6 +2,5 @@
 
 
 def publish_receipt(provider, source, receipt, call=None):
-    from integrations.hermes.yimi_call_context import current_call
-    public = current_call(call)
-    return provider._gateway_request('source-receipt', {**public, 'source': source, 'receipt': receipt})
+    from integrations.hermes.capability_entry import HermesCapabilityEntry
+    return HermesCapabilityEntry(provider).report(source, receipt, call)

@@ -5,6 +5,7 @@ import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,basename} from 'node:path';
 import {fakeSpeechConfig} from './speech-fixture.ts';
+import {fixtureVoiceSettings} from './model-settings-voice-fixture.ts';
 import {main, createMainStop, provisionCentralResources, type CentralProvisionConfiguration} from '../src/main.ts';
 import {openFixtureDatabase} from '../src/memory/fixture-database.ts';
 import {fileURLToPath} from 'node:url';
@@ -155,9 +156,15 @@ test('host configuration binds relative paths and environment ports to the mount
     instructions:'literal ${PAIOS_PERSONA_TEXT}',persona:'${PAIOS_PERSONA_TEXT}'}));
   process.env.PAIOS_TEST_SERVICE_PORT='18661'; t.after(()=>{delete process.env.PAIOS_TEST_SERVICE_PORT;});
   assert.deepEqual(await loadHostConfiguration(join(f.root,'config')),{hermes_key_file:join(f.root,'secrets/hermes.key'),native_profile_home:join(f.root,'native'),port:18661,
-    instructions:'literal ${PAIOS_PERSONA_TEXT}',persona:'${PAIOS_PERSONA_TEXT}'});
+    instructions:'literal ${PAIOS_PERSONA_TEXT}',persona:'${PAIOS_PERSONA_TEXT}',owner_confirmation:'ask'});
   delete process.env.PAIOS_TEST_SERVICE_PORT;
   await assert.rejects(loadHostConfiguration(join(f.root,'config')),/HOST_CONFIG_ENV_REQUIRED:PAIOS_TEST_SERVICE_PORT/);
+});
+test('startup rejects an invalid owner-confirmation mode before reading host files',async t=>{
+  const previous=process.env.PAIOS_OWNER_CONFIRMATION;
+  t.after(()=>{if(previous===undefined)delete process.env.PAIOS_OWNER_CONFIRMATION;else process.env.PAIOS_OWNER_CONFIRMATION=previous;});
+  process.env.PAIOS_OWNER_CONFIRMATION='';
+  await assert.rejects(loadHostConfiguration('unused.json'),/PAIOS_OWNER_CONFIRMATION_MUST_BE_ASK_OR_AUTO/);
 });
 test('cloud migration config preserves exact origin aliases and permits an empty migration window', async t => {
   const f=await fixture(t),previous=process.env.PAIOS_LEGACY_PUBLIC_API_URLS;
@@ -165,7 +172,7 @@ test('cloud migration config preserves exact origin aliases and permits an empty
   await fs.writeFile(join(f.root,'origins.json'),JSON.stringify({product_resources:{legacy_public_api_urls:'${PAIOS_LEGACY_PUBLIC_API_URLS}'}}));
   for(const value of [undefined,'','https://ai.example.invalid']) {
     if(value===undefined)delete process.env.PAIOS_LEGACY_PUBLIC_API_URLS;else process.env.PAIOS_LEGACY_PUBLIC_API_URLS=value;
-    assert.deepEqual(await loadHostConfiguration(join(f.root,'origins.json')),{product_resources:{legacy_public_api_urls:value??''}});
+    assert.deepEqual(await loadHostConfiguration(join(f.root,'origins.json')),{product_resources:{legacy_public_api_urls:value??''},owner_confirmation:'ask'});
   }
 });
 test('tracked Mac product snapshot passes the real central startup checks before deployment', async t => {
@@ -173,10 +180,11 @@ test('tracked Mac product snapshot passes the real central startup checks before
   const snapshot=await loadHostConfiguration(fileURLToPath(new URL('../../../../../deploy/mac-product/mac-product.json',import.meta.url))) as CentralProvisionConfiguration;
   const {core_profile,voiceprint,...portable}=snapshot;
   const config={...portable,storage_root:f.config.storage_root,lock_file:f.config.lock_file,
-    hermes_key_file:f.config.hermes_key_file,internal_key_file:f.config.internal_key_file,skill_file:f.config.skill_file,
+    hermes_base_url:f.config.hermes_base_url,hermes_key_file:f.config.hermes_key_file,internal_key_file:f.config.internal_key_file,skill_file:f.config.skill_file,
     voice_frontend:{...snapshot.voice_frontend!,key_file:f.config.hermes_key_file}};
+  config.model_settings=await fixtureVoiceSettings(f.root,config,'fixture-voice');
   const turn=config.voice_frontend.call?.turn_manager;
-  if(turn&&process.env.PAIOS_MODEL_ROOT)for(const file of [turn.model,turn.thinking_sound])file.path=join(process.env.PAIOS_MODEL_ROOT,'turns',basename(file.path));
+  if(turn&&process.env.PAIOS_MODEL_ROOT)turn.model.path=join(process.env.PAIOS_MODEL_ROOT,'turns',basename(turn.model.path));
   const provision=await provisionCentralResources(config);
   try {assert.ok(provision.resources.tts);} finally {await provision.release();}
 });

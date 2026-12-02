@@ -162,7 +162,8 @@
           "retry": "after_check",
           "check_with": "phone_check",
           "context_inject": [
-            "principal_id"
+            "principal_id",
+            "owner_stop"
           ]
         },
         "phone_check": {
@@ -198,7 +199,9 @@
           "server/host.py",
           "server/receipts.py",
           "server/payment.py",
-          "server/registration.py"
+          "server/registration.py",
+          "server/route_templates.py",
+          "server/routes.py"
         ]
       }
     }

@@ -65,6 +65,23 @@
         }
       }
     },
+    "/gateway/model": {
+      "post": {
+        "operationId": "model",
+        "responses": {
+          "200": {
+            "description": "Admitted tools, report, and optional provider message to append",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelContext"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/gateway/observe": {
       "post": {
         "operationId": "observe",
@@ -105,174 +122,6 @@
         }
       }
     },
-    "/gateway/find": {
-      "post": {
-        "operationId": "capability_find",
-        "description": "Authenticated internal registration RPC. Admission derives principal and scope from context; neither comes from caller arguments. P1 owns enabled-package CAS and live host refresh.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CapabilityFindRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Registration evidence or package version state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/gateway/check": {
-      "post": {
-        "operationId": "capability_check",
-        "description": "Authenticated internal registration RPC. Admission derives principal and scope from context; neither comes from caller arguments. P1 owns enabled-package CAS and live host refresh.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CapabilityCheckRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Registration evidence or package version state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/gateway/publish": {
-      "post": {
-        "operationId": "capability_publish",
-        "description": "Authenticated internal registration RPC. Admission derives principal and scope from context; neither comes from caller arguments. P1 owns enabled-package CAS and live host refresh.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CapabilityPublishRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Registration evidence or package version state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/gateway/rollback": {
-      "post": {
-        "operationId": "capability_rollback",
-        "description": "Authenticated internal registration RPC. Admission derives principal and scope from context; neither comes from caller arguments. P1 owns enabled-package CAS and live host refresh.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CapabilityRollbackRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Registration evidence or package version state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/gateway/status": {
-      "post": {
-        "operationId": "capability_status",
-        "description": "Authenticated internal registration RPC. Admission derives principal and scope from context; neither comes from caller arguments. P1 owns enabled-package CAS and live host refresh.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CapabilityStatusRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Registration evidence or package version state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/gateway/monitor": {
-      "post": {
-        "operationId": "capability_monitor",
-        "description": "Authenticated internal registration RPC. Admission derives principal and scope from context; neither comes from caller arguments. P1 owns enabled-package CAS and live host refresh.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CapabilityMonitorRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Registration evidence or package version state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/gateway/lifecycle": {
       "post": {
         "operationId": "lifecycle",
@@ -296,6 +145,18 @@
   },
   "components": {
     "schemas": {
+      "UnavailableSafeCall": {
+        "type": "object",
+        "properties": {
+          "tool_name": {"const": "delegate_task"},
+          "args": {
+            "type": "object",
+            "properties": {"action": {"enum": ["stop", "list"]}},
+            "required": ["action"]
+          }
+        },
+        "required": ["tool_name", "args"]
+      },
       "PreToolCall": {
         "type": "object",
         "properties": {
@@ -315,6 +176,16 @@
           },
           "tool_call_id": {
             "type": "string"
+          },
+          "delegate_pool": {
+            "type": "object",
+            "properties": {
+              "capacity": {"type": "integer", "minimum": 1},
+              "active": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+              "observed_at_ns": {"type": "string", "pattern": "^[0-9]+$"}
+            },
+            "required": ["capacity", "active", "observed_at_ns"],
+            "additionalProperties": false
           },
           "turn_id": {
             "type": "string"
@@ -557,6 +428,16 @@
           {
             "type": "object",
             "properties": {
+              "action": {"const": "queue"},
+              "queue_id": {"type": "string", "minLength": 1},
+              "position": {"type": "integer", "minimum": 1}
+            },
+            "required": ["action", "queue_id", "position"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "action": {
                 "const": "allow"
               }
@@ -626,167 +507,51 @@
           }
         ]
       },
+      "ModelContext": {
+        "type": "object",
+        "properties": {
+          "tools": {
+            "type": "array",
+            "items": {"type": "object"}
+          },
+          "report": {"type": "object"},
+          "append": {
+            "oneOf": [
+              {"type": "null"},
+              {
+                "type": "object",
+                "properties": {
+                  "field": {"enum": ["input", "messages"]},
+                  "message": {
+                    "type": "object",
+                    "properties": {
+                      "role": {"enum": ["system", "user"]},
+                      "content": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["role", "content"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["field", "message"],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": ["tools", "report", "append"],
+        "additionalProperties": false
+      },
       "ReceiptView": {
         "type": "object",
         "properties": {
           "model_view": {
-            "type": "string"
+            "type": ["string", "null"],
+            "minLength": 1,
+            "pattern": "\\S"
           }
         },
         "required": [
           "model_view"
-        ],
-        "additionalProperties": false
-      },
-      "CapabilityRegistryContext": {
-        "type": "object",
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1
-          },
-          "run_id": {
-            "type": "string",
-            "minLength": 1
-          },
-          "tool_call_id": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "required": [
-          "session_id",
-          "run_id",
-          "tool_call_id"
-        ],
-        "additionalProperties": false
-      },
-      "CapabilityFindRequest": {
-        "type": "object",
-        "properties": {
-          "query": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 1000
-          },
-          "context": {
-            "$ref": "#/components/schemas/CapabilityRegistryContext"
-          }
-        },
-        "required": [
-          "query",
-          "context"
-        ],
-        "additionalProperties": false
-      },
-      "CapabilityCheckRequest": {
-        "type": "object",
-        "properties": {
-          "files": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            }
-          },
-          "candidate_id": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
-          },
-          "context": {
-            "$ref": "#/components/schemas/CapabilityRegistryContext"
-          }
-        },
-        "required": [
-          "context"
-        ],
-        "additionalProperties": false,
-        "oneOf": [
-          {
-            "required": [
-              "files"
-            ],
-            "not": {
-              "required": [
-                "candidate_id"
-              ]
-            }
-          },
-          {
-            "required": [
-              "candidate_id"
-            ],
-            "not": {
-              "required": [
-                "files"
-              ]
-            }
-          }
-        ]
-      },
-      "CapabilityPublishRequest": {
-        "type": "object",
-        "properties": {
-          "candidate_id": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
-          },
-          "context": {
-            "$ref": "#/components/schemas/CapabilityRegistryContext"
-          }
-        },
-        "required": [
-          "candidate_id",
-          "context"
-        ],
-        "additionalProperties": false
-      },
-      "CapabilityRollbackRequest": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "context": {
-            "$ref": "#/components/schemas/CapabilityRegistryContext"
-          }
-        },
-        "required": [
-          "context"
-        ],
-        "additionalProperties": false
-      },
-      "CapabilityStatusRequest": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "include_files": {
-            "type": "boolean"
-          },
-          "context": {
-            "$ref": "#/components/schemas/CapabilityRegistryContext"
-          }
-        },
-        "required": [
-          "context"
-        ],
-        "additionalProperties": false
-      },
-      "CapabilityMonitorRequest": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "minLength": 1
-          },
-          "context": {
-            "$ref": "#/components/schemas/CapabilityRegistryContext"
-          }
-        },
-        "required": [
-          "name",
-          "context"
         ],
         "additionalProperties": false
       }

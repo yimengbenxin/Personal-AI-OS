@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {check} from '../src/contracts.ts';
-import type {ColdConfig} from '../src/cold-storage.ts';
+import type {ColdConfig} from '../src/memory/cold-entry.ts';
 import {countTree} from './l5-production-sample.ts';
 import {guardSample,cgroupSample,productionScale} from './l5-fold-soak-scale.ts';
 import {openOwner} from './l5-fold-soak-owner.ts';

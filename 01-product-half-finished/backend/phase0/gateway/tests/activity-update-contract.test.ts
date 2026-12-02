@@ -24,7 +24,7 @@ test('activity contract allows a generic card with no items and cancelled termin
 
 test('activity contract rejects private fields and unknown envelope, card, count and item fields',()=>{
   const base=fixtures.single_running;
-  const invalid=[{...base,run_id:'private-run'},{...base,schema_version:wire.schema},
+  const invalid=[{...base,run_id:'private-run'},{...base,schema_version:'paios.central.text.v1'},
     {...base,card:{...base.card,preview:'private arguments'}},
     {...base,card:{...base.card,counts:{...base.card.counts,queued:0}}},
     {...base,card:{...base.card,items:[{...base.card.items[0],tool:'terminal'}]}}];
@@ -68,4 +68,12 @@ test('activity contract copies remain byte identical for Apple and glasses',()=>
     '01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Contracts/formal-message.v1.json',
     '01-product-half-finished/glasses-android/app/src/test/resources/formal-message.v1.json',
   ])assert.deepEqual(readFileSync(new URL(path,root)),bytes,path);
+});
+
+
+test('activity contract accepts an optional safe ledger cursor without changing legacy packets',()=>{
+  const packet=fixtures.single_running;
+  assert.equal(accepts(packet),true);
+  assert.equal(accepts({...packet,ledger_seq:1}),true,JSON.stringify(accepts.errors));
+  for(const ledger_seq of [0,-1,0.5,9007199254740992,'1'])assert.equal(accepts({...packet,ledger_seq}),false);
 });

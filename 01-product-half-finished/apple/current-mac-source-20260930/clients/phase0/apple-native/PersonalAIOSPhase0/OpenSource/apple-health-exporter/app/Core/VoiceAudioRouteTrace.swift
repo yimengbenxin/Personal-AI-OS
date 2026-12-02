@@ -1,4 +1,5 @@
 import AVFAudio
+import AVFoundation
 import Foundation
 import LiveKit
 import os
@@ -12,6 +13,21 @@ final class VoiceAudioRouteTrace: AudioEngineObserver, @unchecked Sendable {
     private let write: @Sendable (String) -> Void
     private var routeToken: NSObjectProtocol?
     private var engineToken: NSObjectProtocol?
+
+    @MainActor static func microphoneMode(prompt: Bool) -> String? {
+        let mode = AVCaptureDevice.activeMicrophoneMode
+        let key = "voiceIsolationPrompted"
+        if prompt, mode != .voiceIsolation, !UserDefaults.standard.bool(forKey: key) {
+            UserDefaults.standard.set(true, forKey: key)
+            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+        }
+        switch mode {
+        case .standard: return "standard"
+        case .voiceIsolation: return "voiceIsolation"
+        case .wideSpectrum: return "wideSpectrum"
+        @unknown default: return "unknown(\(mode.rawValue))"
+        }
+    }
 
     static var routeNotification: Notification.Name {
         #if os(iOS)

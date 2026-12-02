@@ -1,7 +1,7 @@
-import {publishRawRecord} from '../stream-archive.ts';
+import {publishRawRecord} from '../memory/stream-entry.ts';
 import {canonical, check, digest} from '../contracts.ts';
 import type {Json, MediaSegment} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import type {WorkerRequest} from './processing.ts';
 import type {SampleAudioResult, SampleVadCandidate} from './sample-results.ts';
 import {selectedAudioTimeline, projectSampleIntervals} from './sample-timeline.ts';

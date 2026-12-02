@@ -4358,6 +4358,32 @@ private final class PlaceTestManager: CLLocationManager {
 
 
 extension RealtimePublicControlAdapterTests {
+    func testWatchProjectionStopsAtPairingInvalidationAndOwnerChange() throws {
+        let identity = RealtimePairingSessionIdentity()
+        let bytes = try pairingData(), first = try RealtimeDevicePairing.decode(bytes)
+        var replacement = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        replacement["user_id"] = RealtimeUUIDv7.make()
+        let second = try RealtimeDevicePairing.decode(JSONSerialization.data(withJSONObject: replacement))
+        let scope = WatchBindingScope(watch_device_id: "00000000-0000-4000-8000-000000000001", pair_version: "1")
+        func project(_ binding: String) -> WatchYimiState {
+            let source = WatchRelaySources(ownerIdentity: identity.snapshot().principal, ownerPairingIdentity: binding,
+                items: [], question: nil, errands: [], care: CentralAmbientReply(id: "care", heard: "", text: "你好"),
+                payments: [], serverReachable: true)
+            return source.state(revision: 1, scope: scope) { principal, pairing in
+                let current = identity.snapshot()
+                return principal != nil && principal == current.principal && pairing != nil && pairing == current.identity
+            }
+        }
+        identity.authenticate(first)
+        let firstBinding = CentralOwnerDataIdentity.pairing(first)
+        XCTAssertNotNil(project(firstBinding).care)
+        identity.invalidate()
+        XCTAssertNil(project(firstBinding).care)
+        identity.authenticate(second)
+        XCTAssertNil(project(firstBinding).care)
+        XCTAssertNotNil(project(CentralOwnerDataIdentity.pairing(second)).care)
+    }
+
     func testPairingIdentityNotificationCarriesImmutableGenerationAndAuthenticationState() throws {
         let identity = RealtimePairingSessionIdentity()
         let pairing = try RealtimeDevicePairing.decode(pairingData())

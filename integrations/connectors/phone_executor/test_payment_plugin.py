@@ -1,17 +1,19 @@
-"""Payment admission contract only; no server, phone or network.
+"""Phone capability lineage and retired direct admission; no phone or network.
 Run ci/install.sh executor first, then use the executor interpreter:
 python -I test_payment_plugin.py. PAIOS_NATIVE_SOURCE_TEST_ROOT can select a composed source.
 """
+import asyncio
 import importlib.util
 import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, os.environ.get("PAIOS_NATIVE_SOURCE_TEST_ROOT", str(ROOT / ".scratch/hermes-source")))
@@ -28,7 +30,6 @@ skill_registry = importlib.import_module('payment_plugin_test.skill_registry')
 spillover = importlib.import_module('payment_plugin_test.spillover')
 effects_module = importlib.import_module('payment_plugin_test.effects')
 NAMES = ("phone_task", "mcp__phone__phone_task")
-LINEAGE = {"principal_id": "owner", "job_id": "server-job", "origin_processed_event_id": "server-origin"}
 
 
 class PaymentPlugin(unittest.TestCase):
@@ -41,7 +42,7 @@ class PaymentPlugin(unittest.TestCase):
         self.addCleanup(current_call.stop)
         self.provider = SimpleNamespace(owner_mac_enabled=False, capability_enabled=lambda _: False,
             get_tool_schemas=lambda: [], _gateway_request=lambda *_: {'context': native_context},
-            _request=mock.Mock(return_value={**LINEAGE, "allowed": True, "ride_allowed": True}))
+            _request=mock.Mock())
         hooks, gates = {}, []
         sections = mock.Mock()
         ctx = SimpleNamespace(register_terminal_environment_provider=lambda _: None,
@@ -51,7 +52,6 @@ class PaymentPlugin(unittest.TestCase):
         with mock.patch.object(plugin, "PersonalAIOSProvider", return_value=self.provider), \
                 mock.patch.object(plugin, "cron", SimpleNamespace(register=lambda *_: None)), \
                 mock.patch.object(plugin, "kanban", SimpleNamespace(register=lambda *_: None)), \
-                mock.patch.object(plugin, "owner_mac_tools", SimpleNamespace(register=lambda *_: None)), \
                 mock.patch.object(plugin, "self_tools", SimpleNamespace(register=lambda *_: None)), \
                 mock.patch.object(model_transport, "register_source", lambda: None), \
                 mock.patch.object(skill_registry, "register", lambda _: None), \
@@ -75,67 +75,12 @@ class PaymentPlugin(unittest.TestCase):
     def call(self, name, args):
         return self.hook(name, args, session_id="session-host", run_id="forged-kwargs")
 
-    def test_I1_legacy_limit_is_blocked_even_null_without_contacting_authority(self):
-        for name in NAMES:
-            for value in (None, 0, 30):
-                with self.subTest(name=name, value=value):
-                    result = self.call(name, {"pay_limit_yuan": value, "payment_intent": "pi-new"})
-                    self.assertEqual(result, {"action": "block", "message":
-                        "pay_limit_yuan 已取消：先调用 paios_payment(action=request)，再传 payment_intent"})
-        self.provider._request.assert_not_called()
-
-    def test_I1_intent_is_checked_against_trusted_run_for_both_tool_names(self):
-        for name in NAMES:
+    def test_retired_direct_phone_calls_are_blocked(self):
+        for name in (*NAMES, "phone_start", "mcp__phone__phone_restore_apps", "phone_save_apps", "mcp__phone__phone_close"):
             with self.subTest(name=name):
-                self.assertEqual(self.call(name, {"payment_intent": "pi-order", "run_id": "forged-args", "principal_id": "forged-owner",
-                                                  "job_id": "forged-job", "origin_processed_event_id": "forged-origin"}),
-                    {"action": "modify", "args": LINEAGE})
-                self.provider._request.assert_called_with("/internal/hermes/payment-source",
-                    {"run_id": "trusted-run", "intent_id": "pi-order"})
-
-    def test_I1_rejected_intent_and_transport_or_malformed_response_fail_closed(self):
-        for response in ({"allowed": False}, {"allowed": "true"}, {}, None, []):
-            with self.subTest(response=response):
-                self.provider._request.return_value = response
-                self.assertEqual(self.call(NAMES[0], {"payment_intent": "pi-other-run"})["action"], "block")
-        for error in (URLError("offline"), TimeoutError(), ValueError("bad JSON"), OSError("key unreadable")):
-            with self.subTest(error=type(error).__name__):
-                self.provider._request.side_effect = error
-                self.assertEqual(self.call(NAMES[0], {"payment_intent": "pi-order"})["action"], "block")
-
-    def test_missing_session_binding_blocks_without_request(self):
-        with mock.patch.object(yimi_call_context, 'current_call', side_effect=RuntimeError('native_tool_context_required')):
-            self.assertEqual(self.call(NAMES[0], {"payment_intent": "pi-order"})["action"], "block")
-            self.provider._request.assert_not_called()
-
-    def test_ride_semantics_remain_independent_and_combined_request_needs_both(self):
-        for name in NAMES:
-            for payment in (False, True):
-                for allowed, ride_allowed in ((False, False), (True, False), (False, True), (True, True)):
-                    with self.subTest(name=name, payment=payment, allowed=allowed, ride_allowed=ride_allowed):
-                        self.provider._request.return_value = {**LINEAGE, "allowed": allowed, "ride_allowed": ride_allowed}
-                        args = {"ride_ok": True, **({"payment_intent": "pi-order"} if payment else {})}
-                        result = self.call(name, args)
-                        self.assertEqual(result == {"action": "modify", "args": LINEAGE}, ride_allowed and (allowed or not payment))
-                        self.provider._request.assert_called_with("/internal/hermes/payment-source",
-                            {"run_id": "trusted-run", **({"intent_id": "pi-order"} if payment else {})})
-
-    def test_unprotected_work_binds_principal_without_payment_authority(self):
-        for name, args in ((NAMES[0], {}), (NAMES[1], {"payment_intent": None, "ride_ok": False})):
-            self.provider._request.reset_mock()
-            self.assertEqual(self.call(name, args), {"action": "modify", "args": LINEAGE})
-            self.provider._request.assert_called_once_with("/internal/hermes/phone-task-context", {"context": {
-                "run_id": "trusted-run", "session_id": "session-host", "tool_call_id": "tool-owner"}})
-        self.provider._request.reset_mock()
-        self.assertIsNone(self.call("foreign_tool", {"pay_limit_yuan": 30, "payment_intent": "pi-order", "ride_ok": True}))
+                self.assertEqual(self.call(name, {"payment_intent": "pi-order"}), {
+                    "action": "block", "message": "旧手机直连已停用，请使用 phone 能力包。"})
         self.provider._request.assert_not_called()
-
-    def test_cloud_phone_lifecycle_steps_carry_request_lineage(self):
-        for name in ("phone_start", "mcp__phone__phone_restore_apps", "phone_save_apps", "mcp__phone__phone_close"):
-            self.provider._request.reset_mock()
-            self.assertEqual(self.call(name, {"principal_id": "model-said"}), {"action": "modify", "args": LINEAGE})
-            self.provider._request.assert_called_once_with("/internal/hermes/phone-task-context", {"context": {
-                "run_id": "trusted-run", "session_id": "session-host", "tool_call_id": "tool-owner"}})
 
     def test_capacity_409_codes_remain_distinct_in_model_tool_results(self):
         provider = plugin.PersonalAIOSProvider.__new__(plugin.PersonalAIOSProvider)
@@ -149,6 +94,39 @@ class PaymentPlugin(unittest.TestCase):
                 result = json.loads(provider.handle_tool_call("paios_payment", {"action": "request"}, run_id="trusted-run"))
                 self.assertEqual(result, {"status": "rejected", "error_code": code, "http_status": 409, "success": False, "error": code})
                 provider._request.assert_called_once()
+
+
+class PhonePackageLineage(unittest.IsolatedAsyncioTestCase):
+    async def test_cloud_operations_persist_admitted_lineage(self):
+        self.enterContext(mock.patch.object(sys, 'path', [str(ROOT / 'integrations/connectors/phone_executor'), *sys.path]))
+        executor = importlib.import_module('server')
+        self.enterContext(mock.patch.multiple(executor, _receipt_stamp=executor._receipt_stamp,
+            _payment_check=executor._payment_check, _before_phone_operation=executor._before_phone_operation))
+        from capability.packages.phone.server import host
+
+        async def waiting(*_):
+            await asyncio.Event().wait()
+
+        for name in ('phone_start', 'phone_restore_apps', 'phone_save_apps', 'phone_close'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as spool, \
+                 mock.patch.dict(sys.modules, {'agentbay_phone': SimpleNamespace(APP_PACKAGES={'com.taobao.taobao'})}), \
+                 mock.patch.object(host.executor, 'SPOOL', spool), mock.patch.object(host.executor, '_jobs', {}), \
+                 mock.patch.object(host.executor, 'PHONE_PROVIDER', 'agentbay'), \
+                 mock.patch.object(host.executor, '_login_lease', None), \
+                 mock.patch.object(host.executor, '_login_phone', None if name == 'phone_start' else object()), \
+                 mock.patch.object(host.executor, '_job', side_effect=waiting):
+                args = {'principal_id': 'owner', 'job_id': 'job-0123456789ab',
+                        'origin_processed_event_id': 'd:owner', 'self_check_of': 'job-original:0'}
+                if name in ('phone_restore_apps', 'phone_save_apps'):
+                    args['apps'] = ['淘宝']
+                result = (await getattr(host, name)(**args)).structuredContent
+                self.assertEqual(result['job']['id'], args['job_id'])
+                record = json.loads(Path(spool, args['job_id'] + '.running.json').read_text())
+                for key in ('principal_id', 'origin_processed_event_id', 'self_check_of'):
+                    self.assertEqual(record[key], args[key])
+                task = host.executor._jobs[args['job_id']]['task']
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 if __name__ == "__main__":

@@ -218,7 +218,7 @@ final class DesktopTransportLifecycleTests: XCTestCase {
         let core = SystemLiveKitRoomOperator(encryptionProvider: UnavailableLiveKitEncryptionOptionsProvider())
         let wire = try DesktopSessionTransport(room: core, temporary: root)
         XCTAssertNil(wire.auditDeviceID)
-        wire.finish(); try await wire.removeTemporaryFiles()
+        wire.finish(); try await wire.removeTemporaryFiles(); try await wire.removeTemporaryFiles()
     }
     func testCompletedDownloadSurvivesUntilConsumerStopThenIsReclaimed() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

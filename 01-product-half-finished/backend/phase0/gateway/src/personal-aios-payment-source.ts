@@ -40,7 +40,7 @@ export function paymentClockMap(terminalFor:(device:string)=>Terminal|undefined)
 
 /** A manual call keeps its VAD's archived sample references; no receipt-time clock or transcript-derived span. */
 export async function paymentCallAudio(references:import('../../../services/personal-aios-integration/src/voice/turn-collection.ts').TurnAudioReferences,
-  terminal:Terminal,archive:import('../../../services/personal-aios-integration/src/archive.ts').RawArchive):Promise<import('./voice-call-session.ts').CallTurnAudio>{
+  terminal:Terminal,archive:import('../../../services/personal-aios-integration/src/memory/archive-entry.ts').RawArchive):Promise<import('./voice-call-session.ts').CallTurnAudio>{
   const pcm=terminal.pcm();check(terminal.clock&&pcm,'SOURCE_CLOCK_REQUIRED',503);
   const {binding,trusted}=await pcm.capture(),resolved=await Promise.all(references);
   const frames=resolved.filter(ref=>!('silence_samples' in ref));
@@ -64,5 +64,5 @@ export async function paymentCallAudio(references:import('../../../services/pers
       end_ms:ref.chunk.source_range.start_ms+ref.sample_to/16},maps[0]!);};
   const start=span(first),end=span(last);
   check(start.kind==='interval'&&end.kind==='interval'&&end.end_ms>start.start_ms,'PAYMENT_AUDIO_SPAN_INVALID');
-  return {raw_ref:last.event.raw_ref,archive_revision:last.event.archive_revision,start_ms:start.start_ms,end_ms:end.end_ms};
+  return {raw_ref:last.event.raw_ref,archive_revision:last.event.archive_revision,start_ms:start.start_ms,end_ms:end.end_ms,...(first.event.source.microphone_id?{microphone_id:first.event.source.microphone_id}:{})};
 }

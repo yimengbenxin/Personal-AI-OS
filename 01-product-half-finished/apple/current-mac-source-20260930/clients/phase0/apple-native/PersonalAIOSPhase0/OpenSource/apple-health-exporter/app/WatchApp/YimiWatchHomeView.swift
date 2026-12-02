@@ -29,11 +29,11 @@ struct YimiWatchHomeView: View {
                 ForEach(store.state?.errands ?? [], id: \.job_id) { errand in
                     NavigationLink { YimiWatchErrandView(store: store, errand: errand) } label: {
                         HStack(spacing: 8) {
-                            ProgressRing(progress: errand.max_steps > 0 ? Double(errand.step) / Double(errand.max_steps) : nil)
+                            ProgressRing(progress: nil)
                                 .scaleEffect(0.65).frame(width: 28, height: 28)
                             VStack(alignment: .leading) {
                                 Text(errand.title).font(.headline)
-                                Text("第 \(errand.step) 步" + elapsed(errand.started_at, now: context.date)).font(.footnote).foregroundStyle(Yimi.ink2)
+                                Text(WatchStateReducer.display(errand, now: context.date).detail).font(.footnote).foregroundStyle(Yimi.ink2)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(9)
                             .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.watchCard))
@@ -64,10 +64,6 @@ struct YimiWatchHomeView: View {
         .navigationTitle("")
         .toolbar { ToolbarItem(placement: .topBarLeading) { YimiWatchHeader() } }
         }
-    }
-    private func elapsed(_ timestamp: String?, now: Date) -> String {
-        guard let timestamp, let start = WatchStateReducer.date(timestamp) else { return "" }
-        return " · 已用 " + yimiClock(Int(max(0, now.timeIntervalSince(start))))
     }
     private func homeCard(_ label: String, _ text: String, question: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 3) {

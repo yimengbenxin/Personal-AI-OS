@@ -2,9 +2,8 @@ import Foundation
 import LiveKit
 
 enum DesktopCallError: LocalizedError, Equatable {
-    case avatarUnavailable
-    static let avatarUnavailableMessage = "Mac 上暂时不能开启数字人。请在 iPhone 通话里查看费用并确认开启。"
-    var errorDescription: String? { Self.avatarUnavailableMessage }
+    case avatarQuoteRequired
+    var errorDescription: String? { "收费信息未取得或已变化，请重新确认。数字人保持关闭。" }
 }
 
 /// Desktop controls share the iPhone coordinator's call, media holders and turn fences.
@@ -33,9 +32,9 @@ final class DesktopCallEngine {
         else { try await coordinator.acquireMedia(.microphone, for: .call) }
     }
 
-    func setAvatar(_ enabled: Bool) async throws {
-        guard !enabled else { throw DesktopCallError.avatarUnavailable }
-        try await coordinator.setCallAvatar(false)
+    func setAvatar(_ enabled: Bool, confirmedQuote: AssistantAvatarPrice? = nil) async throws {
+        guard !enabled || confirmedQuote != nil else { throw DesktopCallError.avatarQuoteRequired }
+        try await coordinator.setCallAvatar(enabled, quote: confirmedQuote)
     }
 
     func setConversationMode(_ mode: CallConversationMode) async throws {

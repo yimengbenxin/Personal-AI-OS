@@ -140,7 +140,7 @@ extension YimiConversationStoreTests {
 
 extension YimiConversationStoreTests {
     private func callWire(_ role: String, seq: Int, callID: String = "placed") throws -> CentralTimelineItem {
-        let json: [String: Any] = ["seq": seq, "item_id": "server-\(seq)", "kind": role == "user" ? "owner" : "assistant",
+        let json: [String: Any] = ["seq": seq, "item_id": "server-\(seq)", "kind": role == "user" ? "owner" : "yimi",
             "via": "call", "text": "server \(role)", "at": "2026-10-28T12:00:00Z", "source_class": "iphone",
             "call": ["id": callID, "turn": 0, "role": role]]
         return try JSONDecoder().decode(CentralTimelineItem.self, from: JSONSerialization.data(withJSONObject: json))
@@ -269,6 +269,25 @@ extension YimiConversationStoreTests {
         guard case .call(let onlyEnd) = footer.last else { return XCTFail("A close after text is a footer-only row") }
         XCTAssertTrue(onlyEnd.isFooterOnly)
         XCTAssertEqual(onlyEnd.end, end)
+    }
+
+    func testSharedCallMediaSurvivesCacheAndLabelsItsTimelineSection() throws {
+        for (media, title) in [("voice", "语音通话"), ("video", "视频通话")] {
+            let data = Data("""
+                {"seq":1,"item_id":"line","kind":"owner","via":"call","text":"hello",
+                 "at":"2026-11-02T00:00:00Z","call":{"id":"call","turn":0,"role":"user","media":"\(media)"}}
+                """.utf8)
+            let wire = try JSONDecoder().decode(CentralTimelineItem.self, from: data)
+            var timeline = YimiConversationTimeline(items: [])
+            timeline.accept(wire)
+            let restored = try JSONDecoder().decode([YimiItem].self, from: JSONEncoder().encode(timeline.items))
+            guard case .call(let section) = YimiChatRow.build(restored).first else { return XCTFail("missing call") }
+            XCTAssertEqual(section.title(live: false), title)
+            XCTAssertTrue(section.accessibilityLabel(localDevice: "iphone", live: false).contains(title))
+        }
+        let historical = YimiChatRow.build([sectionLine("legacy", turn: 0, role: "user")])
+        guard case .call(let section) = historical.first else { return XCTFail("missing historical call") }
+        XCTAssertEqual(section.title(live: false), "通话")
     }
 
     func testLongCallFoldsOnlyAboveEightLinesAndKeepsOpeningAndLatest() throws {

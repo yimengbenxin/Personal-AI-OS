@@ -21,8 +21,8 @@ test('restart cleanup owns credential failures, retries each entry, and releases
   const fetch:typeof globalThis.fetch=async(url,options)=>{
     const id=String(url).split('/').at(-1)!;billed.push(id);
     assert.equal((options!.headers as Record<string,string>).Authorization,`Token synthetic-key-${id==='old-account'?1:2}`);
-    if(id==='old-account'&&unverified){unverified=false;return Response.json({live:{status:'ended'}});}
-    return Response.json({live:{status:'ended',billed_seconds:12,credits_cost:2}});
+    if(id==='old-account'&&unverified){unverified=false;return Response.json({live:{status:'ended',billed_seconds:' ',credits_cost:'2'}});}
+    return Response.json({live:{status:'ended',billed_seconds:id==='old-account'?'12':12,credits_cost:id==='old-account'?'2':2}});
   };
   await assert.rejects(restarted.reconcile({fetch,connect:()=>({readyState:3}) as never}),/VIDU_RESTART_CLEANUP_FAILED/);
   assert.deepEqual(billed,['healthy-account'],'one missing key cannot prevent another entry cleanup');

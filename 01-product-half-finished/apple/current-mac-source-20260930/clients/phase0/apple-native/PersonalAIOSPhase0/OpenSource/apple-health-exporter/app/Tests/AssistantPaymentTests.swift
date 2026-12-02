@@ -1,6 +1,8 @@
 import Foundation
 import XCTest
 import CryptoKit
+import LocalAuthentication
+import Security
 @testable import HealthKitExporter
 
 final class AssistantPaymentTests: XCTestCase {
@@ -65,11 +67,32 @@ final class AssistantPaymentTests: XCTestCase {
             // Activity display extends the formal contract; its closed shapes are checked by AssistantActivityTests.
             if group == "$defs" {
                 for name in ["activity_card", "activity_item", "scope_confirmation"] { XCTAssertNotNil(nodes.removeValue(forKey: name)) }
+                let answer = try XCTUnwrap(nodes["card_answer_command"] as? [String: Any])
+                let alternatives = try XCTUnwrap(answer["oneOf"] as? [[String: Any]])
+                XCTAssertEqual(alternatives.count, 2)
+                let selection = try XCTUnwrap(alternatives.last), fields = try XCTUnwrap(selection["properties"] as? [String: Any])
+                XCTAssertEqual(selection["type"] as? String, "object")
+                XCTAssertEqual(selection["additionalProperties"] as? Bool, false)
+                XCTAssertEqual(selection["required"] as? [String], ["operation", "card_id", "option_id"])
+                XCTAssertEqual(Set(fields.keys), Set(["operation", "card_id", "option_id", "event_id"]))
+                XCTAssertEqual(fields["operation"] as? [String: String], ["const": "card_answer"])
+                let cardID = try XCTUnwrap(fields["card_id"] as? [String: String])
+                XCTAssertEqual(fields["option_id"] as? [String: String], cardID)
+                XCTAssertEqual(fields["event_id"] as? [String: String], cardID)
+                nodes["card_answer_command"] = try XCTUnwrap(alternatives.first)
             } else if group == "outputs" { XCTAssertNotNil(nodes.removeValue(forKey: "activity_update")) }
             // Mode controls extend the call contract while preserving the historical authority projection.
             if group == "inputs" {
                 XCTAssertNotNil(nodes.removeValue(forKey: "call_set_conversation_mode"))
                 XCTAssertNotNil(nodes.removeValue(forKey: "call_retry"))
+                let playback = try XCTUnwrap(nodes.removeValue(forKey: "call_playback_buffer") as? [String: Any])
+                let definition = try XCTUnwrap(playback["definition"] as? [String: Any])
+                XCTAssertEqual(definition["required"] as? [String], ["operation", "call_id", "buffer_ms"])
+                let fields = try XCTUnwrap(definition["properties"] as? [String: Any])
+                let buffer = try XCTUnwrap(fields["buffer_ms"] as? [String: Any])
+                XCTAssertEqual(buffer["type"] as? String, "integer")
+                XCTAssertEqual(buffer["minimum"] as? Int, 0)
+                XCTAssertEqual(playback["error"] as? String, "FORMAL_CALL_INPUT_INVALID")
             } else if group == "outputs" {
                 for (name, fields) in ["call_state": ["conversation_mode", "processed_event_id", "thinking_status", "readout_fidelity"],
                                        "call_transcript": ["message_id"], "control_receipt": ["call_id"]] {
@@ -190,7 +213,7 @@ final class AssistantPaymentTests: XCTestCase {
                 var confirmations = try XCTUnwrap(cardProperties["confirmations"] as? [String: Any])
                 var item = try XCTUnwrap(confirmations["items"] as? [String: Any])
                 var itemProperties = try XCTUnwrap(item["properties"] as? [String: Any])
-                XCTAssertEqual(itemProperties.removeValue(forKey: "purpose") as? [String: [String]], ["enum": ["trust_window", "call"]])
+                XCTAssertEqual(itemProperties.removeValue(forKey: "purpose") as? [String: [String]], ["enum": ["trust_window", "call", "send"]])
                 XCTAssertEqual(itemProperties.removeValue(forKey: "source_device_id") as? [String: String], deviceID)
                 XCTAssertEqual(itemProperties.removeValue(forKey: "source_device_type") as? NSDictionary, deviceType as NSDictionary)
                 XCTAssertEqual(itemProperties.removeValue(forKey: "scope_confirmation") as? [String: String],
@@ -221,8 +244,8 @@ final class AssistantPaymentTests: XCTestCase {
         for index in entries.indices {
             let name = try XCTUnwrap(entries[index]["contract"] as? String)
             if name == "terminal-message.v1.json" {
-                XCTAssertEqual(entries[index]["version"] as? Int, 5)
-                entries[index]["version"] = 3 // Project the loaded-version extension back to the historical authority.
+                XCTAssertEqual(entries[index]["version"] as? Int, 7)
+                entries[index]["version"] = 3 // Project the current extension back to the historical authority.
             }
             entries[index]["sha256"] = try XCTUnwrap(authorityPins[name])
         }
@@ -234,8 +257,11 @@ final class AssistantPaymentTests: XCTestCase {
         let formal = try contract("formal-message.v1").1
         let entries = try XCTUnwrap(formal["extensions"] as? [[String: Any]])
         XCTAssertEqual(entries.compactMap { $0["contract"] as? String }, ["payment-message.v1.json", "terminal-message.v1.json",
-            "owner-override-message.v1.json", "call-avatar.v1.json", "appearance-message.v1.json", "model-settings.v2.json"])
+            "call-avatar.v1.json", "appearance-message.v1.json", "model-settings.v2.json"])
         let terminal = try contract("terminal-message.v1").1
+        var macReceipt = try example("payment_receipt")
+        macReceipt["confirmation_surface"] = "mac"
+        XCTAssertEqual(try JSONDecoder().decode(CentralPaymentReceipt.self, from: packet(macReceipt).bytes).confirmation_surface, "mac")
         let groups = try XCTUnwrap(terminal["examples"] as? [String: Any])
         let examples = try XCTUnwrap(groups["outputs"] as? [String: [[String: Any]]])
         for packets in examples.values {
@@ -254,10 +280,31 @@ final class AssistantPaymentTests: XCTestCase {
         let duplicated = try JSONSerialization.data(withJSONObject: removal)
         XCTAssertThrowsError(try AssistantCentralTextWire.decode(duplicated))
     }
+    func testExternalCheckoutAndLegacyCardsShareAClosedSnapshot() throws {
+        var output = try example("payment_cards")
+        let legacy = try XCTUnwrap((output["cards"] as? [[String: Any]])?.first)
+        var checkout: [String: Any] = ["type": "external_checkout", "action": "open_link", "merchant": "示例商户",
+            "order_id": "order-1", "amount": ["value": 1660, "unit": "fen"], "payment_url": "https://example.test/pay",
+            "quote_receipt_ref": "quote-1", "payment_status": "unpaid"]
+        output["cards"] = [legacy, checkout]
+        let snapshot = try JSONDecoder().decode(CentralPaymentCards.self, from: packet(output).bytes)
+        XCTAssertEqual(snapshot.cards.first?.payment_id, legacy["payment_id"] as? String)
+        XCTAssertEqual(snapshot.externalCheckouts.first?.payment_status, .unpaid)
+        XCTAssertEqual(snapshot.externalCheckouts.first?.amount.value, 1660)
+        checkout.removeValue(forKey: "payment_url"); checkout["qr_url"] = "https://example.test/qr"
+        checkout["payment_status"] = "paid"; output["cards"] = [checkout]
+        XCTAssertEqual(try JSONDecoder().decode(CentralPaymentCards.self, from: packet(output).bytes).externalCheckouts.first?.payment_status, .paid)
+        checkout["payment_status"] = "unknown"; output["cards"] = [checkout]
+        XCTAssertEqual(try JSONDecoder().decode(CentralPaymentCards.self, from: packet(output).bytes).externalCheckouts.first?.payment_status, .unknown)
+        checkout["payment_url"] = "https://example.test/pay"; output["cards"] = [checkout]
+        XCTAssertThrowsError(try packet(output))
+        checkout.removeValue(forKey: "qr_url"); checkout["payment_status"] = "pending"; output["cards"] = [checkout]
+        XCTAssertThrowsError(try packet(output))
+    }
     func testFinalAuthorityMaximumVectorsPassRealSwiftWireAndNativeDTOs() throws {
         let outputs = try XCTUnwrap(contract().1["outputs"] as? [String: Any])
-        XCTAssertEqual(outputs.count, 9)
-        for operation in outputs.keys {
+        XCTAssertEqual(outputs.count, 10)
+        for operation in outputs.keys where operation != "payment_mac_state" {
             let bytes = try round3Fixture(operation)
             XCTAssertLessThanOrEqual(bytes.count, 12_288, operation)
             let decoded = try AssistantCentralTextWire.decode(bytes)
@@ -274,6 +321,10 @@ final class AssistantPaymentTests: XCTestCase {
                 XCTAssertNotNil(value.next_seq); XCTAssertFalse(value.timeline.isEmpty)
             }
         }
+    }
+    func testMacPaymentStateUsesTheFormalContract() throws {
+        let state = try JSONDecoder().decode(CentralMacPaymentState.self, from: packet(example("payment_mac_state", at: 1)).bytes)
+        XCTAssertTrue(state.enabled)
     }
     func testCompleteSnapshotContractRejectsMissingFalseAndThirdLiveEntry() throws {
         for (operation, field) in [("payment_cards", "cards"), ("payment_approvals", "approvals")] {
@@ -334,7 +385,7 @@ final class AssistantPaymentTests: XCTestCase {
         let examples = try XCTUnwrap(contract["examples"] as? [String: [[String: Any]]])
         let inputs = try XCTUnwrap(contract["inputs"] as? [String: Any])
         let outputs = try XCTUnwrap(contract["outputs"] as? [String: Any])
-        XCTAssertEqual(outputs.count, 9)
+        XCTAssertEqual(outputs.count, 10)
         for (operation, values) in examples {
             for value in values {
                 if inputs[operation] != nil { _ = try AssistantCentralTextWire.encode(operation, fields: value) }
@@ -538,10 +589,30 @@ final class AssistantPaymentTests: XCTestCase {
         notice["notice"] = locked; XCTAssertThrowsError(try packet(notice))
     }
     func testI15MissingPairedIdentityKeyNeverCreatesReplacement() throws {
-        let keys = AssistantPaymentKeys(deviceID: "unregistered-fixture-" + UUID().uuidString)
+        let keys = AssistantPaymentKeys(deviceID: "unregistered-fixture", storage: PaymentTestKeyStorage())
         XCTAssertThrowsError(try keys.publicKey(role: .device))
         XCTAssertThrowsError(try keys.sign(Data("test".utf8), role: .user))
         XCTAssertEqual(AssistantPayment.errorLine("PAYMENT_DEVICE_KEY_UNKNOWN"), "请重新配对这台 iPhone")
+    }
+    func testEnrollmentReusesEachRoleAndSignsInSecurityFormat() throws {
+        let storage = PaymentTestKeyStorage(), context = LAContext()
+        let keys = AssistantPaymentKeys(deviceID: "fixture", storage: storage)
+        let modelKey = try keys.enrollmentPublicKey(role: .modelSettings, context: context)
+        XCTAssertEqual(modelKey.count, 65)
+        XCTAssertEqual(try keys.enrollmentPublicKey(role: .modelSettings, context: context), modelKey)
+        let paymentKey = try keys.enrollmentPublicKey(role: .macPayment, context: context)
+        XCTAssertNotEqual(modelKey, paymentKey)
+        XCTAssertEqual(try keys.enrollmentPublicKey(role: .macPayment, context: context), paymentKey)
+        let message = Data("fixture message".utf8)
+        for (role, publicKey) in [(AssistantPaymentKeys.Role.modelSettings, modelKey), (.macPayment, paymentKey)] {
+            let attributes: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                kSecAttrKeyClass as String: kSecAttrKeyClassPublic, kSecAttrKeySizeInBits as String: 256]
+            var error: Unmanaged<CFError>?
+            let verifier = try XCTUnwrap(SecKeyCreateWithData(publicKey as CFData, attributes as CFDictionary, &error))
+            let signature = try keys.sign(message, role: role, context: context)
+            XCTAssertTrue(SecKeyVerifySignature(verifier, .ecdsaSignatureMessageX962SHA256,
+                                                message as CFData, signature as CFData, &error))
+        }
     }
     func testI16TypedAndUnverifiedRequestReasonsStayCardOnlyAndStatePresentationIsComplete() {
         XCTAssertEqual(CentralPaymentReason.INITIATING_NOT_VOICE.line(), "这件事是你打字发起的，没有声音可核对，请点「付款」")
@@ -555,4 +626,22 @@ final class AssistantPaymentTests: XCTestCase {
         XCTAssertTrue(CentralPaymentState.outcome_unknown.isTerminal)
         XCTAssertEqual(CentralPaymentState.verifying.title, "正在核对两句话")
     }
+}
+
+private final class PaymentTestKeyStorage: AssistantSecureEnclaveKeyStorage {
+    private var keys: [String: PaymentTestKey] = [:]
+    func existing(_ role: AssistantPaymentKeys.Role, context: LAContext?) throws -> (any AssistantSecureEnclaveKey)? {
+        keys[role.rawValue]
+    }
+    func create(_ role: AssistantPaymentKeys.Role, context: LAContext?) throws -> any AssistantSecureEnclaveKey {
+        let key = PaymentTestKey(key: P256.Signing.PrivateKey())
+        keys[role.rawValue] = key
+        return key
+    }
+}
+
+private struct PaymentTestKey: AssistantSecureEnclaveKey {
+    let key: P256.Signing.PrivateKey
+    func publicKey() throws -> Data { key.publicKey.x963Representation }
+    func sign(_ bytes: Data) throws -> Data { try key.signature(for: bytes).derRepresentation }
 }

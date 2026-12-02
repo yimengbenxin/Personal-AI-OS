@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -23,6 +24,20 @@ import {fileURLToPath} from 'node:url';
 async function directory(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-timeline-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));return root;}
 const unreachable=async()=>{throw Error('NO_ADMISSION');},noAdmission={readOnly:async()=>undefined};
 const item=(principal:string,id:string,at_ms:number)=>({principal_id:principal,item_id:id,kind:'owner' as const,via:'text' as const,text:id,at_ms});
+
+test('existing timeline rows survive the call media migration and new media survives restart',async t=>{
+  const root=await directory(t),path=join(root,'timeline'),storage=new PosixStorage(root),now=Date.now();
+  let store=new Timeline({directory:path},storage,unreachable,noAdmission);
+  store.append({...item('owner','historical',now),via:'call',call:{id:'old',turn:0,role:'user'}});
+  await store.close();
+  const legacy=new DatabaseSync(join(path,'timeline.sqlite'));legacy.exec('ALTER TABLE items DROP COLUMN call_media');legacy.close();
+  store=new Timeline({directory:path},storage,unreachable,noAdmission);
+  assert.deepEqual(store.page('owner').items[0]!.call,{id:'old',turn:0,role:'user'});
+  store.append({...item('owner','video',now),via:'call',call:{id:'new',turn:0,role:'user',media:'video'}});
+  await store.close();
+  store=new Timeline({directory:path},storage,unreachable,noAdmission);t.after(()=>store.close());
+  assert.deepEqual(store.page('owner').items.map(row=>row.call?.media),[undefined,'video']);
+});
 
 test('sensing observations stay in call context and never occupy owner chat pages',async t=>{
   const root=await directory(t),now=Date.now(),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission);
@@ -202,8 +217,8 @@ test('C10.3 real admission runs each queued entry once across concurrent ready, 
   let {runtime,admission}=await open();t.after(()=>runtime.close());
   const phone=await runtime.authenticate('phone'),source=await runtime.authenticate('mac');
   const accepted=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'queue-owner',device_id:'phone',device_type:'phone',captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('when online do this')},phone,'owner-session',true);
-  const first=Promise.withResolvers<void>(),bindingDeadline=Date.now()+5000;
-  while(!accepted.admission.run_id){assert.ok(Date.now()<bindingDeadline,'owner run did not bind');const state=await runtime.event(phone,'owner-session',accepted.processed_event.processed_event_id);if(state.admission.run_id){accepted.admission=state.admission;break;}await new Promise(resolve=>setTimeout(resolve,5));}
+  const first=Promise.withResolvers<void>();
+  await waitForCondition(async()=>{if(!accepted.admission.run_id){const state=await runtime.event(phone,'owner-session',accepted.processed_event.processed_event_id);if(state.admission.run_id)accepted.admission=state.admission;}return !!accepted.admission.run_id;});
   const context={run_id:accepted.admission.run_id!,session_id:'owner-session',tool_call_id:'queue-add'};
   const queued=await runtime.tool('paios_desktop_queue',{context,args:{action:'add',task:'sort invoices'}}) as {queue_id:string};
   const saved=storage.publish.bind(storage);let inject=true;
@@ -213,7 +228,7 @@ test('C10.3 real admission runs each queued entry once across concurrent ready, 
   await assert.rejects(runtime.desktopReady(source),/crash after durable admission/);await first.promise;await runtime.close();storage.publish=saved;
   ({runtime,admission}=await open());await admission.recover();
   await Promise.all([runtime.desktopReady(await runtime.authenticate('mac-two')),runtime.desktopReady(await runtime.authenticate('mac'))]);
-  const deadline=Date.now()+3000;while(created.filter(id=>id===queued.queue_id).length<1&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(()=>created.filter(id=>id===queued.queue_id).length>=1);
   assert.equal(created.filter(id=>id===queued.queue_id).length,1);
   assert.deepEqual(runtime.timeline!.queue('owner','unused',{action:'list'}),{items:[]});
   await runtime.desktopReady(await runtime.authenticate('mac-two'));assert.equal(created.filter(id=>id===queued.queue_id).length,1);
@@ -395,4 +410,21 @@ test('an undelivered-reply notice is one owner item per request, stamped when it
   const items=store.page('owner').items;
   assert.equal(items.length,1);
   assert.deepEqual([items[0]!.kind,items[0]!.via,items[0]!.at],['notice','text',new Date(now).toISOString()]);assert.match(items[0]!.text,/没能送达/);
+});
+
+test('RQ-176 a long 依米 message arrives as ordered parts of about 300 characters with stable identities; code and call lines stay whole',async t=>{
+  const root=await directory(t),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission),now=Date.now();
+  t.after(()=>store.close());
+  const sentence='这一步先把每个数逐个检查一遍，看它能不能被更小的数整除。',code='```python\n'+'print(sum(1 for n in range(2, 50000)))\n'.repeat(10)+'```';
+  const text=[sentence.repeat(4),sentence.repeat(14),code,'结果是 5133 个。'].join('\n\n');
+  const reply={principal_id:'owner',item_id:'her-processed:1',kind:'yimi' as const,via:'text' as const,text,at_ms:now,processed_event_id:'processed:1'};
+  store.append(reply);store.append(reply);
+  store.append({...item('owner','call-line',now),kind:'yimi',via:'call',text:sentence.repeat(14),call:{id:'call-1',turn:1,role:'main_agent'}});
+  const items=store.page('owner').items,parts=items.filter(row=>row.item_id.startsWith('her-processed:1'));
+  assert.deepEqual(parts.map(row=>row.item_id),['her-processed:1',...parts.slice(1).map((_,index)=>`her-processed:1/${index+2}`)]);
+  assert.ok(parts.length>=4&&parts.every((row,index)=>index===0||row.seq>parts[index-1]!.seq));
+  assert.ok(parts.every(row=>row.text===code||Array.from(row.text).length<=300));
+  assert.ok(parts.some(row=>row.text===code));
+  assert.equal(parts.map(row=>row.text).join('').replace(/\s/gu,''),text.replace(/\s/gu,''));
+  assert.equal(items.find(row=>row.item_id==='call-line')!.text,sentence.repeat(14));
 });

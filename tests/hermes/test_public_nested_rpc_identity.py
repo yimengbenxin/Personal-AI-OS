@@ -1,7 +1,7 @@
 """Unmodified native execute_code RPC calls inherit only their active public call."""
-import importlib.util
 import json
-from pathlib import Path
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,14 +11,11 @@ IDS = ('session_id', 'task_id', 'turn_id', 'api_request_id', 'tool_call_id')
 
 @pytest.fixture
 def native_gateway(tmp_path, monkeypatch):
+    from integrations.hermes import yimi_gateway as plugin
     from hermes_cli import plugins
     from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    source = Path(__file__).parents[2] / 'integrations/hermes/yimi_gateway/__init__.py'
-    spec = importlib.util.spec_from_file_location('nested_rpc_gateway', source)
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
     manager = PluginManager()
     manager._discovered = True
     monkeypatch.setattr(plugins, '_delivery_manager', lambda: manager)
@@ -123,6 +120,46 @@ def test_unbound_partial_rpc_never_reaches_handler(native_gateway):
     assert calls == []
     with pytest.raises(RuntimeError, match='native_tool_context_required'):
         plugin.current_call()
+
+
+@pytest.mark.parametrize('persistent', [False, True])
+def test_nested_rpc_calls_share_the_task_budget(native_gateway, persistent):
+    from agent.tool_call_budget import ToolCallBudget, bind_tool_call_agent
+    from model_tools import handle_function_call
+    from tools.code_execution_rpc import _default_dispatch
+    from tools.code_kernel import CellAuthority
+    from tools.thread_context import propagate_context_to_thread
+
+    context, plugin, _ = native_gateway
+    calls, results = [], []
+
+    def outer(args, **kwargs):
+        task = plugin.current_call()['task_id']
+        cell = CellAuthority(task) if persistent else None
+        dispatch = cell.dispatch if cell else _default_dispatch(task)
+
+        def run():
+            for _ in range(2):
+                results.append(json.loads(dispatch('fixture_nested', {})))
+
+        thread = threading.Thread(target=run if cell else propagate_context_to_thread(run))
+        thread.start()
+        thread.join()
+        if cell:
+            cell.retire()
+        return '{}'
+
+    schema = {'description': 'Budget fixture', 'parameters': {'type': 'object', 'properties': {}}}
+    context.register_tool('fixture_outer', 'nested-fixture', schema, outer)
+    context.register_tool('fixture_nested', 'nested-fixture', schema,
+                          lambda args, **kwargs: calls.append(args) or '{}')
+    parent = dict(session_id='native-session', task_id='native-task', turn_id='native-turn',
+                  api_request_id='native-attempt', tool_call_id='outer-call')
+    with bind_tool_call_agent(SimpleNamespace(tool_call_budget=ToolCallBudget(2))):
+        assert json.loads(handle_function_call('fixture_outer', {}, **parent)) == {}
+    assert calls == [{}]
+    assert results[0] == {}
+    assert 'Task tool-call cap reached' in results[1]['error']
 
 
 def test_explicit_complete_identity_is_authoritative_inside_an_outer_call(native_gateway):

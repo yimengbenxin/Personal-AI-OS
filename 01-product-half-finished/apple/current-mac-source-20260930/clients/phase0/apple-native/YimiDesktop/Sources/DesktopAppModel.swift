@@ -20,10 +20,11 @@ import UserNotifications
     @Published var timeline: [YimiItem] = []
     @Published var terminals: [CentralTerminal] = []
     @Published var confirmations: [CentralPendingConfirmation] = []
+    @Published private(set) var externalCheckouts: [CentralExternalCheckout] = []
     @Published private(set) var voiceConfirmations: [CentralVoiceConfirmation] = []
     @Published private(set) var confirmingVoice = Set<String>()
     @Published private(set) var voiceConfirmationError: String?
-    var canConfirmVoice: Bool { pairing?.capabilities?.contains("owner_unlock") == true }
+    var canConfirmVoice: Bool { pairing?.capabilities?.contains("owner_unlock") == true || pairing?.capabilities?.contains("chat_ui") == true }
     private let authenticateOwner: @Sendable () async throws -> Void
     @Published var errands: [CentralErrand] = [] { didSet { syncAndroidErrandActivity() } }
     @Published private(set) var activities: [ActivityPresentation] = []
@@ -32,7 +33,13 @@ import UserNotifications
     @Published var folders: [AuthorizedFolder] = []
     @Published var listening = false
     @Published private(set) var callEngine: DesktopCallEngine?
-    @Published private(set) var callSnapshot: AssistantSessionSnapshot?
+    private(set) var callSnapshot: AssistantSessionSnapshot? {
+        willSet {
+            var previous = callSnapshot
+            if let revision = newValue?.revision { previous?.revision = revision }
+            if previous != newValue { objectWillChange.send() }
+        }
+    }
     @Published private(set) var call = CentralCall()
     var voiceStatus: AssistantVoiceStatus {
         callSnapshot?.voiceStatus ?? AssistantVoiceStatus(call: call, media: AssistantMediaSnapshot())
@@ -54,29 +61,37 @@ import UserNotifications
         if listening { return "在听你说" }
         if inFlight > 0 || !errands.isEmpty { return "正在电脑上做事" }
         if canConfirmVoice && voiceConfirmations.contains(where: { $0.deadline > Date() }) { return "等你确认" }
-        if !confirmations.isEmpty { return "等你在手机上确认" }
+        if !confirmations.isEmpty { return "等你确认" }
         return "在呢"
     }
     private let windowSharing: WindowSharing
     let desktop: any DesktopControl
     let composer: DesktopComposer
     let modelSettings = AssistantModelSettingsModel()
+    let permissions = DesktopPermissions()
+    let loginItem: DesktopLoginItem
+    let payment: DesktopPaymentModel
+    let makeSecureStorage: (String) -> DesktopSecureEnclaveKeyStorage
     let wechatPreview: DesktopWeChatPreview
     let pairingController: DesktopPairingController?
     private var revocationError: String?
+    private var ownerSSHError: String?
     private var ownerSSH: DesktopOwnerSSH?
     private(set) var androidHost: DesktopAndroidHost?
     var sshAuditURL: URL? { ownerSSH?.auditURL }
     private let storeURL: URL
     private let cacheWriter = CentralTerminalCacheWriter()
     private var cacheVersion: UInt64 = 0
-    private var session: AssistantSessionCoordinator?
+    /// Each coordinator numbers its own snapshots.
+    var session: AssistantSessionCoordinator? { didSet { snapshotRevision = 0 } }
     private var transport: DesktopSessionTransport?
     private var desktopTransition: Task<Void, Never>?
     private var terminalTransition: Task<Void, Never>?
     private var terminalHistoryGeneration: UInt64 = 0
     private var bag = Set<AnyCancellable>()
     private var observation: Task<Void, Never>?
+    private var networkObservation: Task<Void, Never>?
+    private var paymentObservation: Task<Void, Never>?
     private var press: UInt64 = 0
     private var autoSend = false
     /// The press window as central reports it: speech is captured only once it is `.recording`.
@@ -88,31 +103,48 @@ import UserNotifications
     private var connectionInProgress = false
     private var snapshotRevision: UInt64 = 0
     private var avatarError: String?
-    private var conversation = CentralTerminalState()
+    var conversation = CentralTerminalState()
     /// The chat renders only the newest rows; "older" first widens this window over rows already loaded.
-    @Published private(set) var chatWindow = YimiChatWindow()
+    @Published private(set) var chatWindow = YimiChatWindow(recentRows: 30, olderStep: 30)
     var canLoadOlder: Bool { chatWindow.hides(timeline.count) || connected && conversation.hasOlderHistory && conversation.requestID == nil }
     private var lastTerminalReceiptID: String?
     private var unacknowledged: [String: CentralTextPresentation] = [:]
     private var shownTexts: [String: String] = [:]
-    private var outgoing: [String: AssistantPromptEnvelope] = [:]
-    private var central = AssistantCentralTextConsumer()
+    var outgoing: [String: AssistantPromptEnvelope] = [:]
+    private(set) var central = AssistantCentralTextConsumer()
     private var connectionID = UUID()
     /// The one pending automatic retry of a failed connection. connect() still owns every attempt (connectionInProgress),
     /// so retries never overlap or supersede one; each failure waits longer, a connection resets it, a tap skips the wait.
     private(set) var reconnect: Task<Void, Never>?
     private var reconnectAttempt = 0
+    private var retryAfterAttempt = false, networkChangedDuringAttempt = false
+    private var connectionNotice: Task<Void, Never>?
+    private var connectionFailure: String?
+    /// Outbox rows that already went out again on the current connection: if it is lost too, they have failed.
+    private var resent = Set<String>()
     private let sleep: @Sendable (Duration) async throws -> Void
     private let notifications: DesktopNotifications?
+    private let networkMonitor: any AssistantNetworkPathMonitoring
 
     init(desktop: (any DesktopControl)? = nil, pairingController: DesktopPairingController? = nil, storeURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/依米/desktop", isDirectory: true),
         ownerSSH: DesktopOwnerSSH? = nil,
+        loginItem: DesktopLoginItem? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        networkMonitor: any AssistantNetworkPathMonitoring = NetworkPathMonitor(),
         ownerUnlockEnabled: Bool = false,
         authenticateOwner: @escaping @Sendable () async throws -> Void = { try await DesktopOwnerAuthentication.touchID() }) throws {
         let windowSharing = WindowSharing(); self.windowSharing = windowSharing
-        self.storeURL = storeURL; self.sleep = sleep; self.authenticateOwner = authenticateOwner
+        self.storeURL = storeURL; self.sleep = sleep; self.networkMonitor = networkMonitor; self.authenticateOwner = authenticateOwner; self.loginItem = loginItem ?? DesktopLoginItem()
+        let keyDirectory = storeURL.appendingPathComponent("secure-enclave-keys", isDirectory: true)
+        let makeSecureStorage: (String) -> DesktopSecureEnclaveKeyStorage = {
+            DesktopSecureEnclaveKeyStorage(deviceID: $0, directory: keyDirectory)
+        }
+        let makeSecureKeys: (String) -> AssistantPaymentKeys = {
+            AssistantPaymentKeys(deviceID: $0, storage: makeSecureStorage($0))
+        }
+        self.makeSecureStorage = makeSecureStorage
+        payment = DesktopPaymentModel(makeKeys: makeSecureKeys)
         self.desktop = try desktop ?? Desktop(store: storeURL, resources: Bundle.main.resourceURL!, windowSharing: windowSharing)
         composer = DesktopComposer(desktop: self.desktop)
         wechatPreview = try DesktopWeChatPreview(file: storeURL.appendingPathComponent("wechat-preview.json"))
@@ -124,6 +156,7 @@ import UserNotifications
         androidHost = desktop == nil ? DesktopAndroidHost() : nil
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification).sink { [weak self] _ in self?.ownerSSH?.shutdown() }.store(in: &bag)
         pairing = self.pairingController?.pairing
+        if pairing != nil { connectionLabel = "" }
         restoreConversation()
         YimiAvatarStore.shared.bind(pairing.map(CentralOwnerDataIdentity.pairing))
         YimiAvatarStore.shared.$loadedVersion.dropFirst().sink { [weak self] _ in Task { @MainActor in self?.acknowledgeLoadedAppearance() } }.store(in: &bag)
@@ -139,12 +172,11 @@ import UserNotifications
                 self?.syncOwnerSSH()
                 if value != nil { Task { await self?.connect() } }
             }.store(in: &bag)
-        modelSettings.signer = { [weak self] bytes, deviceID in
-            guard let self, let pairing = self.pairing, pairing.deviceID == deviceID else { throw ModelSettingsError.changed }
+        payment.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        modelSettings.signer = { bytes, deviceID in
             let context = try await DesktopModelSettingsIdentity.context(reason: "确认模型与密钥设置")
             defer { context.invalidate() }
-            guard self.pairing == pairing else { throw ModelSettingsError.changed }
-            return try AssistantPaymentKeys(deviceID: deviceID).sign(bytes, role: .modelSettings, context: context)
+            return try makeSecureKeys(deviceID).sign(bytes, role: .modelSettings, context: context)
         }
     }
     func activate() async {
@@ -154,7 +186,16 @@ import UserNotifications
         resumeRevocations()
         wechatPreview.activate { [weak self] in
             let reason = self?.call.isActive == true ? "通话中，结束后继续整理" : self?.pause.reasons.contains(.manual) == true ? "已手动暂停，恢复电脑操作后继续整理" : nil
-            return (self?.pairing, self?.connected == true, reason)
+            return (self?.pairing, self?.connected == true, self?.connectionLabel.isEmpty == false, reason)
+        }
+        if networkObservation == nil {
+            networkObservation = Task { [weak self, networkMonitor] in
+                for await path in networkMonitor.updates() where path.status == .satisfied {
+                    guard let self, !self.connected else { continue }
+                    if self.connectionInProgress { self.networkChangedDuringAttempt = true }
+                    else if self.reconnect != nil { await self.connect() }
+                }
+            }
         }
         if observation == nil {
             do { try androidHost?.activate() } catch { self.error = error.localizedDescription }
@@ -179,18 +220,26 @@ import UserNotifications
         pause = await desktop.pauseState()
         await refreshFolders(); await refreshActivity(); await connect()
     }
+    deinit { networkObservation?.cancel() }
     func connect() async {
+        guard !connectionInProgress else { return }
         reconnect?.cancel(); reconnect = nil
-        guard !connectionInProgress, !connected, let controller = pairingController, pairing != nil else { return }
+        guard !connected, let controller = pairingController, pairing != nil else { return }
         if let pairing {
             do { if try ownerSSH?.hasPendingRevocation(pairing) == true { await clearPairing(); return } }
             catch { self.error = DesktopUserFacingError.message(error); return }
         }
         let generation = UUID(); connectionID = generation; terminalHistoryGeneration = 0
         connectionInProgress = true
+        showConnectionFailureAfterDelay()
         defer {
             connectionInProgress = false
+            let networkChanged = networkChangedDuringAttempt; networkChangedDuringAttempt = false
             if connectionID != generation, pairing != nil, !connected { Task { [weak self] in await self?.connect() } }
+            else if networkChanged, pairing != nil, !connected {
+                retryAfterAttempt = false; Task { [weak self] in await self?.connect() }
+            }
+            else if retryAfterAttempt, pairing != nil, !connected { retryAfterAttempt = false; scheduleReconnect() }
         }
         await screenSharing?.stop()
         guard connectionID == generation else { return }
@@ -221,8 +270,34 @@ import UserNotifications
                 artc: AliyunARTCCallClient(preview: callPreview),
                 voiceIdentityAuth: "touch_id", authenticateVoiceIdentity: authenticateOwner,
                 careIdentity: { (CentralOwnerDataIdentity.pairing(pairing), pairing.deviceID) })
-            session = coordinator; transport = wire; snapshotRevision = 0
+            session = coordinator; transport = wire
             modelSettings.connect(coordinator)
+            payment.connect(coordinator, pairing: pairing, recipient: { [store = pairingController?.store] in
+                guard let store else { throw CentralTextError.unavailable }
+                return try store.loadOrCreateRecipientPrivateKey()
+            })
+            let (payments, continuation) = AsyncStream<AssistantPaymentEvent>.makeStream()
+            await coordinator.paymentChannel.setObserver { continuation.yield($0) }
+            guard connectionID == generation else { continuation.finish(); return }
+            paymentObservation = Task { [weak self] in
+                for await event in payments {
+                    guard let self, self.connectionID == generation else { return }
+                    self.payment.receive(event)
+                    switch event {
+                    case .attached: break
+                    case .detached, .failed: self.externalCheckouts = []
+                    case .output(let packet):
+                        if packet.unsupportedPaymentWireVersion != nil {
+                            self.externalCheckouts = []; self.error = "请更新依米后再使用付款"; continue
+                        }
+                        do {
+                            guard try packet.fields.value("operation", as: String.self) == "payment_cards" else { continue }
+                            let snapshot = try JSONDecoder().decode(CentralPaymentCards.self, from: packet.bytes)
+                            if snapshot.complete { self.externalCheckouts = snapshot.externalCheckouts }
+                        } catch { self.error = "付款信息未能读取，请重新连接" }
+                    }
+                }
+            }
             callEngine = DesktopCallEngine(coordinator: coordinator)
             screenSharing = DesktopScreenSharing(grant: windowSharing)
             let cache = storeURL.appendingPathComponent("conversation.json")
@@ -237,7 +312,19 @@ import UserNotifications
             guard connectionID == generation else { return }
         } catch {
             guard connectionID == generation else { return }
-            connected = false; connectionLabel = "未连接"; self.error = DesktopUserFacingError.message(error)
+            connected = false
+            switch error {
+            case let network as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut,
+                                                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(network.code):
+                break
+            case RealtimePublicControlAdapterError.transportFailure,
+                 RealtimePublicControlAdapterError.unexpectedHTTPStatus(500...599, _),
+                 AssistantSessionCoordinatorError.superseded:
+                break
+            default:
+                connectionFailure = DesktopUserFacingError.message(error)
+                if !connectionLabel.isEmpty { self.error = connectionFailure }
+            }
             await transitionDesktop(active: false).value
             guard connectionID == generation else { return }
             let failedWire = transport; transport = nil; failedWire?.finish()
@@ -250,13 +337,40 @@ import UserNotifications
     /// One pending retry at a time, on the shared AssistantReconnectBackoff (0.5–1 s doubling to 30 s, jittered).
     private func scheduleReconnect() {
         guard reconnect == nil else { return }
+        showConnectionFailureAfterDelay()
         let delay = AssistantReconnectBackoff.delay(attempt: reconnectAttempt); reconnectAttempt += 1
         reconnect = Task { [weak self, sleep] in
             do { try await sleep(delay) } catch { return }
             guard let self, !Task.isCancelled else { return }
             reconnect = nil
+            if connectionInProgress { retryAfterAttempt = true; return }
             await connect()
         }
+    }
+    private func showConnectionFailureAfterDelay() {
+        guard pairing != nil, connectionNotice == nil else { return }
+        connectionLabel = ""
+        connectionNotice = Task { [weak self, sleep] in
+            do { try await sleep(.seconds(60)) } catch { return }
+            guard let self, !connected, pairing != nil else { return }
+            connectionLabel = "依米正在恢复连接，请稍等"
+            if let connectionFailure { error = connectionFailure }
+        }
+    }
+    private func reportConnectionError(_ error: Error, generation: UUID) async {
+        if let failure = error as? CentralTextError, case .unavailable = failure, pairing != nil {
+            let state = await session?.snapshot()
+            guard connectionID == generation else { return }
+            if state != .active(encryptionActive: true) {
+                connectionFailure = DesktopUserFacingError.message(error)
+                if !connected {
+                    showConnectionFailureAfterDelay()
+                    if !connectionLabel.isEmpty { self.error = connectionFailure }
+                }
+                return
+            }
+        }
+        if connectionID == generation { self.error = DesktopUserFacingError.message(error) }
     }
     func accept(_ snapshot: AssistantSessionSnapshot) async {
         let generation = connectionID
@@ -267,31 +381,52 @@ import UserNotifications
             // Only a new connection clears the error: any later snapshot (a microphone settling) must not wipe one.
             if attach { error = nil }
             reconnect?.cancel(); reconnect = nil; reconnectAttempt = 0
-            connected = true; connectionLabel = "已连接 · " + (pairing.flatMap { URL(string: $0.origin)?.host } ?? "")
+            retryAfterAttempt = false; connectionNotice?.cancel(); connectionNotice = nil; connectionFailure = nil
+            if !connected { connected = true }
+            let label = "已连接 · " + (pairing.flatMap { URL(string: $0.origin)?.host } ?? "")
+            if connectionLabel != label { connectionLabel = label }
+            let pending = outbox
+            if attach, !pending.isEmpty, let session {
+                resent = Set(pending.map { $0.id })
+                Task { for (_, prompt) in pending where connectionID == generation { await submit(prompt, session: session) } }
+            }
             return
         }
-        connected = false; desktopReady = false; connectionLabel = "未连接"
+        if connected { connected = false }
+        if desktopReady { desktopReady = false }
+        showConnectionFailureAfterDelay()
         if case .failed(let code) = snapshot.state {
             transport?.finish()
             await transitionDesktop(active: false).value
             guard connectionID == generation, snapshot.revision == snapshotRevision else { return }
-            error = code == "realtime_pairing_revoked" ? "这台电脑已解除配对" : "连接已中断，请重新连接。"
+            if code == "realtime_pairing_revoked" { error = "这台电脑已解除配对" }
             if code == "realtime_pairing_revoked" { await clearPairing() }
         }
         if snapshot.state.needsFreshConnection { scheduleReconnect() }
     }
-    /// Every connection starts a new source session: Core's request state never crosses it. A send still waiting in
-    /// the old session has an unknown outcome; its row says so and a retry sends the text as a new request. The
-    /// server timeline, not this client, is the delivery authority.
+    /// Every connection starts a new source session: Core's request state never crosses it. A typed row the server
+    /// never acknowledged stays in the outbox and goes out again, identical, once the next connection is active; one that
+    /// already went out again on the lost connection has failed. A spoken row's outcome is unknown and its row says so.
     func beginCentralSession() {
+        for (id, _) in outbox where resent.contains(id) { setDelivery(id, .failed) }
+        resent = []
+        paymentObservation?.cancel(); paymentObservation = nil; externalCheckouts = []; payment.receive(.detached)
         central = AssistantCentralTextConsumer(); activities = []; lastVoicePhase = nil; autoSend = false
         voiceConfirmations = []; confirmingVoice = []; voiceConfirmationError = nil
         voiceEnrollment = CentralVoiceEnrollment()
         callEngine = nil; callSnapshot = nil; call = CentralCall(); callPreview.update(.cleared)
         settleOrphanedSends(Set(timeline.map(\.id)))
     }
+    /// Typed rows the server has not acknowledged, oldest first. The gateway deduplicates a resend by its event ID.
+    var outbox: [(id: String, prompt: AssistantPromptEnvelope)] {
+        timeline.compactMap { item in
+            guard item.via == "text", item.delivery == .sending, item.queued != true, let prompt = outgoing[item.id] else { return nil }
+            return (item.id, prompt)
+        }
+    }
     private func settleOrphanedSends(_ ids: Set<String>) {
-        for var item in timeline where ids.contains(item.id) && item.delivery == .sending {
+        let queued = Set(outbox.map { $0.id })
+        for var item in timeline where ids.contains(item.id) && item.delivery == .sending && !queued.contains(item.id) {
             item.delivery = .unconfirmed; conversation.timeline.upsert(item)
         }
         timeline = conversation.timeline.chatItems
@@ -361,10 +496,10 @@ import UserNotifications
             central.discardProductHistory()
         }
         if state.avatarReceived { YimiAvatarStore.shared.accept(state.avatar, ownerIdentity: state.ownerIdentity, eventID: state.avatarEventID, profileVersion: state.avatarVersion) }
-        terminals = state.terminals; confirmations = state.confirmations
+        if terminals != state.terminals { terminals = state.terminals }
         // This model owns its local rows; the coordinator only echoes the cache it was handed at connect, so its copies
         // restore a launch and never overwrite (or bring back) rows changed here since.
-        let mine = timeline.filter { $0.seq == nil || $0.delivery != nil }
+        let mine = conversation.timeline.items.filter { $0.seq == nil || $0.delivery != nil }
         let local = mine.isEmpty ? state.timeline.items.filter { $0.seq == nil } : mine
         acknowledgeLoadedAppearance()
         var merged = conversation.timeline
@@ -380,10 +515,20 @@ import UserNotifications
             lastTerminalReceiptID = receipt.control_id
             error = receipt.ok ? nil : DesktopUserFacingError.code(receipt.error_code)
         }
-        let generation = connectionID
+        refreshConfirmationPresentation()
+    }
+    private func refreshConfirmationPresentation() {
+        let local = voiceConfirmations.map { item in
+            CentralPendingConfirmation(confirmation_id: item.id, kind: item.isNativeApproval ? "native_approval" : "voice",
+                text: item.text, expires_in_ms: max(0, Int(item.deadline.timeIntervalSinceNow * 1000)), answer_on: "mac")
+        }
+        let localIDs = Set(local.map(\.id))
+        let remote = conversation.confirmations.filter { !localIDs.contains($0.id) }
+        if confirmations != remote { confirmations = remote }
+        let pending = remote + local, generation = connectionID
         Task {
             guard connectionID == generation else { return }
-            do { try await notifications?.confirmations(state.confirmations) }
+            do { try await notifications?.confirmations(pending) }
             catch { self.error = DesktopUserFacingError.message(error) }
         }
     }
@@ -391,16 +536,14 @@ import UserNotifications
         confirmingVoice.contains(id) || central.ownerVoice.confirming[id] != nil
     }
     func confirmVoice(_ id: String, choice: CentralVoiceConfirmationChoice? = nil) async {
-        guard canConfirmVoice, connected, !voiceConfirmationPending(id), let session,
-              central.ownerVoice.confirmable(id) != nil else { return }
+        guard !voiceConfirmationPending(id), let session else { return }
         let generation = connectionID
         confirmingVoice.insert(id); voiceConfirmationError = nil
         defer { if connectionID == generation { confirmingVoice.remove(id) } }
         do { try await session.confirmVoice(id, choice: choice) }
         catch {
             guard connectionID == generation else { return }
-            voiceConfirmationError = error is CentralVoiceprintFailure ? DesktopUserFacingError.message(error)
-                : "没能完成确认。请重试，或在已配对的手机上打字告诉她。"
+            voiceConfirmationError = DesktopUserFacingError.message(error)
         }
     }
     /// The conversation cache is this model's own durable copy: a launch restores it before anything can save over it
@@ -416,7 +559,7 @@ import UserNotifications
             conversation = restored; timeline = restored.timeline.chatItems
         } catch { self.error = DesktopUserFacingError.message(error) }
     }
-    @discardableResult private func persistConversation() -> Task<Bool, Never> {
+    @discardableResult func persistConversation() -> Task<Bool, Never> {
         cacheVersion &+= 1
         let snapshot = conversation, version = cacheVersion, url = storeURL.appendingPathComponent("conversation.json")
         return Task {
@@ -435,25 +578,39 @@ import UserNotifications
     func accept(_ consumer: AssistantCentralTextConsumer) async {
         let generation = connectionID
         guard consumer.revision >= central.revision else { return }
+        let previousError = central.ownerVoice.confirmationError
         central = consumer
-        voiceConfirmations = canConfirmVoice ? consumer.ownerVoice.confirmations : []
-        if let code = consumer.ownerVoice.confirmationError { voiceConfirmationError = DesktopUserFacingError.code(code) }
-        voiceEnrollment = consumer.ownerVoice.enrollment
-        call = consumer.call
+        let confirmations = consumer.ownerVoice.confirmations.filter { $0.isNativeApproval || canConfirmVoice }
+        if voiceConfirmations != confirmations { voiceConfirmations = confirmations }
+        refreshConfirmationPresentation()
+        // Follows the shared refusal only when it changes; a local send failure (confirmVoice) outlives unchanged snapshots.
+        if consumer.ownerVoice.confirmationError != previousError { voiceConfirmationError = consumer.ownerVoice.confirmationError.map { DesktopUserFacingError.code($0) } }
+        if voiceEnrollment != consumer.ownerVoice.enrollment { voiceEnrollment = consumer.ownerVoice.enrollment }
+        if call != consumer.call { call = consumer.call }
+        if consumer.call.activeMicrophoneMode != nil {
+            let before = conversation.timeline.revision
+            conversation.timeline.accept(consumer.call, ownerIdentity: consumer.ownerPairingIdentity)
+            if conversation.timeline.revision != before {
+                timeline = conversation.timeline.chatItems; persistConversation()
+            }
+        }
         updateDeliveries(consumer)
-        errands = consumer.errands
-        activities = consumer.activities.cards
+        if errands != consumer.errands { errands = consumer.errands }
+        if activities != consumer.activities.cards { activities = consumer.activities.cards }
         if let presentation = consumer.presentation,
            let key = try? presentation.packet.fields.value("processed_event_id", as: String.self) {
             let id = "her-" + key, text = QwenHandoff.split(presentation.text).display
             if !text.isEmpty {
-                var item = timeline.first { $0.id == id } ?? YimiItem(id: id, kind: .her, text: text, date: Date())
-                item.text = text; item.privacy = presentation.privacy ?? item.privacy
-                conversation.timeline.upsert(item); timeline = conversation.timeline.chatItems
-                persistConversation()
+                let previous = timeline.first { $0.id == id }
+                var item = previous ?? YimiItem(id: id, kind: .her, text: text, date: Date())
+                item.followLiveReply(text: text, privacy: presentation.privacy)
+                if previous != item {
+                    conversation.timeline.upsert(item); timeline = conversation.timeline.chatItems
+                    persistConversation()
+                }
                 if presentation.isFinal {
                     unacknowledged[id] = presentation
-                    if shownTexts[id] == text { await shown(item) }
+                    if shownTexts[id] == item.text { await shown(item) }
                 }
             }
             if presentation.isFinal, consumer.isLocallySubmitted,
@@ -463,7 +620,7 @@ import UserNotifications
         }
         guard connectionID == generation else { return }
         let turn = consumer.voiceTurn
-        listeningText = turn.preview
+        if listeningText != turn.preview { listeningText = turn.preview }
         guard turn.phase != lastVoicePhase else { return }; lastVoicePhase = turn.phase
         // A failed window before any send has no chat row; a sent turn's outcome is on its row (updateDeliveries).
         if let outcome = turn.unsentOutcome { autoSend = false; voiceFeedback = outcome }
@@ -511,28 +668,6 @@ import UserNotifications
         timeline = conversation.timeline.chatItems
         return true
     }
-    /// Core's submissionDelivery is the one delivery authority for this session's rows.
-    private func updateDeliveries(_ consumer: AssistantCentralTextConsumer) {
-        let before = timeline
-        for (id, prompt) in outgoing {
-            guard let delivery = consumer.submissionDelivery(eventID: prompt.promptID) else { continue }
-            guard var item = timeline.first(where: { $0.id == id }) else { continue }
-            let before = item
-            item.setSubmissionDelivery(delivery, processedID: consumer.submissionProcessedID(eventID: prompt.promptID))
-            conversation.timeline.upsert(item); timeline = conversation.timeline.chatItems
-            if delivery == .accepted { outgoing[id] = nil }
-            guard item != before, consumer.voiceTurn.eventID == prompt.promptID else { continue }
-            switch delivery {
-            case .accepted: voiceFeedback = "已发给依米"
-            case .rejected: voiceFeedback = Self.voiceNotSent
-            case .unconfirmed: voiceFeedback = Self.voiceUnconfirmed
-            case .queued: voiceFeedback = "排队中 · 她处理完上一句就发"
-            case .pending: break
-            }
-        }
-        conversation.timeline.settleTypedSends(consumer); timeline = conversation.timeline.chatItems
-        if timeline != before { persistConversation() }
-    }
     private func failUnsubmitted(_ prompt: AssistantPromptEnvelope) {
         guard let id = outgoing.first(where: { $0.value.promptID == prompt.promptID })?.key else { return }
         // Once Core owns a packet, its delivery state decides the row, even if the caller throws later.
@@ -568,37 +703,44 @@ import UserNotifications
                 await submit(replacement, session: session)
             }
             _ = await acceptCurrentSnapshot(from: session, generation: generation)
-        } catch { if connectionID == generation { self.error = DesktopUserFacingError.message(error) } }
+        } catch { await reportConnectionError(error, generation: generation) }
     }
     func shown(_ item: YimiItem) async {
         let generation = connectionID
         shownTexts[item.id] = item.text
         guard NSApp?.isActive == true, NSApp?.keyWindow?.title == "依米",
-              let presentation = unacknowledged[item.id], item.text == QwenHandoff.split(presentation.text).display,
+              let presentation = unacknowledged[item.id], item.showsFinalReply(QwenHandoff.split(presentation.text).display),
               await persistConversation().value, connectionID == generation,
               conversation.timeline.item(id: item.id)?.text == item.text, let session else { return }
         do {
             let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             try await session.centralTextConsumed(presentation, observedAt: formatter.string(from: Date()))
             unacknowledged[item.id] = nil
-        } catch { self.error = DesktopUserFacingError.message(error) }
+        } catch { await reportConnectionError(error, generation: generation) }
     }
     func shownTimeline() async { for item in timeline where shownTexts[item.id] == item.text { await shown(item) } }
     func send() async {
         guard !sending else { return }
         let text = composer.text.trimmingCharacters(in: .whitespacesAndNewlines), attachments = composer.prepare()
         guard !text.isEmpty || !attachments.isEmpty else { return }
+        chatWindow.showLatest()
         sending = true; defer { sending = false }
         let prompt = AssistantPromptEnvelope(promptID: RealtimeUUIDv7.make(), text: text.isEmpty ? "请处理这些文件。" : text, attachments: attachments)
         addOutgoing(prompt)
         composer.submitted(text: composer.text, files: Set(composer.files.map(\.id)))
+        if !connected, pairing != nil { return }
         guard let session else { failUnsubmitted(prompt); return }
         await submit(prompt, session: session)
     }
     private func submit(_ prompt: AssistantPromptEnvelope, session: AssistantSessionCoordinator) async {
         let generation = connectionID
         do {
-            try await session.submitPrompt(prompt)
+            // The row's capture time travels with its event ID, so every send of it is the same event to the gateway.
+            let row = timeline.first { $0.submissionEventID == prompt.promptID && $0.kind == .me }
+            try await session.submitPrompt(prompt, retained: pairing.flatMap { pairing in row.map {
+                AssistantRetainedPrompt(identity: CentralOwnerDataIdentity.pairing(pairing), eventID: prompt.promptID,
+                    capturedAt: ISO8601.utc.string(from: $0.date), text: prompt.text, location: nil)
+            } })
             guard connectionID == generation else { return }
             error = nil
         } catch {
@@ -644,7 +786,13 @@ import UserNotifications
         listening = false; autoSend = false; voiceFeedback = "已取消"
         do { _ = try await session?.releaseVoiceTurn(press, cancel: true) } catch { if connectionID == generation { self.error = DesktopUserFacingError.message(error) } }
     }
-    private func syncOwnerSSH() { ownerSSH?.update(pairing: pairing, paused: pause.paused) { [weak self] in self?.error = $0 } }
+    private func syncOwnerSSH() {
+        ownerSSH?.update(pairing: pairing, paused: pause.paused) { [weak self] message in
+            guard let self else { return }
+            if let message { error = message } else if error == ownerSSHError { error = nil }
+            ownerSSHError = message
+        }
+    }
     func togglePause() async { if (await desktop.pauseState()).paused { await desktop.resume(.manual) } else { ownerSSH?.shutdown(); await desktop.pause(.manual) } }
     var chatEntries: [DesktopChatEntry] {
         let shown = chatWindow.rows(timeline)
@@ -660,13 +808,21 @@ import UserNotifications
             entries.insert(file, at: index)
         }
         let layout = YimiActivityLayout(items: timeline, activities: activities, consumer: central)
+        let unanchored = Dictionary(uniqueKeysWithValues: layout.under.flatMap { id, cards in
+            cards.filter { layout.anchor(for: $0) == nil }.map { ($0.id, id) }
+        })
+        var leading = 0
         for activity in activities {
             let collapsed = activity.collapsed(replyProcessedIDs: layout.replyProcessedIDs)
             let entry = DesktopChatEntry.activity(activity, collapsed: collapsed)
-            if let anchor = layout.anchor(for: activity) {
+            if let anchor = layout.anchor(for: activity) ?? unanchored[activity.id] {
                 // An activity anchored above the window is older history and stays hidden with it.
-                if let index = entries.firstIndex(where: { $0.contains(itemID: anchor) }) { entries.insert(entry, at: index + 1) }
-            } else { entries.append(entry) }
+                if let index = entries.firstIndex(where: { $0.contains(itemID: anchor) }) {
+                    var after = index + 1
+                    while after < entries.count, case .activity = entries[after] { after += 1 }
+                    entries.insert(entry, at: after)
+                }
+            } else if floor == nil { entries.insert(entry, at: leading); leading += 1 }
         }
         return entries
     }
@@ -760,6 +916,9 @@ import UserNotifications
         try await androidHost?.shutdown()
     }
     private func clearPairing() async {
+        connectionNotice?.cancel(); connectionNotice = nil; connectionFailure = nil; retryAfterAttempt = false
+        resent = []; sending = false
+        paymentObservation?.cancel(); paymentObservation = nil; externalCheckouts = []; payment.receive(.detached)
         wechatPreview.stop(); ownerSSH?.shutdown()
         let clearing = UUID(); connectionID = clearing
         reconnect?.cancel(); reconnect = nil; reconnectAttempt = 0

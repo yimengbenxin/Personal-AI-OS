@@ -97,6 +97,7 @@ export class AssistantVoiceLearner {
     } catch (error) {this.onError(error);}
   }
   async close(): Promise<void> {this.closed = true; await this.active;}
+  async settled(): Promise<void> {await this.active;}
   private learn(voice: string, sample_rate: number, pcm: Int16Array): void {
     const last = this.learned.get(voice);
     if (this.closed || this.active || last !== undefined && this.now() - last < this.policy.interval_ms) return;

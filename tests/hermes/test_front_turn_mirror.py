@@ -23,8 +23,12 @@ def bridge():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("assistant", ["好，你刚吃了面条。", "这是完整的长篇讲解。" * 8000], ids=["ordinary", "long_form"])
-async def test_front_mirror_survives_restart_is_native_readable_and_does_not_touch_active_brain(tmp_path, assistant):
+@pytest.mark.parametrize("user,assistant,heard", [
+    ("记住我刚吃了面条。", "好，你刚吃了面条。", None),
+    ("记住我刚吃了面条。", "这是完整的长篇讲解。" * 8000, None),
+    ("", "", "unknown"),
+], ids=["ordinary", "long_form", "unknown_interruption"])
+async def test_front_mirror_survives_restart_is_native_readable_and_does_not_touch_active_brain(tmp_path, user, assistant, heard):
     module = bridge()
     db = SessionDB(tmp_path / 'state.db')
     db.create_session('conversation', 'api_server')
@@ -37,18 +41,18 @@ async def test_front_mirror_survives_restart_is_native_readable_and_does_not_tou
         import {PosixStorage} from './01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
         import {UnifiedIngress} from './01-product-half-finished/backend/services/personal-aios-integration/src/ingress.ts';
         import {readFileSync} from 'node:fs';
-        const {directory,assistant}=JSON.parse(readFileSync(0,'utf8')),storage=new PosixStorage(directory);
+        const {directory,user,assistant,heard}=JSON.parse(readFileSync(0,'utf8')),storage=new PosixStorage(directory);
         try {
             const d=await new UnifiedIngress(new RawArchive(storage,1048576)).accept({
                 schema_version:'paios.event.v1',event_id:'front-event',device_id:'phone',device_type:'phone',
                 captured_at:'2026-10-17T12:00:00.000Z',source:{channel:'voice_front'},media_type:'app_event',
                 mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify({
-                    kind:'voice_turn',user:'记住我刚吃了面条。',assistant,speaker:'owner'}))},
+                    kind:'voice_turn',user,assistant,...(heard?{assistant_heard:heard}:{}),speaker:'owner'}))},
                 {principal_id:'owner',device_id:'phone',device_type:'phone',consent_ref:'fixture',
                  channel:'voice_front',submission:'owner_call_turn'});
             console.log(JSON.stringify(d));
         } finally {await storage.close();}
-    """], input=json.dumps({'directory': str(tmp_path / 'ingress'), 'assistant': assistant}),
+    """], input=json.dumps({'directory': str(tmp_path / 'ingress'), 'user': user, 'assistant': assistant, 'heard': heard}),
         text=True, capture_output=True, cwd=root, env=os.environ, timeout=15)
     assert processed.returncode == 0, processed.stderr
     d = json.loads(processed.stdout)
@@ -102,7 +106,8 @@ async def test_front_mirror_survives_restart_is_native_readable_and_does_not_tou
             env=os.environ,  # the caller's NODE_OPTIONS resolver, never a private workspace path
             timeout=15)
         assert project.returncode == 0, project.stderr
-        assert json.loads(project.stdout) == [['主人', d['content']['app_event']['user']], ['依米', d['content']['app_event']['assistant']]]
+        expected = [['依米', '（回复被打断，实际听到的内容未知）']] if heard else [['主人', user], ['依米', assistant]]
+        assert json.loads(project.stdout) == expected
 
     finally:
         db.close()

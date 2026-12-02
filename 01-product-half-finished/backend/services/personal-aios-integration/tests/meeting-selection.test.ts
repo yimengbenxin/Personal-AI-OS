@@ -7,8 +7,23 @@ import {meetingFixture} from './meeting-fixture.ts';
 import {MeetingObservations} from '../src/meeting/observations.ts';
 import {MeetingRuntime} from '../src/meeting/runtime.ts';
 import {CameraCapturePolicies} from '../src/visual/store.ts';
+import {meetingCapture} from '../src/visual/capture-purpose.ts';
 import {canonical,digest} from '../src/contracts.ts';
 import {GLASSES_CAPABILITIES,type RegisteredDevice} from '../src/source-authority.ts';
+
+test('capture purpose binds the owner, glasses and capture time to the actual meeting scope',async t=>{
+  const f=await scopeFixture(t),meeting=new MeetingObservations(f.storage,f.authority,f.now);
+  for(const device of ['mac:demo','glasses:demo'])meeting.evidence('owner',device);
+  const started=f.now();await meeting.open({...f.input,glasses_device_id:'glasses:demo'});
+  const capture=(principal:string,device:string,at:number)=>meetingCapture(meeting,principal,device,new Date(at).toISOString());
+  assert.equal((await capture('owner','glasses:demo',started))?.id,f.input.id);
+  assert.equal(await capture('foreign','glasses:demo',started),undefined);
+  assert.equal(await capture('owner','mac:demo',started),undefined);
+  assert.equal(await capture('owner','glasses:demo',started-1),undefined);
+  f.advance(10);await meeting.endDevice('owner','glasses:demo','explicit');
+  assert.equal((await capture('owner','glasses:demo',started+9))?.id,f.input.id);
+  assert.equal(await capture('owner','glasses:demo',f.now()),undefined);
+});
 
 test('two concurrent Mac selections leave exactly one durable active meeting',async t=>{
   const f=await scopeFixture(t),meeting=new MeetingObservations(f.storage,f.authority,f.now);
@@ -53,6 +68,21 @@ test('restart reconciles preexisting multiple active sources with a deterministi
   assert.equal((await f.authority.store.session('owner','scope:b'))?.state,'active');
   assert.equal((await f.authority.store.session('owner','meeting:orphan'))?.state,'ended');
   await assert.rejects(meeting.guard('owner','scope:a'),/SESSION_ENDED/);await meeting.guard('owner','scope:b');
+});
+
+test('meeting reads accept the platform execution identity and reject unknown context fields',async t=>{
+  const f=await meetingFixture(t),runtime=new MeetingRuntime({storage:f.storage,scopes:f.authority,observations:f.observations,
+    capturePolicies:new CameraCapturePolicies(f.storage,f.now),archive:{} as any,connected:async()=>[],ownerFile:async()=>{throw Error('unused');},
+    authorize:async()=> 'owner',capture:async()=>{},vision:f.ports.vision,discuss:async()=>{},processed:async()=>{throw Error('unused');},cancel:async()=>{}});
+  runtime.attach(f.ports.invoke);t.after(async()=>{await runtime.session.close();await f.service.close();});
+  const context={...f.context,principal_id:'owner',profile:'default',child_id:'child',task_id:'task',tool_name:'read_deck',
+    lineage:['child'],source_lineage:[{processed_event_id:'processed:request',raw_ref:'l5:request'}],hook_call:{id:'hook'},native_call:{id:'call'}};
+  const call={method:'invoke',tool:'read_deck',args:{target_id:f.target.target_id,context}};
+  const result=await runtime.call(call);
+  assert.ok('structuredContent' in result);
+  assert.equal(result.structuredContent.status.state,'succeeded');
+  assert.ok(result.structuredContent.content.some(row=>row.key==='snapshot_ref'));
+  await assert.rejects(runtime.call({...call,args:{...call.args,context:{...context,unknown_field:true}}}),/MEETING_INPUT_INVALID/);
 });
 
 test('the real selection path fences workspace, target and capture publication with the principal switch',async t=>{

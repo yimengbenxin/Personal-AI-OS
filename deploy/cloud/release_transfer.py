@@ -19,6 +19,7 @@ from pathlib import Path
 import pwd
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -43,10 +44,9 @@ def present(image):
     return found.returncode == 0 and found.stdout.strip() == image
 
 
-def delta(base_tar, candidate_tar, output):
-    """Write the candidate's OCI archive minus every blob the base archive already holds; returns reused bytes."""
-    with tarfile.open(base_tar) as base, tarfile.open(candidate_tar) as source:
-        available = set(base.getnames())
+def _delta(candidate_tar, output, available):
+    with tarfile.open(candidate_tar) as source:
+        available = set(available)
         members = source.getmembers()
         blobs = [m for m in members if m.name.startswith('blobs/sha256/') and m.isfile()]
         if not blobs:
@@ -61,6 +61,20 @@ def delta(base_tar, candidate_tar, output):
                 if not member.name.startswith('blobs/sha256/') or member.name not in available:
                     archive.addfile(member, source.extractfile(member) if member.isfile() else None)
     return meta['reused_bytes']
+
+
+def delta(candidate_tar, output, guard, available):
+    """Write the OCI layer delta under the same disk guard used to save its inputs."""
+    output = output.resolve()
+    log = output.with_suffix('.delta.log')
+    command = [sys.executable, '-c',
+               'import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
+               'import release_transfer; print(release_transfer._delta(Path(sys.argv[2]), Path(sys.argv[3]), json.loads(sys.argv[4])))',
+               str(Path(__file__).resolve().parent), str(candidate_tar.resolve()), str(output), json.dumps(available)]
+    release_build.guarded(command, output.parent, release_build.clean_env(), log, guard)
+    reused = int(log.read_text().strip())
+    log.unlink()
+    return reused
 
 
 def merge(base_tar, delta_tar, stream):
@@ -95,17 +109,18 @@ def export(config, release, result, summary):
         raise ValueError('PRESERVE_EXISTING_PACKAGE: ' + request_id)
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True, mode=0o750)
-    base_images = sorted(set(production['images'].values()))
+    base_images = sorted(set(production['service_images'].values()))
     if missing := [image for image in base_images if not present(image)]:
         raise ValueError('TRANSFER_BASE_MISSING: ' + ', '.join(missing))
     guard = config.get('disk_guard_bytes', 4_000_000_000)
     scratch = Path(config.get('transfer_scratch', exchange.parent / 'transfer-scratch'))
     scratch.mkdir(mode=0o700, exist_ok=True)
+    with tarfile.open(exchange / production['sync']['files'][0]) as archive:
+        available = [name for name in archive.getnames() if name.startswith('blobs/sha256/')]
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         work = Path(directory)
-        save(base_images, work / 'base.tar', guard)
         save([build['images'][role]['tag'] for role in ROLES], work / 'new.tar', guard)
-        reused = delta(work / 'base.tar', work / 'new.tar', partial / 'delta.tar')
+        reused = delta(work / 'new.tar', partial / 'delta.tar', guard, available)
     release_source.git(config['repo'], 'bundle', 'create', str(partial / 'source.bundle'),
                        'refs/paios/candidates/' + request_id, '^' + result['base'])
     shutil.copyfile(release / '.release/accepted.json', partial / 'accepted.json')

@@ -7,20 +7,16 @@ private enum YimiPaymentEnableMethod: String, Identifiable {
 
 struct YimiPaymentSettingsView: View {
     @ObservedObject var payment: YimiPaymentModel
-    var ownerOverride: YimiOwnerOverrideModel? = nil
     var onVoice: (() -> Void)? = nil
     @State private var enabling: YimiPaymentEnableMethod?
-    @State private var disablingVoice = false
-    @State private var forgettingGlasses = false
 
     var body: some View {
         List {
-            if let ownerOverride { YimiOwnerOverrideSection(model: ownerOverride) }
             if let settings = payment.settings {
                 summary(settings)
                 Section {
                     Toggle(isOn: Binding(get: { settings.voice_enabled }, set: { value in
-                        if value { enabling = .voice } else { disablingVoice = true }
+                        if value { enabling = .voice } else { Task { await payment.change(["kind": "voice", "enabled": false]) } }
                     })) {
                         settingLabel("声纹支付", "你发起这件事 + 说「付吧」，两句都认出是你才付")
                     }.disabled(!payment.available || (!settings.voice_enabled && payment.busy) || (!settings.voice_enabled && !settings.prerequisites.voice.isEmpty))
@@ -50,7 +46,7 @@ struct YimiPaymentSettingsView: View {
                     }
                     HStack { Text("眼镜上的声音"); Spacer(); Text(settings.voiceprint.glasses ? "已录入" : "未录入").foregroundStyle(Yimi.ink2) }
                     if settings.voiceprint.glasses {
-                        Button("忘记眼镜上的声音", role: .destructive) { forgettingGlasses = true }.disabled(payment.busy || !payment.available)
+                        Button("忘记眼镜上的声音", role: .destructive) { Task { await payment.forgetGlassesVoice() } }.disabled(payment.busy || !payment.available)
                     }
                     NavigationLink("付款记录") { YimiPaymentRecordsView(payment: payment) }
                 }
@@ -78,14 +74,6 @@ struct YimiPaymentSettingsView: View {
                 YimiPaymentEnableSheet(payment: payment, method: method, settings: settings)
             }
         }
-        .confirmationDialog("关闭声纹支付？", isPresented: $disablingVoice, titleVisibility: .visible) {
-            Button("关闭声纹支付", role: .destructive) { Task { await payment.change(["kind": "voice", "enabled": false]) } }
-            Button("保持开启", role: .cancel) {}
-        } message: { Text("免密支付也会一起关闭。之后每一笔都要你点「付款」。") }
-        .confirmationDialog("忘记眼镜上的声音？", isPresented: $forgettingGlasses, titleVisibility: .visible) {
-            Button("用 Face ID 忘记", role: .destructive) { Task { await payment.forgetGlassesVoice() } }
-            Button("取消", role: .cancel) {}
-        } message: { Text("眼镜要重新录入才能用声音付款。如果没有其他有效声纹，声纹支付和免密支付也会关闭。") }
     }
 
     private func summary(_ settings: CentralPaymentSettings) -> some View {
@@ -162,15 +150,13 @@ private struct YimiPaymentEnableSheet: View {
 
 struct YimiPaymentLockSettingsView: View {
     @ObservedObject var payment: YimiPaymentModel
-    @State private var disabling: LockKind?
-    private enum LockKind: String, Identifiable { case phone, glasses; var id: String { rawValue } }
     var body: some View {
         List {
             if let settings = payment.settings {
                 Section {
                     Toggle(isOn: Binding(get: { settings.locks.phone.enabled }, set: { value in
                         if value { Task { await payment.change(["kind": "phone_lock", "enabled": true, "relock_s": settings.locks.phone.relock_s]) } }
-                        else { disabling = .phone }
+                        else { Task { await payment.change(["kind": "phone_lock", "enabled": false]) } }
                     })) { VStack(alignment: .leading, spacing: 4) { Text("进入依米需要验证"); Text("Face ID，不行就用设备密码").font(.caption).foregroundStyle(Yimi.ink2) } }
                     .disabled(payment.busy || !payment.available)
                     if settings.locks.phone.enabled {
@@ -187,7 +173,7 @@ struct YimiPaymentLockSettingsView: View {
                     if let deviceID = settings.locks.glasses.device_id, settings.locks.glasses.paired {
                         Toggle(isOn: Binding(get: { settings.locks.glasses.enabled }, set: { value in
                             if value { Task { await payment.change(["kind": "glasses_lock", "device_id": deviceID, "enabled": true]) } }
-                            else { disabling = .glasses }
+                            else { Task { await payment.change(["kind": "glasses_lock", "device_id": deviceID, "enabled": false]) } }
                         })) { Text("戴上后在手机确认解锁") }.disabled(payment.busy || !payment.available)
                         LabeledContent("当前状态", value: settings.locks.glasses.unlocked ? "已解锁" : "已锁定")
                     } else { Text("先配对眼镜，再开启眼镜锁").foregroundStyle(Yimi.ink2) }
@@ -199,15 +185,6 @@ struct YimiPaymentLockSettingsView: View {
             }
             if let error = payment.error { Text(error).foregroundStyle(Yimi.danger) }
         }.navigationTitle("进入依米的锁").navigationBarTitleDisplayMode(.inline).tint(Yimi.klein)
-            .confirmationDialog("关闭这把锁？", isPresented: Binding(get: { disabling != nil }, set: { if !$0 { disabling = nil } }), titleVisibility: .visible) {
-                Button("用 Face ID 关闭", role: .destructive) {
-                    guard let kind = disabling, let settings = payment.settings else { return }
-                    disabling = nil
-                    if kind == .phone { Task { await payment.change(["kind": "phone_lock", "enabled": false]) } }
-                    else if let id = settings.locks.glasses.device_id { Task { await payment.change(["kind": "glasses_lock", "device_id": id, "enabled": false]) } }
-                }
-                Button("保持开启", role: .cancel) { disabling = nil }
-            } message: { Text("声纹支付和免密支付也会关闭。重新开启后，需要你另外开启付款方式。") }
     }
 }
 
@@ -317,7 +294,6 @@ struct YimiPaymentDetailSheet: View {
 struct YimiPaymentRecordDetailView: View {
     @ObservedObject var payment: YimiPaymentModel
     let paymentID: String
-    @State private var disputing = false
     var body: some View {
         List {
             if let record = payment.record, record.payment.payment_id == paymentID {
@@ -351,16 +327,12 @@ struct YimiPaymentRecordDetailView: View {
                     }
                 }
                 Section {
-                    Button("这不是我付的", role: .destructive) { disputing = true }.disabled(!payment.available)
+                    Button("这不是我付的", role: .destructive) { Task { await payment.dispute(paymentID) } }.disabled(!payment.available)
                 } footer: { Text("立即关闭声纹支付和免密支付，保留这笔记录。请同时去平台核对订单；这不会自动退款。") }
             } else if payment.loadingRecord { ProgressView("正在读取这笔付款") }
             if let error = payment.error { Section { Text(error).foregroundStyle(Yimi.danger) } }
         }.navigationTitle("这笔付款").navigationBarTitleDisplayMode(.inline).tint(Yimi.klein)
             .task(id: paymentID) { await payment.loadRecord(paymentID) }
-            .confirmationDialog("这笔付款不是你授权的？", isPresented: $disputing, titleVisibility: .visible) {
-                Button("关闭声纹支付和免密支付", role: .destructive) { Task { await payment.dispute(paymentID) } }
-                Button("取消", role: .cancel) {}
-            } message: { Text("记录会保留。请去平台核对订单，不要重复付款。") }
     }
 
     private func eventTitle(_ event: CentralPaymentTimeline) -> String {

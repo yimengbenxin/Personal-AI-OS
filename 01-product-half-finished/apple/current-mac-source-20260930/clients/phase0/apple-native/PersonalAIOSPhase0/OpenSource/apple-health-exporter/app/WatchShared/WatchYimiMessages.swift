@@ -231,3 +231,23 @@ extension WatchYimiActionArguments {
         card_id = try f.optional("card_id"); option_id = try f.optional("option_id"); job_id = try f.optional("job_id"); care_id = try f.optional("care_id")
     }
 }
+
+/// mm:ss for call and task clocks.
+func yimiClock(_ seconds: Int) -> String {
+    String(format: "%02d:%02d", max(0, seconds) / 60, max(0, seconds) % 60)
+}
+
+/// 跑腿进度的唯一显示规则（RQ-202）：从不画比例，只说真实的状态。
+struct YimiErrandDisplay: Equatable {
+    let status: String   // "排队中" | "第 N 步" | "准备中"
+    let detail: String   // [应用 · ] status [ · 已用 mm:ss]
+    let stopping: Bool   // 正在停下：不再给停下按钮
+    init(app: String?, state: String, step: Int, startedAt: Date?, now: Date) {
+        status = state == "waiting" ? "排队中" : step > 0 ? "第 \(step) 步" : "准备中"
+        var parts = app.map { [$0.isEmpty ? "手机" : $0] } ?? []
+        parts.append(status)
+        if let startedAt { parts.append("已用 " + yimiClock(Int(now.timeIntervalSince(startedAt)))) }
+        detail = parts.joined(separator: " · ")
+        stopping = state == "stopping"
+    }
+}

@@ -125,9 +125,9 @@ def native_boundary(fake, active, job_id, notify):
     modules = {}
     for name, attributes in {
         "cron.jobs": {"get_job": get_job, "update_job": update_job, "_jobs_lock": lock, "_fire_job_lock": lock},
-        "gateway.session_context": {"get_api_run_id": lambda session: active["admission"]["run_id"]},
-        "tools.approval_context": {"_approval_tool_call_id": SimpleNamespace(get=lambda: active["watch_tool_call_id"])},
-        "tools.personal_aios_dispatch": {"dispatch_nested_tool": query},
+        "_exam_watch_native.call_context": {"tool_context": lambda provider: {"context": {
+            "run_id": active["admission"]["run_id"], "session_id": active["watch_session_id"],
+            "tool_call_id": active["watch_tool_call_id"]}}, "dispatch_nested_tool": query},
         "_exam_watch_native.cron": {"job_owner": lambda job: json.loads(base64.urlsafe_b64decode(job["deliver"].split(":", 1)[1]))},
     }.items():
         module = modules[name] = ModuleType(name)
@@ -161,7 +161,7 @@ def stage(fake, active):
                    "surface": "glasses_card" if kind == "traffic" else "notification"})
         handlers = []
         cid, admission = run_id + "-check", {}
-        scheduled = {**active, "admission": {"run_id": run_id}, "watch_tool_call_id": cid,
+        scheduled = {**active, "admission": {"run_id": run_id}, "watch_session_id": session, "watch_tool_call_id": cid,
                      "watch_occurrence_id": occurrence, "schedule_context_receipt": admission}
         with native_boundary(fake, scheduled, job_id, notify) as provider:
             native.register(SimpleNamespace(register_tool=lambda *args: handlers.append(args[3]) or True), provider)

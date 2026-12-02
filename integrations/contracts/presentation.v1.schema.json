@@ -71,7 +71,6 @@
         "mime",
         "width",
         "height",
-        "window_id",
         "captured_at",
         "expires_at"
       ],
@@ -111,8 +110,61 @@
         },
         "expires_at": {
           "$ref": "#/$defs/utc"
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "file_sha256",
+            "slide_id",
+            "slide_number",
+            "deck_revision",
+            "observed_at"
+          ],
+          "properties": {
+            "kind": {
+              "const": "keynote_review_copy_export"
+            },
+            "file_sha256": {
+              "$ref": "#/$defs/hash"
+            },
+            "slide_id": {
+              "$ref": "#/$defs/id"
+            },
+            "slide_number": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "deck_revision": {
+              "$ref": "#/$defs/hash"
+            },
+            "observed_at": {
+              "$ref": "#/$defs/utc"
+            }
+          }
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "window_id"
+          ],
+          "properties": {
+            "window_id": {},
+            "source": false
+          }
+        },
+        {
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {},
+            "window_id": false
+          }
+        }
+      ]
     },
     "element": {
       "type": "object",
@@ -164,8 +216,7 @@
         "version",
         "target",
         "deck_revision",
-        "captured_at",
-        "clock_uncertainty_ms",
+        "observed_at",
         "presentation_id",
         "mode",
         "slide_id",
@@ -185,12 +236,9 @@
         "deck_revision": {
           "$ref": "#/$defs/hash"
         },
-        "captured_at": {
-          "$ref": "#/$defs/utc"
-        },
-        "clock_uncertainty_ms": {
-          "type": "number",
-          "minimum": 0
+        "observed_at": {
+          "$ref": "#/$defs/utc",
+          "description": "Mac wall-clock time when the document state was observed; no cross-device clock accuracy is implied."
         },
         "presentation_id": {
           "$ref": "#/$defs/id"
@@ -500,7 +548,8 @@
           }
         },
         "file_sha256": {
-          "$ref": "#/$defs/hash"
+          "$ref": "#/$defs/hash",
+          "description": "A regular file hashes its bytes. A directory hashes the concatenation of each regular file's relative UTF-8 path, NUL, lowercase ASCII SHA-256 of its bytes, NUL, sorted by relative path UTF-8 bytes. Empty directories contribute no entries; symbolic links and nonregular entries are rejected."
         },
         "saved_at": {
           "$ref": "#/$defs/utc"

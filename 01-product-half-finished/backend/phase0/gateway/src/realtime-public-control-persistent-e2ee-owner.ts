@@ -6,11 +6,11 @@ import type {
 } from '../../../services/realtime-core/src/types.ts';
 import {
   createRealtimeE2eeDurableReplayPostgres,
-} from '../../../services/platform-data/src/realtime-e2ee-durable-replay-postgres.ts';
+} from '../../../services/platform-data/src/realtime-e2ee-replay-entry.ts';
 import type {
   CredentialFencePort,
   CredentialFenceTuple,
-} from '../../../services/platform-data/src/realtime-credential-fence.ts';
+} from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import {
   createRealtimeE2eeCiphertextResolver,
   type ContentKeyLeasePort,

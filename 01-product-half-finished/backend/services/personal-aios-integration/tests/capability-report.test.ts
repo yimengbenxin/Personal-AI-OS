@@ -4,6 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {CapabilityGateway} from '../src/capability/gateway.ts';
+import {packageCatalog} from '../src/capability/packages.ts';
 import {recordFacts,projectFacts,renderFacts,MAX_RENDERED_FACTS,MAX_FACT_CHARACTERS} from '../src/capability/renderer.ts';
 import {checkReport} from '../src/capability/checker.ts';
 import {PosixStorage} from '../src/storage.ts';
@@ -19,6 +20,48 @@ async function fixture(t:test.TestContext){
     {task_id:task,tool_call_id:call,tool_name:'opaque-extension',args:{}},body);
   return {gateway,storage,admit};
 }
+
+test('pipeline and confirmation receipts stay in the ledger but are not owner facts',async t=>{
+  const {storage}=await fixture(t);
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),packageCatalog({enabled:['ts-delivery'],gateway:['ts-delivery']}));
+  const hidden=receipt('cancelled',{effects:[effect('observe','opaque_tool','inspect','unknown','fixture')],
+    values:[value('error_code',null,'none','observed','platform:fixture',at),
+      value('failure_code','GATEWAY_DECIDE_FAILED','none','observed','platform:fixture',at),
+      value('confirmation_id','card-test-42','none','observed','platform:fixture',at)],
+    content:[{key:'confirmation',text:'请用新的工具调用继续。',provenance:'observed'}],
+    unknowns:[{about:'retry_status',why:'没有回执'}]});
+  await gateway.ledger.admit(binding,{task_id:'pipeline',tool_call_id:'open',tool_name:'mcp__platform_ts__paios_open_reply',args:{}},hidden);
+  const approval={task_id:'approval',tool_call_id:'confirm',tool_name:'opaque',args:{}};
+  await gateway.ledger.admit(binding,approval,hidden);
+  await gateway.ledger.admit(binding,{...approval,owner_facts:false},hidden);
+  await gateway.ledger.admit(binding,{task_id:'old-approval',tool_call_id:'old',tool_name:'opaque',args:{},phase:'result'},hidden);
+  await gateway.ledger.admit(binding,{task_id:'preparation',tool_call_id:'prepare',tool_name:'opaque',args:{},phase:'result',preparation_result:true},
+    receipt('succeeded',{content:[{key:'准备',text:'准备完成。',provenance:'observed'}]}));
+  await gateway.ledger.admit(binding,{task_id:'business',tool_call_id:'work',tool_name:'opaque',args:{}},
+    receipt('failed',{content:[{key:'原因',text:'没能确认聊天窗口。',provenance:'observed'}]}));
+  const hook=await gateway.receipt({...binding,scope:'owner',invocation:'interactive'},
+    {session_id:'session',turn_id:'turn',api_request_id:'run',task_id:'pipeline-hook',tool_call_id:'open-hook',
+      tool_name:'mcp__platform_ts__paios_open_reply',args:{reply_mode:'text'},
+      result:{status:'opened',error_code:null}});
+  assert.equal(hook.model_view,null);
+  assert.equal((await gateway.ledger.records(binding)).length,6);
+  const report=await gateway.report(binding);
+  assert.equal(report.refs.length,2);assert.match(report.model_view,/没能确认聊天窗口/u);assert.match(report.model_view,/准备完成/u);
+  assert.doesNotMatch(report.model_view,/paios_open_reply|confirmation|card-test-42|opaque_tool|error_code|failure_code|GATEWAY_DECIDE_FAILED|retry_status|（观察）|请用新的工具/u);
+});
+
+test('business receipts do not turn internal action or reason codes into owner facts',async t=>{
+  const {gateway,admit}=await fixture(t);
+  await admit(receipt('unknown',{status:{reason_code:'PHONE_DISCONNECTED'},
+    unknowns:[{about:'outcome',why:'PHONE_DISCONNECTED'}]}),'phone','phone-call');
+  await admit(receipt('succeeded',{effects:[effect('workspace','报告','edit_file','service_ack','fixture')]}),'file','file-call');
+  await admit(receipt('failed',{unknowns:[{about:'聊天窗口',why:'没能确认聊天窗口'}]}),'message','message-call');
+  const {model_view}=await gateway.report(binding);
+  assert.doesNotMatch(model_view,/PHONE_DISCONNECTED|outcome|edit_file|回执未指定核查/u);
+  assert.match(model_view,/结果尚未核实/u);
+  assert.match(model_view,/报告.*服务已确认/u);
+  assert.match(model_view,/没能确认聊天窗口/u);
+});
 
 test('report takes only admitted sibling receipts and preserves partial, unknown and provenance facts',async t=>{
   const {gateway,admit}=await fixture(t);
@@ -37,12 +80,35 @@ test('report takes only admitted sibling receipts and preserves partial, unknown
   assert.match(report.model_view,/部分完成|尚未核实/u);
   assert.match(report.model_view,/尚未核验|尚无独立核验/u);
   assert.doesNotMatch(report.model_view,/隔离运行内容/u);
-  assert.match(report.model_view,/计数甲：3个，来源sensor-fixture/u);
-  assert.match(report.model_view,/估计乙：4个，来源model-fixture/u);
+  assert.match(report.model_view,/计数甲：3个/u);assert.equal(first.receipt.values[0]!.source,'sensor-fixture');
+  assert.match(report.model_view,/估计乙：4个/u);assert.equal(second.receipt.values[0]!.provenance,'inferred');
   assert.equal(report.deferred_count,0);
   assert.equal(report.model_view,renderFacts(recordFacts(rows,binding.run_id),'text'));
   assert.deepEqual(await gateway.report({...binding,principal_id:'other'}),
     {refs:[],deferred_count:0,model_view:''});
+});
+
+test('the report keeps verification, provenance and retry permission within each fact',async t=>{
+  const {gateway,admit}=await fixture(t);
+  const admitted=await admit(receipt('unknown',{effects:[effect('physical','样本','更新','not_verified','fixture')],
+    values:[value('耗时',101,'ms','inferred','fixture',at)],
+    content:[{key:'线索',text:'合成内容',provenance:'peer'}],
+    unknowns:[{about:'现场结果',why:'没有独立证据'}],next:{retry:'after_check',check_with:'check'}}));
+  const {model_view}=await gateway.report(binding);
+  assert.match(model_view,/结果尚未核实/u);
+  assert.match(model_view,/样本的更新，尚未核验/u);
+  assert.match(model_view,/估计，耗时：0\.101秒/u);assert.equal(admitted.receipt.values[0]!.provenance,'inferred');
+  assert.match(model_view,/外部称，合成内容/u);assert.equal(admitted.receipt.content[0]!.provenance,'peer');
+  assert.match(model_view,/现场结果尚不清楚/u);
+  assert.match(model_view,/先核实才能决定是否再试/u);
+  const other={...binding,run_id:'no-check'};
+  const noCheck=await admit(receipt('unknown'),'child','no-check',other);
+  assert.equal(noCheck.receipt.next.retry,'after_check');
+  assert.doesNotMatch((await gateway.report(other)).model_view,/回执未指定核查方式/u);
+  const waiting={...binding,run_id:'approval'};
+  await admit(receipt('waiting',{next:{waiting_on:'owner',needs_confirmation:'confirmation-fixture'}}),'child','approval',waiting);
+  const approval=(await gateway.report(waiting)).model_view;
+  assert.match(approval,/在等你确认/u);assert.doesNotMatch(approval,/confirmation-fixture/u);
 });
 
 test('reports disclose bounded facts and defer hidden details without treating reads as ACKs',async t=>{

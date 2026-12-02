@@ -1,5 +1,5 @@
 import type {ArchivedEvent} from '../contracts.ts';
-import type {TrackChunk} from '../stream-archive.ts';
+import type {TrackChunk} from '../memory/stream-entry.ts';
 import {promises as fs} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {check} from '../contracts.ts';

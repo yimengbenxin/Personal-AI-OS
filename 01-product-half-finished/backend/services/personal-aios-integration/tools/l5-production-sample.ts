@@ -14,7 +14,7 @@ import {parseArgs} from 'node:util';
 import {execFileSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {PosixStorage} from '../src/storage.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
 import {RECORD_LAYOUT_NAMESPACES,type StorageLayout} from '../src/l5-layout.ts';
 import {EVENT_SCHEMA,digest,type RawEvent} from '../src/contracts.ts';
 import {fixtureArchive,fixtureChunk,productWriter,pcm,trusted,type FixtureOptions} from './l5-fold-proof-seed.ts';

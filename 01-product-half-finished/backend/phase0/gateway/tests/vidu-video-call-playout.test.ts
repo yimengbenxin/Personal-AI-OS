@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createViduComponentPlayout,LEAD_MS} from '../src/vidu-component-playout.ts';
+import {createViduComponentPlayout,LEAD_MS,ACTION_HOLD_MS} from '../src/vidu-component-playout.ts';
 import {CallPcmBudget} from '../src/call-playout.ts';
 import {createVoiceCallSession,FIRST_AUDIO_CONFIRM_MS} from '../src/voice-call-session.ts';
 
@@ -153,4 +153,25 @@ test('closing a renderer aborts its own pending acquisition before waiting for r
   const opening=assert.rejects(output.open());await entered.promise;const closing=output.close();
   try{assert.equal(signal?.aborted,true);await Promise.all([opening,closing]);}
   finally{request.reject(new Error('test cleanup'));await opening;await closing;}
+});
+
+test('explicit avatar action is not overwritten by idle motion on a short reply, and a later turn restores idle',async t=>{
+  const v=videoCall(t);
+  try{
+    await v.call.open('dance',{video:true});
+    const idle=v.motions[0]!;
+    assert.deepEqual(v.output().action('跳一小段舞'),{sent:true});
+    assert.equal(v.motions.at(-1),'跳一小段舞');
+    const afterDance=v.motions.length;
+    v.reply('short-dance-reply',3.6,120,4);
+    v.run(3600+FIRST_AUDIO_CONFIRM_MS+RENDER_MS+200);
+    assert.equal(v.motions.length,afterDance,'short reply drain within ACTION_HOLD_MS must not send VIDU_IDLE_MOTION');
+    v.run(ACTION_HOLD_MS);
+    const beforeSecond=v.output().playedSamples!();
+    v.output().push(new Int16Array(FRAME));
+    t.mock.timers.setTime(Date.now()+RENDER_MS+20);
+    assert.equal(v.output().playedSamples!(),beforeSecond+FRAME);
+    assert.equal(v.motions.length,afterDance+1,'next ordinary turn after ACTION_HOLD_MS restores idle');
+    assert.equal(v.motions.at(-1),idle);
+  }finally{await v.call.closeAll();}
 });

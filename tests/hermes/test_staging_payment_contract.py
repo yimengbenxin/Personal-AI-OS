@@ -44,7 +44,7 @@ def test_standard_renderer_passes_payment_isolation_without_private_overrides(tm
     stack = SimpleNamespace(settings={}, definition={'services': services},
                             config_mount=lambda: build / 'staging.json', run=runtime_generation)
     source = {'stores_verified': True, 'model_settings': receipts, 'candidate_images':
-              {name: service['image'] for name, service in services.items()}}
+              {name.removesuffix('-staging'): service['image'] for name, service in services.items()}}
     assert regression.isolation(stack, source) == {
         'stores_verified': True, 'payment_enabled': False, 'stage': 'staging', 'model_settings': receipts}
     staging = json.loads((build / 'staging.json').read_text())

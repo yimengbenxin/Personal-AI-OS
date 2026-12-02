@@ -1,11 +1,16 @@
 """Publication faults retain completion without executing the device twice."""
 import json
+import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import server
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from capability.packages.phone.server import receipts, routes
 
 
 class TerminalStorage(unittest.IsolatedAsyncioTestCase):
@@ -105,11 +110,53 @@ class TerminalStorage(unittest.IsolatedAsyncioTestCase):
     async def test_storage_retry_recreates_a_disappeared_spool_directory(self):
         with mock.patch.object(server.os, "replace", side_effect=OSError("fixture unavailable")):
             await self.complete()
-        for path in self.spool.iterdir():
-            path.unlink()
-        self.spool.rmdir()
+        shutil.rmtree(self.spool)
         with mock.patch.object(server, "_errand_task", new=mock.AsyncMock()) as device:
             server._flush_finishing()
         device.assert_not_called()
         self.assertTrue((self.spool / f"{self.jid}.done.json").exists())
         self.assertNotIn(self.jid, server._jobs)
+
+    async def test_route_learning_follows_durable_receipt_without_changing_task_on_route_storage_failure(self):
+        data = self.spool / 'phone-data'
+        session = routes.RouteSession(data, 'com.aliyun.tongyi', 'purchase_errand')
+        page = {'package': 'com.aliyun.tongyi', 'exact': ['导航'], 'indexed': {'1': '导航'}}
+        calls = [{'name': 'click', 'parameters': {'index': 1, 'expect': {'before': page, 'after': page}}}]
+        session.record(calls, {'com.aliyun.tongyi': '1'}, 1, 'completed')
+        self.job.update(_route=session, task_type='purchase_errand')
+        real_replace = server.os.replace
+        def refuse(filename):
+            def replace(source, target):
+                if Path(target).name == filename:
+                    raise OSError('fixture storage unavailable')
+                return real_replace(source, target)
+            return replace
+        with mock.patch.object(server, '_receipt_stamp', receipts.stamp), \
+             mock.patch.object(session, 'finish', wraps=session.finish) as learn, \
+             mock.patch.object(server, '_errand_task', mock.AsyncMock(return_value={
+                 'success': True, 'answer': 'fixture verified purchase', 'payment_outcome': 'paid'})) as device:
+            with mock.patch.object(server.os, 'replace', side_effect=refuse(f'{self.jid}.done.json')):
+                await server._job(self.jid, self.task)
+            learn.assert_not_called()
+            self.assertFalse((data / 'routes.json').exists())
+            self.assertNotIn('"expect"', (self.spool / f'{self.jid}.running.json').read_text())
+            with mock.patch.object(server.os, 'replace', side_effect=refuse('routes.json')):
+                server._flush_finishing()
+            terminal = (self.spool / f'{self.jid}.done.json').read_bytes()
+            receipt = json.loads(terminal)['capability_receipt']
+            self.assertEqual(receipt['status']['state'], 'succeeded')
+            self.assertEqual(receipt['effects'][0]['verification'], 'verified')
+            self.assertFalse((data / 'routes.json').exists())
+            self.assertNotIn(self.jid, server._jobs)
+            server._flush_finishing()
+            server._flush_finishing()
+            learn.assert_called_once()
+        device.assert_awaited_once()
+        self.assertEqual((self.spool / f'{self.jid}.done.json').read_bytes(), terminal)
+        self.assertNotIn('"expect"', terminal.decode())
+        self.assertFalse(routes.RouteSession(data, 'com.aliyun.tongyi', 'purchase_errand').suggest({'com.aliyun.tongyi': '1'}))
+        with mock.patch.object(server, 'PHONE_PROVIDER', 'agentbay'), mock.patch.object(server, '_start') as start:
+            repeated = await server.phone_task(self.task['goal'], app='千问', principal_id='owner',
+                job_id=self.jid, repeat=True, effect=dict(kind='external', task_type='purchase_errand', requested=True))
+        self.assertEqual(repeated['status'], 'duplicate')
+        start.assert_not_called()

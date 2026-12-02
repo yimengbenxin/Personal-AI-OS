@@ -58,13 +58,13 @@
       }
     ],
     "delegation": {
+      "independent_completions": true,
       "max_concurrent_children": 3,
       "max_spawn_depth": 2,
       "oneshot_max_children": 0,
       "child_timeout_seconds": 0,
       "provider": "opencode-paios",
       "model": "deepseek-v4.1-flash",
-      "base_url": "https://opencode.ai/zen/go/v1",
       "api_mode": "chat_completions",
       "request_overrides": {
         "max_tokens": 8192,
@@ -105,6 +105,7 @@
         "model": "glm-5.3-flash",
         "base_url": "https://opencode.ai/zen/go/v1",
         "api_mode": "chat_completions",
+        "platform_vision": true,
         "extra_body": {
           "max_tokens": 8192
         },
@@ -450,13 +451,6 @@
           }
         },
         "session_affinity_header": "x-opencode-session"
-      },
-      "siliconflow-paios": {
-        "api": "https://api.siliconflow.cn/v1",
-        "transport": "chat_completions",
-        "extra_body": {
-          "max_tokens": 8192
-        }
       }
     },
     "fallback_providers": [
@@ -477,13 +471,13 @@
       }
     ],
     "delegation": {
+      "independent_completions": true,
       "max_concurrent_children": 3,
       "max_spawn_depth": 2,
       "oneshot_max_children": 0,
       "child_timeout_seconds": 0,
       "provider": "opencode-paios",
       "model": "deepseek-v4.1-flash",
-      "base_url": "https://opencode.ai/zen/go/v1",
       "api_mode": "chat_completions",
       "request_overrides": {
         "max_tokens": 8192,
@@ -520,10 +514,11 @@
         "model_upgrade_enabled": false
       },
       "vision": {
-        "provider": "siliconflow-paios",
-        "model": "zai-org/GLM-5.3-Flash",
-        "base_url": "https://api.siliconflow.cn/v1",
+        "provider": "opencode-paios",
+        "model": "glm-5.3-flash",
+        "base_url": "https://opencode.ai/zen/go/v1",
         "api_mode": "chat_completions",
+        "platform_vision": true,
         "extra_body": {
           "max_tokens": 8192
         },
@@ -826,6 +821,7 @@
     },
     "fallback_providers": [],
     "delegation": {
+      "independent_completions": true,
       "max_concurrent_children": 3,
       "max_spawn_depth": 2,
       "oneshot_max_children": 0,

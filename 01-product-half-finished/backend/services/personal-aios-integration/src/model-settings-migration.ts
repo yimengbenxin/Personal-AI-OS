@@ -1,7 +1,7 @@
 // TEMPORARY: one-time N15-to-N16 conversion (254 lines with its two helpers); N17 deletes it once production holds an adoption receipt.
 import {readFileSync} from 'node:fs';
 import {canonical,check} from './contracts.ts';
-import {inTransaction} from './owner-db.ts';
+import {inTransaction} from './memory/owner-db-entry.ts';
 import {executorModelRoles,validateModelSnapshot,type ModelRole,type ModelProvider,type ModelParameters} from './model-settings-contract.ts';
 import type {ModelSettingsAuthority} from './model-settings.ts';
 import {splitRevision} from './model-settings-legacy-record.ts';
@@ -91,7 +91,7 @@ export async function migrateRunningModelSettings(authority:ModelSettingsAuthori
     .filter(field=>approved.provider![field]!==approval.provider[field]).map(field=>`approval.provider.${field}`);
   if(changed.length)differences.push({role:`${approval.role.profile}/${approval.role.id}`,change:'approval_not_applied',approval:approval.id,
     source:`${approval.provider_from.profile}/${approval.provider_from.role}`,paths:changed});
-  // The approved per-task session header is a parameter of the thorough route; it uses the owner's provider record as is.
+  // The approved header belongs to both the executor route and its shared provider.
   const affinity=approval.provider.session_affinity,thoroughProvider=approved.provider!;
   const keys=new Map<string,string>(),files=new Map<string,string>(),providers:ModelProvider[]=[],roles:ModelRole[]=[];
   const available=saved.snapshot.roles.flatMap(role=>{
@@ -173,7 +173,10 @@ export async function migrateRunningModelSettings(authority:ModelSettingsAuthori
     inTransaction(authority.db,()=>{
       for(const [ref,key] of keys)if(used.has(ref))commit(authority.keyDraft(actor,{expected_revision:expected,credential_ref:ref,key}));
       commit(authority.executorSettingsDraft(actor,expected,{providers:selected,roles}));
-      commit(authority.draft(actor,{expected_revision:expected,...additions,change_summary:'采用已核实的运行模型和安装资源'}),
+      const approvedProvider=!changed.length&&affinity&&thoroughProvider.session_affinity===undefined?
+        [{...thoroughProvider,session_affinity:affinity}]:[];
+      commit(authority.draft(actor,{expected_revision:expected,...additions,providers:[...additions.providers,...approvedProvider],
+        change_summary:'采用已核实的运行模型和安装资源'}),
         completed?`${adoptionNonce}-${state.desired}`:adoptionNonce);
     });
   }finally{keys.clear();}

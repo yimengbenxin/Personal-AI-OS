@@ -19,11 +19,11 @@ def test_native_decision_preserves_the_authenticated_confirmation(monkeypatch):
 
 
 def test_native_failure_narration_preserves_attribution_without_promoting_delivery_claims():
-    from gateway.platforms.api_run_delegation import RunDelegation
+    from tools.process_registry_notifications import format_process_notification
     event = {'type': 'async_delegation', 'delegation_id': 'source-unit', 'status': 'failed',
              'error': 'Transport ended', 'summary': 'Model says execution failed',
              'execution': {'success': True}, 'delivery': {'status': 'body_sent_without_ack'}}
-    text = RunDelegation.completion_input([event])
+    text = format_process_notification(event)
     assert 'source-unit' in text and 'status=failed' in text and 'Transport ended' in text
     assert text.count('Model says execution failed') == 1 and 'Partial output:' in text
     facts, claims = text.split('Partial output:\n', 1)

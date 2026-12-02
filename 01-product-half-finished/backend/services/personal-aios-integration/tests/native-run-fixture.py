@@ -100,7 +100,7 @@ if "--care-http" in sys.argv:
     owner_db = SessionDB(owner_home / "state.db")
     hermes_root = Path(request["repo_root"]).resolve() / "integrations/hermes"
     sys.path.insert(0, str(hermes_root))
-    import yimi_gateway
+    from integrations.hermes import yimi_gateway
     import personal_aios
     from hermes_cli import plugins
     from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest

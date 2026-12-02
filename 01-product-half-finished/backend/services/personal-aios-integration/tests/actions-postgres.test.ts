@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { ActionAuthority, initializeActionSchema } from '../src/actions/authority.ts';
-import { stableActionId, type ActionRequest, type TrustedActionContext } from '../src/actions/contracts.ts';
+import { stableActionId, prepareAction, type ActionRequest, type TrustedActionContext } from '../src/actions/contracts.ts';
 import { RawArchive } from '../src/archive.ts';
 import { UnifiedIngress } from '../src/ingress.ts';
 import { PosixStorage } from '../src/storage.ts';
@@ -17,7 +17,6 @@ const database = process.env.PAIOS_ACTION_TEST_DATABASE_URL ?? process.env.PAIOS
 const request = (text='已审阅的隔离笔记草稿。',version=1):(ActionRequest & {action_id:string}) => ({action_id:stableActionId('owner','note-business',version),
   business_intent_id:'note-business',parameter_version:version,action_type:'write_local_note',target_device_id:'mac',
   expected_control_version:'local-note-v1',parameters:{text}});
-const auth = {authenticated:true,principal_id:'owner',device_id:'mac',source:'explicit_user_ui' as const,consent_ref:'fixture-ui-consent'};
 
 test('real isolated PostgreSQL and disk validate E16 action identity, authorization, replay and reconciliation', {skip:!database}, async t => {
   const schema='paios_fixture_actions_'+randomUUID().replaceAll('-','').slice(0,16);
@@ -39,19 +38,11 @@ test('real isolated PostgreSQL and disk validate E16 action identity, authorizat
     const authority=new ActionAuthority(pool,{local_notes_root:notes});
     const d1=await context('d1','run-d1'); const d2=await context('d2','run-d2');
     const first=request();
-    const pending=await authority.request(d1,first);
-    assert.equal(pending.status,'pending_approval');
-    await assert.rejects(fs.readdir(join(notes,'notes')),/ENOENT/);
-    const approval={action_id:first.action_id,payload_sha256:pending.payload_sha256};
-    await t.test('UI exact digest/device and tool self-approval boundaries',async()=>{
-      await assert.rejects(authority.confirm(approval,{...auth,authenticated:false}),/CONFIRMATION_REQUIRED/);
-      await assert.rejects(authority.confirm(approval,{...auth,device_id:'other'}),/DEVICE_SCOPE_DENIED/);
-      await assert.rejects(authority.confirm({...approval,payload_sha256:'0'.repeat(64)},auth),/DIGEST_MISMATCH/);
-      await authority.confirm(approval,auth); // Fixture consent, not a claim the human approved a real daily action.
-      await assert.rejects(authority.request(d1,{...first,approved:true} as ActionRequest),/UNKNOWN_ARGUMENT/);
-    });
+    // 主人 11-03：只有付款和首次发送确认；普通写入不得弹卡。
     const committed=await authority.request(d1,first);
     assert.equal(committed.status,'committed'); assert.equal(committed.execution_run_id,d1.run_id);
+    const approval={action_id:first.action_id,payload_sha256:committed.payload_sha256};
+    await assert.rejects(authority.request(d1,{...first,approved:true} as ActionRequest),/UNKNOWN_ARGUMENT/);
     const files=await fs.readdir(join(notes,'notes')); assert.equal(files.length,1);
     const path=join(notes,'notes',files[0]!); const bytes=await fs.readFile(path); assert.equal(bytes.toString(),first.parameters.text);
     const before=await fs.stat(path);
@@ -67,14 +58,11 @@ test('real isolated PostgreSQL and disk validate E16 action identity, authorizat
       await assert.rejects(authority.receipt({...d2,target:{device_id:'other'}},approval),/DEVICE_SCOPE_DENIED/);
       assert.deepEqual(await authority.request({...d2,d:{...d2.d,archive_status:'invalid'} as unknown as typeof d2.d},first),committed);
     });
-    await t.test('changed parameters conflict; new parameter version gets distinct required UI authorization',async()=>{
+    await t.test('changed parameters conflict and a new version writes without a card',async()=>{
       await assert.rejects(authority.request(d2,{...first,parameters:{text:'不同参数'}}),/PAYLOAD_CONFLICT/);
-      const second=request('新版本必须重新授权。',2);
-      const pending2=await authority.request(d2,second); assert.equal(pending2.status,'pending_approval');
-      assert.equal((await fs.readdir(join(notes,'notes'))).length,1);
-      await assert.rejects(authority.confirm({action_id:second.action_id,payload_sha256:approval.payload_sha256},auth),/DIGEST_MISMATCH/);
-      await authority.confirm({action_id:second.action_id,payload_sha256:pending2.payload_sha256},{...auth,consent_ref:'fixture-ui-second'});
-      assert.equal((await authority.request(d2,second)).status,'committed'); assert.equal((await fs.readdir(join(notes,'notes'))).length,2);
+      const second=request('新版本不重复询问。',2);
+      assert.equal((await authority.request(d2,second)).status,'committed');
+      assert.equal((await fs.readdir(join(notes,'notes'))).length,2);
     });
     await t.test('independent process restart returns original committed receipt with current control version changed',async()=>{
       const script=`import {createRequire} from 'node:module';import {ActionAuthority} from ${JSON.stringify(new URL('../src/actions/authority.ts',import.meta.url).href)};
@@ -87,8 +75,7 @@ test('real isolated PostgreSQL and disk validate E16 action identity, authorizat
       assert.equal((await fs.stat(path)).mtimeMs,before.mtimeMs);
     });
     await t.test('disk success plus lost receipt transaction leaves unknown; restart does not duplicate effect and explicit inspect reconciles',async()=>{
-      const third=request('磁盘已写但数据库收据故障。',3); const p=await authority.request(d2,third);
-      await authority.confirm({action_id:third.action_id,payload_sha256:p.payload_sha256},auth);
+      const third=request('磁盘已写但数据库收据故障。',3); const p=prepareAction('owner',third);
       await pool.query(`CREATE FUNCTION fail_action_finish() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status='committed' AND NEW.idempotency_key='${third.action_id}' THEN RAISE EXCEPTION 'LOST_RECEIPT'; END IF; RETURN NEW; END $$;
         CREATE TRIGGER action_finish_fault BEFORE UPDATE ON idempotency_ledger FOR EACH ROW EXECUTE FUNCTION fail_action_finish()`);
       await assert.rejects(authority.request(d2,third),/LOST_RECEIPT/);
@@ -105,19 +92,16 @@ test('real isolated PostgreSQL and disk validate E16 action identity, authorizat
     await t.test('unsafe disk failure leaves unknown with no blind retry; absent artifact reconciliation remains unknown',async()=>{
       const blockedRoot=join(folder,'blocked-root'); await fs.symlink(notes,blockedRoot);
       const blocked=new ActionAuthority(pool,{local_notes_root:blockedRoot});
-      const fourth=request('禁止不安全目标。',4); const p=await blocked.request(d1,fourth);
-      await blocked.confirm({action_id:fourth.action_id,payload_sha256:p.payload_sha256},auth);
+      const fourth=request('禁止不安全目标。',4); const p=prepareAction('owner',fourth);
       await assert.rejects(blocked.request(d1,fourth),/UNSAFE_STORAGE_ROOT/);
       const restored=new ActionAuthority(pool,{local_notes_root:join(folder,'empty')});
       assert.equal((await restored.request(d2,fourth)).status,'reconcile_required');
       assert.equal((await restored.reconcile(d2,{action_id:fourth.action_id,payload_sha256:p.payload_sha256})).status,'reconcile_required');
       assert.equal((await fs.readdir(join(notes,'notes'))).length,3);
       await assert.rejects(pool.query("UPDATE paios_action_proposals SET command='{}'"),/ACTION_IMMUTABLE/);
-      await assert.rejects(pool.query("UPDATE paios_action_confirmations SET consent_ref='fake'"),/ACTION_IMMUTABLE/);
     });
-    await t.test('concurrent approved requests have one durable effect claim and one immutable file',async()=>{
-      const fifth=request('并发同一授权意图。',5); const p=await authority.request(d1,fifth);
-      await authority.confirm({action_id:p.action_id,payload_sha256:p.payload_sha256},auth);
+    await t.test('concurrent requests have one durable effect claim and one immutable file',async()=>{
+      const fifth=request('并发同一意图。',5);
       const results=await Promise.all([authority.request(d1,fifth),authority.request(d2,fifth)]);
       assert.ok(results.some(r=>r.status==='committed'));
       const final=await authority.request(d2,fifth); assert.equal(final.status,'committed');

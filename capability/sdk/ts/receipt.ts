@@ -1,3 +1,12 @@
+import {existsSync, readFileSync, readdirSync} from 'node:fs';
+export {ContractError, check, canonical, sha256, digest} from '../../contracts/json.ts';
+export {SCOPE_SESSION_CAP_MS, SCOPE_DISCONNECT_MS} from '../../contracts/scope-grant.ts';
+export type {ScopeCall, ScopeGrant, ScopeGrantRequest, ScopeSession, ScopeEndReason, ScopeTarget,
+  ScopeRunBinding, ScopeConfirmationView} from '../../contracts/scope-grant.ts';
+export type {PresentationAction, PresentationInputs, KeynoteTarget, PresentationResult, MacEditResult,
+  TextPlan, SlideSnapshot, PresentationOutline} from '../../contracts/presentation.ts';
+export {mediaContent, withMedia} from './mcp-media.ts';
+export {resultFacts} from './result-values.ts';
 /** Author helpers. The platform qualifies the receipt at its trust boundary. */
 export type State = 'succeeded' | 'partial' | 'failed' | 'unknown' | 'running' |
   'accepted' | 'waiting' | 'cancelled' | 'rejected';
@@ -72,6 +81,29 @@ export function to_mcp_result(body: Receipt, summary?: string): {
   const progress = body.status.progress;
   const text = summary ?? [body.status.state, body.status.reason_code,
     progress && `${progress.done}/${progress.total} ${progress.unit}`].filter(Boolean).join(' ');
-  return {content: [{type: 'text', text: text.replace(/\s+/gu, ' ').trim()}],
-    structuredContent: structuredClone(body)};
+  const manifestPaths=existsSync('/package/plugin.json')?['/package/plugin.json']:
+    readdirSync(new URL('../../packages/',import.meta.url),{withFileTypes:true})
+      .filter(entry=>entry.isDirectory()).map(entry=>new URL(`../../packages/${entry.name}/plugin.json`,import.meta.url))
+      .filter(path=>existsSync(path));
+  const secrets:string[]=[];
+  for(const path of manifestPaths){
+    const names=JSON.parse(readFileSync(path,'utf8')).extensions['ai.yimi.capability'].secrets as {name:string}[];
+    for(const {name} of names){
+      let injected=process.env[name];
+      if(!injected)continue;
+      if(injected.startsWith('/')&&existsSync(injected))injected=readFileSync(injected,'utf8').trim();
+      if(injected)secrets.push(injected);
+    }
+  }
+  const mask=(value:any):any=>{
+    if(typeof value==='string'){
+      for(const secret of [...new Set(secrets)].sort((a,b)=>b.length-a.length))value=value.split(secret).join('[REDACTED]');
+      return value.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu,'[REDACTED]');
+    }
+    if(Array.isArray(value))return value.map(mask);
+    if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,item])=>[mask(key),mask(item)]));
+    return value;
+  };
+  return mask({content: [{type: 'text', text: text.replace(/\s+/gu, ' ').trim()}],
+    structuredContent: structuredClone(body)});
 }

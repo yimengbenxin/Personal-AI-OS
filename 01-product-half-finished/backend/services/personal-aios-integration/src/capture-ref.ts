@@ -1,6 +1,6 @@
 import {check,digest,sha256,type RawEvent,type TrustedContext} from './contracts.ts';
 import type {UnknownClockRaw} from './unknown-clock.ts';
-import type {TrackChunk} from './stream-archive.ts';
+import type {TrackChunk} from './memory/stream-entry.ts';
 
 /** The admission producer and the pending-input index use the same capture identity. */
 export type Capture=({kind:'stream'|'unknown';raw:Omit<RawEvent,'payload'>|Omit<UnknownClockRaw,'payload'>;chunk:TrackChunk}|

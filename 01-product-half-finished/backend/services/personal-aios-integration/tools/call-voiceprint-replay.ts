@@ -1,10 +1,10 @@
 // Run in the Node 24 gateway image with the data volume mounted :ro and `nice -n 10 node ...`.
 import {readFile} from 'node:fs/promises';
 import {getPriority,setPriority} from 'node:os';
-import {RawArchive} from '../src/archive.ts';
-import {PosixStorage,type StoragePort} from '../src/storage.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
+import {PosixStorage,type StoragePort} from '../src/memory/storage-entry.ts';
 import {check,ContractError,type ArchivedEvent} from '../src/contracts.ts';
-import type {StreamManifest} from '../src/stream-archive.ts';
+import type {StreamManifest} from '../src/memory/stream-entry.ts';
 import {mappedRange} from '../src/media/align.ts';
 import {createSourceMediaClock} from '../../../phase0/gateway/src/source-media-clock.ts';
 import {LocalSpeechEngine,parseLocalSpeechConfig,type SpeechVadStream} from '../src/voiceprint/engine.ts';

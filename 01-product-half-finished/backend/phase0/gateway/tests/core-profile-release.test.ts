@@ -31,4 +31,5 @@ test('fresh empty source and checkpoint-free rollback need no principal, databas
   assert.deepEqual(await releaseCoreProfile(config, 'migrate'), {status: 'skipped', reason: 'empty_source'});
   assert.deepEqual(await releaseCoreProfile(config, 'rollback'), {status: 'skipped', reason: 'no_checkpoint'});
   assert.deepEqual(coreProfileReleaseFailure(new Error('fictional memory must not leak')), {status: 'failed', code: 'CORE_PROFILE_RELEASE_FAILED'});
+  assert.deepEqual(coreProfileReleaseFailure(Object.assign(new Error('database conflict'),{code:'23505'})),{status:'failed',code:'23505'});
 });

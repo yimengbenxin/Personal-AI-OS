@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -12,7 +13,7 @@ import {EVENT_SCHEMA} from '../src/contracts.ts';
 
 const key='synthetic-native-profile-root-material';
 const policy={max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:1000,native_idempotency_retention_ms:100000,policy_version:'profile-test'};
-async function setup(t:test.TestContext){
+async function setup(t:test.TestContext,upstream?:{completed:boolean}){
   const directory=await mkdtemp(join(tmpdir(),'native-profile-')),storage=new PosixStorage(directory);
   const calls:{path:string;authorization:string;body:any}[]=[];let loseResponse=false,session='native-transcript';
   const fetcher:typeof fetch=async(url,init)=>{
@@ -20,6 +21,13 @@ async function setup(t:test.TestContext){
     calls.push({path,authorization:(init?.headers as Record<string,string>).Authorization!,body});
     if(body?.session_id)session=body.session_id;
     if(body?.session_id&&loseResponse){loseResponse=false;throw new Error('SYNTHETIC_RESPONSE_LOST');}
+    if(upstream){
+      if(path.endsWith('/events'))throw new Error('SYNTHETIC_STREAM_CLOSED');
+      const envelope={schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'run-profile'};
+      if(body?.session_id)return Response.json({...envelope,status:'queued',replayed:false},{status:202});
+      return Response.json({...envelope,status:upstream.completed?'completed':'running',
+        session_id:'kernel-transcript',...(upstream.completed?{output:'complete'}:{})});
+    }
     const profile=path.startsWith('/p/')?path.split('/')[2]:'default';
     const run={schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profile==='default'?'/fixture':`/fixture/profiles/${profile}`,
       run_id:'run-profile',session_id:session,conversation_session_id:session,status:'completed'};
@@ -33,6 +41,19 @@ async function setup(t:test.TestContext){
   t.after(async()=>{await Promise.all(instances.map(a=>a.close()));await rm(directory,{recursive:true,force:true});});
   return {storage,calls,native,d,loseResponse(){loseResponse=true;},admission(){const a=new RunAdmission(storage,native,policy);a.setNativeReady(false);instances.push(a);return a;}};
 }
+test('platform-issued session remains bound to an upstream run across restart',async t=>{
+  const upstream={completed:false},f=await setup(t,upstream),a=f.admission();
+  await a.admit(f.d,'logical-session','instructions');
+  const binding=a.findNativeBinding('owner','logical-session',f.d.processed_event_id)!;
+  a.setNativeReady(true);await a.recover();
+  await until(()=>a.get('owner','logical-session',f.d.processed_event_id)?.run_id==='run-profile');
+  await a.close();upstream.completed=true;
+  const b=f.admission();b.setNativeReady(true);await b.recover();
+  await until(()=>b.get('owner','logical-session',f.d.processed_event_id)===undefined);
+  assert.equal(f.calls.filter(call=>call.body?.input).length,1,'restart must not create a second run');
+  assert.equal(f.calls.find(call=>call.body?.input)!.body.session_id,binding.requested_session_id);
+  assert.deepEqual(await b.getNativeBinding('owner','logical-session',f.d.processed_event_id),binding);
+});
 test('admission freezes isolated native transcript and profile before any submission and across restart',async t=>{
   const f=await setup(t),a=f.admission();
   const guest={...f.d,origin:'device_observation' as const,user_identity:'unknown',media_type:'app_event' as const,processing:{...f.d.processing,path_id:'direct_app'},content:{app_event:{kind:'voice_turn',speaker:'speaker:visitor'}}};
@@ -71,10 +92,6 @@ test('scope selection separates care/build/uncertain before native construction'
   assert.equal(f.calls.length,0);
 });
 
-async function until(condition:()=>boolean):Promise<void> {
-  for(let i=0;i<200;i++){if(condition())return;await new Promise(resolve=>setTimeout(resolve,5));}
-  assert.fail('admission did not reach expected durable state');
-}
 test('unknown native acceptance replays the frozen profile/session/instructions after restart',async t=>{
   const f=await setup(t),a=f.admission();
   const d={...f.d,origin:'device_observation' as const,user_identity:'unknown',media_type:'app_event' as const,

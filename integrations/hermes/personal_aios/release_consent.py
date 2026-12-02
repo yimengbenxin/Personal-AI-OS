@@ -18,7 +18,7 @@ def decision_receipt(saved, reused):
 def publish_decision(provider, saved):
     """The saved decision acknowledges authorization, never publication or release success."""
     from capability.sdk.python.yimi_receipt import receipt, value
-    from .receipt_source import publish_receipt
+    from . import publish_receipt
     at = saved.get('confirmed_at')
     values = []
     if at:

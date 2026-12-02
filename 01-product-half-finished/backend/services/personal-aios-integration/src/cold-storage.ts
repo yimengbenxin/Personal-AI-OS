@@ -30,14 +30,16 @@ interface MultipartPlan {namespace:string;key:string;size:number;hash:string;ide
 const multipartSchema=`CREATE TABLE IF NOT EXISTS cold_jobs(namespace TEXT,key TEXT,plan TEXT NOT NULL,anchor TEXT,PRIMARY KEY(namespace,key));
   CREATE TABLE IF NOT EXISTS cold_parts(namespace TEXT,key TEXT,ordinal INTEGER,pack TEXT NOT NULL,PRIMARY KEY(namespace,key,ordinal)); CREATE INDEX IF NOT EXISTS cold_parts_pack ON cold_parts(pack); CREATE INDEX IF NOT EXISTS cold_jobs_anchor ON cold_jobs(anchor); CREATE TABLE IF NOT EXISTS cold_verifications(anchor TEXT PRIMARY KEY,plan TEXT NOT NULL,next INTEGER NOT NULL);`;
 export interface ColdLocation {namespace:string;key:string;pack:string;size:number;hash:string}
-const DECODE=64*1024*1024,WIRE=80*1024*1024,HEADER=1024*1024,compress=promisify(gzip),expand=promisify(gunzip);
+const DECODE=64*1024*1024,WIRE=80*1024*1024,HEADER=1024*1024,OPENED=16*1024*1024,compress=promisify(gzip),expand=promisify(gunzip);
 // Transport, lossless codec and derived locations only. RawArchive owns lifecycle decisions.
 export class ColdStorage {
   private multipartAvailable=false;private db:DatabaseSync|undefined;private opening:Promise<void>|undefined;
   private tail:Promise<unknown>=Promise.resolve();private queued=0;private running=0;private inputBytes=0;
-  snapshot(){return {active:this.running,queued:this.queued-this.running,max_jobs:8,input_bytes:this.inputBytes,
-    max_input_bytes:DECODE,max_wire_bytes:WIRE,max_decoded_bytes:DECODE,cache_bytes:[...this.cache.values()].reduce((n,b)=>n+b.length,0)};}
+  snapshot(){return {active:this.running,queued:this.queued-this.running,max_jobs:9,input_bytes:this.inputBytes,
+    max_input_bytes:DECODE,max_wire_bytes:WIRE,max_decoded_bytes:DECODE,cache_bytes:[...this.cache.values()].reduce((n,b)=>n+b.length,this.headerBytes)};}
   private flights=new Map<string,Promise<unknown>>();private cache=new Map<string,Buffer>();
+  // Opened packs, least recently used first. A pack is content-addressed and immutable, so its header never goes stale.
+  private headers=new Map<string,{pack:Pack;end:number;data:Buffer|undefined;bytes:number}>();private headerBytes=0;
   private readonly readOnly:boolean;
   private closeSnapshot:(()=>void)|undefined;
   private hotRoot:string;private config:ColdConfig;private deadline:number;
@@ -75,11 +77,13 @@ export class ColdStorage {
     }).finally(()=>{this.opening=undefined;}));return this.db!;
   }
   private job<T>(task:()=>Promise<T>,gate?:ColdGate):Promise<T>{
-    check(this.queued<8,'COLD_BUDGET_BUSY',503);this.queued++;
-    const work=this.tail.then(async()=>{checkColdGate(gate);this.running++;try{return await task();}finally{this.running--;}});this.tail=work.catch(()=>{});
-    const settled=work.finally(()=>{this.queued--;});
+    // Allow one additional cancellable tier job when the normal queue is full.
+    check(this.queued<(gate?9:8),'COLD_BUDGET_BUSY',503);this.queued++;let started=false,counted=true;
+    const release=()=>{if(counted){counted=false;this.queued--;}};
+    const work=this.tail.then(async()=>{started=true;checkColdGate(gate);this.running++;try{return await task();}finally{this.running--;}});this.tail=work.catch(()=>{});
+    const settled=work.finally(release);
     if(!gate)return settled;
-    return new Promise<T>((done,fail)=>{const stop=()=>{try{checkColdGate(gate);}catch(error){cleanup();fail(error);}},cleanup=()=>{clearInterval(timer);clearTimeout(deadlineTimer);gate.signal?.removeEventListener('abort',stop);};
+    return new Promise<T>((done,fail)=>{const stop=()=>{try{checkColdGate(gate);}catch(error){if(!started)release();cleanup();fail(error);}},cleanup=()=>{clearInterval(timer);clearTimeout(deadlineTimer);gate.signal?.removeEventListener('abort',stop);};
       const timer=setInterval(stop,25),deadlineTimer=gate.deadline!==undefined&&Number.isFinite(gate.deadline)?setTimeout(stop,Math.max(0,gate.deadline-performance.now())):undefined;gate.signal?.addEventListener('abort',stop,{once:true});settled.then(value=>{cleanup();done(value);},error=>{cleanup();fail(error);});stop();
     });
   }
@@ -162,15 +166,25 @@ export class ColdStorage {
     for(const i of pack.items)check(/^[a-z][a-z0-9-]{0,40}$/u.test(i.namespace)&&/^[a-f0-9]{64}$/u.test(i.key)&&pack.blocks[i.block]&&Number.isSafeInteger(i.offset)&&i.offset>=0&&Number.isSafeInteger(i.size)&&i.size>=0&&i.offset+i.size<=pack.blocks[i.block]!.decoded&&/^[a-f0-9]{64}$/u.test(i.hash),'COLD_ITEM_INVALID',500);
     return {pack,end};
   }
-  private async block(key:string,pack:Pack,end:number,n:number,data?:Buffer,gate?:ColdGate){
+  /** One ranged GET carries the header (end<=HEADER) and, for a pack of at most HEADER bytes, every block. */
+  private async open(key:string,size:number,gate?:ColdGate){
+    const window=await this.http(`${key}.l5pack`,'GET',undefined,[0,Math.min(size,HEADER)-1],HEADER,undefined,undefined,undefined,undefined,gate);
+    const {pack,end}=await this.header(key,size,window,gate),data=window.length===size?window:undefined,opened={pack,end,data,bytes:data?.length??end};
+    this.headers.set(key,opened);this.headerBytes+=opened.bytes;
+    for(const old of this.headers.keys()){if(this.headerBytes<=OPENED)break;this.dropPack(old);}
+    return opened;
+  }
+  private dropPack(key:string){const opened=this.headers.get(key);if(opened){this.headers.delete(key);this.headerBytes-=opened.bytes;}}
+  private async block(key:string,pack:Pack,end:number,n:number,data?:Buffer,gate?:ColdGate,reuse=false){
     checkColdGate(gate);
-    const b=pack.blocks[n]!,ref=`${key}:${n}`,cached=!data&&this.cache.get(ref);if(cached)return cached;
-    const encoded=data?.subarray(end+b.offset,end+b.offset+b.size)??await this.http(`${key}.l5pack`,'GET',undefined,[end+b.offset,end+b.offset+b.size-1],b.size,undefined,undefined,undefined,undefined,gate);
+    const b=pack.blocks[n]!,ref=`${key}:${n}`,cached=reuse&&this.cache.get(ref);if(cached)return cached;
+    const start=end+b.offset,encoded=data&&start+b.size<=data.length?data.subarray(start,start+b.size):
+      await this.http(`${key}.l5pack`,'GET',undefined,[start,start+b.size-1],b.size,undefined,undefined,undefined,undefined,gate);
     check(!b.hash||await this.digest(encoded,gate)===b.hash,'COLD_BLOCK_INTEGRITY',500);
     const decoded=b.codec==='flac'?await this.codec(encoded,b.format!,true,b.decoded,gate):await expand(encoded,{maxOutputLength:b.decoded});
     checkColdGate(gate);check(decoded.length===b.decoded,'COLD_PACK_INTEGRITY',500);
     for(const i of pack.items.filter(i=>i.block===n))check(await this.digest(decoded.subarray(i.offset,i.offset+i.size),gate)===i.hash&&(i.namespace!=='objects'||i.key===i.hash),'COLD_OBJECT_INTEGRITY',500);
-    if(!data){this.cache.clear();this.cache.set(ref,decoded);}return decoded;
+    if(reuse){this.cache.clear();this.cache.set(ref,decoded);}return decoded;
   }
   async locations(selection?:Pick<ColdRecord,'namespace'|'key'>[],pack?:string){
     const db=await this.index(),query='SELECT namespace,key,pack,size,hash FROM locations';
@@ -195,9 +209,13 @@ export class ColdStorage {
     const loc=(await this.locations([{namespace,key}]))[0];if(!loc)throw Object.assign(new Error('cold object absent'),{code:'ENOENT'});
     if(this.multipartAvailable&&(await this.index()).prepare('SELECT 1 FROM cold_jobs WHERE anchor=?').get(loc.pack))return (await this.records(loc.pack,gate)).find(r=>r.namespace===namespace&&r.key===key)!.bytes;
     const size=Number((await this.index()).prepare('SELECT size FROM packs WHERE key=?').get(loc.pack)!.size);
-    const {pack,end}=await (gate?this.job(()=>this.header(loc.pack,size,undefined,gate),gate):this.shared(`${loc.pack}:header`,()=>this.header(loc.pack,size)));
-    const item=pack.items.find(i=>i.namespace===namespace&&i.key===key);check(item,'COLD_LOCATION_INVALID',500);
-    const decoded=await (gate?this.job(()=>this.block(loc.pack,pack,end,item.block,undefined,gate),gate):this.shared(`${loc.pack}:${item.block}`,()=>this.block(loc.pack,pack,end,item.block)));
+    const hit=this.headers.get(loc.pack);if(hit){this.headers.delete(loc.pack);this.headers.set(loc.pack,hit);}
+    const opened=hit??await (gate?this.job(()=>this.open(loc.pack,size,gate),gate):this.shared(`${loc.pack}:header`,()=>this.open(loc.pack,size)));
+    const {pack,end,data}=opened,item=pack.items.find(i=>i.namespace===namespace&&i.key===key);check(item,'COLD_LOCATION_INVALID',500);
+    // A gzip block already in memory needs no queue slot. Every read still verifies its block; a failure refetches the pack next time.
+    const decoded=await (data&&pack.blocks[item.block]!.codec==='gzip'?this.block(loc.pack,pack,end,item.block,data,gate,true):
+      gate?this.job(()=>this.block(loc.pack,pack,end,item.block,data,gate,true),gate):this.shared(`${loc.pack}:${item.block}`,()=>this.block(loc.pack,pack,end,item.block,data,undefined,true)))
+      .catch(error=>{if(data)this.dropPack(loc.pack);throw error;});
     const bytes=decoded.subarray(item.offset,item.offset+item.size);
     check(bytes.length===loc.size&&await this.digest(bytes,gate)===loc.hash,'COLD_OBJECT_INTEGRITY',500);return Buffer.from(bytes);
   }
@@ -250,7 +268,9 @@ export class ColdStorage {
   async verifiedRecords(selection?:Pick<ColdRecord,'namespace'|'key'>[],gate?:ColdGate){
     checkColdGate(gate);const rows=await this.locations(selection);for(const key of new Set(rows.map(r=>r.pack)))await this.records(key,gate);checkColdGate(gate);return rows;
   }
-  async move(records:ColdRecord[],beforeUpload?:ColdGate,uploadChunk?:(bytes:number)=>Promise<void>):Promise<{pack:string;bytes:number}>{check(this.queued===0,'COLD_BUDGET_BUSY',503);return this.job(()=>this.moveInside(records,beforeUpload,uploadChunk));}
+  async move(records:ColdRecord[],beforeUpload?:ColdGate,uploadChunk?:(bytes:number)=>Promise<void>):Promise<{pack:string;bytes:number}>{
+    if(!beforeUpload)check(this.queued===0,'COLD_BUDGET_BUSY',503);return this.job(()=>this.moveInside(records,beforeUpload,uploadChunk),beforeUpload);
+  }
   private async moveInside(records:ColdRecord[],beforeUpload?:ColdGate,uploadChunk?:(bytes:number)=>Promise<void>,publish=true):Promise<{pack:string;bytes:number}>{
     checkColdGate(beforeUpload);this.cache.clear();this.inputBytes=records.reduce((n,r)=>n+r.bytes.length,0);try{
     check(records.length>0&&records.reduce((sum,r)=>sum+r.bytes.length,0)<=DECODE,'COLD_SEGMENT_LIMIT');
@@ -272,11 +292,9 @@ export class ColdStorage {
     const db=await this.index(),prior=db.prepare('SELECT replaceable FROM packs WHERE key=?').get(key);
     const referenced=prior&&!!db.prepare('SELECT 1 FROM packs p WHERE p.key=? AND ('+this.referenced+')').get(key);
     db.prepare('INSERT OR IGNORE INTO packs(key,size,replaceable) VALUES(?,?,1)').run(key,size);
-    // Only a never-verified attempt can be overwritten: a verified pack may outlive all current locations in a snapshot.
+    // A published pack may outlive all current locations in a snapshot.
     if(!prior||Number(prior.replaceable)===1&&!referenced)
       await this.http(`${key}.l5pack`,'PUT',data,undefined,HEADER,undefined,undefined,beforeUpload,uploadChunk,beforeUpload);
-    const copied=await this.http(`${key}.l5pack`,'GET',undefined,undefined,WIRE,size,data,undefined,undefined,beforeUpload);check(await this.digest(copied,beforeUpload)===key,'COLD_COPY_INTEGRITY',500);
-    const parsed=await this.header(key,size,copied);for(let n=0;n<blocks.length;n++)await this.block(key,parsed.pack,parsed.end,n,copied,beforeUpload);
     checkColdGate(beforeUpload);db.exec('BEGIN IMMEDIATE');try{
       db.prepare('UPDATE packs SET replaceable=0 WHERE key=?').run(key);
       const insert=db.prepare('INSERT INTO locations(namespace,key,pack,size,hash) VALUES(?,?,?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET pack=excluded.pack,size=excluded.size,hash=excluded.hash');
@@ -284,9 +302,9 @@ export class ColdStorage {
     }catch(e){db.exec('ROLLBACK');throw e;}return {pack:key,bytes:size};
     }finally{this.inputBytes=0;}
   }
-  /** One ordinary, independently verified L5P1 PUT per call. Source authority owns identity/deletion checks. */
+  /** One ordinary L5P1 PUT per call. Source authority owns concurrent writes and deletion. */
   async advanceMultipart(source:ColdMultipartSource,partBytes:number,gate?:ColdGate,uploadChunk?:(bytes:number)=>Promise<void>){
-    check(this.queued===0,'COLD_BUDGET_BUSY',503);return this.job(async()=>{
+    if(!gate)check(this.queued===0,'COLD_BUDGET_BUSY',503);return this.job(async()=>{
       checkColdGate(gate);await source.validate();checkColdGate(gate);const db=await this.index();
       check(/^[a-z][a-z0-9-]{0,40}$/u.test(source.namespace)&&!['cold-parts','cold-manifests'].includes(source.namespace)&&/^[a-f0-9]{64}$/u.test(source.key)&&/^[a-f0-9]{64}$/u.test(source.hash)&&source.size>0&&source.size<=DECODE&&Number.isSafeInteger(source.size),'INVALID_COLD_RECORD');
       check(Number.isSafeInteger(partBytes)&&partBytes>0&&partBytes<=DECODE,'COLD_SEGMENT_LIMIT');
@@ -318,7 +336,7 @@ export class ColdStorage {
         plan={namespace:source.namespace,key:source.key,size:source.size,hash:source.hash,identity:source.identity,...(source.format?{format:source.format}:{}),parts};
         await source.validate();checkColdGate(gate);db.prepare('INSERT INTO cold_jobs(namespace,key,plan) VALUES(?,?,?)').run(source.namespace,source.key,canonical(plan));
       }
-      if(row?.anchor)return {complete:true,pack:String(row.anchor),bytes:0,verified_parts:plan.parts.length};
+      if(row?.anchor)return {complete:true,pack:String(row.anchor),bytes:0};
       const ordinal=plan.parts.findIndex(p=>!p.pack);
       if(ordinal>=0){const part=plan.parts[ordinal]!,bytes=await source.read(part.offset,part.size);checkColdGate(gate);
         check(bytes.length===part.size&&await this.digest(bytes,gate)===part.hash,'COLD_ORIGINAL_INTEGRITY',500);
@@ -328,15 +346,15 @@ export class ColdStorage {
           db.prepare('INSERT INTO cold_parts(namespace,key,ordinal,pack) VALUES(?,?,?,?)').run(plan.namespace,plan.key,ordinal,receipt.pack);
           db.prepare('UPDATE cold_jobs SET plan=? WHERE namespace=? AND key=?').run(canonical(plan),plan.namespace,plan.key);db.exec('COMMIT');
         }catch(error){db.exec('ROLLBACK');throw error;}
-        return {complete:false,bytes:receipt.bytes,verified_parts:plan.parts.filter(p=>p.pack).length};
+        return {complete:false,bytes:receipt.bytes};
       }
       const bytes=Buffer.from(canonical(plan)),receipt=await this.moveInside([{namespace:'cold-manifests',key:sha256(bytes),bytes}],gate,uploadChunk,false);
       await source.validate();checkColdGate(gate);db.exec('BEGIN IMMEDIATE');try{
         db.prepare('UPDATE cold_jobs SET anchor=? WHERE namespace=? AND key=?').run(receipt.pack,plan.namespace,plan.key);
         db.prepare('INSERT INTO locations(namespace,key,pack,size,hash) VALUES(?,?,?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET pack=excluded.pack,size=excluded.size,hash=excluded.hash').run(plan.namespace,plan.key,receipt.pack,plan.size,plan.hash);db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return {complete:true,pack:receipt.pack,bytes:receipt.bytes,verified_parts:plan.parts.length};
-    });
+      return {complete:true,pack:receipt.pack,bytes:receipt.bytes};
+    },gate);
   }
   /** Verify one physical dependency per tick; progress is bound to the immutable anchor and full plan. */
   async advanceMultipartVerification(namespace:string,key:string,gate?:ColdGate):Promise<{complete:boolean;location?:ColdLocation}|undefined>{
@@ -377,12 +395,11 @@ export class ColdStorage {
     }
     db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}}
   async removePack(key:string){await this.job(async()=>{const db=await this.index();check(!db.prepare('SELECT 1 FROM packs p WHERE p.key=? AND ('+this.referenced+')').get(key),'COLD_PACK_REFERENCED');
-    await this.http(`${key}.l5pack`,'DELETE',undefined,undefined,HEADER);db.prepare('DELETE FROM packs WHERE key=?').run(key);this.cache.clear();});}
+    await this.http(`${key}.l5pack`,'DELETE',undefined,undefined,HEADER);db.prepare('DELETE FROM packs WHERE key=?').run(key);this.cache.clear();this.dropPack(key);});}
   async upload(ref:string,bytes:Uint8Array):Promise<{size:number;hash:string}>{
     check(bytes.length<=DECODE&&this.queued===0,'COLD_BUDGET_BUSY',503);return this.job(async()=>{
       if(ref.startsWith('backups/'))await this.http('backups','MKCOL',undefined,undefined,HEADER);
-      const hash=sha256(bytes);await this.http(ref,'PUT',bytes,undefined,HEADER);const copied=await this.http(ref,'GET',undefined,undefined,DECODE);
-      check(copied.length===bytes.length&&sha256(copied)===hash,'COLD_COPY_INTEGRITY',500);return {size:bytes.length,hash};
+      const hash=sha256(bytes);await this.http(ref,'PUT',bytes,undefined,HEADER);return {size:bytes.length,hash};
     });
   }
   async download(ref:string){return this.shared(`legacy:${ref}`,()=>this.http(ref,'GET',undefined,undefined,DECODE));}

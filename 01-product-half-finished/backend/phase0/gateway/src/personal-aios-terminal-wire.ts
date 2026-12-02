@@ -5,9 +5,9 @@ import {check,ContractError} from '../../../services/personal-aios-integration/s
 import {hasTerminalCapability,type RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import {readActivePairedDevices,PairedDeviceAuthorityError} from './paired-device-authority.ts';
 import {revokePairedDevice} from './paired-device-registration.ts';
-import type {PersonalAIOSRuntime} from '../../../services/personal-aios-integration/src/runtime.ts';
+import type {PersonalAIOSRuntime} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
 import {coalescedPublication} from '../../../services/personal-aios-integration/src/publication.ts';
-import type {TimelinePage} from '../../../services/personal-aios-integration/src/timeline.ts';
+import type {TimelinePage} from '../../../services/personal-aios-integration/src/memory/timeline-entry.ts';
 import type {ActivityCard} from '../../../services/personal-aios-integration/src/activity.ts';
 import type {LiveKitCloudRoomPort} from './livekit-cloud-participant.ts';
 
@@ -16,17 +16,17 @@ export type WirePublish=(body:WireBody)=>Promise<void>;
 /** `ready` settles once the device is present to receive (its first join, or its return after a transport loss).
  *  `leave` retires this connection through the gateway participant that owns the room (never the raw SDK Room). */
 export interface WireAttachment {device:RegisteredDevice;room:LiveKitCloudRoomPort;identity:string;current:()=>boolean;leave:()=>Promise<void>;publish:(body:WireBody,signal?:AbortSignal)=>Promise<void>;ready?:(signal:AbortSignal)=>Promise<void>}
-type WireInputs=Record<string,{definition:AnySchema;error:string}>;
+type WireInputs=Record<string,{definition:AnySchema;error:string;reserved?:(body:Record<string,unknown>)=>boolean}>;
 type WireHandler=(op:string,body:Record<string,unknown>,source:RegisteredDevice,publish:WirePublish)=>Promise<void>;
 export interface WireExtension {inputs:WireInputs;outputs:Record<string,AnySchema>;handle:WireHandler;attach?:(ctx:WireAttachment)=>()=>void;prepare?:(ctx:WireAttachment)=>()=>void;publish?:(body:WireBody,source:RegisteredDevice)=>boolean}
 
 /** Each ingress owns its merged validators; registering a feature cannot widen another ingress. */
 export function createWireExtensions(extensions:readonly WireExtension[],base:{schema:string;inputs:WireInputs;outputs:Record<string,AnySchema>},compile:(schema:AnySchema)=>ValidateFunction) {
-  const inputs=new Map<string,{owner:WireExtension;validate:ValidateFunction;error:string}>(),outputs=new Set<string>();
+  const inputs=new Map<string,{owner:WireExtension;validate:ValidateFunction;error:string;reserved?:(body:Record<string,unknown>)=>boolean}>(),outputs=new Set<string>();
   for(const extension of extensions){
     for(const [op,input] of Object.entries(extension.inputs)){
       check(!Object.hasOwn(base.inputs,op)&&!inputs.has(op),'FORMAL_EXTENSION_OPERATION_CONFLICT');
-      inputs.set(op,{owner:extension,validate:compile(input.definition),error:input.error});
+      inputs.set(op,{owner:extension,validate:compile(input.definition),error:input.error,...(input.reserved?{reserved:input.reserved}:{})});
     }
     for(const op of Object.keys(extension.outputs)){
       check(!Object.hasOwn(base.outputs,op)&&!outputs.has(op),'FORMAL_EXTENSION_OPERATION_CONFLICT');outputs.add(op);
@@ -35,6 +35,12 @@ export function createWireExtensions(extensions:readonly WireExtension[],base:{s
   return {
     publish:async(body:WireBody,source:RegisteredDevice,fallback:WirePublish)=>{if(!extensions.some(extension=>extension.publish?.(body,source)))await fallback(body);},
     has:(op:unknown)=>typeof op==='string'&&inputs.has(op),
+    reserved:(body:Record<string,unknown>)=>{
+      if(typeof body.operation!=='string')return false;
+      const input=inputs.get(body.operation);
+      if(!input?.reserved||!input.validate(body))return false;
+      try{return input.reserved(body)===true;}catch{return false;}
+    },
     handle:async(body:WireBody,source:RegisteredDevice,publish:WirePublish)=>{
       const input=inputs.get(body.operation)!;check(input.validate(body),input.error);await input.owner.handle(body.operation,body,source,publish);
     },
@@ -142,25 +148,33 @@ function* timelineFrames(page:TimelinePage,request_id?:unknown,pageMarkers=false
 }
 export function createTimelineWire(runtime:PersonalAIOSRuntime,onError:(error:unknown)=>void):WireExtension {
   type Sync={body:Record<string,unknown>;frames?:Iterator<TimelineFrame>;resolve:()=>void;reject:(error:unknown)=>void};
-  const owners=new Map<string,{sync:(body:Record<string,unknown>)=>Promise<void>;snapshot:(body:WireBody)=>void;stop:()=>void}>();
+  const owners=new Map<string,{timeline:boolean;ledger:()=>boolean;sync:(body:Record<string,unknown>)=>Promise<void>;activitySync:(afterSeq:number)=>Promise<void>;snapshot:(body:WireBody)=>void;stop:()=>void}>();
   const key=(source:RegisteredDevice)=>JSON.stringify([source.principal_id,source.device_id]);
-  return {inputs:{timeline_sync:inputs.timeline_sync!},outputs:Object.fromEntries(['timeline_items','timeline_removed','timeline_reset','timeline_resync','confirmations'].map(op=>[op,outputs[op]!])),
-    handle:async(_op,body,source)=>{
+  return {inputs:{timeline_sync:inputs.timeline_sync!,activity_sync:inputs.activity_sync!},outputs:Object.fromEntries(['timeline_items','timeline_removed','timeline_reset','timeline_resync','confirmations'].map(op=>[op,outputs[op]!])),
+    handle:async(op,body,source)=>{
+      if(op==='activity_sync'){
+        check(hasTerminalCapability(source,'display')||hasTerminalCapability(source,'chat_ui'),'ACTIVITY_DEVICE_REQUIRED',403);
+        const owner=owners.get(key(source));check(owner,'ACTIVITY_ATTACHMENT_REQUIRED',409);await owner.activitySync(body.after_seq as number);return;
+      }
       check(hasTerminalCapability(source,'chat_ui'),'TIMELINE_DEVICE_REQUIRED',403);check(runtime.timeline,'TIMELINE_DISABLED',503);
-      const owner=owners.get(key(source));check(owner,'TIMELINE_ATTACHMENT_REQUIRED',409);await owner.sync(body);
-      await runtime.replayActivity(source,async snapshot=>owner.snapshot({...snapshot}));
+      const owner=owners.get(key(source));check(owner?.timeline,'TIMELINE_ATTACHMENT_REQUIRED',409);await owner.sync(body);
     },
     publish:(body,source)=>{
       const owner=owners.get(key(source));if(!owner||!['voice_confirmations','errand_progress','activity_update'].includes(body.operation))return false;
+      if(!owner.timeline&&!(body.operation==='activity_update'&&owner.ledger()))return false;
       owner.snapshot(body);return true;
     },
     prepare:ctx=>{
-      const timeline=runtime.timeline;if(!timeline?.fanout(ctx.device))return()=>{};
+      const timeline=runtime.timeline?.fanout(ctx.device)?runtime.timeline:undefined;
+      if(!timeline&&!hasTerminalCapability(ctx.device,'display')&&!hasTerminalCapability(ctx.device,'chat_ui'))return()=>{};
       const id=key(ctx.device);owners.get(id)?.stop();
-      let stopped=false,cursor=timeline.head(ctx.device.principal_id),dirty=false,resync=false,request:Sync|undefined,turn=0;
+      let stopped=false,cursor=timeline?.head(ctx.device.principal_id)??0,dirty=false,resync=false,request:Sync|undefined,turn=0;
+      let ledgerMode=false,ledgerGeneration=0,stopLedger:(()=>void)|undefined;
       const snapshots=new Map<string,WireBody>(),stops:(()=>void)[]=[];let active:{frames:Iterator<TimelineFrame>;finish:()=>void;retry:()=>void}|undefined;
       const send:WirePublish=async body=>{check(!stopped&&ctx.current(),'TIMELINE_ATTACHMENT_CLOSED',409);await ctx.publish(body,pump.signal);};
       const retrySnapshot=(key:string,body:WireBody)=>{
+        // A repeated ledger notification cannot leave the failed sequence behind a newer one.
+        if(body.operation==='activity_update'&&body.ledger_seq!==undefined)snapshots.delete(key);
         if(snapshots.has(key))return;
         if(body.operation==='activity_update'){
           const later=[...snapshots];snapshots.clear();snapshots.set(key,body);
@@ -172,13 +186,13 @@ export function createTimelineWire(runtime:PersonalAIOSRuntime,onError:(error:un
         // Rotate snapshot/sync/resync/live at item boundaries: at most three other items per pending class.
         for(let checked=0;!active&&checked<4;checked++){
           const selected=turn;turn=(turn+1)%4;
-          if(selected===0&&snapshots.size){const [op,body]=snapshots.entries().next().value!;snapshots.delete(op);active={frames:[{body,end:'page' as const}][Symbol.iterator](),finish:()=>{},retry:()=>retrySnapshot(op,body)};}
-          else if(selected===1&&request){
+          if(selected===0&&snapshots.size){const [op,body]=snapshots.entries().next().value!,generation=ledgerGeneration;snapshots.delete(op);active={frames:[{body,end:'page' as const}][Symbol.iterator](),finish:()=>{},retry:()=>{if(body.operation!=='activity_update'||generation===ledgerGeneration)retrySnapshot(op,body);}};}
+          else if(selected===1&&request&&timeline){
             const pending=request,body=pending.body;
             pending.frames??=timelineFrames(timeline.page(ctx.device.principal_id,{...(body.after_seq===undefined?{}:{after_seq:body.after_seq as number}),...(body.before_seq===undefined?{}:{before_seq:body.before_seq as number}),...(body.limit===undefined?{}:{limit:body.limit as number})}),body.request_id,body.page_markers===true);
             active={frames:pending.frames,finish:()=>{pending.resolve();request=undefined;},retry:()=>{delete pending.frames;}};
-          }else if(selected===2&&resync){resync=false;active={frames:[{body:{operation:'timeline_resync',head_seq:timeline.head(ctx.device.principal_id)},end:'page' as const}][Symbol.iterator](),finish:()=>{},retry:()=>{resync=true;}};}
-          else if(selected===3&&dirty){
+          }else if(selected===2&&resync&&timeline){resync=false;active={frames:[{body:{operation:'timeline_resync',head_seq:timeline.head(ctx.device.principal_id)},end:'page' as const}][Symbol.iterator](),finish:()=>{},retry:()=>{resync=true;}};}
+          else if(selected===3&&dirty&&timeline){
             dirty=false;const page=timeline.page(ctx.device.principal_id,{after_seq:cursor,limit:1});
             active={frames:timelineFrames(page),finish:()=>{cursor=page.reset?page.head_seq:Math.max(cursor,...page.items.map(item=>item.seq),...page.removals?.map(item=>item.seq)??[]);dirty=dirty||page.has_more;},retry:()=>{dirty=true;}};
           }
@@ -192,12 +206,29 @@ export function createTimelineWire(runtime:PersonalAIOSRuntime,onError:(error:un
         }
         if(!signal.aborted&&(active||snapshots.size||request||resync||dirty))pump.push();
       },onError,undefined,ctx.ready);
-      const owner={
-        sync:(body:Record<string,unknown>)=>{
-          if(request){resync=true;pump.push();return Promise.reject(new ContractError('TIMELINE_SYNC_BUSY',429));}
-          return new Promise<void>((resolve,reject)=>{request={body,resolve,reject};pump.push();});
+      const activitySync=async(afterSeq:number)=>{
+        ledgerMode=true;const generation=++ledgerGeneration;stopLedger?.();stopLedger=undefined;
+        for(const [key,packet] of snapshots)if(packet.operation==='activity_update')snapshots.delete(key);
+        const stop=await runtime.watchActivityLedger(ctx.device,async packet=>{
+          if(stopped||generation!==ledgerGeneration)return;
+          check(Number.isSafeInteger(packet.ledger_seq)&&packet.ledger_seq!>0,'ACTIVITY_LEDGER_SEQUENCE_REQUIRED',500);
+          const frame={...packet};check(fits(frame),'FORMAL_TEXT_OUTPUT_PACKET_TOO_LARGE',413);
+          snapshots.set(`activity_update:${packet.ledger_seq}`,frame);pump.push();
+        },onError,ctx.ready,afterSeq);
+        if(stopped||generation!==ledgerGeneration)stop();else stopLedger=stop;
+      };
+      const owner={timeline:!!timeline,ledger:()=>ledgerMode,activitySync,
+        sync:async(body:Record<string,unknown>)=>{
+          if(request){resync=true;pump.push();throw new ContractError('TIMELINE_SYNC_BUSY',429);}
+          const page=new Promise<void>((resolve,reject)=>{request={body,resolve,reject};pump.push();});
+          await Promise.all([page,body.activity_after_seq===undefined?undefined:activitySync(body.activity_after_seq as number)]);
+          if(!ledgerMode)await runtime.replayActivity(ctx.device,async snapshot=>owner.snapshot({...snapshot}));
         },
         snapshot:(body:WireBody)=>{
+          if(body.operation==='activity_update'){
+            if(ledgerMode)return;
+            const {ledger_seq:_,...legacy}=body;body=legacy;
+          }
           if(stopped)return;if(!fits(body)){onError(new ContractError('FORMAL_TEXT_OUTPUT_PACKET_TOO_LARGE',413));return;}
           const activity=body.operation==='activity_update'?body.card as ActivityCard:undefined;
           const key=activity?`${body.operation}:${activity.id}`:body.operation;
@@ -206,10 +237,10 @@ export function createTimelineWire(runtime:PersonalAIOSRuntime,onError:(error:un
           if(activity)snapshots.delete(key);
           snapshots.set(key,body);pump.push();
         },
-        stop:()=>{if(stopped)return;stopped=true;pump.stop();request?.reject(new ContractError('TIMELINE_ATTACHMENT_CLOSED',409));request?.frames?.return?.();request=undefined;active?.frames.return?.();active=undefined;snapshots.clear();for(const stop of stops)stop();if(owners.get(id)===owner)owners.delete(id);}
+        stop:()=>{if(stopped)return;stopped=true;ledgerGeneration++;stopLedger?.();pump.stop();request?.reject(new ContractError('TIMELINE_ATTACHMENT_CLOSED',409));request?.frames?.return?.();request=undefined;active?.frames.return?.();active=undefined;snapshots.clear();for(const stop of stops)stop();if(owners.get(id)===owner)owners.delete(id);}
       };
-      owners.set(id,owner);stops.push(timeline.watch(ctx.device.principal_id,()=>{dirty=true;pump.push();}));
-      if(hasTerminalCapability(ctx.device,'chat_ui')&&!hasTerminalCapability(ctx.device,'owner_unlock')){
+      owners.set(id,owner);if(timeline)stops.push(timeline.watch(ctx.device.principal_id,()=>{dirty=true;pump.push();}));
+      if(timeline&&hasTerminalCapability(ctx.device,'chat_ui')&&!hasTerminalCapability(ctx.device,'owner_unlock')){
         void runtime.watchVoiceConfirmations(ctx.device,async pending=>{
           const rows=pending.slice(-16).map(row=>({confirmation_id:row.confirmation_id,kind:row.kind??'voice',expires_in_ms:row.expires_in_ms,answer_on:'phone',...(row.text?{text:Array.from(row.text).slice(0,200).join('')}:{})}));
           const items=(length:number)=>rows.map(row=>({...row,...(row.text?{text:Array.from(row.text).slice(0,length).join('')}:{})}));

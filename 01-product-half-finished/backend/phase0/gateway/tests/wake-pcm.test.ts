@@ -1,3 +1,4 @@
+import {waitForCondition as settle} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -13,7 +14,6 @@ import type {RawEvent} from '../../../services/personal-aios-integration/src/con
 import type {TrackChunk} from '../../../services/personal-aios-integration/src/stream-archive.ts';
 import type {SourceMediaCaptureBinding} from '../src/source-media-permission.ts';
 after(()=>dispose());
-const settle=async(predicate:()=>boolean)=>{for(let n=0;n<1000&&!predicate();n++)await new Promise(resolve=>setTimeout(resolve,2));assert.ok(predicate());};
 async function fixture(t:test.TestContext,audio=false,decision?:Promise<boolean>,publicationWait?:Promise<void>,pendingBytes=160000){
   const directory=await mkdtemp(join(tmpdir(),'wake-pcm-')),storage=new PosixStorage(directory);
   const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'rtc',route_version:'route',submission:'observation'};
@@ -21,7 +21,7 @@ async function fixture(t:test.TestContext,audio=false,decision?:Promise<boolean>
     realtimeSessionRef:{ref_id:'session'},deviceLeaseRef:{ref_id:'lease-1'}} as unknown as SourceMediaCaptureBinding;
   const room=Object.assign(new EventEmitter(),{isConnected:true,remoteParticipants:new Map()});
   const track={sid:'rtp'},publication={kind:TrackKind.KIND_AUDIO,source:TrackSource.SOURCE_MICROPHONE,sid:'rtp',track};
-  const peer={identity:'terminal',trackPublications:new Map([['rtp',publication]])};room.remoteParticipants.set('terminal',peer);
+  const peer={identity:'terminal',info:{state:2},trackPublications:new Map([['rtp',publication]])};room.remoteParticipants.set('terminal',peer);
   const raws:{raw:RawEvent;chunk:TrackChunk}[]=[],heard:number[]=[],errors:unknown[]=[],finished:string[]=[];
   const archivedWaiters=new Map<number,()=>void>();
   let captureWait:Promise<void>|undefined;
@@ -71,6 +71,21 @@ test('wake wire works before RTP enable, archives through the same PCM owner, an
   const map=await f.clock.read(f.binding,f.raws[0]!.chunk,f.raws[0]!.raw);assert.equal(map!.offset_ms,at);
   await f.clock.authorizeClockMaps('owner',[map!],{...f.raws[0]!.raw,principal_id:'owner'} as never);
   await f.ingress.wake.close('wake');assert.equal(f.finished.length,1);assert.deepEqual(f.errors,[]);
+});
+
+test('wake audio keeps each physical microphone with its own archive and live samples',async t=>{
+  const f=await fixture(t),at=Date.now(),seen:(string|undefined)[]=[];
+  f.ingress.tap((_pcm,_archive,microphone)=>{seen.push(microphone);});
+  await f.ingress.wake.open('wake');
+  for(const [seq,microphone_id] of ['built-in','built-in','headset',undefined].entries())
+    await f.ingress.wake.append('wake',{...f.frame(seq,at+seq*100),...(microphone_id?{microphone_id}:{})});
+  await f.archived(4);
+  assert.deepEqual(seen,['built-in','built-in','headset',undefined]);
+  assert.deepEqual(f.raws.map(x=>x.raw.source.microphone_id),seen);
+  assert.equal(f.raws[0]!.raw.event_id,f.raws[1]!.raw.event_id);
+  assert.notEqual(f.raws[1]!.raw.event_id,f.raws[2]!.raw.event_id);
+  assert.notEqual(f.raws[2]!.raw.event_id,f.raws[3]!.raw.event_id);
+  await f.ingress.wake.close('wake');assert.deepEqual(f.errors,[]);
 });
 
 test('wake pauses the RTP reader, ignores new RTP subscriptions and reconnect events, then resumes ambient RTP',async t=>{
@@ -179,6 +194,7 @@ test('a stopped wake source fails bootstrap renewal instead of reopening its can
 });
 
 test('buffered wake prefix preserves the exact first question sample after the 1600 ms opening receipt',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
   const f=await fixture(t),at=Date.now()-1600;
   const packets=Array.from({length:16},(_,seq)=>f.frame(seq,at+seq*100,seq<10?4000:13000));
   const question=Buffer.alloc(3200);for(let sample=1120;sample<1600;sample++)question.writeInt16LE(13000,sample*2);

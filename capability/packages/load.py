@@ -1,10 +1,13 @@
 """Project the single package selection into native transports, skills and tool identities."""
 import copy
 import json
+import sys
 from pathlib import Path
 from string import Template
 
 import jsonschema
+from capability.packages.secrets import resolve
+from capability.packages.selection import selected
 
 
 def transport(directory, definition, home, environ):
@@ -18,7 +21,9 @@ def transport(directory, definition, home, environ):
         result = _translate_stdio(value, directory, home / 'capability/data' / directory.name, False)
         if result['args'] and result['args'][0].endswith('.py') and not Path(result['args'][0]).is_absolute():
             result['args'][0] = str(directory / result['args'][0])
-        if command.startswith('/'):
+        if command == 'python3':
+            result['command'] = sys.executable
+        elif command.startswith('/'):
             result['command'] = command
     else:
         result = _translate_remote(value)
@@ -49,15 +54,16 @@ def bind_runtime(definition, binding, secret_names=(), environ=None):
     return result
 
 
-def load_packages(root, product, home, *, staging=False, single_host=False, environ=None, runtime_bindings=None):
+def load_packages(root, product, home, *, staging=False, single_host=False, environ=None, runtime_bindings=None,
+                  secrets_dir=Path('/run/secrets/capability')):
     from tools.mcp_tool_schema import mcp_prefixed_tool_name
     environ = dict(environ or {})
     servers, skills, tools, shared, shared_env = {}, [], [], [], {}
     selection = product.get('capability_packages', {})
-    for name in selection.get('enabled', []):
+    for name in selected(root, selection, secrets_dir):
         if name == 'yimi':
             if name in selection.get('gateway', []):
-                shared.append('registry=capability.hosts.registry')
+                shared.append('registry=integrations.hermes.personal_aios.package_host_registry')
             continue
         directory = root / 'capability/packages' / name
         if directory.resolve().parent != (root / 'capability/packages').resolve():
@@ -69,8 +75,8 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
         flag = selection.get('single_host_flags', {}).get(name)
         if single_host and flag and environ.get(flag) != '1':
             continue
-        gateway = name in selection.get('gateway', [])
-        if not gateway and name != 'mijia':
+        gateway = name in selection.get('gateway', []) or name not in selection.get('enabled', [])
+        if not gateway:
             continue
         server = extension['runtime']['server']
         definition = json.loads((directory / 'mcp.json').read_text())['mcpServers'][server]
@@ -84,6 +90,13 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
         if not staging:
             definition = bind_runtime(definition, (runtime_bindings or {}).get(server, {}),
                                       [secret['name'] for secret in extension['secrets']], environ)
+            secrets = {secret['name'] for secret in extension['secrets']}
+            if extension['runtime']['host'] == 'dedicated' and secrets and (
+                    secrets <= declared or extension['maintainer'] == 'yimi'):
+                paths = resolve(secrets, secrets_dir)
+                if paths is None:
+                    continue
+                definition['env'].update(paths)
         definition.update({key: extension['runtime'][key] for key in ('lazy', 'idle_timeout_seconds')})
         if staging:
             definition['env']['PAIOS_FAKE_' + server.upper() + '_LOG'] = str(home / ('fake-' + server + '.jsonl'))

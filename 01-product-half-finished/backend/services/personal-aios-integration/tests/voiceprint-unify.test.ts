@@ -58,6 +58,15 @@ test('channel calibration and AS-norm are explicit, payment retains raw enrolled
   assert.equal(normalizedScore(axis(.7),axis(1),cohort),normalizedScore(axis(1),axis(.7),cohort));
 });
 
+test('a call microphone and its payment use one raw voiceprint line when channel calibration exists',async t=>{
+  const {storage}=await setup(t),registry=new VoiceprintRegistry(storage,model,{scoring:{cohort:[axis(.8),axis(.9)],calibration:{call:{verified:.9,uncertain:.4}}}});
+  t.after(()=>registry.close());
+  const scope={principal_id:'owner',device_id:'phone-1',microphone_id:'phone-mic'},probe=axis(.7);
+  const call=await registry.identify(probe,{...scope,learning_call_id:'call-1',mode:'call',channel:'call',speech_ms:2000,observed_at:at(0)});
+  const payment=await registry.identify(probe,{...scope,mode:'payment',channel:'phone_app',speech_ms:2000,observed_at:at(0)});
+  assert.equal(call.kind==='owner'&&call.band,'verified');assert.equal(payment.kind==='owner'&&payment.band,'verified');
+});
+
 test('gapped combined turns cannot reuse an already learned speech span',async t=>{
   const {registry}=await setup(t);
   await registry.identify(axis(.68,1),{channel:'glasses',mode:'observe',speech_ms:1000,evidence_start_at:at(0),observed_at:at(1000)});

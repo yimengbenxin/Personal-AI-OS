@@ -105,7 +105,7 @@ test('revocation before declaration or between declaration and approval prevents
 });
 
 test('mixed removal retires cached permission even when opening the approval fails',async t=>{
-  const f=fixture(),aggregate=await createPairedTerminalAuthorities({pool:f.pool as never});t.after(()=>aggregate.close());
+  const f=fixture(),aggregate=await createPairedTerminalAuthorities({pool:f.pool as never,listenerPool:f.pool as never});t.after(()=>aggregate.close());
   const service=createPairedDeviceCapabilities({pool:f.pool as never,identity,
     request:async()=>{throw new Error('confirmation storage unavailable');},
     refresh:async id=>(await aggregate.register(id,true)).readCurrentAuthority()});
@@ -170,7 +170,7 @@ test('approved stale Mac composes a real persistent call owner and exposes 120 s
 
 
 test('aggregate refresh replaces the cached grant, retains binding readiness and closes the old authority',async t=>{
-  const f=fixture(),aggregate=await createPairedTerminalAuthorities({pool:f.pool as never});t.after(()=>aggregate.close());
+  const f=fixture(),aggregate=await createPairedTerminalAuthorities({pool:f.pool as never,listenerPool:f.pool as never});t.after(()=>aggregate.close());
   aggregate.bindCurrentBinding(async()=>undefined);
   const old=aggregate.forDevice(DEVICE),tokenSha256=f.row.token_sha256;
   const before=await aggregate.bearer.resolve({tokenSha256,operation:'bootstrap'});

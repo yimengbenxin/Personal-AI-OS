@@ -3,8 +3,8 @@ import {parseArgs} from 'node:util';
 import {existsSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {check,canonical} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
-import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings.ts';
-import {loadModelSettingsImport} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-import.ts';
+import {ModelSettingsAuthority} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts';
+import {loadModelSettingsImport} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-import-entry.ts';
 
 /** Explicit offline adoption of saved non-LLM routes. This command never reads legacy provider key files. */
 async function main(){

@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -50,8 +51,7 @@ test('max1 source reader, concurrent blocking archive, Stop and later admission'
 test('six admissions release max1 pool before slow archive and recheck generation under lock',async()=>{
  const f=fixture(),hold=deferred();let entered=0;
  const tasks=Array.from({length:6},()=>f.permission.withPermission(binding,'audio',async()=>{entered++;await hold.promise;return entered;}));
- // Wait with a bounded deadline, rather than allowing pool starvation to hang the test.
- await Promise.race([new Promise<void>(async(resolve,reject)=>{try{while(entered<6)await new Promise(r=>setImmediate(r));resolve();}catch(e){reject(e);}}),new Promise((_,reject)=>{const t=setTimeout(()=>reject(new Error('max1 admission starvation')),1000);t.unref();})]);
+ await waitForCondition(()=>entered>=6);
  assert.equal(f.borrowed,0);hold.resolve();await Promise.all(tasks);
  const before=(f.current as any).lease;
  let reads=0;const p=createSourceMediaPermission({readCurrentBinding:async()=>f.current,readCurrentBindingInAdmission:async()=>{reads++;return {...(f.current as any),lease:{...before,leaseVersion:'2'}};},equality:createProductionStructuralEquality(),credentialFence:f.fence,now:()=>at});

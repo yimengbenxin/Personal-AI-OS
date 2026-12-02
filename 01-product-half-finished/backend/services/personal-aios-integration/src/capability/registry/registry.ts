@@ -129,12 +129,20 @@ export class CapabilityRegistry {
     const installed = (await this.authority.installed(context.principal_id)).map(version => ({version,
       score: terms.filter(term => JSON.stringify(version.manifest).toLocaleLowerCase().includes(term)).length}))
       .filter(row => row.score > 0).sort((a, b) => b.score - a.score).map(row => row.version);
-    const results: Array<{source: string; matches?: unknown; error?: string}> = [{source: 'installed', matches: installed}];
-    for (const [source, search] of [['hermes_hub', this.sources.hub], ['official_mcp', this.sources.mcp]] as const) {
-      try {results.push({source, matches: await search(query)});}
-      catch {results.push({source, error: 'discovery_unavailable'});}
-    }
-    return {results};
+    const external = await Promise.all(([['hermes_hub', this.sources.hub], ['official_mcp', this.sources.mcp]] as const).map(
+      async ([source, search]): Promise<{source: string; matches?: unknown; error?: string}> => {
+        try {
+          const found = await search(query);
+          if (found && typeof found === 'object' && !Array.isArray(found)) {
+            const row = found as {error?: unknown; matches?: unknown};
+            if (typeof row.error === 'string' && row.error) return {source, error: row.error};
+            if ('matches' in row) return {source, matches: row.matches};
+          }
+          return {source, matches: found};
+        }
+        catch {return {source, error: 'discovery_unavailable'};}
+      }));
+    return {results: [{source: 'installed', matches: installed}, ...external]};
   }
   async check(context: PackageContext, files: PackageFiles) {
     this.guard(context);

@@ -1,158 +1,69 @@
-"""Persistent host contract and executor wiring; fake SSH and a loopback adb peer only."""
+"""Resident and paired Mac Android executor contracts."""
 import asyncio
+import contextlib
+import importlib.util
 import io
 import json
+import os
 from pathlib import Path
-import socket
-import socketserver
 import subprocess
-import shlex
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-import mac_android as provider
+import mac_android
 import test_errand_safety as fixtures
 
 CONTEXT = {'run_id': 'run', 'session_id': 'session', 'tool_call_id': 'call'}
 
 
-class Channel(unittest.TestCase):
-    def setUp(self):
-        self.reply = {'schema': 'paios.mac-android.v1', 'state': 'running', 'adb_port': 5555}
-        self.commands, self.peers, self.state = [], [], 'device'
-        self.replies = []
-        self.resolutions = 0
-        self.binding = dict(device_id='mac-a', home="/Users/Owner's Mac", ssh_user='owner', visitor_port=22001)
-        for patch in (mock.patch.object(provider.Path, 'read_text', return_value='synthetic-key'),
-                      mock.patch.dict(provider.os.environ, {'PAIOS_INTEGRATION_PORT': '19661', 'PAIOS_ADB': 'fake-adb'}),
-                      mock.patch.object(provider, 'urlopen', side_effect=self.resolve),
-                      mock.patch.object(provider.subprocess, 'run', side_effect=self.command)):
-            patch.start()
-            self.addCleanup(patch.stop)
+class PairedTransport(unittest.TestCase):
+    def test_phone_read_resolves_paired_device_without_requesting_mac_mutation(self):
+        binding = {'device_id': 'mac-fixture'}
+        body = io.BytesIO(json.dumps(binding).encode())
+        with mock.patch.dict(os.environ, {'PAIOS_INTEGRATION_PORT': '19661'}), \
+             mock.patch.object(mac_android.Path, 'read_text', return_value='fixture'), \
+             mock.patch.object(mac_android, 'urlopen', return_value=body) as urlopen, \
+             mock.patch.object(mac_android, 'channel', return_value=contextlib.nullcontext(None)), \
+             mock.patch.object(mac_android, '_request', return_value={'state': 'stopped'}):
+            resolved, _ = mac_android.request(CONTEXT)
+        self.assertEqual(resolved, binding)
+        self.assertEqual(json.loads(urlopen.call_args.args[0].data), {'_context': CONTEXT, 'read_only': True})
 
-    def resolve(self, request, **_):
-        self.resolutions += 1
-        self.assertEqual(json.loads(request.data), {'_context': CONTEXT})
-        self.assertTrue(request.full_url.endswith('/internal/owner-mac/resolve'))
-        return io.StringIO(json.dumps(self.binding))
-
-    def command(self, argv, **_):
-        self.commands.append(argv)
-        if argv[0] == 'ssh':
-            if '-M' in argv:
-                Path(argv[argv.index('-S') + 1]).touch()
-            elif 'forward' in argv:
-                spec = argv[argv.index('-L') + 1].split(':')
-                self.assertEqual((spec[0], spec[2], spec[3]), ('127.0.0.1', '127.0.0.1', '5555'))
-                fixture = self
-                class Adb(socketserver.BaseRequestHandler):
-                    def handle(self):
-                        self.server.query = self.request.recv(128).decode()
-                        self.request.sendall(fixture.state.encode())
-                peer = socketserver.TCPServer(('127.0.0.1', int(spec[1])), Adb)
-                thread = threading.Thread(target=peer.serve_forever, daemon=True)
-                thread.start()
-                self.peers.append(peer)
-                self.addCleanup(peer.server_close)
-                self.addCleanup(peer.shutdown)
-            elif argv[-1].endswith((' status', ' start')):
-                self.assertEqual(shlex.split(argv[-1])[0], self.binding['home'] + '/Library/Application Support/Yimi/Android/control')
-                reply = self.replies.pop(0) if self.replies else self.reply
-                return subprocess.CompletedProcess(argv, 0, json.dumps(reply), '')
-        elif argv[0] == 'fake-adb' and argv[1] == 'connect':
-            with socket.create_connection(('127.0.0.1', int(argv[2].split(':')[1])), timeout=2) as peer:
-                peer.sendall(b'connect')
-                state = peer.recv(128).decode()
-            return subprocess.CompletedProcess(argv, int(state != 'device'), state, '')
-        return subprocess.CompletedProcess(argv, 0, '', '')
-
-    def test_forward_is_private_pinned_and_only_transport_is_closed(self):
-        binding, status = provider.request(CONTEXT)
-        self.assertEqual(status['status'], 'ready')
-        for _ in range(2):
-            with provider.phone(binding) as serial:
-                self.assertTrue(serial.startswith('127.0.0.1:'))
-                self.assertEqual(self.peers[-1].query, 'connect')
-        self.assertEqual(self.resolutions, 1, 'queued work must not resolve an already-completed native run')
-        self.assertEqual(sum('forward' in c for c in self.commands), 2)
-        self.assertEqual(sum('exit' in c for c in self.commands), 3)
-        self.assertEqual(sum(c[:2] == ['fake-adb', 'disconnect'] for c in self.commands), 2)
-        self.assertFalse(any(c[-1].endswith(' start') for c in self.commands))
-        first = self.commands[0]
-        self.assertIn('StrictHostKeyChecking=yes', first)
-        self.assertIn('HostKeyAlias=owner-mac-mac-a', first)
-        self.assertEqual(first[-1], 'owner@127.0.0.1')
-        self.assertFalse(any(word in ' '.join(c) for c in self.commands for word in ('wipe', 'restore', 'upload', '5037', '5554')))
-
-    def test_host_states_start_and_invalid_responses(self):
-        for state in ('running', 'starting', 'stopped', 'not_installed'):
-            self.reply['state'] = state
-            _, result = provider.request(CONTEXT)
-            self.assertEqual(result['status'], 'ready' if state == 'running' else 'starting' if state == 'starting' else 'unavailable')
-            self.assertIn(state, result['answer'])
-        self.assertFalse(any(c[-1].endswith(' start') for c in self.commands))
-        self.reply['state'] = 'starting'
-        self.assertEqual(provider.request(CONTEXT, 'start')[1]['status'], 'starting')
-        self.assertFalse(self.peers)
-        for field, value in [('state', 'unknown'), ('adb_port', 0), ('adb_port', True), ('schema', 'other')]:
-            with self.subTest(field=field, value=value):
-                with mock.patch.dict(self.reply, {field: value}), self.assertRaises(ValueError):
-                    provider.request(CONTEXT)
-
-    def test_unreachable_ssh_is_unavailable_and_non_transport_errors_surface(self):
-        with mock.patch.object(provider.subprocess, 'run', return_value=subprocess.CompletedProcess([], 255, '', 'offline')):
-            result = provider.request(CONTEXT)[1]
-            self.assertEqual(result['status'], 'unavailable')
-            self.assertIn('Mac 不可达', result['answer'])
-        with mock.patch.object(provider.subprocess, 'run', return_value=subprocess.CompletedProcess([], 2, '', 'host failed')):
-            with self.assertRaisesRegex(RuntimeError, 'host failed'):
-                provider.request(CONTEXT)
-
-    def test_stopped_and_starting_devices_start_once_then_forward_only_when_running(self):
-        for state in ('stopped', 'starting'):
-            with self.subTest(state=state), mock.patch('time.sleep'):
-                self.commands.clear()
-                self.replies = [{**self.reply, 'state': s} for s in (state, 'starting', 'running')]
-                with provider.phone(self.binding):
-                    self.assertEqual([c[-1].rsplit(' ', 1)[-1] for c in self.commands
-                                      if c[-1].endswith((' status', ' start'))], ['status', 'start', 'status'])
-                    self.assertFalse(self.replies)
-                self.assertEqual(sum('forward' in c for c in self.commands), 1)
-
-    def test_failed_or_timed_out_start_names_state_and_never_forwards(self):
-        for state in ('stopped', 'starting'):
-            with self.subTest(state=state), mock.patch('time.monotonic', side_effect=[0, 91]):
-                self.commands.clear()
-                self.replies = [{**self.reply, 'state': 'stopped'},
-                                {**self.reply, 'state': state, 'last_error': 'VM boot failed' if state == 'stopped' else None}]
-                with self.assertRaisesRegex(provider.Unavailable, f'启动失败（状态：{state}）') as failure:
-                    with provider.phone(self.binding):
-                        self.fail('a failed start cannot yield an ADB transport')
-                if state == 'stopped':
-                    self.assertIn('VM boot failed', str(failure.exception))
-                self.assertFalse(any('forward' in c for c in self.commands))
-
-    def test_start_command_failure_retains_state_and_reason(self):
-        with mock.patch.object(provider, '_request', side_effect=[{**self.reply, 'state': 'stopped'},
-                                                                 RuntimeError('host refused start')]):
-            with self.assertRaisesRegex(provider.Unavailable, '启动失败（状态：stopped）.*host refused start'):
-                with provider.phone(self.binding):
-                    self.fail('a refused start cannot yield an ADB transport')
+    def test_stopped_mac_starts_and_adb_forward_is_released(self):
+        binding = {'device_id': 'mac-fixture'}
+        connection = (['ssh'], 'owner@127.0.0.1', '/phone/control')
+        starting = {'schema': 'paios.mac-android.v1', 'state': 'starting', 'adb_port': 5555}
+        lease = mock.MagicMock()
+        lease.stdout.readline.return_value = json.dumps(starting)
+        lease.wait.return_value = 0
+        socket = mock.MagicMock()
+        socket.__enter__.return_value.getsockname.return_value = ('127.0.0.1', 32000)
+        with mock.patch.object(mac_android, 'channel', return_value=contextlib.nullcontext(connection)), \
+             mock.patch.object(mac_android, '_request', return_value={'state': 'running', 'adb_port': 5555}) as request, \
+             mock.patch.object(mac_android.subprocess, 'Popen', return_value=lease), \
+             mock.patch.object(mac_android.select, 'select', return_value=([lease.stdout], [], [])), \
+             mock.patch.object(mac_android, '_run') as run, \
+             mock.patch.object(mac_android.socket, 'socket', return_value=socket), \
+             mock.patch.object(mac_android.time, 'sleep'):
+            with mac_android.phone(binding) as serial:
+                self.assertEqual(serial, '127.0.0.1:32000')
+        self.assertEqual([call.args[1] for call in request.call_args_list], ['status'])
+        lease.stdin.write.assert_called_once_with('release\n')
+        lease.stdin.close.assert_called_once()
+        lease.wait.assert_called_once_with(timeout=120)
+        self.assertIn('forward', run.call_args_list[0].args[0])
+        self.assertEqual(run.call_args_list[-1].args[0][1:], ['disconnect', '127.0.0.1:32000'])
 
 
 class Executor(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         fixtures.CloudExecutor.setUp(self)
-        self.mac = mock.MagicMock()
-        self.mac.__enter__.return_value = '127.0.0.1:32000'
-        self.host = dict(provider='mac-android', state='running', status='ready')
-        self.binding = dict(device_id='mac-a', home='/Users/owner', ssh_user='owner', visitor_port=22001)
-        self.phone = provider.phone
         self.placed, self.commands, self.mock_allowed = False, [], True
-        for patch in (mock.patch.object(self.s, 'PHONE_PROVIDER', 'mac-android'),
-                      mock.patch.object(provider, 'request', return_value=(self.binding, self.host)),
-                      mock.patch.object(provider, 'phone', return_value=self.mac),
+        for patch in (mock.patch.object(self.s, 'PHONE_PROVIDER', 'mac-resident'),
+                      mock.patch.object(self.s, 'PHONE_SERIAL', '127.0.0.1:5555'),
+                      mock.patch.object(self.s, 'SERIAL', '127.0.0.1:5555'),
                       mock.patch.object(self.s, '_online', return_value=True),
                       mock.patch('async_adbutils.adb.device', new_callable=mock.AsyncMock),
                       mock.patch('mobilerun_core_local.driver.android.portal.ensure_portal_ready', new_callable=mock.AsyncMock),
@@ -174,6 +85,103 @@ class Executor(unittest.IsolatedAsyncioTestCase):
             return '  * ServiceRecord{abc u0 io.appium.settings/.LocationService}'
         return ''
 
+    async def test_ten_resident_disconnects_do_not_dispatch_actions(self):
+        for case in range(10):
+            with self.subTest(disconnect=case), \
+                 mock.patch.object(self.s, '_online', return_value=False), \
+                 mock.patch.object(self.s, '_start') as start, \
+                 mock.patch.object(self.s, '_errand_task', new_callable=mock.AsyncMock) as action:
+                result = await self.s.phone_task(f'读取断线场景{case}', principal_id='owner', context=CONTEXT,
+                    job_id=f'job-{case + 1:012x}',
+                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                self.assertEqual((result['status'], result['success']), ('unavailable', False))
+                start.assert_not_called()
+                action.assert_not_awaited()
+
+    async def test_resident_queue_keeps_local_serial_binding(self):
+        with mock.patch.object(self.s, 'SPOOL', self.dir.name), \
+             mock.patch.object(self.s, '_errand_task', new_callable=mock.AsyncMock,
+                               return_value={'success': True, 'answer': 'resident read'}) as work:
+            await self.s._one_phone.acquire()
+            try:
+                started = await self.s.phone_task('读取驻场手机', principal_id='owner', context=CONTEXT,
+                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                self.assertEqual(started['status'], 'started')
+            finally:
+                self.s._one_phone.release()
+            await self.s._jobs[started['job_id']]['task']
+            saved = json.loads((Path(self.dir.name) / f"{started['job_id']}.done.json").read_text())
+        self.assertEqual(saved['backend'], {'provider': 'mac-resident', 'device': '127.0.0.1:5555'})
+        work.assert_awaited_once()
+
+    async def test_paired_phone_reports_running_while_the_vm_boots(self):
+        for finish_startup in (False, True):
+            entered, gate, closed = threading.Event(), threading.Event(), threading.Event()
+            agent_started = asyncio.Event()
+
+            @contextlib.contextmanager
+            def phone(binding, stop):
+                entered.set()
+                while not gate.wait(.01) and not stop.is_set(): pass
+                try: yield '127.0.0.1:32000'
+                finally: closed.set()
+
+            async def agent(*args, **kwargs):
+                agent_started.set()
+                await asyncio.Event().wait()
+
+            with self.subTest(finish_startup=finish_startup), mock.patch.object(self.s, 'PHONE_PROVIDER', 'mac-android'), \
+                 mock.patch.object(self.s, 'SPOOL', self.dir.name), mock.patch.object(self.s, 'prepare_ocr', return_value=None), \
+                 mock.patch.object(self.s, '_preflight'), mock.patch.object(self.s, '_ensure_cn_identity'), \
+                 mock.patch.object(self.s, '_agent', agent), mock.patch.object(mac_android, 'request', return_value=(
+                     {'device_id': 'mac-fixture'}, {'status': 'unavailable', 'state': 'stopped'})), \
+                 mock.patch.object(mac_android, 'phone', phone):
+                started = await self.s.phone_task(f'读取首页 {finish_startup}', principal_id='owner', context=CONTEXT,
+                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                jid = started['job_id']
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    status = await self.s.phone_status(principal_id='owner', job_id=jid)
+                    self.assertEqual(status['jobs'][0]['state'], 'running')
+                    if finish_startup:
+                        gate.set()
+                        await asyncio.wait_for(agent_started.wait(), 2)
+                        status = await self.s.phone_status(principal_id='owner', job_id=jid)
+                        self.assertEqual(status['jobs'][0]['state'], 'running')
+                finally:
+                    await self.s.phone_cancel(principal_id='owner', **({'job_id': jid} if finish_startup else {}))
+                self.assertTrue(closed.is_set())
+
+    async def test_lease_process_exit_ends_the_errand_as_mac_unavailable(self):
+        class Handler:
+            cancel_run = mock.AsyncMock()
+        class Lease:
+            code = None
+            def poll(self): return self.code
+        lease, driver = Lease(), SimpleNamespace(reached=asyncio.Event(), login_required=None)
+        config = SimpleNamespace(device=SimpleNamespace(), agent=SimpleNamespace(), llm_profiles={})
+        run, ended = self.s._run_agent, asyncio.Event()
+        async def never(_): await ended.wait()
+        @contextlib.asynccontextmanager
+        async def around(*args, **kwargs): yield (None, [])
+        async def agent(goal, max_steps, *_, **kwargs):
+            asyncio.get_running_loop().call_later(.1, setattr, lease, 'code', 255)
+            return await run(goal, max_steps, None, 'fast', False, driver, False, None, None, (None, False))
+        # The fixture loads server.py without registering it; _run_agent hands its own module to payment_guard.
+        with mock.patch.dict('sys.modules', {self.s.__name__: self.s}), \
+             mock.patch.object(self.s, 'PHONE_PROVIDER', 'mac-android'), mock.patch.object(mac_android, '_lease', lease), \
+             mock.patch.object(self.s, '_errand', around), mock.patch.object(self.s, '_model_transports', around), \
+             mock.patch.object(self.s, '_resolve_models', new_callable=mock.AsyncMock), mock.patch.object(self.s, 'prepare_ocr', return_value=None), \
+             mock.patch.object(self.s, '_agent', agent), mock.patch.object(self.s, '_load_model'), mock.patch.object(self.s, '_bind'), \
+             mock.patch.object(self.s, '_mobile_config', return_value=config), mock.patch.object(self.s, '_count_steps', new=mock.AsyncMock()), \
+             mock.patch.object(self.s, '_finished', never), mock.patch.object(self.s, 'MobileAgent', return_value=SimpleNamespace(run=Handler), create=True), \
+             mock.patch.object(self.s.payment_guard, 'begin_agent', new=mock.AsyncMock(return_value=(driver, None, None))), \
+             mock.patch.object(self.s.step_trace, 'bind'):
+            result = await asyncio.wait_for(self.s._errand_task('读取首页', 20, None, None, None, None, 'fast'), 5)
+        ended.set()
+        self.assertEqual((result['success'], result['error_code'], result['answer']), (False, 'PHONE_MAC_UNAVAILABLE', mac_android.DROPPED))
+        Handler.cancel_run.assert_awaited_once()
+
     async def test_preflight_grants_and_verifies_mock_location_once_without_coordinates(self):
         self.mock_allowed = False
         async def work(*args, **kwargs):
@@ -192,8 +200,8 @@ class Executor(unittest.IsolatedAsyncioTestCase):
 
     def test_preflight_limits_permission_repair_to_debuggable_or_rooted_mac_device(self):
         for provider, debuggable, uid, granted in (
-                ('mac-android', '1', '2000', True), ('mac-android', '0', '0', True),
-                ('mac-android', '0', '2000', False), ('agentbay', '1', '0', False)):
+                ('mac-resident', '1', '2000', True), ('mac-resident', '0', '0', True),
+                ('mac-resident', '0', '2000', False), ('agentbay', '1', '0', False)):
             with self.subTest(provider=provider, debuggable=debuggable, uid=uid):
                 self.mock_allowed, self.commands = False, []
                 probes = []
@@ -284,118 +292,6 @@ class Executor(unittest.IsolatedAsyncioTestCase):
         wait.assert_not_awaited()
         sleep.assert_any_await(2)
 
-    async def test_errands_reuse_device_and_keep_native_preflight_without_cloud_or_physical_actions(self):
-        self.addCleanup(self.s._jobs.clear)
-        with mock.patch.object(self.s, '_agent', new_callable=mock.AsyncMock,
-                               return_value={'success': True, 'answer': 'ok', 'steps': 1}):
-            for _ in range(2):
-                result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                    latitude=31.2, longitude=121.5,
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
-                self.assertTrue(result['success'])
-                self.assertFalse(self.placed)
-        self.assertEqual(self.mac.__enter__.call_count, 2)
-        self.assertEqual(self.mac.__exit__.call_count, 2)
-        provider.phone.assert_called_with(self.binding)
-        self.provider.lease.assert_not_called()
-        self.provider.release.assert_not_called()
-
-    async def test_autostart_reaches_task_or_reports_real_failure_before_model(self):
-        for initial, device, final in (('stopped', 'stopped', 'running'), ('starting', 'starting', 'running'),
-                                       ('stopped', 'stopped', 'stopped'), ('running', 'running', 'running'),
-                                       ('running', 'stopped', 'running')):
-            with self.subTest(initial=initial, device=device, final=final):
-                self.host.update(status='ready' if initial == 'running' else 'unavailable', state=initial)
-                replies = [dict(state=s, adb_port=5555) for s in (
-                    ('running',) if device == 'running' else (device, 'starting', final))]
-                def request(_connection, action):
-                    reply = replies.pop(0)
-                    if action == 'start': self.assertEqual(reply['state'], 'starting')
-                    return reply
-                async def work(*args, **kwargs):
-                    self.assertFalse(replies, 'the task must wait until the host reports running')
-                    return {'success': True, 'answer': 'ok', 'steps': 1}
-                with mock.patch.object(provider, 'phone', self.phone), \
-                     mock.patch.object(provider, 'channel') as channel, \
-                     mock.patch.object(provider, '_request', side_effect=request) as requests, \
-                     mock.patch.object(provider, '_run'), mock.patch('time.sleep'), \
-                     mock.patch.object(self.s, '_agent', side_effect=work) as agent:
-                    channel.return_value.__enter__.return_value = ([], 'owner@127.0.0.1', '/fake/control')
-                    result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                        effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
-                self.assertEqual(result['success'], final == 'running')
-                self.assertEqual(sum(c.args[1] == 'start' for c in requests.call_args_list), int(device != 'running'))
-                if final != 'running':
-                    self.assertIn('启动失败（状态：stopped）', result['answer'])
-                    self.assertEqual(result['status'], 'unavailable')
-                    agent.assert_not_awaited()
-                self.assertIsNone(self.s._mac_phone)
-
-    async def test_status_preserves_host_state_and_unreachable_does_not_start_work(self):
-        for state in ('running', 'starting', 'stopped', 'not_installed'):
-            self.host.update(state=state, answer=f'Mac 安卓执行手机（状态：{state}）。')
-            result = await self.s.phone_status(context=CONTEXT, principal_id='owner')
-            self.assertEqual(result['state'], state)
-            self.assertIn(state, result['answer'])
-        provider.request.return_value = (None, {'provider': 'mac-android', 'status': 'unavailable', 'answer': 'Mac 不可达。'})
-        with mock.patch.object(self.s, '_agent', new_callable=mock.AsyncMock) as agent:
-            result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
-        self.assertIn('Mac 不可达', result['answer'])
-        self.mac.__enter__.assert_not_called()
-        agent.assert_not_awaited()
-
-    async def test_uninstalled_and_failed_adb_do_not_start_work_and_lease_is_released(self):
-        self.host.update(status='unavailable', state='not_installed', answer='Mac 安卓执行手机未安装（状态：not_installed）。')
-        result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-            effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
-        self.assertEqual(result['status'], 'unavailable')
-        self.mac.__enter__.assert_not_called()
-        self.host.update(status='ready', state='running')
-        self.mac.__enter__.side_effect = provider.Unavailable()
-        result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-            effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
-        self.assertEqual(result['status'], 'unavailable')
-        self.mac.__exit__.assert_called_once()
-        self.assertIsNone(self.s._mac_phone)
-
-    async def test_cancelled_connect_finishes_before_transport_and_device_lock_are_released(self):
-        entered, finish = threading.Event(), threading.Event()
-        self.addCleanup(finish.set)
-        def connect():
-            entered.set()
-            if not finish.wait(2): raise RuntimeError('fake connection gate timed out')
-            return '127.0.0.1:32000'
-        self.mac.__enter__.side_effect = connect
-        task = asyncio.create_task(self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-            effect={'kind': 'read', 'task_type': 'read_app', 'requested': True}))
-        self.assertTrue(await asyncio.to_thread(entered.wait, 1))
-        task.cancel()
-        await asyncio.sleep(0)
-        self.mac.__exit__.assert_not_called()
-        finish.set()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        self.mac.__exit__.assert_called_once()
-        self.assertIsNone(self.s._mac_phone)
-
-    async def test_queued_errand_outlives_native_run_without_re_resolving_or_spooling_binding(self):
-        self.addCleanup(self.s._jobs.clear)
-        with mock.patch.object(self.s, 'SPOOL', self.dir.name), mock.patch.object(self.s, '_agent',
-                new_callable=mock.AsyncMock, return_value={'success': True, 'answer': 'ok', 'steps': 1}):
-            await self.s._one_phone.acquire()
-            try:
-                started = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
-                provider.request.side_effect = AssertionError('origin run has completed')
-            finally:
-                self.s._one_phone.release()
-            await self.s._jobs[started['job_id']]['task']
-            saved = (Path(self.dir.name) / (started['job_id'] + '.done.json')).read_text()
-            self.assertTrue(json.loads(saved)['success'])
-            self.assertNotIn('visitor_port', saved)
-            provider.phone.assert_called_once_with(self.binding)
-
 
 class DeploymentTimeZone(unittest.TestCase):
     def test_simulator_clock_uses_deployment_zone(self):
@@ -405,6 +301,76 @@ class DeploymentTimeZone(unittest.TestCase):
                     mock.patch.object(server, '_shell', return_value='us') as shell:
                 server._ensure_cn_identity()
                 self.assertTrue(shell.call_args_list[1].args[0].endswith('alarm 3 s16 ' + zone))
+
+
+class ResidentExecutor(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_status_uses_local_adb_without_paired_mac_or_cloud(self):
+        server = fixtures.server
+        with mock.patch.object(server, "PHONE_PROVIDER", "mac-resident"), \
+             mock.patch.object(server, "PHONE_SERIAL", "127.0.0.1:5555"), \
+             mock.patch.object(server, "SPOOL", None), \
+             mock.patch.object(server, "_online", return_value=True) as online:
+            result = await server.phone_status(principal_id="owner")
+        self.assertEqual((result["provider"], result["status"]), ("mac-resident", "ready"))
+        online.assert_called_once()
+
+    async def test_resident_status_connects_only_its_explicit_serial_when_adb_is_fresh(self):
+        server = fixtures.server
+        replies = [subprocess.CompletedProcess([], 1, "", "offline"),
+                   subprocess.CompletedProcess([], 0, "connected", ""),
+                   subprocess.CompletedProcess([], 0, "device", "")]
+        with mock.patch.object(server, "PHONE_PROVIDER", "mac-resident"), \
+             mock.patch.object(server, "PHONE_SERIAL", "127.0.0.1:5555"), \
+             mock.patch.object(server, "SERIAL", "127.0.0.1:5555"), \
+             mock.patch.object(server, "SPOOL", None), \
+             mock.patch.object(server.subprocess, "run", side_effect=replies) as run:
+            result = await server.phone_status(principal_id="owner")
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            [server.ADB, "-s", "127.0.0.1:5555", "get-state"],
+            [server.ADB, "connect", "127.0.0.1:5555"],
+            [server.ADB, "-s", "127.0.0.1:5555", "get-state"]])
+
+
+    async def test_remote_task_keeps_the_paired_mac_through_the_background_job(self):
+        server = self.s
+        binding = {'device_id': 'mac-fixture'}
+        with mock.patch.object(server, 'PHONE_PROVIDER', 'mac-android'), \
+             mock.patch.object(server, 'SPOOL', self.dir.name), \
+             mock.patch.object(mac_android, 'request', return_value=(binding, {'status': 'unavailable', 'state': 'stopped'})) as resolve, \
+             mock.patch.object(server, '_errand_task', new_callable=mock.AsyncMock,
+                               return_value={'success': True, 'answer': 'done'}) as work:
+            result = await server.phone_task('读取首页', principal_id='owner', context=CONTEXT,
+                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+            await server._jobs[result['job_id']]['task']
+            record = json.loads((Path(self.dir.name) / (result['job_id'] + '.done.json')).read_text())
+        resolve.assert_called_once_with(CONTEXT)
+        self.assertEqual(record['backend'], {'provider': 'mac-android', 'device': 'mac-fixture'})
+        self.assertEqual(work.await_args.kwargs['mac_binding'], binding)
+
+    async def test_remote_control_link_opens_the_paired_mac_app(self):
+        server = self.s
+        with mock.patch.object(server, 'PHONE_PROVIDER', 'mac-android'), \
+             mock.patch.object(server, 'SPOOL', None), \
+             mock.patch.object(mac_android, 'request', return_value=(
+                 {'device_id': 'mac-fixture'}, {'provider': 'mac-android', 'status': 'unavailable', 'state': 'stopped'})):
+            result = await server.phone_control_link(principal_id='owner', context=CONTEXT)
+        self.assertEqual(result['view_url'], 'yimi-phone://open')
+
+    async def test_remote_transport_opens_after_the_phone_lock_and_closes_on_stop(self):
+        server = self.s
+        connection = mock.MagicMock()
+        connection.__enter__.return_value = '127.0.0.1:32000'
+        with mock.patch.object(server, 'PHONE_PROVIDER', 'mac-android'), \
+             mock.patch.object(server, '_device_lock_path', return_value=Path(self.dir.name) / 'phone.lock'), \
+             mock.patch.object(mac_android, 'phone', return_value=connection), \
+             mock.patch.object(server, '_Observations'):
+            async with server._device_lease({'device_id': 'mac-fixture'}):
+                self.assertEqual(server.SERIAL, '127.0.0.1:32000')
+            connection.__exit__.assert_called_once()
+
+    def setUp(self):
+        fixtures.CloudExecutor.setUp(self)
 
 
 if __name__ == '__main__':

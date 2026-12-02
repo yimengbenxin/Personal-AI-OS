@@ -6,25 +6,33 @@ import {decideConsent} from '../src/capability/consent/decision.ts';
 import {SCOPE_SESSION_CAP_MS} from '../../../../../capability/contracts/scope-grant.ts';
 import {scopeConfirmation} from '../src/capability/consent/scope-view.ts';
 
-test('first confirmation is mandatory even when owner requested; one grant survives restart and covers later text',async t=>{
-  const f=await scopeFixture(t);assert.equal((await decideConsent(f.gates,f.call)).action,'approve');
+test('owner document edits need no additional confirmation and retain session boundaries after restart',async t=>{
+  // 主人 11-03：只有付款和首次发送确认。
+  const f=await scopeFixture(t);assert.equal((await decideConsent(f.gates,f.call)).action,'allow');
   assert.deepEqual(await f.authority.store.grant({...f.input,scope_session_id:f.input.id}),undefined);
-  assert.equal((await decideConsent(f.gates,f.call,f.approval)).action,'allow');
-  const stored=await f.authority.store.grant({...f.input,scope_session_id:f.input.id});assert.equal(stored!.confirmation_id,f.approval.confirmation.confirmation_id);
   const restored=new ScopeGrants(f.storage,async()=> 'owner',f.now),next={...f.call,context:{...f.context,tool_call_id:'later'},owner_requested:false};
   assert.equal((await decideConsent({...f.gates,scopes:restored},next)).action,'block');
   await restored.sessions.connection('owner',f.input.id,true,f.input);
   assert.equal((await decideConsent({...f.gates,scopes:restored,effectConsent:async()=>assert.fail('grant should suffice')},next)).action,'allow');
   const {request:_,...scope}=f.call.scope!;
   const prompt=await decideConsent(f.gates,{...f.call,context:{...f.context,tool_call_id:'other'},target:'deck:other',scope:{...scope,target_id:'deck:other'}});
-  assert.equal(prompt.action,'approve');
+  assert.equal(prompt.action,'allow');
 });
 
-test('scope prompt includes target, operation list, expiry and protected baselines',async t=>{
-  const f=await scopeFixture(t),result=await decideConsent(f.gates,f.call);assert.equal(result.action,'approve');
-  if(result.action!=='approve')return;
-  for(const value of ['deck:demo','编辑文档文字',f.call.scope!.request!.expires_at,'会话结束','发送','删除','付款'])assert.ok(result.message.includes(value));
-  assert.ok(!result.message.includes('document.text.update'));
+test('owner document selection grants only the bound live file and device',async t=>{
+  const f=await scopeFixture(t),selection={principal_id:'owner',scope_session_id:f.input.id,target_id:f.input.target_id,
+    target_device_id:f.input.target_device_id,selection_id:'gesture:chosen',selected_at:new Date(f.now()).toISOString()};
+  await assert.rejects(f.authority.authorizeOwnerSelection(f.context,{...selection,target_device_id:'mac:other'}),/BINDING_INVALID/);
+  f.principal('guest');await assert.rejects(f.authority.authorizeOwnerSelection(f.context,selection),/PRINCIPAL_MISMATCH/);
+  f.principal('owner');await f.authority.sessions.connection('owner',f.input.id,false,f.input);
+  await assert.rejects(f.authority.authorizeOwnerSelection(f.context,selection),/BINDING_INVALID/);
+  assert.equal((await f.storage.list('scope-grants')).length,0);
+  await f.authority.sessions.connection('owner',f.input.id,true,f.input);
+  await f.authority.authorizeOwnerSelection(f.context,selection);
+  f.advance(1);await f.authority.authorizeOwnerSelection(f.context,{...selection,selected_at:new Date(f.now()).toISOString()});
+  assert.equal((await decideConsent(f.gates,f.call)).action,'allow');
+  await f.authority.sessions.end('owner',f.input.id,'disconnected');
+  assert.equal((await decideConsent(f.gates,f.call)).action,'block');
 });
 
 test('scope panel projection preserves frozen range and previews without exposing admission or tool arguments',async t=>{
@@ -81,13 +89,13 @@ test('two-hour cap is absolute and target changes end the session',async t=>{
 
 test('concurrent identical confirmations publish one immutable grant; altered confirmation cannot mint',async t=>{
   const f=await scopeFixture(t);
-  await Promise.all(Array.from({length:8},()=>decideConsent(f.gates,f.call,f.approval)));
+  await Promise.all(Array.from({length:8},()=>f.authority.approve(f.call,f.approval)));
   assert.equal((await f.storage.list('scope-grants')).length,1);
   const other=await scopeFixture(t);
   for(const change of [(a:any)=>{a.confirmation.confirmed_by='intruder';},(a:any)=>{a.confirmation.confirmation_id='forged';},
     (a:any)=>{a.confirmation.confirmed_at='2099-01-01T00:00:00Z';}]){
     const approval=structuredClone(other.approval);change(approval);
-    assert.equal((await decideConsent(other.gates,other.call,approval)).action,'block');
+    await assert.rejects(other.authority.approve(other.call,approval),/SCOPE_CONFIRMATION_INVALID/);
     assert.equal((await other.storage.list('scope-grants')).length,0);
   }
 });

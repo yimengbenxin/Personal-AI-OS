@@ -7,6 +7,7 @@ import {CONVERSATION_RESET_CUTOFF,isConversationEvent} from './archive-conversat
 import {Timeline} from './timeline.ts';
 import {AmbientJournal} from './ambient/journal.ts';
 import {CareAuthority} from './care/authority.ts';
+import {callAudioSource} from './archive.ts';
 import type {ResetCategory} from './owner-db.ts';
 
 interface Identity {principal_id:string;processed_event_id:string}
@@ -29,12 +30,12 @@ function audioRefs(value:unknown):string[] {
 function planningValue(value:unknown):unknown {
   if(value===null||typeof value!=='object'||Array.isArray(value))return;
   const v=value as Record<string,unknown>,out:Record<string,unknown>={};
-  for(const key of ['principal_id','processed_event_id','run_id','raw_ref','media_type','captured_at','received_at','binding'])if(v[key]!==undefined)out[key]=v[key];
+  for(const key of ['principal_id','processed_event_id','event_id','run_id','raw_ref','media_type','captured_at','received_at','binding','call_turn'])if(v[key]!==undefined)out[key]=v[key];
   for(const key of ['event','common'])if(v[key]&&typeof v[key]==='object')out[key]={raw_ref:(v[key] as {raw_ref?:unknown}).raw_ref};
   if(v.result&&typeof v.result==='object'){const r=v.result as {processed_event_id?:unknown;run_id?:unknown};out.result={processed_event_id:r.processed_event_id,run_id:r.run_id};}
   if(v.d)out.d=planningValue(v.d);
-  if(v.content&&typeof v.content==='object'){const c=v.content as {app_event?:{kind?:unknown};audio_observations?:unknown[]};
-    out.content={app_event:{kind:c.app_event?.kind},audio_observations:Array.isArray(c.audio_observations)?c.audio_observations.filter(o=>o&&typeof o==='object'&&(o as {observation_kind?:unknown}).observation_kind==='sourced_speech').map(o=>({observation_kind:'sourced_speech',evidence:{raw_ref:(o as {evidence?:{raw_ref?:unknown}}).evidence?.raw_ref}})):[]};}
+  if(v.content&&typeof v.content==='object'){const c=v.content as {app_event?:{kind?:unknown;phase?:unknown;handoff_event_id?:unknown};audio_observations?:unknown[]};
+    out.content={app_event:{kind:c.app_event?.kind,phase:c.app_event?.phase,handoff_event_id:c.app_event?.handoff_event_id},audio_observations:Array.isArray(c.audio_observations)?c.audio_observations.filter(o=>o&&typeof o==='object'&&(o as {observation_kind?:unknown}).observation_kind==='sourced_speech').map(o=>({observation_kind:'sourced_speech',evidence:{raw_ref:(o as {evidence?:{raw_ref?:unknown}}).evidence?.raw_ref}})):[]};}
   return out;
 }
 function eventOf(value:unknown):ProcessedEvent|undefined {
@@ -66,11 +67,19 @@ export async function resetIntegrationConversation(options:IntegrationResetOptio
   }
   const processedIds=new Set([...removed.values()].map(v=>v.processed_event_id)),dKeys=new Set(removed.keys()),admissionKeys=new Set<string>(),runIds=new Map<string,string>(),bindings=new Set<string>(),audio=new Set<string>(),watchKeys=new Set<string>(),amendmentKeys=new Set<string>();
   const processedOwners=new Map([...removed.values()].map(d=>[d.processed_event_id,d.principal_id]));
+  const keptAudio=new Set<string>(),events=new Map(records.filter(r=>r.namespace==='processed-events').map(r=>[r.key,r] as const));
+  for(const record of events.values())if(!record.remove){
+    const d=eventOf(record.value);if(!d)continue;const source=await callAudioSource(storage,d);if(!source)continue;
+    const key=digest({principal_id:d.principal_id,processed_event_id:source.processed_event_id});keptAudio.add(key);
+    const original=eventOf(events.get(key)?.value);if(original&&raw.has(original.raw_ref))blockedRaw.add(original.raw_ref);
+  }
   for(const record of records){
     const d=eventOf(record.value);if(d&&Date.parse(d.received_at)>=before)continue;
-    const source=record.value as {raw_ref?:string;event?:{raw_ref?:string};common?:{raw_ref?:string}}|undefined;
+    const source=record.value as {raw_ref?:string;call_turn?:boolean;event?:{raw_ref?:string};common?:{raw_ref?:string}}|undefined;
     const sourceRef=source?.raw_ref??source?.event?.raw_ref??source?.common?.raw_ref;
-    if(sourceRef&&raw.has(sourceRef)||['processed-event-sources','d-session-bindings'].includes(record.namespace)&&dKeys.has(record.key))record.remove=true;
+    if(record.namespace==='processed-event-sources'&&source?.call_turn&&(!dKeys.has(record.key)||keptAudio.has(record.key))){
+      record.remove=false;if(sourceRef&&raw.has(sourceRef))blockedRaw.add(sourceRef);
+    }else if(sourceRef&&raw.has(sourceRef)||['processed-event-sources','d-session-bindings'].includes(record.namespace)&&dKeys.has(record.key))record.remove=true;
     const v=record.value as {processed_event_id?:string;principal_id?:string;run_id?:string;result?:{processed_event_id?:string;run_id?:string};binding?:string}|undefined;
     if(record.namespace==='admissions'&&v?.processed_event_id&&processedIds.has(v.processed_event_id))admissionKeys.add(record.key);
     if(record.namespace==='output-journal'&&v?.result?.processed_event_id&&processedIds.has(v.result.processed_event_id)&&v.binding){bindings.add(v.binding);const principal=processedOwners.get(v.result.processed_event_id);if(principal&&v.result.run_id)runIds.set(v.result.run_id,principal);}

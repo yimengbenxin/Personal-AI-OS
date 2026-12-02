@@ -19,17 +19,17 @@ test('read-only adaptive replay orders samples, reports only aggregates and pass
   assert.equal(JSON.stringify(doc),reversed,'no in-memory mutation either');
   assert.equal(result.gate,'pass');assert.equal(result.added_false_rejects,0);
   const file=result.channels.file!;assert.equal(file.confirmed_samples,20);assert.equal(file.current_threshold,.65);
-  assert.equal(file.stored_threshold,null);assert.equal(file.replayed_threshold,.68);assert.equal(file.final_threshold,.68);
+  assert.equal(file.stored_threshold,null);assert.equal(file.replayed_threshold,.65);assert.equal(file.final_threshold,.65);
   assert.equal(file.trajectory[0]!.threshold,.65);assert.ok(file.unlabelled_cluster_margin!>.03);
   const output=JSON.stringify(result);for(const forbidden of ['embedding','transcript','centroid','cluster_id'])assert.equal(output.includes(forbidden),false);
   assert.ok(before.length>output.length);
 });
 
-test('the zero-added-false-reject gate fails when a later genuine sample passes .65 but fails the raised line',async()=>{
+test('retained enrollment samples do not project an unsupported threshold rise',async()=>{
   const {evaluateAdaptiveRegistry}=await import('../tools/voiceprint-adaptive-replay.ts');
   const result=await evaluateAdaptiveRegistry(fixture(.66) as any);
-  assert.equal(result.gate,'fail');assert.equal(result.added_false_rejects,1);
-  assert.equal(result.channels.file!.baseline_rejected,0);assert.equal(result.channels.file!.candidate_rejected,1);
+  assert.equal(result.gate,'pass');assert.equal(result.added_false_rejects,0);
+  assert.equal(result.channels.file!.baseline_rejected,0);assert.equal(result.channels.file!.candidate_rejected,0);
 });
 
 test('an empty registry cannot satisfy the real-owner release gate',async()=>{
@@ -51,7 +51,7 @@ test('only independently labelled negative examples contribute to the impostor m
   const sample={channel:'file',model_sha256:model.sha256,label:'guest' as const,embedding:encodeEmbedding(vector(.61))};
   assert.equal((await evaluateAdaptiveRegistry(fixture() as any)).channels.file!.impostor_margin,null);
   const result=await evaluateAdaptiveRegistry(fixture() as any,{impostors:[sample]});
-  assert.equal(result.channels.file!.labelled_impostors,1);assert.equal(result.channels.file!.impostor_margin,.07);
+  assert.equal(result.channels.file!.labelled_impostors,1);assert.equal(result.channels.file!.impostor_margin,.04);
   await assert.rejects(evaluateAdaptiveRegistry(fixture() as any,{impostors:[{...sample,model_sha256:'b'.repeat(64)}]}),/OFFLINE_IMPOSTOR_LABEL_INVALID/);
 });
 

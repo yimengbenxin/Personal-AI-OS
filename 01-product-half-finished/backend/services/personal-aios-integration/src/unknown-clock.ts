@@ -1,6 +1,6 @@
 import {bindRawSource, canonical, check, digest, id, sha256, utc, validateRange, type RawEvent, type TrustedContext} from './contracts.ts';
-import {requireRawAvailable,type TrackChunk} from './stream-archive.ts';
-import type {StoragePort} from './storage.ts';
+import {requireRawAvailable,type TrackChunk} from './memory/stream-entry.ts';
+import type {StoragePort} from './memory/storage-entry.ts';
 
 /** L5 isolation only: this type cannot satisfy RawEvent or ArchivedEvent. */
 export interface UnknownClockRaw extends Omit<RawEvent,'captured_at'|'time_range'> {

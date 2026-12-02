@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import {materialized,webdav} from './stream-materialized-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -34,6 +35,21 @@ async function processMedia(f:Awaited<ReturnType<typeof fixture>>,event:Awaited<
     .process(aligned.segment,aligned.views,[{id:'replay',version:'1',modalities:['audio'],formats:['pcm_s16le:1000:1'],joint_av:false,
       healthy:true,permitted:true,max_duration_ms:1000,execution:'local',evidence:'deterministic_replay'}]);
 }
+test('owner deletion keeps file and stream bytes in recoverable cloud trash after restart',async t=>{
+  const f=await fixture(t),payload=Buffer.from('owner file');
+  const file=await f.original.archive({...raw(payload),event_id:'trash-file',media_type:'file',mime:'application/octet-stream',representation:'uploaded_original'},trusted);
+  const stream=(await f.stream.append({...raw(Buffer.from([1,0,2,0])),event_id:'trash-stream'},trusted,at,chunk(0))).event;
+  await assert.rejects(f.original.trashMany([file.raw_ref],'other'),/RAW_ACCESS_DENIED/);
+  const result=await f.original.trashMany([file.raw_ref,stream.raw_ref],'owner');
+  assert.equal(result.status,'trashed');assert.equal(result.recoverable,true);
+  await f.original.close();await f.storage.close();
+  for(const [index,expected] of [payload,Buffer.from([1,0,2,0])].entries()){
+    const manifest=JSON.parse(await fs.readFile(join(f.root,'trash',result.trash_refs[index]!), 'utf8'));
+    assert.deepEqual(await fs.readFile(join(f.root,'trash',manifest.objects[0].key)),expected);
+  }
+  const restored=new RawArchive(new PosixStorage(f.root),4096,()=>at,budget);t.after(()=>restored.close());
+  await assert.rejects(restored.locate(file.raw_ref,'owner'),/RAW_DELETED/);
+});
 test('unified original read verifies actual metadata, bytes, revision and owner; original byte API stays exact',async t=>{
   const f=await fixture(t);
   const context={...trusted,submission:'explicit_text' as const};
@@ -79,6 +95,21 @@ test('stream D evidence reads current pinned raw chunks and immutable old revisi
   await assert.rejects(f.original.readRecord(first.event.raw_ref,'other',first.event.archive_revision),/RAW_ACCESS_DENIED/);
   const forged={...d,archive_revision:later.event.archive_revision,processing:{...d.processing,archive_revision:later.event.archive_revision}};
   assert.equal(await f.original.validateEvidence(forged),false);
+});
+test('cold evidence proofs equal the hot proofs and read each pack once',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-proof-')),dav=await webdav(t,root),hot=join(root,'hot');t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const f={storage:new PosixStorage(hot,{cold:dav.config})},archive=new RawArchive(f.storage,4096,()=>at,budget),stream=new StreamArchive(f.storage,budget);
+  const text=await new UnifiedIngress(archive).accept({...raw(Buffer.from('request')),media_type:'text',mime:'text/plain;charset=utf-8'},{...trusted,submission:'explicit_text'});
+  let last;for(let n=0;n<6;n++)last=await stream.append(raw(new Uint8Array(200).fill(n)),trusted,at,chunk(n));
+  const d=await processMedia(f as Awaited<ReturnType<typeof fixture>>,last!),proofs=[text,{...text,bytes:text.bytes+1},d,{...d,segment_id:'forged'}];
+  const proved=async(owner:RawArchive)=>{const out=[];for(const p of proofs)out.push(await owner.validateEvidence(p));return out;};
+  const expected=await proved(archive);assert.deepEqual(expected,[true,false,true,false]);
+  await waitForCondition(async()=>{await archive.moveCold(2,Date.now()+3*86400000);return (await f.storage.listHot('stream-revisions')).length===0;});await f.storage.close();dav.state.gets.length=0;
+  const storage=new PosixStorage(hot,{cold:dav.config});t.after(()=>storage.close());const reopened=new RawArchive(storage,4096,()=>at,budget);
+  assert.deepEqual(await proved(reopened),expected);
+  const packs=new Set(dav.state.gets.map(get=>get.split(' ')[0]));assert.ok(packs.size>0);
+  assert.equal(dav.state.gets.length,packs.size,'one Range read per pack carries its header and blocks; later objects reuse it');
+  assert.deepEqual(await proved(reopened),expected);assert.equal(dav.state.gets.length,packs.size);
 });
 test('locate reads no original or stream payload and fences deletion during metadata lookup',async t=>{
   const f=await fixture(t),original=await f.original.archive({...raw(Buffer.from('original')),event_id:'lookup-original',media_type:'text',mime:'text/plain;charset=utf-8'},
@@ -155,8 +186,7 @@ test('runtime L5 tool exposes and forwards bounded chunk selection with original
   t.after(()=>runtime.close());
   const source=await runtime.authenticate('range-fixture');
   const {processed_event:d}=await runtime.submit({...raw(Buffer.from('question')),event_id:'question',media_type:'text',mime:'text/plain;charset=utf-8'},source,'session',true);
-  for(let i=0;i<100 && !(await admission.getAsync('owner','session',d.processed_event_id))?.run_id;i++)
-    await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(async()=>Boolean((await admission.getAsync('owner','session',d.processed_event_id))?.run_id));
   const context={run_id:run.run_id,session_id:'session',tool_call_id:'range-call'};
   const read=(args:Record<string,unknown>)=>runtime.tool('paios_l5_read',{context,args}) as Promise<any>;
   const requested={kind:'interval',timebase_id:'audio_pts',stream_epoch:'e1',start_ms:125,end_ms:175};
@@ -268,7 +298,8 @@ test('versioned snapshot restores its coherent cut while live tiering and owner 
   const deleted=await archive.archive(file('deleted-before-cut'),trusted);await archive.delete(deleted.raw_ref,'owner');
   const pcm=Buffer.from([1,0,2,0]),saved=await archive.archive(raw(pcm),trusted),template=Buffer.from('local-template'),templateKey=sha256(template);
   const kept=await archive.archive(file('retained-after-cut'),trusted);
-  await storage.publish('voiceprints',templateKey,template);await archive.moveCold(2,Date.now()+3*86400000);
+  await storage.publish('voiceprints',templateKey,template);
+  await waitForCondition(async()=>{await archive.moveCold(2,Date.now()+3*86400000);return (await storage.cold!.locations()).length>0;});
   assert.ok(!(await storage.cold!.locations()).some(r=>r.namespace==='voiceprints'),'templates never enter the raw cold tier');
   const reads=dav.state.reads;dav.state.unavailable=true;const receipt=await archive.snapshot();
   assert.equal(receipt.dependency_mode,'remote-versioned');assert.ok(receipt.dependency_packs.length);assert.equal(dav.state.reads,reads,'snapshot requires no cold HTTP');

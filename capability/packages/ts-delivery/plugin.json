@@ -36,6 +36,7 @@
       "tools": {
         "paios_open_reply": {
           "effect": "workspace",
+          "owner_facts": false,
           "retry": "forbidden",
           "check_with": "paios_open_reply",
           "context_inject": [
@@ -60,6 +61,24 @@
             "_context"
           ],
           "task_type": "platform:call_offer"
+        },
+        "paios_capability_registry": {
+          "effect_by_arg": {
+            "$.action": {
+              "find": "observe",
+              "check": "workspace",
+              "publish": "self_change",
+              "rollback": "self_change",
+              "status": "observe",
+              "monitor": "self_change"
+            }
+          },
+          "retry": "forbidden",
+          "check_with": "paios_capability_registry",
+          "context_inject": [
+            "_context"
+          ],
+          "task_type": "platform:capability_registry"
         }
       },
       "staging": {

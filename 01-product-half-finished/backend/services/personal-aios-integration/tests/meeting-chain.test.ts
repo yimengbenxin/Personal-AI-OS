@@ -10,24 +10,23 @@ import {succeeded,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.
 import {textHasQuantityBasis} from '../src/meeting/text-basis.ts';
 import {checkReport} from '../src/capability/checker.ts';
 
-test('a spoken cover reference edits the native cover while the shared window stays on page six',async t=>{
+test('a spoken cover reference edits the page backed by its own image',async t=>{
   let visions=0,frames=0;
   const f=await meetingFixture(t,{word:'封面标题改成“三月上新”',ports:{vision:async(_image,prompt)=>{
     visions++;assert.match(prompt.prompt,/document_tree/);assert.match(prompt.prompt,/三月上新/);
     return JSON.stringify({state:'matched',slide_id:'slide:1',element_id:'text:1:1',slide_bbox:[.2,.3,.7,.5],intent:'agreed_text',after_text:'三月上新'});
   },frame:async()=>{frames++;throw Error('explicit page reference must not examine anyone');}}});
-  f.snapshot.slide_id='slide:6';f.snapshot.slide_number=6;f.snapshot.mode='slideshow';f.snapshot.page_source='slideshow_state';f.snapshot.cross_check='matched';
+  f.snapshot.slide_id='slide:1';f.snapshot.slide_number=1;f.snapshot.mode='slideshow';f.snapshot.page_source='slideshow_state';f.snapshot.cross_check='matched';
   const element={...f.snapshot.elements[0]!,element_id:'text:1:1',text:'山茶乌龙',text_sha256:sha256('山茶乌龙')};
-  const outline={version:1,target:f.target,deck_revision:f.snapshot.deck_revision,captured_at:f.snapshot.captured_at,source:'document_tree',
+  f.snapshot.elements=[element];
+  const outline={version:1,target:f.target,deck_revision:f.snapshot.deck_revision,observed_at:f.snapshot.observed_at,source:'document_tree',
     slides:[{slide_id:'slide:1',slide_number:1,elements:[element]},{slide_id:'slide:6',slide_number:6,elements:f.snapshot.elements}]};
   validatePresentationOutline(outline);
   const invoke=f.ports.invoke;f.ports.invoke=async(binding,action,args,signal)=>action==='presentation_snapshot'?
     {...to_mcp_result(succeeded({content:[{key:'slide_snapshot',text:canonical(f.snapshot),provenance:'observed'},
       {key:'deck_outline',text:canonical(outline),provenance:'observed'}]})),content:[{type:'image',mimeType:'image/jpeg',data:f.image.toString('base64')}]} as any:invoke(binding,action,args,signal);
   const plan=await f.plan();assert.equal(plan.edits[0]!.slide_id,'slide:1');assert.equal(plan.edits[0]!.before_text_sha256,element.text_sha256);
-  assert.equal(f.snapshot.slide_number,6);assert.equal(frames,0);assert.equal(visions,1);
-  assert.equal((await f.call('apply_text',{plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'cover'})).structuredContent.status.state,'waiting');
-  assert.equal(f.writes(),0);await f.approve();
+  assert.equal(f.snapshot.slide_number,1);assert.equal(frames,0);assert.equal(visions,1);
   const receipt=admitReceipt((await f.call('apply_text',{plan_id:plan.plan_id,plan_sha256:plan.plan_sha256,idempotency_key:'cover'})).structuredContent);
   assert.equal(receipt.status.state,'succeeded');assert.equal(receipt.job!.id,'cover');assert.equal(f.writes(),1);
   const records=[{id:'cover',receipt}];assert.equal(projectWorkItems(records)[0]!.slide_number,1);
@@ -39,6 +38,17 @@ test('an absent native cover outline stays unknown and never falls back to curre
   const read=await f.call('read_deck',{}),word=(await f.observations.words('owner',f.workspace.scope_session_id))[0]!;
   const result=await f.call('locate_region',{utterance_id:word.utterance_id,snapshot_ref:read.structuredContent.content.find(c=>c.key==='snapshot_ref')!.text,frame_refs:[f.frame_ref]});
   assert.equal(result.structuredContent.status.state,'unknown');assert.equal(visions,0);assert.equal(f.writes(),0);
+});
+
+test('platform bounds screenshot timing without trusting the Mac wall clock',async t=>{
+  const f=await meetingFixture(t),macTime=f.now()+12*60*60*1000;
+  f.snapshot.observed_at=new Date(macTime).toISOString();
+  f.snapshot.image!.captured_at=new Date(macTime).toISOString();f.snapshot.image!.expires_at=new Date(macTime+60000).toISOString();
+  assert.equal((await f.plan()).edits.length,1);
+  const invoke=f.ports.invoke;f.ports.invoke=async(...args)=>{const result=await invoke(...args);f.advance(2001);return result;};
+  const read=await f.call('read_deck',{}),word=(await f.observations.words('owner',f.workspace.scope_session_id))[0]!;
+  const result=await f.call('locate_region',{utterance_id:word.utterance_id,snapshot_ref:read.structuredContent.content.find(c=>c.key==='snapshot_ref')!.text,frame_refs:[f.frame_ref]});
+  assert.equal(result.structuredContent.status.state,'unknown');assert.equal(result.structuredContent.status.reason_code,'MEETING_FRAME_STALE');
 });
 
 test('busy confirmation and unknown native operations defer discussion; a later tick drains it once',async t=>{
@@ -100,4 +110,40 @@ test('unknown native results cannot smuggle a verified page from a different pla
   const admitted=admitReceipt(result.structuredContent);assert.equal(admitted.status.state,'unknown');
   assert.equal(admitted.work_items?.some(item=>item.state==='succeeded')??false,false);
   assert.equal(f.writes(),1);assert.ok(await f.service.execution.pending(f.workspace));
+});
+
+function exportedImage(snapshot:import('../../../../../capability/contracts/presentation.ts').SlideSnapshot){
+  const {window_id:_,...image}=snapshot.image!;
+  snapshot.image={...image,source:{kind:'keynote_review_copy_export',file_sha256:'a'.repeat(64),slide_id:snapshot.slide_id,
+    slide_number:snapshot.slide_number,deck_revision:snapshot.deck_revision,observed_at:image.captured_at}};
+  snapshot.cross_check='unavailable';
+}
+test('slow review copy export accepts only a matching fresh projection and rejects mismatch or missing frames',async t=>{
+  let match=false,visions=0;
+  const f=await meetingFixture(t,{ports:{vision:async(_image,prompt)=>{
+    visions++;assert.match(prompt.prompt,/不证明当前投影页/);
+    return JSON.stringify({state:'matched',slide_id:f.snapshot.slide_id,element_id:f.snapshot.elements[0]!.element_id,
+      slide_bbox:f.snapshot.elements[0]!.bbox,intent:'agreed_text',after_text:'60 家店',projected_page_match:match});
+  }}});exportedImage(f.snapshot);f.workspace.shared_window_id=null;
+  const invoke=f.ports.invoke;f.ports.invoke=async(...args)=>{
+    if(args[1]==='presentation_snapshot')f.advance(2500);return invoke(...args);
+  };
+  const read=await f.call('read_deck',{}),word=(await f.observations.words('owner',f.workspace.scope_session_id))[0]!;
+  const args={utterance_id:word.utterance_id,snapshot_ref:read.structuredContent.content.find(c=>c.key==='snapshot_ref')!.text,frame_refs:[f.frame_ref]};
+  assert.equal((await f.call('locate_region',args)).structuredContent.status.reason_code,'MEETING_POINTING_AMBIGUOUS');
+  match=true;assert.equal((await f.call('locate_region',args)).structuredContent.status.state,'succeeded');assert.equal(visions,2);
+  await assert.rejects(f.call('locate_region',{...args,frame_refs:[]}),/MEETING_INPUT_INVALID/);
+  f.advance(60001);f.reconnect();await assert.rejects(f.call('locate_region',args),/IMAGE_EXPIRED/);
+});
+test('an explicitly named different page cannot use the current export as its visual evidence',async t=>{
+  let visions=0;const f=await meetingFixture(t,{word:'封面标题改成“三月上新”',ports:{vision:async()=>{visions++;throw Error('wrong page');}}});
+  exportedImage(f.snapshot);f.snapshot.slide_id='slide:6';f.snapshot.slide_number=6;
+  f.snapshot.image!.source!.slide_id='slide:6';f.snapshot.image!.source!.slide_number=6;
+  const invoke=f.ports.invoke;f.ports.invoke=async(...args)=>{const result=await invoke(...args);
+    if(args[1]==='presentation_snapshot')result.structuredContent.content.push({key:'deck_outline',provenance:'observed',text:canonical({
+      version:1,target:f.target,deck_revision:f.snapshot.deck_revision,observed_at:f.snapshot.observed_at,source:'document_tree',
+      slides:[{slide_id:'slide:1',slide_number:1,elements:f.snapshot.elements}]})});return result;};
+  const read=await f.call('read_deck',{}),word=(await f.observations.words('owner',f.workspace.scope_session_id))[0]!;
+  const result=await f.call('locate_region',{utterance_id:word.utterance_id,snapshot_ref:read.structuredContent.content.find(c=>c.key==='snapshot_ref')!.text,frame_refs:[f.frame_ref]});
+  assert.equal(result.structuredContent.status.reason_code,'MEETING_PAGE_IMAGE_REQUIRED');assert.equal(visions,0);assert.equal(f.writes(),0);
 });

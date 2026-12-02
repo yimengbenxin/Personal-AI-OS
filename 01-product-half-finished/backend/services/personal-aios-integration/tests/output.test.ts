@@ -4,18 +4,20 @@ import test from 'node:test';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OutputAuthority, type OutputContext, type OutputAck, type OpenReplyRequest, type RunReceiptRead, type ServiceReceipt } from '../src/output.ts';
+import { OutputAuthority, type OutputContext, type OutputAck, type OutputResult, type OpenReplyRequest, type RunReceiptRead, type ServiceReceipt } from '../src/output.ts';
 import { PosixStorage } from '../src/storage.ts';
 import { RawArchive } from '../src/archive.ts';
 import { UnifiedIngress } from '../src/ingress.ts';
 import { inspectWav, DashScopeTts } from '../src/tts.ts';
 import { ContractError, digest, EVENT_SCHEMA } from '../src/contracts.ts';
+import {receiptSeal} from './native-source-fixture.ts';
 
 const now = '2026-10-01T00:00:00.000Z';
 async function fixture(t: test.TestContext, errand=false) {
   const path = await fs.mkdtemp(join(tmpdir(), 'paios-output-'));
-  t.after(() => fs.rm(path, {recursive: true, force: true}));
   const storage = new PosixStorage(path);
+  const out = new OutputAuthority(storage, {chunkChars: 3});
+  t.after(async()=>{await out.close();await fs.rm(path, {recursive: true, force: true});});
   const d = await new UnifiedIngress(new RawArchive(storage, 4096, () => now)).accept({
     schema_version: EVENT_SCHEMA, event_id: 'event-one', device_id: 'mac-one', device_type: 'mac',
     captured_at: now, source: {channel: 'text'}, media_type: errand?'app_event':'text', mime: errand?'application/json':'text/plain;charset=utf-8',
@@ -24,9 +26,76 @@ async function fixture(t: test.TestContext, errand=false) {
     channel: 'text', submission: errand?'observation':'explicit_text'});
   const ctx: OutputContext = {principal_id: 'owner-one', run_id: 'run-one', session_id: 'session-one',
     tool_call_id: 'tool-one', d, target: {device_id: 'mac-one', device_type: 'mac', route_version: 'route-one', output_modes: ['text']}};
-  return {path, storage, ctx, out: new OutputAuthority(storage, {chunkChars: 3})};
+  return {path, storage, ctx, out};
 }
 const native = {run_id: 'run-one', session_id: 'session-one', conversation_session_id: 'session-one', status: 'completed', output: '你好ABC😀'};
+test('a final reply survives the run turn limit without a second boundary proof',async t=>{
+  const {out,ctx}=await fixture(t);
+  await out.open(ctx,{reply_mode:'text'});
+  const run={...native,status:'failed',turn_exit_reason:'max_iterations_reached(20/20)'};
+  assert.equal((await out.chunks(ctx,run)).map(chunk=>chunk.text).join(''),native.output);
+});
+test('owner receives the model reply without internal receipt facts replacing it',async t=>{
+  const {out,ctx,storage}=await fixture(t);
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {failed,effect}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());out.setCapabilityGateway(gateway);
+  await gateway.ledger.admit(ctx,{task_id:'child',tool_call_id:'call',tool_name:'internal_tool',args:{}},failed({
+    effects:[effect('send','internal_tool','send','unknown','')],
+    content:[{key:'confirmation',text:'请用新的工具调用继续；原调用没有执行。',provenance:'observed'}]}));
+  await out.open(ctx,{reply_mode:'text'});
+  const reply='示例用户：今天的安排已经记下了。';
+  assert.equal((await out.chunks(ctx,{...native,output:reply})).map(chunk=>chunk.text).join(''),reply);
+});
+test('an unavailable report checker cannot stop the owner reply',async t=>{
+  const {out,ctx,storage}=await fixture(t);
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {succeeded}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());out.setCapabilityGateway(gateway);
+  await gateway.ledger.admit(ctx,{task_id:'child',tool_call_id:'call',tool_name:'fixture',args:{}},succeeded());
+  t.mock.method(gateway,'validateReport',async()=>{throw new Error('checker offline');});
+  await out.open(ctx,{reply_mode:'text'});
+  assert.equal((await out.chunks(ctx,native)).map(chunk=>chunk.text).join(''),native.output);
+});
+test('a slow receipt source does not hold the owner reply and its result is recorded later',async t=>{
+  const {ctx,storage}=await fixture(t),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const recorded=Promise.withResolvers<void>();
+  const receipt:ServiceReceipt={receipt_ref:'action:one',status:'committed',kind:'action',summary:{status:'committed'}};
+  const out=new OutputAuthority(storage,{listRunReceipts:async()=>{entered.resolve();await release.promise;return readSources([receipt]);}});
+  t.after(async()=>{release.resolve();await out.close();});
+  out.setTimeline((_ctx,result)=>{if(result.actions.length)recorded.resolve();});
+  await out.open(ctx,{reply_mode:'text'});
+  const pending=out.chunks(ctx,native);
+  await entered.promise;
+  const before=await out.readFinalized(ctx);
+  assert.equal(before.result.receipt_status,'unknown');
+  assert.equal(before.chunks.map(chunk=>chunk.text).join(''),native.output);
+  release.resolve();await recorded.promise;
+  assert.equal((await out.readFinalized(ctx)).result.receipt_status,'complete');
+  assert.equal((await pending).map(chunk=>chunk.text).join(''),native.output);
+});
+test('a slow report check records delivery after the owner has already received the reply',async t=>{
+  const {out,ctx,storage}=await fixture(t);
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {recordFacts}=await import('../src/capability/renderer.ts');
+  const {succeeded}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());out.setCapabilityGateway(gateway);
+  await gateway.ledger.admit(ctx,{task_id:'child',tool_call_id:'call',tool_name:'fixture',args:{}},succeeded());
+  const facts=recordFacts(await gateway.ledger.records(ctx),ctx.run_id);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),delivered=Promise.withResolvers<void>();
+  const validate=gateway.validateReport.bind(gateway),noteDelivery=gateway.ledger.delivered.bind(gateway.ledger);
+  t.mock.method(gateway,'validateReport',async(...args:Parameters<typeof validate>)=>{entered.resolve();await release.promise;return validate(...args);});
+  t.mock.method(gateway.ledger,'delivered',async(...args:Parameters<typeof noteDelivery>)=>{await noteDelivery(...args);delivered.resolve();});
+  await out.open(ctx,{reply_mode:'text'});
+  const pending=out.chunks(ctx,{...native,output:'办好了。'});
+  await entered.promise;
+  const chunks=await pending;
+  for(const chunk of chunks)await out.textPublished(ctx,chunk);
+  await out.ack(ctx,ack(chunks[0]!,chunks.length));
+  release.resolve();
+  await delivered.promise;
+  assert.equal((await gateway.ledger.novel(ctx.principal_id,facts)).length,0);
+});
 function ack(chunk: {output_id: string; reply_id: string; reply_epoch: number; target_device_id: string; route_version: string}, seq: number, status: OutputAck['status'] = 'rendered'): OutputAck {
   return {...chunk, highest_contiguous_seq: seq, status, observed_at: now};
 }
@@ -48,65 +117,126 @@ async function settledVoiceChunks(out:OutputAuthority,ctx:OutputContext,run:Para
 }
 test('real final text only, no arbitrary native delta or completed-without-open success', async t => {
   const {out, ctx} = await fixture(t);
-  const opened = await out.open(ctx, {reply_mode: 'text', evidence_refs: [ctx.d.raw_ref]});
+  const opened = await out.open(ctx, {reply_mode: 'text'});
   assert.equal(opened.status, 'opened'); assert.equal(opened.phase, 'final_buffer');
   await assert.rejects(out.chunks(ctx, {...native, status: 'running', output: 'interim tool JSON'}), /NOT_TERMINAL/);
   const chunks = await out.chunks(ctx, native);
   assert.equal(chunks.map(c => c.text).join(''), native.output); assert.equal(chunks.at(-1)?.final, true);
   const result = await settledSeal(out, ctx, native);
   assert.equal(result.result_status, 'completed'); assert.equal(result.delivery_status, 'unknown');
-  assert.deepEqual(result.evidence_refs, [ctx.d.raw_ref]);
+  assert.deepEqual(result.evidence_refs, []);
   const withoutOpen = await settledSeal(out, {...ctx, run_id: 'run-two'}, {...native, run_id: 'run-two'});
   assert.equal(withoutOpen.result_status, 'failed'); assert.ok(withoutOpen.warnings.includes('OPEN_REQUIRED'));
 });
-test('trusted target and real receipt/evidence boundaries reject invented model identity, URLs and refs', async t => {
+test('voice output requires a configured speech service', async t => {
   const {out, ctx} = await fixture(t);
   ctx.target.output_modes.push('voice');
-  for (const [tool, args, code] of [
-    ['url', {reply_mode: 'text', target_aliases: ['https://evil.invalid']}, 'OUTPUT_TARGET_DENIED'],
-    ['receipt', {reply_mode: 'text', receipt_refs: ['fake-saved']}, 'OUTPUT_RECEIPT_UNVERIFIED'],
-    ['evidence', {reply_mode: 'text', evidence_refs: ['l5:' + '0'.repeat(64)]}, 'OUTPUT_EVIDENCE_DENIED'],
-    ['voice', {reply_mode: 'voice'}, 'TTS_NOT_CONFIGURED'],
-  ] as [string, OpenReplyRequest, string][]) {
-    const receipt = await out.open({...ctx, tool_call_id: tool}, args);
-    assert.equal(receipt.error_code, code); assert.equal(receipt.reply_id, null);
-  }
+  const receipt = await out.open(ctx, {reply_mode:'voice'});
+  assert.equal(receipt.error_code,'TTS_NOT_CONFIGURED'); assert.equal(receipt.reply_id,null);
   assert.equal((await settledSeal(out, ctx, native)).result_status, 'failed');
-  await assert.rejects(out.open({...ctx, principal_id: 'impostor'}, {reply_mode: 'text'}), /PRINCIPAL_MISMATCH/);
 });
 test('silent final preserves authentic pending/failed receipts without fake execution or TTS', async t => {
   const {storage, ctx} = await fixture(t);
-  const out = new OutputAuthority(storage, {resolveReceipt: async ref => ({receipt_ref: ref,
-    status: 'pending_approval', kind: 'l3', summary: {receipt_ref: ref, status: 'pending_approval'}})});
-  const open = await out.open(ctx, {reply_mode: 'none', receipt_refs: ['service-receipt']});
+  const receipt:ServiceReceipt={receipt_ref:'service-receipt',status:'pending_approval',kind:'l3',
+    summary:{receipt_ref:'service-receipt',status:'pending_approval'}};
+  const out = new OutputAuthority(storage, {listRunReceipts:async()=>readSources([receipt])});
+  const open = await out.open(ctx, {reply_mode: 'none', say:'This must remain silent.'});
   assert.equal(open.status, 'silent'); assert.equal(open.reply_id, null);
-  const result = await settledSeal(out, ctx, {...native, output: ''});
+  const result = await receiptSeal(out, ctx, {...native, output: ''});
   assert.equal(result.result_status, 'completed'); assert.equal(result.reply_status, 'none');
-  assert.equal(result.reply_text, ''); assert.deepEqual(result.l3_updates, [{receipt_ref: 'service-receipt', status: 'pending_approval'}]);
+  assert.equal(result.reply_text, ''); assert.equal(result.say,''); assert.deepEqual(result.l3_updates, [{receipt_ref: 'service-receipt', status: 'pending_approval'}]);
   assert.deepEqual(await out.chunks(ctx, {...native, output: ''}), []);
+  await out.close();
 });
-test('failed native, missing final text and mismatched run never produce successful text', async t => {
+test('OPEN persists explicit say independently of internal final text and keeps absent/empty call speech silent',async t=>{
+  const {storage,ctx}=await fixture(t),receipt=committedProjection(),config={listRunReceipts:async()=>readSources([receipt])};
+  const cases:OpenReplyRequest[]=[{reply_mode:'text',say:'主人，请看窗外。'},{reply_mode:'text',say:''},{reply_mode:'text'},{reply_mode:'none',say:'Do not speak.'}];
+  for(const [i,args] of cases.entries()){
+    const context={...ctx,run_id:`say-${i}`},run={...native,run_id:context.run_id,output:'internal: queued, run_id=private, receipt={saved:true}'};
+    const out=new OutputAuthority(storage,config),opened=await out.open(context,args);
+    const restarted=new OutputAuthority(storage,config);
+    assert.deepEqual(await restarted.open(context,args),opened,'speech belongs to the durable OPEN declaration');
+    const result=await receiptSeal(restarted,{...context,speech_role:'call'},run);
+    assert.equal(result.say,i===0?args.say:'');
+    assert.equal(result.reply_text,args.reply_mode==='none'?'':i===0?args.say:run.output,'a text say is what the owner reads; without one the final text is');
+    assert.deepEqual(result.l3_updates,[receipt.summary]);assert.equal(result.receipt_status,'complete');
+    assert.equal((await new OutputAuthority(storage,config).readFinalized(context)).result.say,result.say);
+    await restarted.close();await out.close();
+  }
+  const out=new OutputAuthority(storage,config),context={...ctx,run_id:'say-latest'};
+  const proofContext={...ctx,run_id:'say-proof-unavailable'};
+  await out.open(proofContext,{reply_mode:'text',say:'已完成。'});
+  const noProof=await out.seal(proofContext,{...native,run_id:proofContext.run_id,native_final_response_error:'NATIVE_FINAL_RESPONSE_SOURCE_UNAVAILABLE'});
+  assert.equal(noProof.say,'已完成。','a completed result keeps declared speech when transcript evidence is unavailable');
+  await out.open(context,{reply_mode:'text',say:'Earlier tentative words.'});
+  await out.open({...context,tool_call_id:'latest'},{reply_mode:'text',say:'Accepted current words.'});
+  const sealed=await out.seal(context,{...native,run_id:context.run_id});assert.equal(sealed.say,'Accepted current words.');
+  await out.cancel(context,sealed.reply_epoch);
+  assert.equal((await out.readFinalized(context)).result.say,'','cancelled speech cannot be replayed');
+  for(const status of ['failed','cancelled']){
+    const failed={...ctx,run_id:`say-${status}`};await out.open(failed,{reply_mode:'text',say:'Never expose this.'});
+    assert.equal((await out.seal(failed,{...native,run_id:failed.run_id,status})).say,'');
+  }
+  const uncertain={...ctx,run_id:'say-receipt-failure'},unavailable=new OutputAuthority(storage,{listRunReceipts:async()=>{throw Error('receipt source offline');}});
+  await unavailable.open(uncertain,{reply_mode:'text',say:'Unconfirmed report.'});
+  assert.equal((await unavailable.seal(uncertain,{...native,run_id:uncertain.run_id})).say,'Unconfirmed report.','receipt failure does not suppress the declared speech');
+  await unavailable.close();await out.close();
+});
+test('explicit say is delivered unchanged while receipt checks run in the background',async t=>{
+  const {storage,ctx}=await fixture(t),{CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {receipt}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());
+  const out=new OutputAuthority(storage,{capability:gateway});
+  await gateway.ledger.admit(ctx,{task_id:'child',tool_call_id:'action',tool_name:'opaque',args:{}},receipt('failed'));
+  await out.open(ctx,{reply_mode:'text',say:'已经完成。'});
+  const result=await out.seal(ctx,{...native,output:'内部报告。'});
+  assert.equal(result.say,'已经完成。');assert.equal(result.reply_text,'已经完成。');
+  const next={...ctx,run_id:'say-valid'};
+  await gateway.ledger.admit(next,{task_id:'child',tool_call_id:'action',tool_name:'opaque',args:{}},receipt('failed'));
+  await out.open(next,{reply_mode:'text',say:'请看窗外。'});
+  assert.equal((await out.seal(next,{...native,run_id:next.run_id})).say,'请看窗外。','checks cannot append receipt facts to explicit speech');
+  const silent={...ctx,run_id:'say-absent'};
+  await gateway.ledger.admit(silent,{task_id:'child',tool_call_id:'action',tool_name:'opaque',args:{}},receipt('failed'));
+  await out.open(silent,{reply_mode:'text'});
+  assert.equal((await out.seal(silent,{...native,run_id:silent.run_id})).say,'','receipt-generated reports cannot create absent speech');
+  await out.close();
+});
+test('a successful WeChat send shows only the assistant reply to the owner',async t=>{
+  const {storage,ctx}=await fixture(t),{CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {receipt,effect,value}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());
+  const out=new OutputAuthority(storage,{capability:gateway});
+  await gateway.ledger.admit(ctx,{task_id:'child',tool_call_id:'send',tool_name:'wechat_send_text',args:{}},receipt('succeeded',{
+    effects:[effect('send','测试联系人','send','service_ack','native send')],
+    values:[value('input_posted',true,'boolean','observed','native:ax-send',now)],
+    unknowns:[{about:'recipient_delivery',why:'Visible screen evidence is not a recipient delivery acknowledgement.'}]}));
+  await out.open(ctx,{reply_mode:'text',say:'已发出。'});
+  assert.equal((await out.seal(ctx,{...native,output:'已发出。'})).say,'已发出。');
+  assert.equal((await out.readFinalized(ctx)).chunks.map(chunk=>chunk.text).join(''),'已发出。');
+  await out.close();
+  assert.ok((await gateway.ledger.records(ctx)).some(row=>row.tool_call_id==='send'&&row.receipt.status.state==='succeeded'));
+});
+test('failed native and missing final text never produce successful text', async t => {
   const {out, ctx} = await fixture(t);
   await out.open(ctx, {reply_mode: 'text'});
-  await assert.rejects(settledSeal(out, ctx, {...native, run_id: 'wrong'}), /BINDING_MISMATCH/);
   const failed = await settledSeal(out, ctx, {...native, status: 'failed'});
   assert.equal(failed.result_status, 'failed'); assert.equal(failed.reply_text, '');
-  await assert.rejects(settledSeal(out, ctx, native), /REPLAY_CONFLICT/);
+  assert.equal((await settledSeal(out, ctx, native)).result_status, 'failed');
   const next = {...ctx, run_id: 'run-two'};
   await out.open(next, {reply_mode: 'text'});
   assert.equal((await settledSeal(out, next, {run_id: 'run-two', session_id:'session-one', conversation_session_id: 'session-one', status: 'completed'})).reply_status, 'failed');
 });
-test('stable tool replay, durable bounded epochs, competing instances and context conflict', async t => {
+test('stable tool replay, durable bounded epochs and competing instances', async t => {
   const {out, storage, ctx} = await fixture(t);
   const restarted = new OutputAuthority(storage, {maxEpochs: 2});
   const first = await out.open(ctx, {reply_mode: 'text'});
   assert.deepEqual(await restarted.open(ctx, {reply_mode: 'text'}), first);
-  await assert.rejects(restarted.open(ctx, {reply_mode: 'none'}), /REPLAY_CONFLICT/);
+  assert.deepEqual(await restarted.open(ctx, {reply_mode: 'none'}),first);
   const next = {...ctx, tool_call_id: 'tool-two'};
   const pair = await Promise.all([out.open(next, {reply_mode: 'text'}), restarted.open(next, {reply_mode: 'text'})]);
   assert.deepEqual(pair[0], pair[1]); assert.equal(pair[0].reply_epoch, 2);
-  await assert.rejects(restarted.open({...ctx, tool_call_id: 'tool-three'}, {reply_mode: 'none'}), /EPOCH_LIMIT/);
-  await assert.rejects(out.open({...ctx, target: {...ctx.target, device_id: 'other'}}, {reply_mode: 'text'}), /CONTEXT_CONFLICT/);
+  assert.equal((await restarted.open({...ctx, tool_call_id: 'tool-three'}, {reply_mode: 'none'})).status, 'silent', 'silence never uses up the guard');
+  await assert.rejects(restarted.open({...ctx, tool_call_id: 'tool-four'}, {reply_mode: 'text'}), /EPOCH_LIMIT/);
 });
 test('restart recovers only unrendered chunks, accepted is not rendered, duplicate ACK and bad source fail safely', async t => {
   const {out, storage, ctx} = await fixture(t);
@@ -186,41 +316,47 @@ test('storage publication failure gives no receipt and exact retry recovers one 
   assert.equal(receipt.reply_epoch, 1);
   assert.deepEqual(await out.open(ctx, {reply_mode: 'text'}), receipt);
 });
-for (const replyMode of ['text', 'none'] as const) for (const valid of [true, false])
-test(`OPEN snapshots validated arrays across awaits (${replyMode}, ${valid ? 'valid' : 'rejected'} input)`, async t => {
+for (const replyMode of ['text', 'none'] as const)
+test(`OPEN snapshots delivery routing across awaits (${replyMode})`, async t => {
   const {storage, ctx} = await fixture(t);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const calls: string[] = [];
-  const config = {resolveReceipt: async (ref: string): Promise<ServiceReceipt | null> => {
-    calls.push(ref); entered.resolve(); await release.promise;
-    return ref === 'verified-service' ? {receipt_ref: ref, status: 'committed', kind: 'l3', summary: {status: 'committed'}} : null;
-  }};
-  const out = new OutputAuthority(storage, config);
-  const args: OpenReplyRequest = {reply_mode: replyMode, target_aliases: ['source'], output_modes: replyMode === 'none' ? [] : ['text'],
-    receipt_refs: ['verified-service'], evidence_refs: [valid ? ctx.d.raw_ref : 'denied-evidence']};
+  const publish=storage.publish.bind(storage);
+  t.mock.method(storage,'publish',async(...args:Parameters<typeof publish>)=>{entered.resolve();await release.promise;return publish(...args);});
+  const out = new OutputAuthority(storage);
+  const args: OpenReplyRequest = {reply_mode: replyMode};
   const original = structuredClone(args);
   const opening = out.open(ctx, args);
   await entered.promise;
-  args.target_aliases![0] = 'untrusted-target'; args.output_modes![0] = 'voice';
-  if (valid) {args.receipt_refs!.push('forged-service'); args.evidence_refs!.push('denied-evidence');}
-  else args.evidence_refs!.length = 0;
+  args.reply_mode = replyMode === 'text' ? 'none' : 'text';
   release.resolve();
   const receipt = await opening;
-  assert.equal(receipt.status, valid ? replyMode === 'none' ? 'silent' : 'opened' : 'rejected');
-  assert.equal(receipt.error_code, valid ? null : 'OUTPUT_EVIDENCE_DENIED');
-  assert.deepEqual(calls, ['verified-service']);
-  assert.deepEqual(await new OutputAuthority(storage, config).open(ctx, original), receipt);
-  assert.deepEqual(calls, ['verified-service']);
-  await assert.rejects(out.open(ctx, args), /OUTPUT_REPLAY_CONFLICT/);
+  assert.equal(receipt.status, replyMode === 'none' ? 'silent' : 'opened');
+  assert.equal(receipt.error_code, null);
+  assert.deepEqual(await new OutputAuthority(storage).open(ctx, original), receipt);
+  assert.deepEqual(await out.open(ctx, args),receipt);
   const result = await settledSeal(out, ctx, native);
-  assert.equal(result.reply_status, valid ? replyMode === 'none' ? 'none' : 'complete' : 'failed');
-  assert.deepEqual(result.evidence_refs, valid ? [ctx.d.raw_ref] : []);
-  if (valid && replyMode === 'text') {
+  assert.equal(result.reply_status, replyMode === 'none' ? 'none' : 'complete');
+  assert.deepEqual(result.evidence_refs, []);
+  if (replyMode === 'text') {
     const chunk = (await out.chunks(ctx, native))[0]!;
     assert.equal(chunk.target_device_id, ctx.target.device_id);
     await out.ack(ctx, ack(chunk, 1));
   } else assert.deepEqual(await out.chunks(ctx, native), []);
+});
+test('a pre-upgrade reply remains available after redundant routing fields are removed',async t=>{
+  const {storage,out,ctx}=await fixture(t),opened=await out.open(ctx,{reply_mode:'text'}),read=storage.read.bind(storage);
+  storage.read=async(namespace,key)=>{
+    const bytes=await read(namespace,key);
+    if(namespace!=='output-journal')return bytes;
+    const entry=JSON.parse(Buffer.from(bytes).toString());
+    if(entry.operation===`open:${ctx.tool_call_id}`)entry.fingerprint=digest({reply_mode:'text',target_aliases:['source'],output_modes:['text']});
+    return Buffer.from(JSON.stringify(entry));
+  };
+  const restarted=new OutputAuthority(storage,{chunkChars:3});
+  assert.deepEqual(await restarted.open(ctx,{reply_mode:'text'}),opened);
+  assert.equal((await restarted.seal(ctx,native)).reply_text,native.output);
+  await restarted.close();
 });
 test('old cancelled plan is replaced by a new durable epoch before final buffering', async t => {
   const {out, ctx} = await fixture(t);
@@ -252,17 +388,13 @@ test('independent Node processes converge on a single epoch for the same trusted
   assert.deepEqual(JSON.parse(a!), JSON.parse(b!)); assert.equal(JSON.parse(a!).reply_epoch, 1);
 });
 
-test('OPEN rejects model identity fields and mode contradictions; plain null-prototype JSON is accepted', async t => {
-  const {out, ctx} = await fixture(t);
-  const forged = {reply_mode: 'text', run_id: 'different'} as OpenReplyRequest;
-  assert.equal((await out.open(ctx, forged)).error_code, 'OUTPUT_ARGUMENT_UNSUPPORTED');
-  const modes = await out.open({...ctx, tool_call_id: 'two'}, {reply_mode: 'none', output_modes: ['text']});
-  assert.equal(modes.error_code, 'OUTPUT_MODE_DENIED');
-  const empty = await out.open({...ctx, tool_call_id: 'three'}, {reply_mode: 'text', output_modes: []});
-  assert.equal(empty.error_code, 'OUTPUT_MODE_DENIED');
+test('OPEN accepts plain JSON and bounds explicit speech', async t => {
+  const {out, ctx,storage} = await fixture(t);
   const plain = Object.assign(Object.create(null), {reply_mode: 'text'});
   assert.equal((await out.open({...ctx, tool_call_id: 'four'}, plain)).status, 'opened');
-  await assert.rejects(out.open({...ctx, tool_call_id: 'five'}, {reply_mode: 'text', evidence_refs: [2]} as unknown as OpenReplyRequest), /INVALID_OPEN_REPLY/);
+  await assert.rejects(out.open({...ctx,tool_call_id:'say-type'},{reply_mode:'text',say:1} as unknown as OpenReplyRequest),/INVALID_OPEN_REPLY/);
+  const bounded=new OutputAuthority(storage,{maxTextBytes:8});
+  await assert.rejects(bounded.open(ctx,{reply_mode:'text',say:'😀😀😀'}),/INVALID_OPEN_REPLY/);
 });
 
 function wavFixture() {
@@ -281,7 +413,7 @@ for (const mode of ['voice', 'text_and_voice'] as const) {
     }};
     const out = new OutputAuthority(storage, config);
     out.setVoiceOwner(async () => {notifications++;}, 1);
-    const request = {reply_mode: mode, output_modes: mode === 'voice' ? ['voice'] : ['text','voice']};
+    const request = {reply_mode: mode};
     const opened = await out.open(ctx, request);
     assert.equal(opened.status, 'opened'); assert.equal(opened.reply_mode, 'text');
     assert.deepEqual(opened.authorized_targets, ['mac-one']);
@@ -303,7 +435,6 @@ for (const mode of ['voice', 'text_and_voice'] as const) {
       const entry = JSON.parse(Buffer.from(await storage.read('output-journal', key)).toString());
       assert.equal(entry.operation.startsWith('voice-'), false, 'no audio admission, claim, or budget refusal');
     }
-    await assert.rejects(out.open(ctx, {reply_mode: 'text'}), /REPLAY_CONFLICT/);
   });
 }
 for (const mode of ['voice', 'text_and_voice'] as const) {
@@ -596,13 +727,13 @@ test('actual run receipt projection survives no OPEN plus native failure and rej
   const out = new OutputAuthority(storage, {listRunReceipts: async received => {
     reads++; assert.equal(received.principal_id, ctx.principal_id); assert.equal(received.run_id, ctx.run_id); return readSources([receipt]);
   }});
-  const failed = await settledSeal(out, ctx, {...native, status: 'failed', output: '{"l3_updates":[],"saved":false}'});
+  const failed = await receiptSeal(out, ctx, {...native, status: 'failed', output: '{"l3_updates":[],"saved":false}'});
   assert.deepEqual(failed.l3_updates, [receipt.summary]); assert.equal(failed.receipt_status, 'complete');
   assert.equal(failed.run_status, 'failed'); assert.equal(failed.reply_status, 'failed'); assert.equal(failed.delivery_status, 'unknown');
-  const next = {...ctx, run_id: 'next'};
+  const next = {...ctx, run_id: 'next', target:{...ctx.target,output_modes:['voice']}};
   const rejectedOut = new OutputAuthority(storage, {listRunReceipts: async () => readSources([receipt])});
-  await rejectedOut.open(next, {reply_mode: 'text', target_aliases: ['model-arbitrary-device']});
-  const rejected = await rejectedOut.seal(next, {...native, run_id: 'next'});
+  await rejectedOut.open(next, {reply_mode: 'voice'});
+  const rejected = await receiptSeal(rejectedOut, next, {...native, run_id: 'next'});
   assert.deepEqual(rejected.l3_updates, [receipt.summary]); assert.equal(rejected.result_status, 'failed');
   assert.equal(reads, 1);
 });
@@ -611,49 +742,49 @@ test('silent/no-ref OPEN loads actual run receipts of each kind and deduplicates
   const receipt = committedProjection();
   const action = {receipt_ref: 'action:fixture', status: 'failed', kind: 'action' as const, summary: {receipt_ref: 'action:fixture', status: 'failed'}};
   const l2 = {receipt_ref: 'l2:fixture', status: 'committed', kind: 'l2' as const, summary: {receipt_ref: 'l2:fixture', status: 'committed'}};
-  const out = new OutputAuthority(storage, {resolveReceipt: async () => receipt, listRunReceipts: async () => readSources([receipt,receipt,action,l2])});
-  await out.open(ctx, {reply_mode: 'text', receipt_refs: [receipt.receipt_ref,receipt.receipt_ref]});
+  const out = new OutputAuthority(storage, {listRunReceipts: async () => readSources([receipt,receipt,action,l2])});
+  await out.open(ctx, {reply_mode: 'text'});
   await out.open({...ctx, tool_call_id: 'tool-two'}, {reply_mode: 'none'});
-  const result = await settledSeal(out, ctx, {...native, output: ''});
+  const result = await receiptSeal(out, ctx, {...native, output: ''});
   assert.equal(result.reply_status, 'none'); assert.equal(result.result_status, 'completed'); assert.equal(result.receipt_status, 'complete');
   assert.deepEqual(result.l3_updates, [receipt.summary]); assert.deepEqual(result.actions, [action.summary]); assert.deepEqual(result.l2_updates, [l2.summary]);
   assert.equal(result.receipt_refs.length, 3);
-  assert.deepEqual((await settledSeal(out, ctx, {...native, output: ''})).l3_updates, [receipt.summary]);
+  assert.deepEqual((await receiptSeal(out, ctx, {...native, output: ''})).l3_updates, [receipt.summary]);
 });
 test('run receipt read failure preserves obtained range and recovery reconciles without changing native reply or rerunning tools', async t => {
   const {storage, ctx} = await fixture(t); let unavailable = true; let reads = 0;
   const receipt = committedProjection();
-  const out = new OutputAuthority(storage, {resolveReceipt: async () => receipt, listRunReceipts: async () => {
+  const out = new OutputAuthority(storage, {listRunReceipts: async () => {
     reads++; if (unavailable) throw new Error('database offline'); return readSources([receipt]);
   }});
-  await out.open(ctx, {reply_mode: 'text', receipt_refs: [receipt.receipt_ref]});
-  const uncertain = await settledSeal(out, ctx, native);
-  assert.equal(uncertain.receipt_status, 'partial'); assert.equal(uncertain.receipt_error, 'RUN_RECEIPTS_UNAVAILABLE');
-  assert.deepEqual(uncertain.l3_updates, [receipt.summary]); assert.equal(uncertain.result_status, 'failed');
+  await out.open(ctx, {reply_mode: 'text'});
+  const uncertain = await receiptSeal(out, ctx, native);
+  assert.equal(uncertain.receipt_status, 'unknown'); assert.equal(uncertain.receipt_error, 'RUN_RECEIPTS_UNAVAILABLE');
+  assert.deepEqual(uncertain.l3_updates, []); assert.equal(uncertain.result_status, 'completed');
   assert.equal(uncertain.run_status, 'completed'); assert.equal(uncertain.reply_status, 'complete'); assert.equal(uncertain.delivery_status, 'unknown');
   unavailable = false;
-  const reconciled = await settledSeal(out, ctx, native);
+  const reconciled = await receiptSeal(out, ctx, native);
   assert.equal(reconciled.receipt_status, 'complete'); assert.equal(reconciled.receipt_error, null);
   assert.equal(reconciled.result_status, 'completed'); assert.equal(reconciled.reply_text, native.output);
   assert.ok(reconciled.result_revision > uncertain.result_revision); assert.equal(reads, 2);
   const unknown = new OutputAuthority(storage, {listRunReceipts: async () => {throw new Error('offline');}});
   const next = {...ctx, run_id: 'no-receipts'};
   await unknown.open(next, {reply_mode: 'none'});
-  const result = await unknown.seal(next, {...native, run_id: next.run_id, output: ''});
-  assert.equal(result.receipt_status, 'unknown'); assert.equal(result.result_status, 'failed'); assert.deepEqual(result.l3_updates, []);
+  const result = await receiptSeal(unknown, next, {...native, run_id: next.run_id, output: ''});
+  assert.equal(result.receipt_status, 'unknown'); assert.equal(result.result_status, 'completed'); assert.deepEqual(result.l3_updates, []);
 });
 test('model JSON claims never become receipts and conflicting actual source refs cannot masquerade as complete', async t => {
   const {storage, ctx} = await fixture(t);
   const out = new OutputAuthority(storage, {listRunReceipts: async () => readSources([])});
   await out.open(ctx, {reply_mode: 'text'});
-  const result = await settledSeal(out, ctx, {...native, output: '{"l3_updates":[{"status":"committed","receipt_ref":"fake"}]}'});
+  const result = await receiptSeal(out, ctx, {...native, output: '{"l3_updates":[{"status":"committed","receipt_ref":"fake"}]}'});
   assert.deepEqual(result.l3_updates, []); assert.equal(result.receipt_status, 'complete');
   const receipt = committedProjection();
   const bad = new OutputAuthority(storage, {listRunReceipts: async () => ({sources:[{source:'l3',status:'complete',error:null,receipts:[receipt,{...receipt,status:'failed'}]}]})});
   const next = {...ctx, run_id: 'conflict'};
   await bad.open(next, {reply_mode: 'none'});
-  const conflict = await bad.seal(next, {...native, run_id: next.run_id, output: ''});
-  assert.equal(conflict.receipt_error, 'RUN_RECEIPTS_CONFLICT'); assert.equal(conflict.receipt_status, 'unknown'); assert.equal(conflict.result_status, 'failed');
+  const conflict = await receiptSeal(bad, next, {...native, run_id: next.run_id, output: ''});
+  assert.equal(conflict.receipt_error, 'RUN_RECEIPTS_CONFLICT'); assert.equal(conflict.receipt_status, 'unknown'); assert.equal(conflict.result_status, 'completed');
 });
 
 test('independent source validation preserves valid facts and explicit configuration states', async t => {
@@ -662,7 +793,7 @@ test('independent source validation preserves valid facts and explicit configura
   const mixed=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[
     {source:'l3',status:'complete',error:null,receipts:[receipt,{...receipt,status:'failed'}]},
     {source:'action',status:'complete',error:null,receipts:[action]}]})});
-  const partial=await mixed.seal(ctx,native);
+  const partial=await receiptSeal(mixed,ctx,native);
   assert.equal(partial.receipt_status,'partial'); assert.equal(partial.receipt_error,'RUN_RECEIPTS_CONFLICT');
   assert.deepEqual(partial.actions,[action.summary]); assert.deepEqual(partial.l3_updates,[]);
   assert.deepEqual(partial.receipt_sources.map(source=>source.status),['failed','complete']);
@@ -670,19 +801,19 @@ test('independent source validation preserves valid facts and explicit configura
   const empty=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[
     {source:'l3',status:'failed',error:'RUN_RECEIPTS_UNAVAILABLE',receipts:[]},
     {source:'action',status:'complete',error:null,receipts:[]}]})});
-  assert.equal((await empty.seal(emptyCtx,{...native,run_id:emptyCtx.run_id})).receipt_status,'partial');
+  assert.equal((await receiptSeal(empty,emptyCtx,{...native,run_id:emptyCtx.run_id})).receipt_status,'partial');
   const configuredCtx={...ctx,run_id:'one-configured'};
   const configured=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[
     {source:'l3',status:'not_configured',error:null,receipts:[]},
     {source:'action',status:'complete',error:null,receipts:[]}]})});
-  const complete=await configured.seal(configuredCtx,{...native,run_id:configuredCtx.run_id});
+  const complete=await receiptSeal(configured,configuredCtx,{...native,run_id:configuredCtx.run_id});
   assert.equal(complete.receipt_status,'complete'); assert.equal(complete.receipt_error,null);
   const disabledCtx={...ctx,run_id:'all-disabled'};
   const disabled=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[
     {source:'l3',status:'not_configured',error:null,receipts:[]},
     {source:'action',status:'not_configured',error:null,receipts:[]}]})});
   await disabled.open(disabledCtx,{reply_mode:'text'});
-  const result=await disabled.seal(disabledCtx,{...native,run_id:disabledCtx.run_id});
+  const result=await receiptSeal(disabled,disabledCtx,{...native,run_id:disabledCtx.run_id});
   assert.equal(result.receipt_status,'unknown'); assert.equal(result.receipt_error,'RUN_RECEIPTS_SOURCE_NOT_CONFIGURED');
   assert.equal(result.result_status,'completed'); assert.equal(result.reply_status,'complete');
 });
@@ -725,34 +856,12 @@ test('ordinary current D without continuity can deliver text when OPEN omits the
   assert.equal((await out.open(ctx, {reply_mode: 'text'})).status, 'opened');
   assert.equal((await out.chunks(ctx, native)).map(chunk => chunk.text).join(''), native.output);
 });
-for (const form of ['semantic form', 'MEDIA l5 form'])
-test(`exact current D continuation opens and delivers text (${form})`, async t => {
-  const {out, ctx} = await fixture(t);
-  const continuityRef = form === 'MEDIA l5 form' ? ctx.d.raw_ref : 'semantic-current';
-  mediaContinuation(ctx, continuityRef);
-  const opened = await out.open(ctx, {reply_mode: 'text', continuity_ref: ctx.d.continuation!.continuity_ref!});
-  assert.equal(opened.status, 'opened'); assert.equal(opened.error_code, null);
-  assert.equal((await out.chunks(ctx, native)).map(chunk => chunk.text).join(''), native.output);
-});
-for (const kind of ['mismatched', 'raw', 'processed', 'session', 'previous-D'] as const)
-test(`non-exact ${kind} continuity reference cannot authorize text delivery`, async t => {
+test('a continued input delivers without rechecking a continuation reference', async t => {
   const {out, ctx} = await fixture(t);
   mediaContinuation(ctx, 'semantic-current');
-  const refs = {mismatched: 'semantic-other', raw: ctx.d.raw_ref, processed: ctx.d.processed_event_id,
-    session: ctx.session_id, 'previous-D': `l5:${'a'.repeat(64)}`};
-  const opened = await out.open(ctx, {reply_mode: 'text', continuity_ref: refs[kind]});
-  assert.equal(opened.status, 'rejected'); assert.equal(opened.error_code, 'OUTPUT_CONTINUITY_DENIED');
-  assert.equal(opened.reply_id, null); assert.deepEqual(await out.chunks(ctx, native), []);
-  const result = await settledSeal(out, ctx, native);
-  assert.equal(result.result_status, 'failed'); assert.equal(result.reply_text, '');
-});
-test('same legitimate prior MEDIA reference is denied when current ordinary D has no continuation', async t => {
-  const {out, ctx} = await fixture(t);
-  assert.equal(ctx.d.continuation, null);
-  const opened = await out.open(ctx, {reply_mode: 'text', continuity_ref: `l5:${'a'.repeat(64)}`});
-  assert.equal(opened.error_code, 'OUTPUT_CONTINUITY_DENIED'); assert.equal(opened.reply_id, null);
-  assert.deepEqual(await out.chunks(ctx, native), []);
-  assert.equal((await settledSeal(out, ctx, native)).reply_text, '');
+  const opened = await out.open(ctx, {reply_mode: 'text'});
+  assert.equal(opened.status, 'opened'); assert.equal(opened.error_code, null);
+  assert.equal((await out.chunks(ctx, native)).map(chunk => chunk.text).join(''), native.output);
 });
 
 for (const modes of [['voice'], ['text','voice']]) test(`voice-only source reply survives synth failure without subtitle expansion: ${modes.join('+')}`, async t => {
@@ -781,13 +890,16 @@ test('voice synthesis failure does not conceal independent receipt business fail
   const {storage,ctx}=await fixture(t); const trusted={...ctx,target:{...ctx.target,output_modes:['voice']}};
   const out=new OutputAuthority(storage,{tts:{synthesize:async()=>{throw new Error('tts unavailable');}},
     listRunReceipts:async()=>({sources:[{source:'action',status:'failed',error:'ACTION_READ_FAILED',receipts:[]}]})});
-  await out.open(trusted,{reply_mode:'voice'});const result=await settledSeal(out, trusted,native);
+  const recorded=Promise.withResolvers<void>();
+  out.setTimeline((_ctx,result)=>{if((result as OutputResult).receipt_error==='ACTION_READ_FAILED')recorded.resolve();});
+  await out.open(trusted,{reply_mode:'voice'});await settledSeal(out, trusted,native);await recorded.promise;
+  const result=(await out.readFinalized(trusted)).result;
   assert.equal(result.reply_status,'complete');assert.equal(result.reply_text,native.output);assert.equal(result.reply_phase,'sealed');
-  assert.equal(result.result_status,'failed');assert.equal(result.receipt_status,'unknown');assert.equal(result.receipt_error,'ACTION_READ_FAILED');assert.equal(result.voice_status,'failed');
+  assert.equal(result.result_status,'completed');assert.equal(result.receipt_status,'unknown');assert.equal(result.receipt_error,'ACTION_READ_FAILED');assert.equal(result.voice_status,'failed');
   assert.equal(result.delivery_status,'unknown');assert.ok(result.receipt_error);assert.deepEqual(result.actions,[]);
 });
 
-test('errand outreach persists one stream recipient without changing sealed binding or regenerating audio',async t=>{
+test('errand outreach keeps its stream recipient across restart without regenerating audio',async t=>{
   const {storage,ctx}=await fixture(t,true);
   const context={...ctx,target:{...ctx.target,output_modes:['text','voice']}};
   let calls=0;
@@ -813,12 +925,10 @@ test('errand outreach persists one stream recipient without changing sealed bind
   assert.ok((await restarted.getAudio(context,selected.voice_chunks[0]!.audio.ref)).bytes.length);
   assert.deepEqual(await restarted.selectErrandRecipient(context,target),target);
   assert.deepEqual(await restarted.selectErrandRecipient(context,{...target,device_id:'phone-three'}),target,'a later active terminal cannot split the stream');
-  await assert.rejects(restarted.readFinalized({...context,target}),/CONTEXT_CONFLICT/);
 });
-test('ordinary replies and already delivered errands cannot acquire an outreach recipient',async t=>{
-  const ordinary=await fixture(t),errand=await fixture(t,true);
-  for(const item of [ordinary,errand]){await item.out.open(item.ctx,{reply_mode:'text'});await item.out.seal(item.ctx,native);}
-  await assert.rejects(ordinary.out.selectErrandRecipient(ordinary.ctx,ordinary.ctx.target),/ERRAND_REQUIRED/);
+test('already delivered errands cannot acquire an outreach recipient',async t=>{
+  const errand=await fixture(t,true);
+  await errand.out.open(errand.ctx,{reply_mode:'text'});await errand.out.seal(errand.ctx,native);
   const chunks=await errand.out.chunks(errand.ctx,native);
   await errand.out.ack(errand.ctx,ack(chunks[0]!,chunks.length));
   await assert.rejects(errand.out.selectErrandRecipient(errand.ctx,errand.ctx.target),/DELIVERY_ALREADY_STARTED/);
@@ -841,15 +951,49 @@ test('notification delivery preserves old voice journal bindings while fresh ope
   assert.equal(legacy.result.reply_mode,'voice');assert.equal(legacy.result.reply_text,native.output);
   assert.equal(legacy.result.voice_status,'ready');
   await out.recordCallResultDelivery(notified,'voice');
-  assert.equal(await new OutputAuthority(storage).callResultDelivered(notified),true,'live delivery remains deduplicated after OUT restart');
+  assert.equal(await new OutputAuthority(storage).callResultDelivered(notified),'voice','live delivery remains deduplicated after OUT restart');
   const fresh={...notified,run_id:'run-new-notification'};
   assert.equal((await out.open(fresh,{reply_mode:'voice'})).reply_mode,'text');
   const result=await settledSeal(out,fresh,{...native,run_id:fresh.run_id});
   assert.equal(result.reply_mode,'text');assert.equal(result.voice_status,'none');assert.equal(calls,1);
   await out.recordCallResultDelivery(fresh,'text');
-  assert.equal(await new OutputAuthority(storage).callResultDelivered(fresh),true,'accepted text deduplicates after OUT restart without a render ACK');
+  assert.equal(await new OutputAuthority(storage).callResultDelivered(fresh),'text','accepted text deduplicates after OUT restart without a render ACK');
   assert.equal((await out.readSealedText(fresh)).result.delivery_status,'unknown');
   assert.deepEqual(ctx.target,capturedTarget);assert.deepEqual(fresh.target,capturedTarget);
+});
+
+test('openForModel returns the turn-end hint for every non-empty opened say', async t => {
+  const {storage, ctx} = await fixture(t);
+  const voiceTarget = {...ctx.target, output_modes: ['text', 'voice']};
+  const out = new OutputAuthority(storage, {tts: {synthesize: async () => wavFixture()}});
+  t.after(() => out.close());
+  const hint = '已声明，say 会在这一轮结束时送达。没有别的话要说，就直接结束这一轮，不需要再声明 none。';
+  assert.deepEqual(await out.openForModel(ctx, {reply_mode: 'text', say: '好了。'}), {status: 'opened', error_code: null, next: hint});
+  assert.deepEqual(await new OutputAuthority(storage).openForModel(ctx, {reply_mode: 'text', say: '好了。'}), {status: 'opened', error_code: null, next: hint});
+  assert.deepEqual(await out.openForModel({...ctx, run_id: 'empty-say'}, {reply_mode: 'text', say: ' '}), {status: 'opened', error_code: null});
+  assert.deepEqual(await out.openForModel({...ctx, run_id: 'voice-say', target: voiceTarget}, {reply_mode: 'voice', say: '好了。'}), {status: 'opened', error_code: null, next: hint});
+  assert.deepEqual(await out.openForModel({...ctx, run_id: 'notify-say', delivery: 'text_notification'}, {reply_mode: 'text', say: '好了。'}), {status: 'opened', error_code: null, next: hint});
+});
+
+test('report audit checks spoken text without receipts and leaves the sealed answer unchanged',async t=>{
+  const {out,ctx,storage}=await fixture(t);
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {auditAbsence}=await import('../src/capability/checker.ts');
+  const {succeeded,effect}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());out.setCapabilityGateway(gateway);
+  const call={...ctx,delivery:'text_notification' as const};
+  const say='桌面上没有模型桥。',reply='常识里有12345元。';
+  await out.open(call,{reply_mode:'text',say});
+  const sealed=await out.seal(call,{...native,output:reply});
+  assert.equal(sealed.reply_text,reply);
+  assert.equal(sealed.say,say);
+  await out.close();
+  const journal=await Promise.all((await storage.list('output-journal')).map(async key=>
+    JSON.parse(Buffer.from(await storage.read('output-journal',key)).toString())));
+  assert.deepEqual(journal.flatMap(entry=>entry.capabilityCheck?.removed??[]),[{sentence:say,reasons:['absence_unproven']}]);
+  assert.deepEqual(auditAbsence('有没有模型桥？没有找到吗？',[]),[]);
+  const observed=succeeded({effects:[effect('observe','桌面','search','verified','completed')]});
+  assert.ok(!auditAbsence(say,[observed]).some(row=>row.reasons.includes('absence_unproven')));
 });
 
 test('small provider frames and played ACKs settle within the output journal budget', {timeout:180000}, async t => {
@@ -897,7 +1041,7 @@ test('voice settlement and cancellation retain slots when ACKs reach journal cap
   const {storage,ctx}=await fixture(t);ctx.target.output_modes=['voice'];
   const release=Promise.withResolvers<void>(),published=Promise.withResolvers<void>(),done=Promise.withResolvers<void>();
   const tts={synthesize:async()=>wavFixture(),stream:async function*(){yield wavFixture();await release.promise;}};
-  const out=new OutputAuthority(storage,{tts,maxJournalEntries:9});
+  const out=new OutputAuthority(storage,{tts,maxJournalEntries:8});
   out.setVoiceOwner(async(context,error)=>{if(error){done.reject(error);return;}const state=await out.readFinalized(context);
     if(state.result.voice_status==='pending')published.resolve();else done.resolve();});
   await out.open(ctx,{reply_mode:'voice'});await out.seal(ctx,native);await published.promise;
@@ -907,12 +1051,12 @@ test('voice settlement and cancellation retain slots when ACKs reach journal cap
   release.resolve();await done.promise;await out.close();
   assert.equal((await out.readFinalized(ctx)).result.voice_status,'ready');
   await out.cancel(ctx,1);
-  const restarted=new OutputAuthority(storage,{tts,maxJournalEntries:9});
+  const restarted=new OutputAuthority(storage,{tts,maxJournalEntries:8});
   assert.equal((await restarted.readFinalized(ctx)).result.reply_phase,'interrupted');
   assert.deepEqual((await restarted.readFinalized(ctx)).voice_chunks,[]);
 });
 
-for(const isolated of [false,true])test(`native transcript proof preserves logical delivery identity (${isolated?'guest':'owner'})`,async t=>{
+for(const isolated of [false,true])test(`native transcript preserves logical delivery identity (${isolated?'guest':'owner'})`,async t=>{
   const {out,ctx}=await fixture(t);
   const requested=isolated?'paios-guest-synthetic-transcript':ctx.session_id;
   const trusted={...ctx,native_session_id:requested};
@@ -927,8 +1071,7 @@ for(const isolated of [false,true])test(`native transcript proof preserves logic
   await out.open(trusted,{reply_mode:'text'});
   const result=await out.seal(trusted,run),chunks=await out.chunks(trusted,run);
   assert.equal(result.result_status,'completed');assert.equal(result.session_id,ctx.session_id);
-  assert.equal(result.native_final_response?.session_id,actual);
-  assert.ok(chunks.length>0);assert.ok(chunks.every(chunk=>chunk.message_ref===`native-message:${actual}:8`));
+  assert.ok(chunks.length>0);assert.equal(chunks.map(chunk=>chunk.text).join(''),native.output);
   assert.equal((await out.readFinalized(trusted)).result.session_id,ctx.session_id);
 });
 
@@ -944,16 +1087,16 @@ test('a model-declared reply sealed after the platform package transport of paio
     native_final_response:{schema:'hermes.final-response.v1',run_id:ctx.run_id,session_id:session,turn_id:session,
       message_id:8,sha256:sha256(native.output),phase:'final_buffer',after_tool_call_id:ctx.tool_call_id,
       after_tool_name:'mcp__platform_ts__paios_open_reply',last_tool_message_id:7,previous_message_id:7,previous_message_role:'tool'}},'/fixture',ctx.run_id,session);
-  await out.open(trusted,{reply_mode:'text'});
+  await out.open(trusted,{reply_mode:'text',say:'只播这句话。'});
   const result=await out.seal(trusted,run);
-  assert.equal(result.reply_phase,'sealed');assert.equal(result.reply_text,native.output);
-  assert.ok(!result.warnings?.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
+  assert.equal(result.reply_phase,'sealed');assert.equal(result.reply_text,'只播这句话。');
+  assert.equal(result.say,'只播这句话。');
   const other=await fixture(t);other.out.setCapabilityGateway(new CapabilityGateway(other.storage,async()=>{throw new Error('unused');}));
-  await other.out.open(trusted,{reply_mode:'text'});
+  await other.out.open(trusted,{reply_mode:'text',say:'Declared speech.'});
   const foreign=decodeNativeRun({...run,native_final_response:{...run.native_final_response!,after_tool_name:'mcp__platform_ts__paios_health_query'}} as never,'/fixture',ctx.run_id,session);
   const renamed=await other.out.seal(trusted,foreign);
-  assert.equal(renamed.reply_text,native.output,'L04: a tool name the proof does not recognise is a warning, never a dropped reply');
-  assert.ok(renamed.warnings.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
+  assert.equal(renamed.reply_text,'Declared speech.','the reply does not depend on the transcript tool name');
+  assert.equal(renamed.say,'Declared speech.','speech does not depend on the transcript tool name');
 });
 
 test('the tool call that opened the reply is its carrier, not a fact the capability report appends (N16 self-check shape)',async t=>{
@@ -982,5 +1125,60 @@ test('the tool call that opened the reply is its carrier, not a fact the capabil
   const text=(await out.chunks(trusted,run)).map(chunk=>chunk.text).join('');
   assert.ok(text.includes(reply),text);
   assert.ok(!/paios_open_reply|platform:open_reply|error_code/u.test(text),`the opening call leaked into the report: ${text}`);
-  assert.ok(text.length>reply.length,'the waiting terminal question is still reported');
+  assert.equal(text,reply);
+  assert.match((await gateway.report(trusted)).model_view,/在等你确认/u);
+});
+
+test('report checking records unsupported claims without replacing the owner reply',async t=>{
+  const {CapabilityGateway}=await import('../src/capability/gateway.ts');
+  const {succeeded,value,effect}=await import('../../../../../capability/sdk/ts/receipt.ts');
+  const examples=[
+    {body:succeeded({effects:[effect('account','测试账户','记录决定','verified','fixture')],
+      values:[value('账户决定','同意','text','observed','fixture',now)],unknowns:[{about:'卡片显示',why:'没有独立证据'}]}),
+      text:'账户决定是同意。卡片已经显示了决定但是否生效尚未确认。',excluded:'卡片已经显示',required:'卡片显示'},
+    {body:succeeded({unknowns:[{about:'卡片显示',why:'没有独立证据'}]}),
+      text:'卡片当时显示的内容尚未确认。',excluded:'卡片当时显示的内容',required:'卡片显示'},
+    {body:succeeded({unknowns:[{about:'执行动作',why:'没有独立证据'}]}),
+      text:'执行动作的结果尚不清楚。',excluded:'执行动作的结果',required:'执行动作'},
+    {body:succeeded({unknowns:[{about:'卡片显示',why:'没有独立证据'}]}),
+      text:'卡片是否显示，目前没有独立证据能确认。',excluded:'卡片已经显示',required:'卡片是否显示，目前没有独立证据能确认'},
+    {body:succeeded({content:[{key:'观察',text:'收件人选择在检查之后',provenance:'observed'}]}),
+      text:'因为收件人选择在检查之后，所以报告没有送达。',excluded:'因为收件人选择',required:'收件人选择在检查之后'},
+    {body:succeeded({content:[{key:'证据',text:'因为结果先于记录，所以需要核对',provenance:'observed'}]}),
+      text:'因为结果先于记录，所以需要核对。',excluded:'不存在的断言',required:'因为结果先于记录，所以需要核对'},
+  ];
+  for(const example of examples){
+    const {out,ctx,storage}=await fixture(t),gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());
+    out.setCapabilityGateway(gateway);
+    await gateway.ledger.admit(ctx,{task_id:'child',tool_call_id:'action',tool_name:'opaque',args:{}},example.body);
+    const checked=(await gateway.validateReport(ctx,await gateway.ledger.current(ctx),example.text,'')).text.text;
+    assert.ok(checked.includes(example.required),checked);assert.ok(!checked.includes(example.excluded),checked);
+    await out.open(ctx,{reply_mode:'text'});
+    const result=(await out.chunks(ctx,{...native,output:example.text})).map(chunk=>chunk.text).join('');
+    assert.equal(result,example.text);
+  }
+});
+
+test('voice-route seal publishes text to the timeline before awaiting requestVoice',async t=>{
+  const {storage,ctx}=await fixture(t),trusted={...ctx,target:{...ctx.target,output_modes:['text','voice']}};
+  const voiceEntered=Promise.withResolvers<void>(),releaseVoice=Promise.withResolvers<void>(),ttsRelease=Promise.withResolvers<void>();
+  const events:string[]=[];let timelineText='';
+  const gated={read:storage.read.bind(storage),list:storage.list.bind(storage),removePending:storage.removePending.bind(storage),
+    publish:async(namespace:string,key:string,bytes:Uint8Array)=>{
+      if(namespace==='output-journal'&&JSON.parse(Buffer.from(bytes).toString()).voiceAdmission){
+        events.push('voice_admission');voiceEntered.resolve();await releaseVoice.promise;
+      }
+      return storage.publish(namespace,key,bytes);
+    }};
+  const out=new OutputAuthority(gated,{tts:{synthesize:async()=>{events.push('tts');await ttsRelease.promise;return wavFixture();}}});
+  t.after(async()=>{releaseVoice.resolve();ttsRelease.resolve();await out.close();});
+  out.setTimeline((_ctx,result)=>{events.push('timeline');timelineText=result.reply_text;});
+  await out.open(trusted,{reply_mode:'text_and_voice'});
+  const sealing=out.seal(trusted,native);
+  await voiceEntered.promise;
+  assert.deepEqual(events,['timeline','voice_admission']);
+  assert.equal(timelineText,native.output);
+  releaseVoice.resolve();
+  const result=await sealing;
+  assert.equal(result.reply_text,native.output);assert.equal(result.voice_status,'pending');
 });

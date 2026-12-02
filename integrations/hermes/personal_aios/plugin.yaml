@@ -1,0 +1,4 @@
+name: personal_aios
+version: "1.0.0"
+kind: standalone
+provides_hooks: true

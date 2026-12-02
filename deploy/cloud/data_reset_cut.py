@@ -52,7 +52,7 @@ def created(settings, plan, database_bytes, progress=None):
     if snapshot:
         charges.append((state, snapshot['bytes'], snapshot['inodes']))
     for row in plan['files']:
-        if row['action'] in ('voiceprint', 'override', 'payment'):
+        if row['action'] in ('voiceprint', 'payment'):
             if progress is not None and not projection_pending(plan, row, progress):
                 continue
             size = row['bytes'] + sum(c['bytes'] for c in row.get('companions', []))
@@ -146,7 +146,7 @@ def review(settings, plan):
     expected = {**settings['roots'], **{'baseline' + str(n): str(Path(p).resolve())
                                        for n, p in enumerate(settings.get('baselines', []))}}
     require(plan['roots'] == expected and 'cm1' not in plan['roots'], 'RESET_CUT_ROOTS_CHANGED')
-    require(all(r['action'] in ('keep', 'clear', 'control', 'voiceprint', 'override', 'payment') for r in plan['files']),
+    require(all(r['action'] in ('keep', 'clear', 'control', 'voiceprint', 'payment') for r in plan['files']),
             'RESET_POLICY_ACTION')
     return {'plan_digest': plan['preimage'], 'policy_validated': True, 'keep_links': plan['keep_links'],
             'keep_objects': len(keep_hashes(plan)), 'plan': public_plan(plan)}

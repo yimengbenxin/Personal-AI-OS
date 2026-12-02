@@ -1,6 +1,6 @@
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import type {ReceiptLedger,ReceiptRecord} from '../capability/ledger.ts';
-import type {ScopeRunBinding} from '../../../../../../capability/contracts/scope-grant.ts';
+import type {ScopeRunBinding} from '../../../../../../capability/sdk/ts/receipt.ts';
 
 /** Original admitted receipt identities, bounded to the same principal and ended-or-live scope. No new facts. */
 export async function meetingRuns(storage:StoragePort,principal:string,scope:string){

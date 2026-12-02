@@ -1,5 +1,5 @@
 import {canonical,digest} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import {packageCatalog,type PackageTool} from './packages.ts';
 import {SEND_CONSENTS} from './send-identity.ts';
 import {channelAddress,wechatRecipient,type SendDirectory} from '../../../../../../capability/contracts/send-recipient.ts';
@@ -7,6 +7,44 @@ import {channelAddress,wechatRecipient,type SendDirectory} from '../../../../../
 const wechatKinds:Record<string,string>={wechat_reply_text:'message.text',wechat_send_text:'message.text',
   wechat_reply:'message.text',wechat_file_send:'message.file',wechat_send_file:'message.file'};
 const catalog=()=>packageCatalog({enabled:['wechat-mac','messaging'],gateway:['wechat-mac','messaging']});
+
+/** Earlier cards can contain an account id even though their owner approved the displayed name. */
+export async function migrateWechatNameConsents(storage:StoragePort):Promise<void>{
+  const marker=digest('wechat-name-consents-v1');
+  const read=async(namespace:string,key:string)=>{
+    try{return JSON.parse(Buffer.from(await storage.read(namespace,key)).toString('utf8'));}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+  };
+  if(await read('send-consent-migrations-v1',marker))return;
+  for(const key of await storage.list('voice-confirmations')){
+    const card=await read('voice-confirmations',key),call=card?.capability_call;
+    if(card?.kind!=='capability_call'||call?.package!=='wechat-mac'||call.consent?.effect!=='send'||
+      typeof call.consent.display_name!=='string'||!call.consent.display_name)continue;
+    const decision=await read('voice-confirmation-decisions',key),confirmation=decision?.confirmation;
+    if(decision?.choice==='deny'||!confirmation||confirmation.confirmed_by!==card.principal_id)continue;
+    const previous={principal_id:card.principal_id,kind:'send',recipient:call.consent.target,task_type:call.consent.task_type};
+    const old=await read(SEND_CONSENTS,digest(previous));
+    const name=call.consent.display_name.normalize('NFC'),scope={...previous,recipient:`wechat:name:${name}`};
+    const target=digest(scope),current=await read(SEND_CONSENTS,target);
+    const alias=await read('effect-consents',digest({...scope,recipient:`wechat:${name}`}));
+    const revocation=[old,current,alias].filter(value=>typeof value?.revoked_at_ms==='number')
+      .sort((a,b)=>b.revoked_at_ms-a.revoked_at_ms)[0];
+    if(old?.revoked&&!revocation)continue;
+    const cardGrant={...old,...scope,revoked:false,
+      confirmation_id:confirmation.confirmation_id,confirmed_by:confirmation.confirmed_by,
+      confirmed_at:confirmation.confirmed_at,surface:confirmation.surface};
+    const grant=[cardGrant,old,current,alias].filter(value=>value?.confirmation_id&&value.confirmed_at&&!value.revoked)
+      .sort((a,b)=>Date.parse(b.confirmed_at)-Date.parse(a.confirmed_at))[0];
+    const {send_consent_projection:_,...ownerGrant}=grant;
+    const record={...ownerGrant,...scope,...(revocation?{revoked:revocation.revoked_at_ms>=Date.parse(grant.confirmed_at),
+      revoked_at_ms:revocation.revoked_at_ms,revoked_by_event_id:revocation.revoked_by_event_id,
+      revoked_source_seq:revocation.revoked_source_seq}:{})};
+    const bytes=Buffer.from(canonical(record));
+    if(current&&revocation)await storage.replace!(SEND_CONSENTS,target,bytes);
+    else await storage.publish(SEND_CONSENTS,target,bytes);
+  }
+  await storage.publish('send-consent-migrations-v1',marker,Buffer.from(canonical({completed:true})));
+}
 function legacyKind(task:string,recipient:string,tools:Map<string,PackageTool>):string {
   if(wechatKinds[task]){
     if(recipient.includes(':')&&!/^(?:wechat|weixin):/iu.test(recipient.trim()))throw new Error('SEND_CHANNEL_AMBIGUOUS');

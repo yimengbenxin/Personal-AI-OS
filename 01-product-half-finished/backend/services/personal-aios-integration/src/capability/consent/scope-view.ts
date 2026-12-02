@@ -1,6 +1,6 @@
 import {check} from '../../contracts.ts';
 import type {ConsentCall} from './decision.ts';
-import type {ScopeConfirmationView} from '../../../../../../../capability/contracts/scope-grant.ts';
+import type {ScopeConfirmationView} from '../../../../../../../capability/sdk/ts/receipt.ts';
 
 /** An owner-unlock terminal gets only scope and previews, not frozen invocation/admission internals. */
 export function scopeConfirmation(call:ConsentCall):ScopeConfirmationView|undefined {

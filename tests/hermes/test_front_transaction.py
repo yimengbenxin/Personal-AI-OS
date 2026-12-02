@@ -76,7 +76,7 @@ def stack(tmp_path, monkeypatch):
     monkeypatch.setattr(release, 'watchdog_record', lambda *args: None)
     monkeypatch.setattr(release, 'stop_writers', lambda *args: None)
     monkeypatch.setattr(release, 'start', lambda *args: None)
-    monkeypatch.setattr(release.release_checks, 'drain', lambda *args: {'passed': True})
+    monkeypatch.setattr(release.release_checks, 'drain', lambda *args, **kwargs: {'passed': True})
     monkeypatch.setattr(release.release_checks, 'postcheck', lambda *args, **kwargs: {'passed': True})
     monkeypatch.setattr(host, 'runner', lambda *args: lambda *args, **kwargs: None)
     monkeypatch.setattr(host, 'definition', lambda *args: {'services': {'postgres': {

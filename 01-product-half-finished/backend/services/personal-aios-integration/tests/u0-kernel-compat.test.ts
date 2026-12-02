@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile,readFile} from 'node:fs/promises';
@@ -54,8 +55,7 @@ test(`U0 documented hooks on real ${label} agents`,{skip:!enabled,timeout:600000
           source:{channel:'http'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',
           payload:Buffer.from('U0_ROOT_'+session)},source,session,true);
         let run:string|undefined;
-        for(let n=0;n<400;n++){run=(await admission.getAsync('owner',session,submitted.processed_event.processed_event_id))?.run_id;
-          if(run)break;await new Promise(resolve=>setTimeout(resolve,5));}
+        await waitForCondition(async()=>Boolean(run=(await admission.getAsync('owner',session,submitted.processed_event.processed_event_id))?.run_id));
         assert.ok(run);roots.push({session,run,input:nativeSubmission(native,run).input});
       }
       const request=join(folder,'request.json');
@@ -76,8 +76,7 @@ test(`U0 documented hooks on real ${label} agents`,{skip:!enabled,timeout:600000
       });
       const recovery=(async()=>{
         if(mode!=='recovery')return;
-        const deadline=Date.now()+80000;
-        while(!existsSync(ready)&&child.exitCode===null&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+        await waitForCondition(()=>existsSync(ready)||child.exitCode!==null);
         assert.ok(existsSync(ready),'native MCP must pause after its real admission');
         const call=JSON.parse(await readFile(gate,'utf8'));
         await server.closeAndDrain();await runtime.close();

@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -37,27 +38,24 @@ async function setup(t:test.TestContext) {
     const rt=new PersonalAIOSRuntime({storage:port,archive,admission,native,output:new OutputAuthority(port,{listRunReceipts:async()=>({sources:[{source:"l3",status:"complete",error:null,receipts:[]}]})}),
       devices:[device],skill:'fixed',max_read_bytes:4096}); instances.push(rt); return rt;
   }
-  async function bound(rt:PersonalAIOSRuntime,d:ProcessedEvent) {
-    for(let i=0;i<100;i++) {const e=await rt.event((await rt.authenticate(token)),'session',d.processed_event_id); if(e.admission.run_id) return e.admission.run_id;
-      await new Promise(resolve=>setTimeout(resolve,5));}
-    throw new Error('BOUND_TIMEOUT');
-  }
   async function open(rt:PersonalAIOSRuntime,run:string,args:Record<string,unknown>={reply_mode:'text'}) {
     return rt.tool('paios_open_reply',{context:{run_id:run,session_id:'session',tool_call_id:'open'},args});
   }
   function finish(run:string) {Object.assign(runs.get(run)!,{status:'completed',output:'trusted native final fixture'});}
-  return {root,storage,runtime,bound,open,finish,creates:()=>creates};
+  return {root,storage,runtime,open,finish,creates:()=>creates};
 }
 test('runtime producer/OUT consumer restart preserves old route/modes and ACK; fresh D gets new snapshot',async t=>{
   const f=await setup(t); const one=f.runtime(registration);
   const first=await one.submit(raw('first'),(await one.authenticate(token)),'session',true); const d=first.processed_event;
-  const run=await f.bound(one,d); await f.open(one,run,{reply_mode:'voice'}); f.finish(run);
+  const run=await waitForCondition(async()=>(await one.event(await one.authenticate(token),'session',d.processed_event_id)).admission.run_id,Boolean); await f.open(one,run,{reply_mode:'voice'}); f.finish(run);
   const initial=await one.result((await one.authenticate(token)),'session',d.processed_event_id);
   assert.equal(initial.result.reply_mode,'text'); assert.equal(initial.result.voice_status,'none');
   assert.equal(initial.chunks[0]?.route_version,'route-1'); await one.close();
   const changed={...registration,route_version:'route-2',output_modes:['voice']}; const two=f.runtime(changed);
-  const replay=await two.submit(raw('first'),(await two.authenticate(token)),'session',true);
+  const replay=await two.submit(raw('first'),(await two.authenticate(token)),'new-session',true);
   assert.equal(replay.processed_event.processed_event_id,d.processed_event_id); assert.equal(f.creates(),1);
+  assert.equal(replay.admission.session_id,'session'); assert.equal(replay.admission.run_id,run);
+  await assert.rejects(two.submit({...raw('first'),payload:Buffer.from('changed')},(await two.authenticate(token)),'new-session',true),/EVENT_ID_PAYLOAD_CONFLICT/);
   const after=await two.result((await two.authenticate(token)),'session',d.processed_event_id);
   assert.equal(after.chunks[0]?.route_version,'route-1'); assert.deepEqual(after.result.output_plan,initial.result.output_plan);
   const snapshot=await new OutputTargetAuthority(f.storage).read(d); assert.deepEqual(snapshot.output_modes,['text']);
@@ -67,7 +65,8 @@ test('runtime producer/OUT consumer restart preserves old route/modes and ACK; f
   await assert.rejects(two.acknowledge((await two.authenticate(token)),'session',d.processed_event_id,{...ack,route_version:'route-2'}),/BINDING_MISMATCH/);
   await two.acknowledge((await two.authenticate(token)),'session',d.processed_event_id,ack);
   assert.equal((await two.result((await two.authenticate(token)),'session',d.processed_event_id)).result.delivery_status,'rendered');
-  const fresh=await two.submit(raw('second'),(await two.authenticate(token)),'session',true);
+  const fresh=await two.submit(raw('second'),(await two.authenticate(token)),'new-session',true);
+  assert.equal(fresh.admission.session_id,'new-session');
   const next=await new OutputTargetAuthority(f.storage).read(fresh.processed_event);
   assert.equal(next.route_version,'route-2'); assert.deepEqual(next.output_modes,['voice']);
   assert.equal((await f.storage.list('output-targets')).length,2);
@@ -75,8 +74,7 @@ test('runtime producer/OUT consumer restart preserves old route/modes and ACK; f
 test('forged model/device routing and ownership drift cannot replace trusted snapshot',async t=>{
   const f=await setup(t); const rt=f.runtime(registration);
   await assert.rejects(rt.submit(raw('forged'),{...(await rt.authenticate(token)),route_version:'model-route'},'session',true),/DEVICE_REGISTRY_BINDING_REQUIRED/);
-  const first=await rt.submit(raw('first'),(await rt.authenticate(token)),'session',true); const run=await f.bound(rt,first.processed_event);
-  const denied=await f.open(rt,run,{reply_mode:'text',target_aliases:['evil']}); assert.equal((denied as {status:string}).status,'rejected');
+  const first=await rt.submit(raw('first'),(await rt.authenticate(token)),'session',true); await waitForCondition(async()=>(await rt.event(await rt.authenticate(token),'session',first.processed_event.processed_event_id)).admission.run_id,Boolean);
   const routes=new OutputTargetAuthority(f.storage);
   await assert.rejects(routes.capture(first.processed_event,{...registration,principal_id:'other'}),/SOURCE_DENIED/);
   await assert.rejects(routes.read({...first.processed_event,revision:2}),/SCOPE_CONFLICT/);
@@ -86,7 +84,7 @@ test('forged model/device routing and ownership drift cannot replace trusted sna
 });
 test('legacy finalized D without actual snapshot errors rather than guessing current config, even with OUT journal',async t=>{
   const f=await setup(t); const rt=f.runtime(registration);
-  const first=await rt.submit(raw('legacy'),(await rt.authenticate(token)),'session',true); const run=await f.bound(rt,first.processed_event);
+  const first=await rt.submit(raw('legacy'),(await rt.authenticate(token)),'session',true); const run=await waitForCondition(async()=>(await rt.event(await rt.authenticate(token),'session',first.processed_event.processed_event_id)).admission.run_id,Boolean);
   await f.open(rt,run); f.finish(run); await rt.result((await rt.authenticate(token)),'session',first.processed_event.processed_event_id);
   const key=digest({principal_id:first.processed_event.principal_id,processed_event_id:first.processed_event.processed_event_id});
   await fs.unlink(join(f.root,'output-targets',key)); await rt.close();
@@ -107,5 +105,5 @@ test('snapshot publication failure prevents D publication/admission and source r
   assert.deepEqual(await f.storage.list('processed-events'),[]); assert.deepEqual(await f.storage.list('admissions'),[]); assert.equal(f.creates(),0);
   const repaired=await rt.submit(raw('failed'),(await rt.authenticate(token)),'session',true);
   assert.equal((await new OutputTargetAuthority(f.storage).read(repaired.processed_event)).route_version,'route-1');
-  await f.bound(rt,repaired.processed_event); assert.equal(f.creates(),1);
+  await waitForCondition(async()=>(await rt.event(await rt.authenticate(token),'session',repaired.processed_event.processed_event_id)).admission.run_id,Boolean); assert.equal(f.creates(),1);
 });

@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {check} from '../contracts.ts';
-import {inTransaction,openReadOnlySnapshot} from '../owner-db.ts';
+import {inTransaction,openReadOnlySnapshot} from '../memory/owner-db-entry.ts';
 
 /** Identity includes the caller's pinned model, endpoint and preprocessing contract. */
 export interface EmbeddingSpace {id:string;dimensions:number}

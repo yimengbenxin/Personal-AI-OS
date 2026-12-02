@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -32,7 +33,6 @@ async function fixture(t:test.TestContext){
     assert.ok(binding,'queued work must freeze its source-owned grants before native construction');return binding.grant_toolsets;};
   return {root,storage,runtime,reopen,created,requests,runs,revoked,raw,grants,get admission(){return admission;}};
 }
-async function until(fn:()=>boolean){const deadline=Date.now()+3000;while(!fn()){assert.ok(Date.now()<deadline,'native create did not settle');await new Promise(resolve=>setTimeout(resolve,5));}}
 
 
 test('R2 original revoked-source probe: no new admission, then valid source records its own device',async t=>{

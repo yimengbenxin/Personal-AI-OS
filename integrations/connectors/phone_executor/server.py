@@ -47,7 +47,7 @@ import step_trace
 from executor_models import resolve as _resolve_models, profiles as _model_profiles
 from executor_models import prepare_ocr, ocr_scope
 from executor_models import transports as _model_transports
-from errand_status import RECENT_S, SPOOL_CONTRACT, TERMINAL_STATES, terminal_records, job_status
+from errand_status import RECENT_S, SPOOL_CONTRACT, TERMINAL_STATES, terminal_records, job_status, unresolved_effect
 
 os.environ["MOBILERUN_TELEMETRY_ENABLED"] = "false"
 os.environ["DROIDRUN_TELEMETRY_ENABLED"] = "false"
@@ -60,7 +60,7 @@ def _load_model() -> None:
     from mobilerun import MobileAgent
     from mobilerun.agent.droid.events import ManagerPlanEvent
     from mobilerun.agent.fast_agent.events import FastAgentResponseEvent
-    from mobilerun.config_manager import ConfigLoader
+    from runtime_config import ExecutorConfigLoader as ConfigLoader
     from mobilerun_core_local.driver.android import AndroidDriver
 
 
@@ -82,6 +82,7 @@ ADB = os.environ.get("PAIOS_ADB", "adb")
 TASK_TIMEOUT_S = int(os.environ.get("PAIOS_PHONE_TASK_TIMEOUT", "600"))
 SPOOL = os.environ.get("PAIOS_ERRAND_SPOOL")  # finished background errands land here; the gateway delivers them
 _receipt_stamp = None  # Enabled by the capability host; legacy transport keeps its existing wire.
+_route_factory = None
 _payment_check = None
 _before_phone_operation = None
 UNLOCK_FILE = os.environ.get("PAIOS_PHONE_UNLOCK_FILE")  # owner-only file with the agent phone's screen PIN
@@ -223,13 +224,18 @@ def _online(bind: bool = False) -> bool:
     """Resolve once, owner's order: attached USB; then the LAN (the hotspot gateway, a LAN phone already connected,
     or a peer found on this /24 at home); then an already-connected network phone. Identity is ro.serialno."""
     global SERIAL
-    if PHONE_PROVIDER in ("agentbay", "mac-android"):
+    if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident"):
+        if PHONE_PROVIDER == "mac-resident" and not PHONE_SERIAL:
+            raise ValueError("Resident executor requires explicit PAIOS_PHONE_SERIAL")
         if (PHONE_PROVIDER == "agentbay" and _cloud_phone is None) or (PHONE_PROVIDER == "mac-android" and _mac_phone is None): return False
         serial = _cloud_phone.serial if PHONE_PROVIDER == "agentbay" else SERIAL
         if bind: SERIAL = serial
         try:
             state = subprocess.run([ADB, "-s", serial, "get-state"], capture_output=True, text=True, timeout=5)
-        except subprocess.TimeoutExpired:
+            if PHONE_PROVIDER == "mac-resident" and ":" in serial and (state.returncode or state.stdout.strip() != "device"):
+                subprocess.run([ADB, "connect", serial], capture_output=True, text=True, timeout=5, check=True)
+                state = subprocess.run([ADB, "-s", serial, "get-state"], capture_output=True, text=True, timeout=5)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
             return False
         return state.returncode == 0 and state.stdout.strip() == "device"
     if not PHONE_SERIAL or ":" in PHONE_SERIAL:
@@ -412,6 +418,7 @@ OPERATING_RULES = (
     "下面任务里的取舍、限制和汇报要求是给你自己的，不要复制给 App。"
     "如果 App 回复「访问人数过多」之类，等十几秒，用更短的话重发一次。"
     "只在任务指定的 App 里办，不要自己换到别的 App（如饿了么、美团）；办不了就停下汇报。"
+    "进了与任务无关的页面（如不相干的列表、广场、搜索页），不要在里面翻找，按返回退回能继续的页面，改走说明卡片写的入口。"
     "遇到滑块、拼图、点选文字之类的人机验证，不要尝试，停下汇报。各 App 的操作要点见随附的 App 说明卡片。\n【任务】"
 )
 
@@ -476,8 +483,23 @@ def _sleep_later() -> None:
 
 
 def _device_lock_path():
-    key = PHONE_PROVIDER if PHONE_PROVIDER in ("agentbay", "mac-android") else PHONE_SERIAL
+    key = PHONE_PROVIDER if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident") else PHONE_SERIAL
     return Path(os.environ.get("PAIOS_PHONE_LOCK_DIR", "/tmp")) / f"paios-phone-{re.sub(r'[^A-Za-z0-9]', '_', key)}.lock"
+
+
+@contextlib.contextmanager
+def resident_owner():
+    if PHONE_PROVIDER != "mac-resident":
+        yield
+        return
+    if not SPOOL:
+        raise ValueError("Resident executor requires PAIOS_ERRAND_SPOOL")
+    fd = os.open(str(_device_lock_path()) + ".owner", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextlib.asynccontextmanager
@@ -500,8 +522,19 @@ async def _device_lease(mac_binding=None):
         _observations = _Observations()
         try:
             if PHONE_PROVIDER == "mac-android":
-                _mac_phone = mac_android.phone(mac_binding)
-                SERIAL = await _typing_step(lambda _: _mac_phone.__enter__())
+                if (job := _jobs.get(_job_id.get())) is not None and job["state"] == "waiting":
+                    job["state"] = "running"
+                    _write_running(_job_id.get(), force=True)
+                def enter(stop):
+                    nonlocal phone
+                    phone = mac_android.phone(mac_binding, stop)
+                    serial = phone.__enter__()
+                    if stop.is_set():
+                        phone.__exit__(None, None, None)
+                    return serial
+                phone = None
+                SERIAL = await _typing_step(enter)
+                _mac_phone = phone
             yield
         finally:
             try:
@@ -513,8 +546,6 @@ async def _device_lease(mac_binding=None):
                 if _mac_phone is not None:
                     try:
                         await _typing_step(lambda _: _mac_phone.__exit__(None, None, None))
-                    except (Exception, asyncio.CancelledError) as exc:
-                        _cleanup_note("Mac ADB 转发关闭", exc)
                     finally:
                         _mac_phone = None
     finally:
@@ -530,7 +561,7 @@ async def _errand(latitude: float | None, longitude: float | None, payment_inten
     async with contextlib.AsyncExitStack() as task_scope, _one_phone, (_device_lease(mac_binding) if PHONE_PROVIDER == "mac-android" else _device_lease()):
         if ocr is not None:
             task_scope.enter_context(ocr_scope(ocr))
-        if (job := _jobs.get(_job_id.get() or "")) is not None and job["state"] == "waiting":
+        if (job := _jobs.get(_job_id.get() or "")) is not None and job["state"] in {"waiting", "running"}:
             job.update(state="running", since=time.time())
             job["payment_owner"] = payment_lineage.capture(SPOOL, job)
             if _before_phone_operation is not None:
@@ -543,15 +574,13 @@ async def _errand(latitude: float | None, longitude: float | None, payment_inten
                 if payment_intent:
                     from payment_checkpoint import CheckpointConfig
                     cfg = CheckpointConfig.from_env()
-                    _cloud_phone = await agentbay_phone.lease("errand", extra_budget_s=(
-                        cfg.card_ttl_s * (1 + cfg.max_recards) + cfg.phase_extra_s + cfg.cancel_timeout_s))
+                    _cloud_phone = await agentbay_phone.lease("errand", extra_budget_s=cfg.phase_budget_s + cfg.cancel_timeout_s)
                 else:
                     _cloud_phone = await agentbay_phone.lease("errand")
                 SERIAL = _cloud_phone.serial
             if PHONE_PROVIDER != "agentbay" and not await asyncio.to_thread(_online, True):
-                if PHONE_PROVIDER == "mac-android": raise mac_android.Unavailable()
                 raise RuntimeError(OFFLINE)
-            if PHONE_PROVIDER not in ("agentbay", "mac-android"):
+            if PHONE_PROVIDER not in ("agentbay", "mac-android", "mac-resident"):
                 deadline = time.time() + OWNER_WAIT_S
                 while await asyncio.to_thread(_owner_active):
                     if time.time() > deadline:
@@ -564,14 +593,14 @@ async def _errand(latitude: float | None, longitude: float | None, payment_inten
                 except OSError:
                     job["phone_started_at"] = None
                     raise
-            if PHONE_PROVIDER == "mac-android":
+            if PHONE_PROVIDER in ("mac-android", "mac-resident"):
                 from async_adbutils import adb
                 from mobilerun_core_local.driver.android.portal import ensure_portal_ready
                 await ensure_portal_ready(await adb.device(serial=SERIAL))
             ime = await _phone_step(lambda: asyncio.to_thread(_shell, "settings get secure default_input_method", True))
             placed = latitude is not None and longitude is not None
             await _typing_step(_preflight)
-            if PHONE_PROVIDER not in ("agentbay", "mac-android"): await _typing_step(_ensure_unlocked)
+            if PHONE_PROVIDER not in ("agentbay", "mac-android", "mac-resident"): await _typing_step(_ensure_unlocked)
             await _phone_step(lambda: _typing_step(lambda _: _ensure_cn_identity(preserve_app=True) if continuation else _ensure_cn_identity()))
             if placed:
                 if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
@@ -603,7 +632,7 @@ async def _errand(latitude: float | None, longitude: float | None, payment_inten
                     _cleanup_note("云手机会话同步", exc)
                 finally:
                     _cloud_phone = None
-            elif PHONE_PROVIDER not in ("agentbay", "mac-android") and ime is not None:
+            elif PHONE_PROVIDER not in ("agentbay", "mac-android", "mac-resident") and ime is not None:
                 global _own_input_until
                 _own_input_until = time.time()
                 _sleep_later()
@@ -681,28 +710,27 @@ def _preflight(stop: threading.Event, typing: bool = False, portal: bool = True)
     changed = False
     if stop.is_set(): raise _Stopped()
     try:
-        connected = _online(True) if PHONE_PROVIDER in ("agentbay", "mac-android") else _shell("getprop ro.serialno", check=True) == PHONE_SERIAL
+        connected = _online(True) if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident") else _shell("getprop ro.serialno", check=True) == PHONE_SERIAL
     except (RuntimeError, subprocess.TimeoutExpired):
         connected = False
     if not connected:
-        if PHONE_PROVIDER in ("agentbay", "mac-android"):
+        if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident"):
             _repair_note("ADB 传输中断，重新连接当前执行手机。")
             subprocess.run([ADB, "connect", SERIAL], capture_output=True, text=True, timeout=15, check=True)
         else:
             _repair_note("ADB 传输中断，重新解析 USB/LAN/网络连接。")
         if not _online(True):
-            if PHONE_PROVIDER == "mac-android": raise mac_android.Unavailable()
             raise RuntimeError(OFFLINE)
         if _observations is not None: _observations.close()
         changed = True
         _repair_note("ADB 连接已恢复。")
-    if PHONE_PROVIDER not in ("agentbay", "mac-android") and _locked():
+    if PHONE_PROVIDER not in ("agentbay", "mac-android", "mac-resident") and _locked():
         _repair_note("执行手机锁屏，尝试解锁。")
         _ensure_unlocked(stop)
         changed = True
         _repair_note("执行手机已解锁。")
     if not portal: return changed
-    if PHONE_PROVIDER in ("agentbay", "mac-android"):
+    if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident"):
         if not _shell("if [ -f /data/local/tmp/paios-observe.jar ]; then echo ready; fi", check=True):
             if stop.is_set(): raise _Stopped()
             subprocess.run([ADB, "-s", SERIAL, "push", str(Path(__file__).with_name("phone-observation.jar")),
@@ -728,7 +756,7 @@ def _preflight(stop: threading.Event, typing: bool = False, portal: bool = True)
         changed = True
         _repair_note("Portal 无障碍服务已绑定，崩溃状态已清除。")
     changed |= _keyboard(stop, typing)
-    if PHONE_PROVIDER == "mac-android" and (
+    if PHONE_PROVIDER in ("mac-android", "mac-resident") and (
             _shell("getprop ro.debuggable", check=True) == "1" or _shell("id -u", check=True) == "0"):
         changed |= _mock_location(stop)
     return changed
@@ -761,7 +789,7 @@ async def _driver(repair: bool = True) -> AndroidDriver:
         async def get_ui_tree(self):
             from mobilerun_core_local.driver.android.adb import _uiautomator_node_to_dict
             root = ET.fromstring(await _typing_step(lambda _: _observation("tree")))
-            if PHONE_PROVIDER in ("agentbay", "mac-android"):
+            if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident"):
                 _check_app_login(root)
             bounds = {k: int(root.attrib[k]) for k in ("width", "height")}
             focused = root.find(".//node[@focused='true']")
@@ -794,7 +822,10 @@ async def _launched_app_tree():
         except DeviceDisconnectedError as exc:
             if "No active UI root;" not in str(exc) or time.monotonic() >= deadline:
                 raise
+            started = time.monotonic()
             await asyncio.sleep(0.5)
+            if trace := step_trace.current.get():
+                trace.wait(time.monotonic() - started)
 
 
 REMOTE_MAX_SIDE = 1600
@@ -839,7 +870,10 @@ class _Observations:
                     if (command == "tree" and stage == "tree" and
                             result["detail"] == "java.lang.IllegalStateException: No active UI root" and
                             time.monotonic() - started < 5):
+                        waiting = time.monotonic()
                         time.sleep(0.1)
+                        if trace := step_trace.current.get():
+                            trace.wait(time.monotonic() - waiting)
                         self.process.stdin.write(b"tree\n")
                         continue
                     raise ValueError(f"{result['detail']}; device elapsed={result['elapsed_ms']} ms")
@@ -859,7 +893,13 @@ class _Observations:
 
 def _observation(kind: str) -> bytes:
     session = _observations
+    started = time.monotonic()
     result = session.request(f"screen {REMOTE_MAX_SIDE}" if kind == "screen" else kind)
+    if (trace := step_trace.current.get()) and trace.frozen is None:
+        elapsed, device = time.monotonic() - started, result["elapsed_ms"] / 1000
+        trace.timing["observation_roundtrip_seconds"] += elapsed
+        trace.timing["observation_device_seconds"] += device
+        trace.timing["observation_transport_overhead_seconds"] += max(0, elapsed - device)
     if kind == "screen": session.size = (result["width"], result["height"])
     data = base64.b64decode(result["data"])
     return _ScreenImage(data, session.size) if kind == "screen" else data
@@ -915,6 +955,12 @@ async def _finished(handler):
     return await handler
 
 
+async def _lease_lost():
+    """A Mac phone whose lease process has ended is gone: end the errand instead of stepping on until the timeout."""
+    while PHONE_PROVIDER != "mac-android" or not mac_android.lost():
+        await asyncio.sleep(1)
+
+
 async def _join_cleanup(work):
     cleanup = asyncio.ensure_future(work)
     while not cleanup.done():
@@ -963,6 +1009,13 @@ async def _agent(goal: str, max_steps: int, payment_intent: str | None, tier: st
             return await _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, driver, ride_ok, app, settings, clients)
 
 
+def _record_batch(fact):
+    """Publish observed progress through the job's existing spool, never a replay queue."""
+    if (job := _jobs.get(_job_id.get())) is not None:
+        job["observed_content"] = [old for old in job.get("observed_content", []) if old["key"] != fact["key"]] + [fact]
+        _write_running(_job_id.get(), force=True, durable=True)
+
+
 async def _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, driver, ride_ok, app, model_settings, model_clients):
     """The general Mobilerun agent on the current screen (inside an errand)."""
     _load_model()
@@ -980,20 +1033,33 @@ async def _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, dri
     _bind(config, model_settings, tier, clients)
     driver, before, rides_before = await payment_guard.begin_agent(
         sys.modules[__name__], driver or await _driver(), payment_intent, ride_ok)
-    agent = MobileAgent(goal=OPERATING_RULES + goal, config=config, timeout=TASK_TIMEOUT_S, driver=driver,
-                        custom_tools=QWEN_TOOLS if app == "千问" else {})
+    driver.read_only = bool(job and job.get("task_type") in ("read", "read_app"))
+    agent_type, options = MobileAgent, {}
+    if getattr(config, "executor_batch_steps", False) is True and not config.agent.vision_only:
+        from batch_agent import BatchMobileAgent
+        agent_type, options = BatchMobileAgent, {"batch_record": _record_batch}
+        if getattr(config, "executor_route_replay", False) is True and _route_factory and job and app in APPS:
+            options["batch_route"] = job["_route"] = _route_factory(job, os.environ["PAIOS_PHONE_STATE_DIR"])
+    agent = agent_type(goal=OPERATING_RULES + goal, config=config, timeout=TASK_TIMEOUT_S, driver=driver,
+                       custom_tools=QWEN_TOOLS if app == "千问" else {}, **options)
     with contextlib.redirect_stdout(sys.stderr):  # keep Mobilerun's console output off the protocol
         handler = agent.run()
         counter = asyncio.create_task(_count_steps(handler, config.agent.max_steps))
         running = asyncio.ensure_future(_finished(handler))
         reached = asyncio.create_task(driver.reached.wait())
+        lost = asyncio.create_task(_lease_lost())
         checkpoint = stopped = False
         try:
-            done, _ = await asyncio.wait({running, reached}, timeout=TASK_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
-            if driver.reached.is_set():
-                checkpoint = driver.login_required is None
+            started = time.monotonic()
+            done, _ = await asyncio.wait({running, reached, lost}, timeout=max(0, TASK_TIMEOUT_S - (time.monotonic() - started)), return_when=asyncio.FIRST_COMPLETED)
+            if lost in done:
                 await _join_cleanup(handler.cancel_run())
-                outcome = {}
+                raise mac_android.Unavailable(mac_android.DROPPED)
+            if driver.reached.is_set():
+                refusal = driver.read_send_refusal if driver.read_only else None
+                checkpoint = driver.login_required is None and refusal is None
+                await _join_cleanup(handler.cancel_run())
+                outcome = {"success": False, "status": "rejected", "error_code": refusal.code, "answer": str(refusal), "steps": None} if refusal else {}
             else:
                 if not done:
                     raise asyncio.TimeoutError()
@@ -1014,6 +1080,8 @@ async def _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, dri
         except _AppLoginRequired as exc:
             outcome = {"success": False, "status": "APP_LOGIN_REQUIRED", "login_app": exc.app,
                        "error_code": "APP_LOGIN_REQUIRED", "answer": str(exc), "steps": None}
+        except mac_android.Unavailable:
+            raise  # mapped to PHONE_MAC_UNAVAILABLE by the errand
         except (FileNotFoundError, PermissionError) as exc:
             outcome = {"success": False, "answer": f"执行器本地资源不可用：{type(exc).__name__}",
                        "error_code": "PHONE_LOCAL_RESOURCE_UNAVAILABLE", "steps": None}
@@ -1024,8 +1092,9 @@ async def _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, dri
         finally:
             counter.cancel()
             reached.cancel()
+            lost.cancel()
             running.cancel()
-            await asyncio.gather(counter, reached, running, return_exceptions=True)
+            await asyncio.gather(counter, reached, lost, running, return_exceptions=True)
     return await payment_guard.finish_agent(sys.modules[__name__], driver, config, app, handler, outcome,
                                            checkpoint, stopped, before, rides_before)
 
@@ -1041,8 +1110,9 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
     goal 写成完整、具体、可执行的中文指令：用哪个 App、要做什么、商品/规格/数量、起点终点或收货地址、
     以及停在哪里。需要付款时按下面的 payment_intent 流程；打车只有传了 ride_ok 才能叫车。
     完成后要求回报关键信息（商家、商品、价格、预计时间、车牌等）。一次只办一件事；返回 success/answer/steps。
-    后台执行：调用立刻返回 {status: started, job_id}，执行手机在后台办；办完结果会作为一条 errand_result 事件送回会话，
-    那时再向用户汇报。所以拿到 started 后只需告诉用户"已经开始办了，好了告诉你"，不要等待、不要重复派同一件事。
+    后台执行：调用立刻返回 {status: started, job_id}，执行手机在后台办。结果先回到派它的一方：派它的子代理还在办时，
+    由它用 phone_status 读取并在办完时交回；它已结束（或任务由主会话直接派出），结果作为一条 errand_result 事件送回主会话，
+    那时再向用户汇报。拿到 started 后只需告诉用户"已经开始办了，好了告诉你"，不要重复派同一件事。
     代理运行时限由配置决定，付款卡等候另计；失败、超时或重启后，先派只读任务核对 App 的订单、行程或消息状态，确认上次操作是否生效。
     核对结果回来后再决定是否继续；尚未完成时在 goal 里写"从当前页面继续：…"，不得盲目重新下单、叫车或发消息。
     写 goal 时把取舍提前定好（口味等偏好先向用户问清或取自记忆），例如"中辣、少冰半糖；起送价不够就同款点两杯或换一家起送价低的店；其余规格用推荐默认；不要来回确认"。
@@ -1078,6 +1148,13 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
         return {"success": False, "answer": f"不认识的 App：{app}（可用：{'、'.join(APPS)}）", "steps": None}
     if payment_intent and not app:
         return {"success": False, "answer": "付款跑腿必须传 app，与 paios_payment 申请的 App 相同；任务未开始。", "steps": None}
+    # Deduplicate before reaching a backend: an offline original is still the same job.
+    if SPOOL:
+        if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id, task_type=effect["task_type"])) is not None:
+            return same
+        if (same := _same_errand(goal, app, principal_id)) is not None:
+            if not repeat or same["status"] in ("already_running", "retryable", "reconciliation_required"):
+                return same
     if PHONE_PROVIDER == "agentbay":
         if app == "微信":
             return {"success": False, "answer": "云手机禁止使用微信。", "steps": None}
@@ -1095,48 +1172,90 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
         task['mac_binding'] = mac_binding
     if not SPOOL:
         return await _errand_task(**task)
-    if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id)) is not None:
+    # Backend probes can overlap; claim against the same ledger again, without an await before _start.
+    if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id, task_type=effect["task_type"])) is not None:
         return same
     if (same := _same_errand(goal, app, principal_id)) is not None:
-        if not repeat or same["status"] in ("already_running", "retryable"):
+        if not repeat or same["status"] in ("already_running", "retryable", "reconciliation_required"):
             return same
     job_id = job_id or f"job-{uuid.uuid4().hex[:12]}"
-    _start(job_id, task, title, principal_id, origin_processed_event_id, self_check_of)
+    _start(job_id, task, title, principal_id, origin_processed_event_id, self_check_of, task_type=effect["task_type"])
     return {"status": "started", "job_id": job_id,
-            "answer": "已在执行手机上开始办理。现在只需告诉用户已经开始、大概几分钟；办完结果会作为 errand_result 事件自动送回，"
-                      "届时再汇报。不要等待，也不要重复派同一件事。"}
+            "answer": "已在执行手机上开始办理。现在只需告诉用户已经开始、大概几分钟。结果先回到派它的一方：派它的子代理还在办时由它用 "
+                      "phone_status 读取并交回；它已结束时结果作为 errand_result 事件送回主会话。不要重复派同一件事。"}
 
 
 def _start(job_id: str, task: dict, title: str, principal_id: str, origin_processed_event_id: str | None = None,
-           self_check_of: str | None = None) -> None:
+           self_check_of: str | None = None, *, task_type: str | None = None) -> None:
+    started = time.time()
+    payment_owner = payment_lineage.capture(SPOOL, {**task, "principal_id": principal_id})
+    leases = Path(SPOOL) / ".executor-leases"
+    leases.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lease_id = uuid.uuid4().hex
+    lease_path = leases / f"{job_id}.{lease_id}"
+    lease_fd = os.open(lease_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for directory in (leases, leases.parent):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except Exception:
+        os.close(lease_fd)
+        lease_path.unlink(missing_ok=True)
+        raise
     _jobs[job_id] = {"principal_id": principal_id, "goal": task["goal"], "title": _title(title, task["goal"]), "app": task["app"], "tier": task["tier"], "state": "waiting",
-                     "payment_intent": task.get("payment_intent"), "phone_started_at": None, "payment_owner": payment_lineage.capture(SPOOL, {**task, "principal_id": principal_id}),
-                     "since": time.time(), "started_at": _now(), "step": 0, "max_steps": max(1, min(task["max_steps"], 120)), "written": 0.0,
-                     "task": asyncio.create_task(_job(job_id, task))}
+                     "payment_intent": task.get("payment_intent"), "phone_started_at": None, "payment_owner": payment_owner,
+                     "backend": {"provider": PHONE_PROVIDER, **({} if PHONE_PROVIDER == "agentbay" else
+                         {"device": (task.get("mac_binding") or {}).get("device_id", PHONE_SERIAL)})},
+                     "since": started, "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                     "deadline_at": datetime.fromtimestamp(started + TASK_TIMEOUT_S, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                     "step": 0, "max_steps": max(1, min(task["max_steps"], 120)), "written": 0.0,
+                     "executor_lease": lease_id, "lease_fd": lease_fd}
     if "operation" in task:
         _jobs[job_id]["operation"] = task["operation"]
+    if task_type is not None:
+        _jobs[job_id]["task_type"] = task_type
     if origin_processed_event_id is not None:
         _jobs[job_id]["origin_processed_event_id"] = origin_processed_event_id
     if self_check_of is not None:
         _jobs[job_id]["self_check_of"] = self_check_of
-    _write_running(job_id, force=True)
+    try:
+        _write_running(job_id, force=True, durable=True)
+    except Exception:
+        _jobs.pop(job_id)
+        _retire_running(job_id)
+        lease_path.unlink(missing_ok=True)
+        os.close(lease_fd)
+        raise
+    _jobs[job_id]["task"] = asyncio.create_task(_job(job_id, task))
 
 
 # ---- background errands: the main agent only dispatches; results come back through the spool as events ----
 # job_id -> goal, title, app, tier, state (waiting for the phone / running / stopping), since, started_at, step, max_steps, written, task
 _jobs: dict[str, dict] = {}
 _job_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("job_id", default=None)
-STOPPED = "已按用户要求停止，没有办完。手机停在当时的页面；已经下的单、叫的车不会因此取消，需要取消就再派一次。"
+STOPPED = "已停止，没有办完。手机停在当时的页面；已经下的单、叫的车不会因此取消，需要取消就再派一次。"
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _retire_running(job_id: str) -> None:
+    folder = Path(SPOOL)
+    (folder / "active" / f"{job_id}.running.json").unlink(missing_ok=True)
+    (folder / f"{job_id}.running.json").unlink(missing_ok=True)
+
+
 def _spool(job_id: str, record: dict, state: str) -> None:
     """Atomically write <job>.<state>.json (owner-only); a done file replaces the job's running marker."""
     folder = Path(SPOOL)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state == "running" and record.get("kind") != "sms" and record.get("tier") != "deterministic":
+        (folder / "active").mkdir(mode=0o700, exist_ok=True)
     if _receipt_stamp is not None and record.get("kind") != "sms" and record is not (_jobs.get(job_id) or {}).get("terminal"):
         _receipt_stamp(job_id, record, _jobs.get(job_id))
     tmp = folder / f"{job_id}.{state}.json.tmp"
@@ -1151,8 +1270,20 @@ def _spool(job_id: str, record: dict, state: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
-    if state == TERMINAL_STATES["pending"]:
-        (folder / f"{job_id}.running.json").unlink(missing_ok=True)
+    if state == "running" and record.get("kind") != "sms" and record.get("tier") != "deterministic":
+        active = folder / "active"
+        try:
+            os.symlink(f"../{job_id}.running.json", active / f"{job_id}.running.json")
+        except FileExistsError:
+            pass
+        else:
+            fd = os.open(active, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    elif state == TERMINAL_STATES["pending"]:
+        _retire_running(job_id)
 
 
 def _errand_key(goal: str, app: str | None) -> tuple[str, str]:
@@ -1175,7 +1306,7 @@ def _dedup_retryable() -> dict:
             "answer": "暂时无法核验上次跑腿结果，本次没有开始。请稍后重试核验，不要用 repeat=True 绕过核验。"}
 
 
-def _same_errand(goal: str, app: str | None, principal_id: str, *, job_id: str | None = None) -> dict | None:
+def _same_errand(goal: str, app: str | None, principal_id: str, *, job_id: str | None = None, task_type: str | None = None) -> dict | None:
     """A repeated dispatch of the same request (a retried tool call, or the model asking twice) must not act on the phone
     again: return the running job, a just-finished result, or a fresh user stop instead of starting another job."""
     _flush_finishing()
@@ -1185,6 +1316,9 @@ def _same_errand(goal: str, app: str | None, principal_id: str, *, job_id: str |
             raise ValueError("ERRAND_JOB_PRINCIPAL_MISMATCH")
         if (jid == job_id if job_id is not None else
                 job.get("principal_id") == principal_id and _errand_key(job["goal"], job["app"]) == key):
+            if job_id is not None and (_errand_key(job["goal"], job["app"]) != key or
+                    task_type is not None and job.get("task_type") is not None and job["task_type"] != task_type):
+                raise ValueError("ERRAND_JOB_PAYLOAD_MISMATCH")
             if job.get("storage_error"):
                 return {**_dedup_retryable(), "job_id": jid, "error_code": job["storage_error"]}
             return {"status": "already_running", "job_id": jid,
@@ -1192,7 +1326,7 @@ def _same_errand(goal: str, app: str | None, principal_id: str, *, job_id: str |
     now = time.time()
     try:
         folder = Path(SPOOL)
-        records = terminal_records(folder, now, job_id=job_id)
+        records = terminal_records(folder, now, job_id=job_id, retain_unresolved=True)
         unknown = False
         for jid, (_, record, verified) in records:
             if verified:
@@ -1215,24 +1349,31 @@ def _same_errand(goal: str, app: str | None, principal_id: str, *, job_id: str |
     except (OSError, ValueError) as exc:
         logging.warning("errand duplicate check unavailable: %s", exc)
         return _dedup_retryable()
+    recent = None
     for _, (_, record, verified) in sorted(records, key=lambda item: item[1][0], reverse=True):
         if record is None or not verified:
             continue
         if job_id is not None:
             if record["principal_id"] != principal_id:
                 raise ValueError("ERRAND_JOB_PRINCIPAL_MISMATCH")
+            if (_errand_key(record["task"], record.get("app")) != key or
+                    task_type is not None and record.get("task_type") is not None and record["task_type"] != task_type):
+                raise ValueError("ERRAND_JOB_PAYLOAD_MISMATCH")
             return {"status": "duplicate", "job_id": job_id,
                     "answer": f"这次调用已结束：{record['answer'][:300]}。不要重复执行；新的用户请求须使用新的调用。"}
         if record["principal_id"] != principal_id or _errand_key(record["task"], record.get("app")) != key:
             continue
-        if record.get("terminal_reason") == "cancelled_by_user":
-            return {"status": "cancelled_recently", "job_id": record.get("job_id"),
-                    "answer": "用户刚让这件事停下了；不要自动重办。只有用户再次明确要求，才带 repeat=True 重新派。"}
-        if record.get("success") or record.get("terminal_reason") == "completed":
-            return {"status": "duplicate", "job_id": record.get("job_id"),
-                    "answer": f"这件事刚办完：{str(record.get('answer', ''))[:300]}。不要重复办；用户明确要再来一次才带 repeat=True。"}
-        return None  # failed / timed out / interrupted: the model must reconcile App state before continuing
-    return None
+        if unresolved_effect(record):
+            return {"status": "reconciliation_required", "original_job_id": record["job_id"],
+                    "backend": record.get("backend"), "success": False,
+                    "answer": "原任务结果未核实；先在原执行后端只读核对订单、行程或消息。核对后再由平台决定是否继续；repeat 不能绕过核对。"}
+        if recent is None and record.get("terminal_reason") == "cancelled_by_user":
+            recent = {"status": "cancelled_recently", "job_id": record.get("job_id"),
+                      "answer": "用户刚让这件事停下了；不要自动重办。只有用户再次明确要求，才带 repeat=True 重新派。"}
+        elif recent is None and (record.get("success") or record.get("terminal_reason") == "completed"):
+            recent = {"status": "duplicate", "job_id": record.get("job_id"),
+                      "answer": f"这件事刚办完：{str(record.get('answer', ''))[:300]}。不要重复办；用户明确要再来一次才带 repeat=True。"}
+    return recent
 
 
 def _title(title: str, goal: str) -> str:
@@ -1250,11 +1391,11 @@ def _write_running(job_id: str, force: bool = False, *, durable: bool = False) -
         return
     job["written"] = time.time()
     try:
-        _spool(job_id, {"principal_id": job["principal_id"], "job_id": job_id, "task": job["goal"][:4000], "title": job["title"], "app": job["app"], "tier": job["tier"],
+        _spool(job_id, {"principal_id": job["principal_id"], "job_id": job_id, "task": job["goal"][:4000], "title": job["title"], "app": job["app"] or "", "tier": job["tier"],
                         "state": job["state"], "started_at": job["started_at"], "step": job["step"], "max_steps": job["max_steps"],
                         **step_trace.snapshot(job),
                         **({"payment_intent": job["payment_intent"]} if job.get("payment_intent") else {}),
-                        **{key: job[key] for key in ("payment_owner", "payment_binding", "phone_started_at", "payment_page_left", "origin_processed_event_id", "self_check_of") if key in job},
+                        **{key: job[key] for key in ("backend", "task_type", "payment_owner", "payment_binding", "phone_started_at", "payment_page_left", "business_action_not_started", "origin_processed_event_id", "self_check_of", "deadline_at", "executor_lease", "observed_content") if key in job},
                         **({"title": _title("手机自修复：" + job["repair"], "")} if job.get("repair") else {})}, "running")
     except OSError as exc:
         if durable:
@@ -1306,18 +1447,21 @@ async def _job(job_id: str, task: dict) -> None:
         agentbay_phone.progress("failed", "云手机步骤失败，请检查状态", error=result["answer"][:500])
     # A user stop is final; retryable failures require model-led App reconciliation before continuing.
     answer = str(result.get("answer") or "")
-    reason = ("cancelled_by_user" if (job or {}).get("state") == "stopping" or answer == STOPPED else
+    # Who asked to stop is recorded when the stop is requested; an agent's own stop is not the owner's decision.
+    reason = (("cancelled_by_user" if job.get("owner_stop") else "cancelled_by_agent") if job.get("state") == "stopping" or answer == STOPPED else
               "completed" if result.get("success") else "timed_out" if result.get("terminal_reason") == "timed_out" or "仍未完成" in answer else "failed")
-    terminal = step_trace.partial_result({"principal_id": job["principal_id"], "job_id": job_id, "task": task["goal"][:4000], "app": task["app"], "tier": task["tier"],
+    terminal = step_trace.partial_result({"principal_id": job["principal_id"], "job_id": job_id, "task": task["goal"][:4000], "app": task["app"] or "", "tier": task["tier"],
                     **({"payment_intent": task["payment_intent"]} if task.get("payment_intent") else {}),
-                    **{key: job[key] for key in ("payment_owner", "payment_binding", "phone_started_at", "payment_page_left", "started_at", "origin_processed_event_id", "self_check_of", "receipt_revision", "task_type") if job and key in job},
+                    **{key: job[key] for key in ("backend", "payment_owner", "payment_binding", "phone_started_at", "payment_page_left", "business_action_not_started", "started_at", "origin_processed_event_id", "self_check_of", "receipt_revision", "task_type") if job and key in job},
                     **payment_lineage.terminal(job or task, result),
                     "success": bool(result.get("success")), "answer": answer[:8000], "finished_at": _now(),
-                    "title": job["title"], "evidence_ref": {"tool": "phone_status", "job_id": job_id},
+                    "title": job["title"], "evidence_ref": {"tool": "phone_status", "job_id": job_id}, "watchdog_indexed": True,
                     **step_trace.snapshot(job, terminal=True),
                     **{key: result[key] for key in ("status", "error_code", "login_app", "effect_evidence", "observed_values", "observed_content") if key in result},
                     "terminal_reason": reason, "retryable": reason in ("failed", "timed_out") and not task.get("payment_intent")
-                    and result.get("error_code") not in ("APP_LOGIN_REQUIRED", "PHONE_MODEL_REFUSED") and "operation" not in task})
+                    and result.get("error_code") not in ("APP_LOGIN_REQUIRED", "PHONE_MODEL_REFUSED", "READ_TASK_SEND_BLOCKED") and "operation" not in task})
+    if job.get("observed_content"):
+        terminal["observed_content"] = job["observed_content"] + terminal.get("observed_content", [])
     terminal = copy.deepcopy(terminal)
     if _receipt_stamp is not None:
         _receipt_stamp(job_id, terminal, job)
@@ -1343,34 +1487,46 @@ def _flush_finishing() -> None:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-                (Path(SPOOL) / f"{jid}.running.json").unlink(missing_ok=True)
+                _retire_running(jid)
             else:
                 _spool(jid, job["terminal"], TERMINAL_STATES["pending"])
         except OSError as exc:
             job["storage_error"] = "ERRAND_TERMINAL_STORAGE_FAILED"
             logging.error("ERRAND_TERMINAL_STORAGE_FAILED job=%s: %s", jid, exc)
         else:
+            if route := job.get("_route"):
+                route.finish(job["terminal"]["capability_receipt"])
+            if "lease_fd" in job:
+                (Path(SPOOL) / ".executor-leases" / f"{jid}.{job['executor_lease']}").unlink(missing_ok=True)
+                os.close(job["lease_fd"])
             _jobs.pop(jid)
 
 
 @mcp.tool()
 async def phone_status(context: dict | None = None, principal_id: str = "", job_id: str | None = None) -> dict:
     """查询当前主人的运行中任务和最近 600 秒的持久终态（state/success/terminal_reason/answer/finished_at）。
-    job_id 可精确读取超过 600 秒的终态及内部 trace。principal_id 由原生 run 绑定。Mac 安卓另含宿主状态，云手机另含控制链接；空列表不证明结果或确认状态。"""
+    job_id 可精确读取超过 600 秒的终态及内部 trace。principal_id 由原生 run 绑定。驻场安卓另含宿主状态，云手机另含控制链接；空列表不证明结果或确认状态。"""
     _flush_finishing()
     result = job_status(SPOOL, _jobs, principal_id, job_id=job_id)
     if PHONE_PROVIDER == "agentbay":
         import agentbay_phone
         result.update(agentbay_phone.status())
-    elif PHONE_PROVIDER == "mac-android":
-        _, host = await asyncio.to_thread(mac_android.request, context)
+    elif PHONE_PROVIDER == "mac-resident":
+        ready = await asyncio.to_thread(_online)
+        result.update(provider=PHONE_PROVIDER, status="ready" if ready else "unavailable",
+                      answer="Lima 驻场安卓已连接。" if ready else "Lima 驻场安卓未连接，原任务结果需核对。")
+    elif PHONE_PROVIDER == "mac-android" and job_id is None:
+        try:
+            _, host = await asyncio.to_thread(mac_android.request, context)
+        except mac_android.Unavailable as exc:
+            host = {"provider": "mac-android", "status": "unavailable", "answer": str(exc)}
         result.update(host)
     return result
 
 
 def _dispatch_phone(operation, principal_id, *, purpose="login", apps=(), job_id=None, origin_processed_event_id=None,
                     self_check_of: str | None = None):
-    if PHONE_PROVIDER == "mac-android":
+    if PHONE_PROVIDER in ("mac-android", "mac-resident"):
         return {"status": "unavailable", "answer": "Mac 安卓使用常驻设备，请在 Mac 上登录；无需恢复、保存或释放云会话。"}
     if PHONE_PROVIDER != "agentbay":
         return {"status": "unavailable", "answer": "当前使用实体手机，请在实体手机上登录。"}
@@ -1440,7 +1596,9 @@ async def _phone_operation(task):
 async def phone_start(principal_id: str, purpose: str = "login", job_id: str | None = None,
                       origin_processed_event_id: str | None = None, context: dict | None = None,
                       self_check_of: str | None = None) -> dict:
-    """启动执行手机。Mac 安卓请求启动已安装的常驻设备；云手机后台创建会话。用 phone_status 查看状态。"""
+    """启动执行手机。Mac 驻场读取常驻设备状态；云手机后台创建会话。用 phone_status 查看状态。"""
+    if PHONE_PROVIDER == "mac-resident":
+        return await phone_status(context, principal_id)
     if PHONE_PROVIDER == "mac-android":
         _, host = await asyncio.to_thread(mac_android.request, context, 'start')
         return host
@@ -1450,8 +1608,18 @@ async def phone_start(principal_id: str, purpose: str = "login", job_id: str | N
 
 @mcp.tool()
 async def phone_control_link(context: dict | None = None, principal_id: str = "") -> dict:
-    """立即返回已生成的云手机控制链接；尚在创建时查询 phone_status，不重复启动。链接仅发给主人。"""
-    return await phone_status(context, principal_id)
+    """从当前云会话现取控制链接；尚在创建时查询 phone_status，不重复启动。链接仅发给主人。"""
+    result = await phone_status(context, principal_id)
+    if PHONE_PROVIDER == "agentbay":
+        import agentbay_phone
+        result.pop("view_url", None)
+        view_url = await asyncio.to_thread(agentbay_phone.control_link)
+        if view_url:
+            result["view_url"] = view_url
+    elif PHONE_PROVIDER == "mac-android" and result.get("state"):
+        result["view_url"] = "yimi-phone://open"
+        result["answer"] = "请在已配对的 Mac 上打开链接，查看执行手机。"
+    return result
 
 
 @mcp.tool()
@@ -1479,22 +1647,25 @@ async def phone_close(principal_id: str, job_id: str | None = None,
 
 
 @mcp.tool()
-async def phone_cancel(job_id: str | None = None) -> dict:
-    """立刻让执行手机停手（不传 job_id 就停正在办的那个）。用户说"停""别办了""不要了"时调用。
-    只是停止操作：已经下的单、叫的车不会因此取消；停下后要取消订单或行程，再派一次 phone_task 去取消。
-    停下的任务仍会以 errand_result 回来（写明已停止）。"""
-    targets = {jid: job["task"] for jid, job in _jobs.items() if jid == job_id or (job_id is None and job["state"] in ("running", "stopping"))}
+async def phone_cancel(job_id: str | None = None, principal_id: str = "", owner_stop: bool = False) -> dict:
+    """仅停止本人的执行任务；已有外部影响不因停止而撤销。owner_stop 是平台判定的停止来源：主人要求停下时为 true。"""
+    if not principal_id:
+        raise ValueError("ERRAND_PRINCIPAL_REQUIRED")
+    targets = {jid: job["task"] for jid, job in _jobs.items()
+               if job["principal_id"] == principal_id and
+               (jid == job_id or job_id is None and job["state"] in ("waiting", "running", "stopping"))}
     if not targets:
         return {"stopped": [], "answer": "执行手机上没有正在办的任务。"}
     if any(_jobs[jid].get("operation") for jid in targets):
         for jid in targets:
-            _request_stop(jid, _jobs[jid])
+            _request_stop(jid, _jobs[jid], owner_stop)
         return {"stopping": list(targets), "answer": "已请求停止云手机步骤，后台清理完成后会返回结果。"}
-    await _stop(targets)
+    await _stop(targets, owner_stop)
     return {"stopped": list(targets), "answer": "执行手机已停手，停在当时的页面。"}
 
 
-def _request_stop(jid: str, job: dict) -> None:
+def _request_stop(jid: str, job: dict, owner: bool = False) -> None:
+    job["owner_stop"] = job.get("owner_stop", False) or owner
     if job["state"] not in ("stopping", "finishing"):
         job["state"] = "stopping"
         _write_running(jid, force=True)
@@ -1502,10 +1673,10 @@ def _request_stop(jid: str, job: dict) -> None:
         asyncio.get_running_loop().call_soon(job["task"].cancel)
 
 
-async def _stop(targets: dict[str, asyncio.Task]) -> None:
+async def _stop(targets: dict[str, asyncio.Task], owner: bool) -> None:
     for jid in targets:
         if (job := _jobs.get(jid)) is not None:
-            _request_stop(jid, job)
+            _request_stop(jid, job, owner)
     await asyncio.gather(*(asyncio.shield(task) for task in targets.values()), return_exceptions=True)
 
 
@@ -1521,7 +1692,7 @@ def _scan_cancels() -> None:
             continue
         try:
             if (job := _jobs.get(marker.stem)) is not None:
-                _request_stop(marker.stem, job)
+                _request_stop(marker.stem, job, owner=True)  # Written only by the owner's verified card control.
             marker.unlink(missing_ok=True)
         except Exception as exc:  # noqa: BLE001 — a bad file must not take the server down
             print(f"cancel marker {marker.name} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1623,7 +1794,7 @@ async def _sms_job(job_id: str, request: dict) -> None:
     try:
         _check_sms_deadline()
         async with expiry:
-            if PHONE_PROVIDER in ("agentbay", "mac-android"):
+            if PHONE_PROVIDER in ("agentbay", "mac-android", "mac-resident"):
                 raise _Refused("执行手机没有真实 SIM，不能发送短信。主人的短信必须由真实手机发送。")
             # Earlier deterministic requests finish serially before the bounded model-lock wait begins.
             for jid, job in list(_jobs.items()):
@@ -1711,39 +1882,78 @@ async def _cancel_poller() -> None:
 
 def _recover_interrupted() -> None:
     """Jobs still marked running when the executor (re)starts were cut off; report them instead of losing them."""
-    if not SPOOL or not Path(SPOOL).is_dir():
+    if not SPOOL:
         return
+    Path(SPOOL).mkdir(mode=0o700, parents=True, exist_ok=True)
+    (Path(SPOOL) / "active").mkdir(mode=0o700, exist_ok=True)
     for marker in Path(SPOOL).glob("*.running.json"):
-        try:
-            started = json.loads(marker.read_text())
-        except ValueError:
-            marker.replace(marker.with_name(marker.name.replace(".running.json", f".{TERMINAL_STATES['quarantined']}.json")))
-            continue
-        if (not isinstance(started, dict) or started.get("job_id") != marker.name.split(".")[0] or
-            not isinstance(started.get("principal_id"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", started["principal_id"])):
-            marker.replace(marker.with_name(marker.name.replace(".running.json", f".{TERMINAL_STATES['quarantined']}.json")))
-            continue
-        if any((Path(SPOOL) / f"{started['job_id']}.{state}.json").exists()
-                                               for state in TERMINAL_STATES.values()):
-            marker.unlink(missing_ok=True)
-            continue
-        if started.get("kind") == "sms" and started.get("sms_phase") == "claimed" and "sms_request" in started:
-            # No send barrier was crossed. Restore the durable request before releasing the claim.
-            _spool(started["job_id"], started["sms_request"], "request")
-            marker.unlink(missing_ok=True)
-            continue
-        if started.get("state") == "waiting" and "phone_started_at" not in started:
-            started["phone_started_at"] = None
-        for key in ("state", "step", "max_steps"):
-            started.pop(key, None)
-        _spool(started["job_id"], step_trace.partial_result({**started, **step_trace.snapshot(started, terminal=True),
-                                   "evidence_ref": {"tool": "phone_status", "job_id": started["job_id"]}, "success": False, "finished_at": _now(), "terminal_reason": "interrupted", "retryable": started.get("kind") != "sms" and started.get("tier") != "lifecycle" and not started.get("payment_intent"),
-                                   **payment_lineage.terminal(started, {}),
-                                   "answer": ("短信执行中断，发送状态未知；禁止自动重发，请人工核对。" if started.get("kind") == "sms" else
-                                              "云手机步骤因执行器重启中断；先查 phone_status，按 cloud-phone 技能处理，不重复发起原步骤。" if started.get("tier") == "lifecycle" else
-                                              "【付款结果不明】执行手机重启，付款状态没有确认；未尝试取消未付款订单。请只读核对订单，不会再付一次。" if started.get("payment_intent") else
-                                              "执行手机在办理时被重启，任务中断，操作结果未知；先只读核对 App 的订单、行程或消息状态，"
-                                              "确认上次操作是否生效，再决定是否从当前页面继续；不要盲目重新下单、叫车或发消息。")}), TERMINAL_STATES["pending"])
+        with contextlib.ExitStack() as stack:
+            indexed = (Path(SPOOL) / "active" / marker.name).is_symlink()
+            try:
+                started = json.loads(marker.read_text())
+            except FileNotFoundError:
+                continue  # A different live executor completed this job during discovery.
+            except ValueError:
+                marker.replace(marker.with_name(marker.name.replace(".running.json", f".{TERMINAL_STATES['quarantined']}.json")))
+                _retire_running(marker.name.split(".")[0])
+                continue
+            if (not isinstance(started, dict) or started.get("job_id") != marker.name.split(".")[0] or
+                not isinstance(started.get("principal_id"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", started["principal_id"])):
+                marker.replace(marker.with_name(marker.name.replace(".running.json", f".{TERMINAL_STATES['quarantined']}.json")))
+                _retire_running(marker.name.split(".")[0])
+                continue
+            lease_id = started.pop("executor_lease", None)
+            lease_path = None
+            if lease_id is not None:
+                if not isinstance(lease_id, str) or not re.fullmatch(r"[0-9a-f]{32}", lease_id):
+                    raise ValueError("invalid executor lease")
+                lease_path = Path(SPOOL) / ".executor-leases" / f"{started['job_id']}.{lease_id}"
+                try:
+                    lease = stack.enter_context(lease_path.open("r+"))
+                except FileNotFoundError:
+                    if not marker.exists():
+                        continue
+                    raise
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                if not marker.exists():
+                    continue
+            # A durable deadline identifies a new job even if the crash preceded its active index.
+            indexed = indexed or "deadline_at" in started
+            backend = started.get("backend") or {}
+            if PHONE_PROVIDER == "mac-resident" and (not isinstance(backend, dict) or
+                    backend.get("provider") != PHONE_PROVIDER or backend.get("device") != PHONE_SERIAL):
+                continue  # Legacy records do not prove ownership of this new resident backend.
+            if isinstance(backend, dict) and backend.get("provider", PHONE_PROVIDER) != PHONE_PROVIDER:
+                continue  # Another admitted executor owns this job; do not terminalize or replay it here.
+            if any((Path(SPOOL) / f"{started['job_id']}.{state}.json").exists()
+                                                   for state in TERMINAL_STATES.values()):
+                _retire_running(started["job_id"])
+                if lease_path is not None:
+                    lease_path.unlink(missing_ok=True)
+                continue
+            if started.get("kind") == "sms" and started.get("sms_phase") == "claimed" and "sms_request" in started:
+                # No send barrier was crossed. Restore the durable request before releasing the claim.
+                _spool(started["job_id"], started["sms_request"], "request")
+                _retire_running(started["job_id"])
+                continue
+            if started.get("state") == "waiting" and "phone_started_at" not in started:
+                started["phone_started_at"] = None
+            for key in ("state", "step", "max_steps", "deadline_at"):
+                started.pop(key, None)
+            _spool(started["job_id"], step_trace.partial_result({**started, **step_trace.snapshot(started, terminal=True),
+                                       **({"watchdog_indexed": True} if indexed else {}),
+                                       "evidence_ref": {"tool": "phone_status", "job_id": started["job_id"]}, "success": False, "finished_at": _now(), "terminal_reason": "interrupted", "interruption_reason": "executor_restart", "retryable": started.get("kind") != "sms" and started.get("tier") != "lifecycle" and not started.get("payment_intent"),
+                                       **payment_lineage.terminal(started, {}),
+                                       "answer": ("短信因执行器重启中断，发送状态未知；禁止自动重发，请人工核对。" if started.get("kind") == "sms" else
+                                                  "云手机步骤因执行器重启中断；先查 phone_status，按 cloud-phone 技能处理，不重复发起原步骤。" if started.get("tier") == "lifecycle" else
+                                                  "【付款结果不明】云手机执行器重启，付款状态没有确认；未尝试取消未付款订单。请只读核对订单，不会再付一次。" if started.get("payment_intent") else
+                                                  "云手机执行器重启，办理任务中断，操作结果未知；先只读核对 App 的订单、行程或消息状态，"
+                                                  "确认上次操作是否生效，再决定是否从当前页面继续；不要盲目重新下单、叫车或发消息。")}), TERMINAL_STATES["pending"])
+            if lease_path is not None:
+                lease_path.unlink(missing_ok=True)
 
 
 async def _errand_task(goal: str, max_steps: int, latitude: float | None, longitude: float | None,
@@ -1778,10 +1988,17 @@ async def _errand_task(goal: str, max_steps: int, latitude: float | None, longit
                     await _phone_step(lambda: _typing_step(lambda _: _shell(f"am force-stop {APPS[app]}", True)))
                     await _phone_step(lambda: driver.start_app(APPS[app]))
                     await asyncio.sleep(2)
-                if PHONE_PROVIDER == "mac-android":
-                    _check_app_login(await _launched_app_tree())
-                elif PHONE_PROVIDER == "agentbay":
-                    _check_app_login(ET.fromstring(await _typing_step(lambda _: _observation("tree"))))
+                try:
+                    if PHONE_PROVIDER in ("mac-android", "mac-resident"):
+                        _check_app_login(await _launched_app_tree())
+                    elif PHONE_PROVIDER == "agentbay":
+                        _check_app_login(ET.fromstring(await _typing_step(lambda _: _observation("tree"))))
+                except _AppLoginRequired:
+                    # This explicit pre-agent check is the only proof that no business action ran.
+                    if job is not None:
+                        job["business_action_not_started"] = True
+                        _write_running(_job_id.get(), force=True, durable=True)
+                    raise
                 goal = f"（{app} 已经打开，就在 {app} 里完成）{goal}"
             if latitude is not None and longitude is not None:
                 goal = f"【本次用户当前位置 WGS-84：纬度 {latitude:.6f}，经度 {longitude:.6f}】\n" + goal
@@ -1803,17 +2020,22 @@ async def _errand_task(goal: str, max_steps: int, latitude: float | None, longit
         result = {"success": False, "status": "APP_LOGIN_REQUIRED", "login_app": exc.app,
                   "error_code": "APP_LOGIN_REQUIRED", "answer": str(exc), "steps": None}
     except mac_android.Unavailable as exc:
-        result = {"success": False, "status": "unavailable", "answer": str(exc), "steps": None}
+        result = {"success": False, "error_code": "PHONE_MAC_UNAVAILABLE", "answer": str(exc), "steps": None,
+                  "observed_content": [{"key": "手机连接", "text": str(exc), "provenance": "observed"}]}
     except RuntimeError as exc:
         result = {"success": False, "answer": str(exc), "steps": None,
                   **({"error_code": exc.code} if _receipt_stamp is not None and hasattr(exc, "code") else {})}
     if login := re.match(r"APP_LOGIN_REQUIRED: (千问|淘宝|支付宝|米家)(?:[。\s]|$)", result["answer"]):
         result.update(success=False, status="APP_LOGIN_REQUIRED", error_code="APP_LOGIN_REQUIRED", login_app=login[1])
+        if PHONE_PROVIDER == "mac-android":
+            result["answer"] = f"请在 Mac 的依米设置中选择「显示手机画面」，由主人登录{login[1]}；本次任务未完成。"
+        result.setdefault("observed_content", []).append({"key": "登录", "text": result["answer"], "provenance": "observed"})
     result.update(payment_lineage.terminal(job or {}, result))
     result["answer"] += ("\n" + " ".join(notes)) if notes else ""
     return result
 
 
 if __name__ == "__main__":
-    _recover_interrupted()
-    mcp.run("stdio")
+    with resident_owner():
+        _recover_interrupted()
+        mcp.run("stdio")

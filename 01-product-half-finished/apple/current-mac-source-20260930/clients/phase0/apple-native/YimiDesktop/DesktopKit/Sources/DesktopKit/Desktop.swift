@@ -17,6 +17,8 @@ final class DesktopEvents: @unchecked Sendable {
 
 /// The single authority for permissions, operation generations and durable history.
 public actor Desktop: DesktopControl {
+    var keynoteRun: (@Sendable (Value) async throws -> Value)?
+    var keynoteOpen: (@Sendable (URL) async throws -> Void)?
     let store: URL
     let resources: URL
     let home: URL
@@ -63,6 +65,9 @@ public actor Desktop: DesktopControl {
         guard self.transport == nil else { return }; self.transport = transport; acceptingIncoming = true; scheduleGrantExpiry()
         let server = ToolHost(transport: transport, tools: contract.tools, call: { [weak self] id, name, arguments in
             guard let self else { throw DesktopError.unavailable }; return try await self.call(id: id, name: name, arguments: arguments)
+        }, presentationChoices: { [weak self] in
+            guard let self else { throw DesktopError.unavailable }
+            return try await self.presentationChoices()
         }, phonePause: { [weak self] paused in
             if paused { await self?.pause(.phone) } else { await self?.resume(.phone) }
         }, readiness: { [weak self] ready in
@@ -181,7 +186,6 @@ public actor Desktop: DesktopControl {
         do { try await host?.state(policy.pause.paused) } catch { events.emit(.ready(false)) }
     }
     public func pauseState() async -> PauseState { policy.pause }
-    public func resetTrashConsent() async throws { var next = policy.config; next.consents.removeValue(forKey: "trash"); try policy.install(next) }
     public func audit(before: Date?, limit: Int) async throws -> [AuditEntry] { try history.records(before: before, limit: limit).map(\.entry) }
     public nonisolated func subscribe() -> AsyncStream<DesktopEvent> { let stream = events.stream(); Task { await self.scheduleGrantExpiry() }; return stream }
     private func scheduleGrantExpiry() {

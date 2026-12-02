@@ -7,8 +7,8 @@ export function mediaContent(raw:unknown):MediaBlock[]{
   }
   if(!raw||typeof raw!=='object')return [];
   const row=raw as {content?:MediaBlock[];result?:unknown};
-  const blocks=Array.isArray(row.content)?row.content.filter(block=>['image','audio','resource','resource_link'].includes(block.type)||
-    block.type==='text'&&typeof block.text==='string'&&block.text.split('\n').some(line=>line.startsWith('MEDIA:'))):[];
+  const blocks=Array.isArray(row.content)?row.content.filter(block=>['image','audio','resource','resource_link'].includes(block?.type)||
+    block?.type==='text'&&typeof block.text==='string'&&block.text.split('\n').some(line=>line.startsWith('MEDIA:'))):[];
   return [...structuredClone(blocks),...(typeof row.result==='string'?mediaContent(row.result):[])];
 }
 export function withMedia<T extends {content:{type:'text';text:string}[]}>(wire:T,raw:unknown):Omit<T,'content'>&{content:MediaBlock[]}{

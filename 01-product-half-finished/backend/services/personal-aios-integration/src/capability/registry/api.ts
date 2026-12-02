@@ -2,7 +2,7 @@ import {succeeded,effect} from '../../../../../../../capability/sdk/ts/receipt.t
 import type {CapabilityRegistry} from './registry.ts';
 import type {PackageContext, PackageFiles} from './interfaces.ts';
 
-/** Mount under the existing authenticated internal gateway. Context comes from admission. */
+/** The capability host supplies the existing admission-bound registry context. */
 export async function capabilityRegistryRoute(registry: CapabilityRegistry, context: PackageContext,
   action: 'find' | 'check' | 'publish' | 'rollback' | 'status' | 'monitor', body: any) {
   switch (action) {

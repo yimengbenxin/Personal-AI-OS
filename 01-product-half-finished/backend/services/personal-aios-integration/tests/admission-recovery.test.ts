@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {NATIVE_RUN_SHAPE_SHA256} from '../src/hermes-client.ts';
 import {sourceClient} from './native-source-fixture.ts';
 import test from 'node:test';
@@ -17,7 +18,6 @@ import {NativeNotAcceptedError,type NativeClient,type NativeRun} from './native-
 const policy:AdmissionPolicy={max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:2000,
  poll_interval_ms:5,native_idempotency_retention_ms:2000,policy_version:'controlled-recovery',
  native_retry:{max_attempts:4,initial_backoff_ms:10,max_backoff_ms:20}};
-async function until(fn:()=>boolean|Promise<boolean>){for(let i=0;i<200;i++){if(await fn())return;await new Promise(r=>setTimeout(r,5));}assert.fail('recovery did not settle');}
 function logicalBackoff(t:test.TestContext){
  let now=Date.now();t.mock.method(Date,'now',()=>now);
  return (a:RunAdmission)=>{(a as unknown as {pause(ms:number|Promise<void>):Promise<void>}).pause=async ms=>{
@@ -48,10 +48,26 @@ test('lost create and status responses recover automatically; next D waits for a
  assert.deepEqual(f.calls[0],f.calls[1]);await a.admit(first,'session','skill');assert.equal(f.runs.size,1);
  [...f.runs.values()][0]!.status='completed';await until(()=>f.runs.size===2);assert.equal(f.calls.length,3);
 });
+test('shutdown joins every admission stream when run ids coincide across sessions',async t=>{
+ const now=Date.now();t.mock.method(Date,'now',()=>now);
+ const f=await fixture(t);f.set({loss:false});let streams=0;const opened=Promise.withResolvers<void>();
+ f.native.create=async()=>({run_id:'shared-run',status:'running'});
+ f.native.status=async()=>({run_id:'shared-run',status:'running'});
+ const client=sourceClient(f.native),events=client.events.bind(client);
+ client.events=(...args)=>{if(++streams===2)opened.resolve();return events(...args);};
+ const a=f.admission(),first=await f.d('shared-first'),second=await f.d('shared-second');
+ const failed=Promise.withResolvers<string>();a.setStateOwner(async entry=>{
+  if(['expired','failed','cancelled','reconcile_required'].includes(entry.record.state))failed.resolve(entry.record.state);
+ });
+ await a.admit(first,'first-session','skill');await a.admit(second,'second-session','skill');
+ assert.equal(await Promise.race([opened.promise.then(()=>'opened'),failed.promise]),'opened');await a.close();
+ assert.equal(a.get('owner','first-session',first.processed_event_id)?.state,'running');
+ assert.equal(a.get('owner','second-session',second.processed_event_id)?.state,'running');
+});
 test('native lane waits for the durable output decision before starting the next D',async t=>{
  const f=await fixture(t);f.set({loss:false});const a=f.admission(),first=await f.d('output-owner'),next=await f.d('output-next');
  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();f.cleanup.push(async()=>release.resolve());
- a.setTerminalOwner(async()=>{entered.resolve();await release.promise;});await a.admit(first,'session','skill');await a.admit(next,'session','skill');
+ a.setTerminalOwner(async()=>{entered.resolve();await release.promise;return {delivered:Promise.resolve()};});await a.admit(first,'session','skill');await a.admit(next,'session','skill');
  await until(()=>a.get('owner','session',first.processed_event_id)?.state==='running');[...f.runs.values()][0]!.status='completed';await entered.promise;
  await new Promise(resolve=>setTimeout(resolve,100));assert.equal(f.runs.size,1);release.resolve();await until(()=>f.runs.size===2);assert.equal(f.calls.length,2);
 });
@@ -107,9 +123,9 @@ test('real fresh Node process recovers Posix journal via original HermesClient w
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve())));
  const address=server.address();assert.ok(address&&typeof address==='object');
  const source=new URL('../src/',import.meta.url).href;
- const code=`const {RunAdmission}=await import(${JSON.stringify(source+'admission.ts')});const {PosixStorage}=await import(${JSON.stringify(source+'storage.ts')});const {HermesClient}=await import(${JSON.stringify(source+'hermes-client.ts')});
+ const code=`const {waitForCondition}=await import(${JSON.stringify(new URL('./native-run-stream-fixture.ts',import.meta.url).href)});const {RunAdmission}=await import(${JSON.stringify(source+'admission.ts')});const {PosixStorage}=await import(${JSON.stringify(source+'storage.ts')});const {HermesClient}=await import(${JSON.stringify(source+'hermes-client.ts')});
  const a=new RunAdmission(new PosixStorage(${JSON.stringify(f.path)}),new HermesClient(${JSON.stringify('http://127.0.0.1:'+address.port)},'fixture-token-abcdefghijklmnop',1000,8192,${JSON.stringify(nativeHome)}),${JSON.stringify({...f.settings,native_retry:policy.native_retry})});
- await a.recover();let record;for(let i=0;i<100;i++){record=await a.readOnly('owner','session',${JSON.stringify(first.processed_event_id)});if(record?.state==='completed')break;await new Promise(r=>setTimeout(r,5));}await a.close();console.log(JSON.stringify({pid:process.pid,record}));if(record?.state!=='completed')process.exitCode=1;`;
+ await a.recover();let record;await waitForCondition(async()=>{record=await a.readOnly('owner','session',${JSON.stringify(first.processed_event_id)});return record?.state==='completed';});await a.close();console.log(JSON.stringify({pid:process.pid,record}));if(record?.state!=='completed')process.exitCode=1;`;
  const result=await new Promise<{code:number|null;out:string;err:string}>(resolve=>{const child=spawn(process.execPath,['--input-type=module','-e',code]);let out='',err='';child.stdout.on('data',v=>out+=v);child.stderr.on('data',v=>err+=v);child.on('close',code=>resolve({code,out,err}));});
  assert.equal(result.code,0,result.err);assert.notEqual(JSON.parse(result.out).pid,process.pid);assert.equal(posts,1);assert.equal(f.runs.size,1);
  assert.equal(seenKey,f.calls[0]!.key);assert.deepEqual(JSON.parse(seenBody),JSON.parse(f.calls[0]!.body));
@@ -216,6 +232,7 @@ test('restore sets aside a corrupt and an unbound record; other messages are sti
  await f.storage.publish('admissions',digest('half-written'),Buffer.from('{"principal_id":"ow'));
  const logged:unknown[][]=[];t.mock.method(console,'error',(...args:unknown[])=>{logged.push(args);});
  const a=f.admission(bounds),next=await f.d('next');await a.recover();
+ await until(()=>a.get('owner','other',kept.processed_event_id)?.state==='running');
  assert.equal(a.get('owner','other',kept.processed_event_id)?.state,'running');
  await a.admit(next,'session','skill');await until(()=>a.get('owner','session',next.processed_event_id)?.state==='running');
  assert.equal(f.runs.size,3);assert.equal(logged.filter(args=>args[0]==='ADMISSION_RECORD_SET_ASIDE').length,2);
@@ -226,7 +243,9 @@ test('a reply that stays undeliverable ends at the replay window with one notice
  const control=logicalBackoff(t),f=await fixture(t);f.set({loss:false});
  const a=f.admission(),d=await f.d('undeliverable');control(a);
  const attempts:number[]=[],told:string[]=[];
- a.setTerminalOwner(async(entry,_native,undelivered)=>{if(undelivered){told.push(entry.d.processed_event_id);return;}attempts.push(Date.now());throw new Error('CARE_OUTREACH_UNAVAILABLE');});
+ a.setTerminalOwner(async(entry,_native,undelivered,gate)=>({delivered:gate.then(()=>{
+   if(undelivered){told.push(entry.d.processed_event_id);return;}attempts.push(Date.now());throw new Error('CARE_OUTREACH_UNAVAILABLE');
+ })}));
  const admitted=await a.admit(d,'session','skill'),key=admitted.idempotency_key.slice('paios:'.length);
  await until(()=>a.get('owner','session',d.processed_event_id)?.state==='running');
  [...f.runs.values()][0]!.status='completed';
@@ -239,7 +258,7 @@ test('a reply that stays undeliverable ends at the replay window with one notice
 });
 test('a reply restored after the replay window is not offered again: the owner is told once and the obligation ends',async t=>{
  const f=await fixture(t);f.set({loss:false});
- const first=f.admission(),d=await f.d('restored-undeliverable');first.setTerminalOwner(async()=>{throw new Error('CARE_OUTREACH_UNAVAILABLE');});
+ const first=f.admission(),d=await f.d('restored-undeliverable');first.setTerminalOwner(async()=>({delivered:Promise.reject(new Error('CARE_OUTREACH_UNAVAILABLE'))}));
  const admitted=await first.admit(d,'session','skill'),key=admitted.idempotency_key.slice('paios:'.length);
  await until(()=>first.get('owner','session',d.processed_event_id)?.state==='running');
  [...f.runs.values()][0]!.status='completed';
@@ -248,7 +267,7 @@ test('a reply restored after the replay window is not offered again: the owner i
  const record=JSON.parse(Buffer.from(await f.storage.read('admissions',key)).toString());
  record.created_at_ms-=3600_000;record.deadline_ms-=3600_000;await f.storage.replace('admissions',key,Buffer.from(canonical(record)));
  const restarted=f.admission(),told:string[]=[];let offered=0;
- restarted.setTerminalOwner(async(entry,_native,undelivered)=>{if(undelivered)told.push(entry.d.processed_event_id);else offered++;});
+ restarted.setTerminalOwner(async(entry,_native,undelivered,gate)=>({delivered:gate.then(()=>{if(undelivered)told.push(entry.d.processed_event_id);else offered++;})}));
  await restarted.recover();await until(async()=>!(await f.storage.list('admission-inputs')).includes(key));
  assert.deepEqual([told,offered],[[d.processed_event_id],0]);
 });
@@ -256,8 +275,10 @@ test('a failing undelivered notice is reported and retried, never dropped silent
  const control=logicalBackoff(t),f=await fixture(t);f.set({loss:false});
  const a=f.admission(),d=await f.d('notice-fails');control(a);
  const errors:unknown[]=[];let told=0;
- a.setEventOwner(()=>{},error=>errors.push(error),()=>{});
- a.setTerminalOwner(async(_entry,_native,undelivered)=>{if(!undelivered)throw new Error('CARE_OUTREACH_UNAVAILABLE');if(++told===1)throw new Error('TIMELINE_UNAVAILABLE');});
+ a.setEventOwner(()=>{},error=>errors.push(error));
+ a.setTerminalOwner(async(_entry,_native,undelivered,gate)=>({delivered:gate.then(()=>{
+   if(!undelivered)throw new Error('CARE_OUTREACH_UNAVAILABLE');if(++told===1)throw new Error('TIMELINE_UNAVAILABLE');
+ })}));
  const admitted=await a.admit(d,'session','skill'),key=admitted.idempotency_key.slice('paios:'.length);
  await until(()=>a.get('owner','session',d.processed_event_id)?.state==='running');
  [...f.runs.values()][0]!.status='completed';

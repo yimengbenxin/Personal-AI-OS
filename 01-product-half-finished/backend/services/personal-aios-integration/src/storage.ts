@@ -11,8 +11,8 @@ import type {FileHandle} from 'node:fs/promises';
 import { check, sha256 } from './contracts.ts';
 import {ColdStorage,type ColdRecord,type ColdConfig} from './cold-storage.ts';
 import {SessionRecords,readId,type FinalSession,type SessionRecordRef,type CallAudioTrack} from './session-records.ts';
-import {L5Layout,RECORD_LAYOUT_NAMESPACES,TIER_NAMESPACES,type TierWorkPage,type TierWorkOutcome,type TierScanPage,type TierScope,type StorageCounts,type StorageLayout} from './l5-layout.ts';
-import {defaultStorageBudget,growthFromCounters,measureStorageBudget,type BudgetReport} from './storage-budget.ts';
+import {L5Layout,RECORD_LAYOUT_NAMESPACES,TIER_NAMESPACES,type TierWorkPage,type TierWorkOutcome,type TierScanPage,type TierScope,type StorageCounts,type StorageLayout,
+  defaultStorageBudget,growthFromCounters,measureStorageBudget,type BudgetReport} from './l5-entry.ts';
 
 type SessionReadLease={rawRef:string;records:Map<string,SessionRecordRef>;revoked?:boolean};
 type TierIngressFile={key:string;token:object;bytes:Uint8Array|undefined};
@@ -77,6 +77,7 @@ export interface StoragePort {
 // POSIX boundary only: no event classification, run ownership, retention or memory decisions.
 export class PosixStorage implements StoragePort {
   readonly root: string;
+  private readonly segmentRoot:string|undefined;
   readonly cold:ColdStorage|undefined;
   private readonly sessions:SessionRecords;
   private readonly minFree:number;
@@ -166,7 +167,7 @@ export class PosixStorage implements StoragePort {
     layout?:StorageLayout;segment_root?:string}={}) {
     this.readOnly=options.read_only??false;this.layoutMode=options.layout??'files';
     check(this.layoutMode==='files'||this.layoutMode==='records','INVALID_STORAGE_LAYOUT');
-    this.root = resolve(root);this.minFree=options.min_free_bytes??64*1024*1024;
+    this.root = resolve(root);this.segmentRoot=options.segment_root?resolve(options.segment_root):undefined;this.minFree=options.min_free_bytes??64*1024*1024;
     this.minFreeInodes=options.min_free_inodes??DEFAULT_MIN_FREE_INODES;
     check(Number.isSafeInteger(this.minFree)&&this.minFree>0,'INVALID_DISK_RESERVE');
     check(Number.isSafeInteger(this.minFreeInodes)&&this.minFreeInodes>0,'INVALID_INODE_RESERVE');
@@ -177,7 +178,7 @@ export class PosixStorage implements StoragePort {
       // The session index lives in the root itself; a read creates nothing and needs only a real root directory.
       const stat=await fs.lstat(this.root);check(stat.isDirectory()&&!stat.isSymbolicLink(),'UNSAFE_STORAGE_ROOT');
     },this.readOnly);
-    this.layout=new L5Layout(this.root,{...(options.segment_root?{segment_root:resolve(options.segment_root)}:{}),read_only:this.readOnly,
+    this.layout=new L5Layout(this.root,{...(this.segmentRoot?{segment_root:this.segmentRoot}:{}),read_only:this.readOnly,
       database:create=>this.sessions.database(create)});
   }
   private writesRecords(namespace:string){return this.layoutMode==='records'&&RECORD_LAYOUT_NAMESPACES.has(namespace);}
@@ -488,7 +489,13 @@ export class PosixStorage implements StoragePort {
   async monitorBudget(now=Date.now()):Promise<BudgetReport|null>{
     if(this.readOnly||now-this.budgetAt<3600000)return null;this.budgetAt=now;
     const rows=await this.layout.counters(new Date(now-7*86400000).toISOString().slice(0,13));
-    const report=await measureStorageBudget(defaultStorageBudget(this.root,this.minFreeInodes),{growth:{'storage-root':growthFromCounters(rows,now)}});
+    const policy=defaultStorageBudget(this.root,this.minFreeInodes);
+    if(this.segmentRoot&&this.layoutMode==='records'){
+      await this.layout.segmentDirectory();
+      if((await fs.stat(this.segmentRoot)).dev!==(await fs.stat(this.root)).dev)
+        policy.filesystems.push({...defaultStorageBudget(this.segmentRoot,this.minFreeInodes).filesystems[0]!,label:'segment-root'});
+    }
+    const report=await measureStorageBudget(policy,policy.filesystems.length===1?{growth:{'storage-root':growthFromCounters(rows,now)}}:{});
     // One process owns the root (process lock): a fixed temporary name leaves at most one stray after a crash.
     const target=join(this.root,'storage-budget.json'),temporary=join(this.root,'.pending-storage-budget.json');
     await fs.writeFile(temporary,JSON.stringify(report),{mode:0o600});await fs.rename(temporary,target);
@@ -636,7 +643,7 @@ export class PosixStorage implements StoragePort {
     check(sha256(bytes)===key,'FINAL_OBJECT_INTEGRITY',500);return bytes;
   }
   /** Low-priority copy of a finished stream into `handle`; only its digest and length survive publication. */
-  private async streamInto(handle:FileHandle,chunks:AsyncIterable<Uint8Array>){
+  private async streamInto(handle:FileHandle,chunks:AsyncIterable<Uint8Array>,path=this.root){
     const hash=createHash('sha256');let bytes=0;
     const command=process.platform==='linux'?'ionice':'nice',priority=process.platform==='linux'?['-c','3','nice','-n','15']:['-n','15'];
     const child=spawn(command,[...priority,'cat'],{stdio:['pipe',handle.fd,'pipe']});let errors='';
@@ -644,7 +651,7 @@ export class PosixStorage implements StoragePort {
     const completed=new Promise<void>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{
       if(code===0)resolve();else reject(new Error(`SESSION_AUDIO_WRITE_FAILED: ${code}: ${errors}`));});});
     const storage=this;
-    async function* blocks(){for await(const chunk of chunks){await storage.reserve(chunk.length);hash.update(chunk);bytes+=chunk.length;yield chunk;}}
+    async function* blocks(){for await(const chunk of chunks){await storage.reserve(chunk.length,path);if(path!==storage.root)await storage.reserve(chunk.length);hash.update(chunk);bytes+=chunk.length;yield chunk;}}
     try{await Promise.all([pipeline(Readable.from(blocks()),child.stdin),completed]);
       await handle.sync();}finally{await handle.close();}
     return {object_hash:hash.digest('hex'),bytes};
@@ -654,8 +661,9 @@ export class PosixStorage implements StoragePort {
     if(this.writesRecords('objects')){
       await this.prepareRecordNamespace('objects');
       await this.sessions.database(true);
+      if(this.segmentRoot){await this.layout.segmentDirectory();await this.reserve(0,this.segmentRoot);}
       const pending=await this.layout.pendingObject();
-      try{const result=await this.streamInto(pending.handle,chunks);
+      try{const result=await this.streamInto(pending.handle,chunks,this.segmentRoot??this.root);
         return await this.withOriginalWrite(async()=>{await beforePublish?.(result.object_hash);
           if(!await this.legacyObject(result.object_hash))await this.layout.commitObject(pending.path,result.object_hash,result.bytes);
           await this.layout.durable();return result;});
@@ -811,6 +819,7 @@ export class PosixStorage implements StoragePort {
       fresh.push({index,...record});
     }
     if(fresh.length){const total=fresh.reduce((n,r)=>n+r.bytes.length,0);
+      if(namespace==='objects'&&this.segmentRoot){await this.layout.segmentDirectory();await this.reserve(total,this.segmentRoot);}
       if(options.ingress)await this.claimIngressReserve(total,options.notify??true,namespace==='owner-deletions');else await this.reserve(total);
       if(namespace==='objects'){await this.layout.appendObjects(fresh);for(const record of fresh)winners[record.index]=record.bytes;}
       else{const stored=await this.layout.put(namespace,fresh);fresh.forEach((record,n)=>{winners[record.index]=stored[n]!;});}
@@ -988,6 +997,7 @@ export class PosixStorage implements StoragePort {
     this.filename(this.root,key);
     if(RECORD_LAYOUT_NAMESPACES.has(namespace)&&(await this.layout.has(namespace,key)||this.writesRecords(namespace)&&!await this.legacyRecord(namespace,key))){
       await this.prepareRecordNamespace(namespace);
+      if(namespace==='objects'&&this.segmentRoot){await this.layout.segmentDirectory();await this.reserve(bytes.length,this.segmentRoot);}
       await this.sessions.database(true);await this.reserve(bytes.length);
       if(namespace==='objects'){
         const pending=await this.layout.pendingObject();try{

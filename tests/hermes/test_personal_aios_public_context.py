@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 
 IDS = {
     'session_id': 'native-session',
@@ -13,6 +15,56 @@ IDS = {
     'tool_call_id': 'native-call',
     'api_request_id': 'native-attempt',
 }
+
+
+def test_loaded_profile_plugins_share_current_call_without_crossing_nested_calls(tmp_path, monkeypatch):
+    from hermes_cli import plugins
+    from hermes_cli.middleware import run_tool_execution_middleware
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from integrations.hermes.personal_aios.call_context import tool_context
+    from integrations.hermes.yimi_call_context import current_call
+
+    monkeypatch.setenv('HERMES_BUNDLED_PLUGINS', str(tmp_path / 'empty'))
+    monkeypatch.delenv('HERMES_ENABLE_PROJECT_PLUGINS', raising=False)
+    monkeypatch.chdir(tmp_path)
+    managers, calls = [], []
+    provider = SimpleNamespace(_gateway_request=lambda operation, body:
+                               calls.append((operation, body)) or {'context': body})
+    try:
+        for name in ('owner', 'builder'):
+            home = tmp_path / name
+            (home / 'plugins').mkdir(parents=True)
+            (home / 'plugins/yimi_gateway').symlink_to(
+                Path(__file__).parents[2] / 'integrations/hermes/yimi_gateway', target_is_directory=True)
+            (home / 'config.yaml').write_text('plugins:\n  enabled: [yimi-gateway]\n')
+            token = set_hermes_home_override(home)
+            try:
+                manager = plugins.PluginManager(scope_key=str(home))
+                managers.append(manager)
+                manager.discover_and_load()
+            finally:
+                reset_hermes_home_override(token)
+        active = [managers[0]]
+        monkeypatch.setattr(plugins, '_delivery_manager', lambda: active[0])
+        inner_ids = {**IDS, 'task_id': 'build-task', 'tool_call_id': 'build-call'}
+
+        def outer(args):
+            assert tool_context(provider)['context'] == IDS
+            active[0] = managers[1]
+            try:
+                result = run_tool_execution_middleware('fixture', {}, lambda _: tool_context(provider), **inner_ids)
+            finally:
+                active[0] = managers[0]
+            assert result['context'] == inner_ids
+            return tool_context(provider)
+
+        assert run_tool_execution_middleware('fixture', {}, outer, **IDS)['context'] == IDS
+        assert calls == [('tool-context', IDS), ('tool-context', inner_ids), ('tool-context', IDS)]
+        with pytest.raises(RuntimeError, match='native_tool_context_required'):
+            current_call()
+    finally:
+        for manager in managers:
+            manager.unload()
 
 
 def test_provider_prefetch_uses_profile_gateway_and_never_reads_local_memory(monkeypatch, tmp_path):

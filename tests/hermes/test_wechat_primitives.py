@@ -111,14 +111,57 @@ def wechat_in_background(tmp_path_factory, swift_module_cache):
     return binaries
 
 
-def test_reading_wechat_ax_never_needs_the_front_but_writing_does(wechat_in_background):
-    # RQ-145: a read or check observes WeChat where it is, so it never has a reason to activate or click.
-    read = subprocess.run([str(wechat_in_background["ax-read"])], capture_output=True, text=True, timeout=10)
-    payload = json.loads(read.stdout)
-    assert "frontmost" not in read.stdout
-    assert payload["ok"] or "Accessibility permission required" in payload["error"]
+def test_writing_wechat_ax_requires_the_front(wechat_in_background):
     write = invoke(wechat_in_background["ax-write"], ["search", "搜索", "fixture"], 1)
     assert "WeChat is not frontmost; no input posted" in write["error"]
+
+
+def test_read_uses_recognized_chat_text_without_activating(tmp_path, swift_module_cache):
+    source = tmp_path / "Read.swift"
+    ax = (SCRIPTS / "AX.swift").read_text()
+    source.write_text('import Foundation\nimport CoreGraphics\n' + ax[ax.index('func chatObservation'):ax.index('// Capture a single window')] +
+                      (SCRIPTS / "ax-read.swift").read_text().replace('import AppKit', ''))
+    fake = tmp_path / "Fake.swift"
+    fake.write_text('''import Foundation
+import CoreGraphics
+let kCGWindowLayer = "layer", kCGWindowNumber = "id", kCGWindowBounds = "bounds", kCGWindowName = "name"
+enum Failure: Error { case message(String) }
+func wechat() throws -> Int { 1 }
+func windows(_ app: Int) -> [[String: Any]] {
+    [["layer": 0, "id": CGWindowID(1), "bounds": ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(800), "Height": CGFloat(600)]]]
+}
+func recognizedWindowText(_ id: CGWindowID) throws -> [(text: String, box: CGRect)] {
+    [("Later", CGRect(x: 0.5, y: 0.3, width: 0.2, height: 0.04)),
+     ("Alice", CGRect(x: 0.4, y: 0.94, width: 0.2, height: 0.04)),
+     // 11-10: a chat-list time left of the name and a time divider sit lower in the header band (RQ-312).
+     ("03:33", CGRect(x: 0.31, y: 0.885, width: 0.05, height: 0.03)),
+     ("03:34", CGRect(x: 0.62, y: 0.89, width: 0.05, height: 0.03)),
+     ("Earlier", CGRect(x: 0.5, y: 0.7, width: 0.2, height: 0.04)),
+     ("Unsent draft", CGRect(x: 0.5, y: 0.05, width: 0.2, height: 0.04)),
+     ("Other conversation", CGRect(x: 0.1, y: 0.7, width: 0.1, height: 0.04))]
+}
+func run(_ usage: String, counts: [Int], _ body: ([String]) throws -> [String: Any]) {
+    let result = try! body([]).merging(["ok": true]) { _, new in new }
+    print(String(data: try! JSONSerialization.data(withJSONObject: result), encoding: .utf8)!)
+}
+''')
+    binary = tmp_path / "read"
+    compiled = subprocess.run(["/usr/bin/swiftc", "-module-cache-path", str(swift_module_cache),
+                               str(fake), str(source), "-o", str(binary)], capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stderr
+    payload = invoke(binary, [], 0)
+    assert payload["content_exposed"] is True
+    window = payload["windows"][0]
+    assert window["content_exposed"] is True
+    assert window["chat_titles"] == ["Alice"]
+    assert window["recent_visible_messages"] == ["Earlier", "Later"]
+
+
+def test_send_primitive_compiles_as_installed(tmp_path, swift_module_cache):
+    sources = [SCRIPTS / f"{name}.swift" for name in ("Support", "ax-send", "AX", "Send", "Attachment")]
+    compiled = subprocess.run(["/usr/bin/swiftc", "-module-cache-path", str(swift_module_cache),
+                               *map(str, sources), "-o", str(tmp_path / "ax-send")], capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stderr
 
 
 def permission_node(text="", role="AXWindow", subrole="AXDialog", children=()):

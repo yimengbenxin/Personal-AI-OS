@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 // Synthetic gateway trust root for the pairing fixture.
 process.env.PAIOS_GATEWAY_ROOT_SPKI_SHA256 = 'a1'.repeat(32);
 import {connect} from 'node:net';
@@ -113,7 +114,7 @@ test('formal production start retires scratch RayNeo routes and retains Public R
     readCurrentAuthority:()=>({userId:'owner',deviceId:'phone',principal,policyDecisionRef:policy,allowedMediaCapabilities:['data'],
       governance:{consent_record_refs:[{ref_type:'ConsentRecord',ref_id:'consent'}]}})};
   const listeners=new Map<string,(...args:any[])=>void>();const packets:any[]=[];
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(event:string,fn:(...args:any[])=>void)=>listeners.set(event,fn),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(event:string,fn:(...args:any[])=>void)=>listeners.set(event,fn),
     off:(event:string)=>listeners.delete(event),localParticipant:{sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array)=>packets.push(JSON.parse(Buffer.from(bytes).toString()))}};
   const owned=await createPersistentPublicExecutionOwner({executionOwner:'hermes_text',central:{storage,native:sourceClient(native),
     admission:{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'whole-fixture'},
@@ -144,7 +145,7 @@ test('formal production start retires scratch RayNeo routes and retains Public R
   owned.bridge.assertBootstrapRequest!(input.request);await owned.bridge.onBootstrapConnected!(input);
   listeners.get(RoomEvent.DataReceived)!(Buffer.from(JSON.stringify({operation:'submit',event_id:'whole-source-event',captured_at:new Date(now).toISOString(),text:'whole production controlled D'})),
     {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
-  for(let n=0;n<200 && creates===0;n++)await new Promise(resolve=>setTimeout(resolve,5));
+  await waitForCondition(()=>creates!==0);
   assert.equal(creates,1);assert.equal(legacy,0);
   const originals=await storage.list('manifests');assert.equal(originals.length,1);
   const original=JSON.parse(Buffer.from(await storage.read('manifests',originals[0]!)).toString());

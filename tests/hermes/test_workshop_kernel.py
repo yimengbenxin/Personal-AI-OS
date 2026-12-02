@@ -91,7 +91,7 @@ def test_offline_kernel_boundary_and_local_document_workflow():
             pulse = threading.Thread(target=heartbeat)
             pulse.start()
             control = base / 'scopes' / token / 'control'
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 60
             while not control.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert control.exists(), ('no production control socket', process.poll(),

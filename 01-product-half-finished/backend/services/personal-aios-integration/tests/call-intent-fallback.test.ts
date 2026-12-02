@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
@@ -104,7 +105,7 @@ for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up us
   });
   const delivered=Promise.withResolvers<void>(),brain:string[]=[],errors:unknown[]=[],asset={path:'/synthetic',sha256:'0'.repeat(64)};
   let samples=0,active=false;
-  const call=createVoiceCallSession({greeting:{enabled:false},room:()=>({}),turns:{config:{enabled:true,model:asset,thinking_sound:{...asset,model:'fake',voice:'fake'}},score:async()=>1,thinking:new Int16Array(480)},
+  const call=createVoiceCallSession({greeting:{enabled:false},room:()=>({}),turns:{config:{enabled:true,model:asset},score:async()=>1},
     identifySpeech:async()=>true,transcribeSpeech:async()=> '依米帮我查天气',classifySpeech:classify,
     openVad:async()=>({write:async(pcm:Float32Array)=>{const before=samples;samples+=pcm.length;const speech=pcm.some(v=>v!==0),changed=speech!==active;active=speech;return changed?[speech?{at:samples,start:before}:{at:samples,end:before}]:[];},close:async()=>{}}),
     createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
@@ -114,7 +115,7 @@ for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up us
   call.pushPcm(new Int16Array(512));await new Promise(setImmediate);
   for(let i=0;i<42;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(setImmediate);}
   call.pushPcm(new Int16Array(512));
-  for(let i=0;i<100&&!classification;i++)await new Promise(done=>setTimeout(done,10));
+  await waitForCondition(()=>Boolean(classification));
   assert.ok(classification,'the real call turn invokes the native classifier');await classification;
   await call.close('rq115-call','button');
   const guard=setTimeout(()=>delivered.reject(Error('classified call did not reach brain')),5000);

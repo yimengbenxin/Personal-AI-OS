@@ -14,6 +14,7 @@ import sys
 import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import NamedTuple
@@ -27,6 +28,13 @@ class _AppLoginRequired(_Refused):
     def __init__(self, app):
         self.app = app
         super().__init__(f"APP_LOGIN_REQUIRED: {app}。请按 cloud-phone 技能，用 phone_start 打开云手机让主人登录；本次任务未完成。")
+
+
+class _ReadTaskSendBlocked(_Refused):
+    code = "READ_TASK_SEND_BLOCKED"
+
+    def __init__(self):
+        super().__init__("READ_TASK_SEND_BLOCKED：只读任务不能发送、提交、发布、评论或回复。请改用对应的发送类任务重新申请，首次发送需确认。")
 
 
 # Checkout screens: 支付宝收银台/AI付 (in-app SDK), 支付宝 App, 微信支付, 云闪付, other cashiers.
@@ -195,9 +203,17 @@ def _on(x: int, y: int, nodes, label: re.Pattern) -> bool:
     return any(label.search(t) and x0 <= x <= x1 and y0 <= y <= y1 for t, x0, y0, x1, y1 in nodes)
 
 
+# Charge words in a clause closed by sentence punctuation are prose (千问's 「…选择商品进行下单～」), not a control label.
+# Buttons, slider hints and OCR-merged bars end in an open clause (「共1件，合计¥16.6提交订单」), so only the text after the
+# last closing mark is judged. OCR may read the marks as ASCII (「下单~」); before a digit (「¥16～20」「1,000」) a mark
+# is part of a value, not a clause end.
+PROSE = re.compile(r".*[，。！？；～,!?;~](?!\d)", re.S)
+
+
 def _charge_control(text: str, surface: bool = False) -> bool:
-    return bool((PAY_BUTTON.search(text) and not PAY_NAVIGATION.fullmatch(text))
-                or (surface and CONFIRM_BUTTON.search(text)))
+    label = PROSE.sub("", text, count=1)
+    return bool((PAY_BUTTON.search(label) and not PAY_NAVIGATION.fullmatch(label))
+                or (surface and CONFIRM_BUTTON.search(label)))
 
 
 def _pays(x: int, y: int, nodes, cashier: bool = False) -> bool:
@@ -318,6 +334,17 @@ def _charge_input(action: str, args, kwargs, nodes, cashier: bool = False) -> bo
     return _recognize_charge(nodes, cashier).activates(action, args, kwargs)
 
 
+SEND_CONTROL = re.compile(r"^\s*(?:发送(?:消息|文件)?|发出|确认发送|发表评论|提交(?:评论|回复)?|评论|回复|发布|发表|转发|send|post|submit|publish|reply|comment)\s*$", re.I)
+SEND_ROLE = re.compile(r"(?:^|[_-])(?:send|post|publish|reply|comment)(?:[_-]|$)", re.I)
+
+
+def _send_input(control: _ControlInput, nodes) -> bool:
+    roles = [(node.role, *node[1:]) for node in nodes if getattr(node, "clickable", False) and node.role]
+    return ((control.confirm and (any(SEND_CONTROL.fullmatch(t) for t, *_ in nodes)
+                                 or any(SEND_ROLE.search(t) for t, *_ in roles)))
+            or any(_on(x, y, nodes, SEND_CONTROL) or _on(x, y, roles, SEND_ROLE) for x, y in control.points))
+
+
 class _CheckpointReached(_Refused):
     """Stop the model workflow before handing the cashier to deterministic code."""
 
@@ -333,6 +360,9 @@ class CheckoutStop:
         self.inner = inner
         self.payment_intent = payment_intent
         self.ride_ok = ride_ok
+        self.ride_used = False
+        self.read_only = False
+        self.read_send_refusal: _ReadTaskSendBlocked | None = None
         self.size: tuple[int, int] | None = None
         self.png = b""
         self.shown = []
@@ -405,6 +435,8 @@ class CheckoutStop:
     async def _input(self, action: str, *args, **kwargs):
         if self.login_required:
             raise self.login_required
+        if self.read_send_refusal:
+            raise self.read_send_refusal
         if self.payment_intent and await asyncio.to_thread(self.runtime._at_checkout):
             self._checkpoint()  # Before typing/repair can touch a cashier's keyboard.
         return await self.runtime._phone_step(lambda: self._checked_input(action, *args, **kwargs), reconnect=self._reconnect,
@@ -413,10 +445,15 @@ class CheckoutStop:
     async def _checked_input(self, action: str, *args, **kwargs):
         control = _ControlInput.from_call(action, args, kwargs)
         nodes = await self._seen() if action in ("tap", "swipe", "drag", "press_key_code", "press_button") else []
+        if self.read_only and _send_input(control, nodes):
+            self.read_send_refusal = _ReadTaskSendBlocked()
+            self.reached.set()
+            raise self.read_send_refusal
         cashier = await asyncio.to_thread(self.runtime._at_checkout)
         # Confirm keys may activate any focused ride control. Cancel targets and back remain available.
-        if not self.ride_ok and ((control.confirm and any(RIDE_BUTTON.search(t) for t, *_ in nodes)) or
-                any(not _on(x, y, nodes, CANCEL_CONTROL) and _hits(x, y, nodes, RIDE_BUTTON) for x, y in control.points)):
+        ride = ((control.confirm and any(RIDE_BUTTON.search(t) for t, *_ in nodes)) or
+                any(not _on(x, y, nodes, CANCEL_CONTROL) and _hits(x, y, nodes, RIDE_BUTTON) for x, y in control.points))
+        if ride and not self.ride_ok:
             raise _Refused("这一下会叫车：用户没有要求真的叫车（只问价或测试），不点，立即结束并汇报车型和预估价。")
         charge = _recognize_charge(nodes, cashier, self.shown)
         if control.activates(charge):
@@ -433,6 +470,10 @@ class CheckoutStop:
             raise RuntimeError("执行手机锁屏，当前输入未执行。")
         if self.login_required:
             raise self.login_required
+        if ride:
+            if self.ride_used:
+                raise _Refused("这次叫车授权已用过，不再下单；先核对行程状态。")
+            self.ride_used = True
         try:
             result = await getattr(self.inner, action)(*args, **kwargs)
             if result is False: raise RuntimeError("执行手机未确认输入完成。")
@@ -703,6 +744,10 @@ async def _checkpoint_payment(runtime, guard, config, app, cancelled=False):
         client = None if cancelled else PaymentHTTPClient.from_env(payment_config)
     except (PaymentError, ValueError):
         return {"success": False, "answer": "【没有付款】付款服务未配置；未尝试取消未付款订单，请在 App 里核对。"}
+    if job := runtime._jobs.get(runtime._job_id.get()):
+        extra = payment_config.cancel_timeout_s + (0 if cancelled else payment_config.phase_budget_s)
+        job["deadline_at"] = (datetime.fromisoformat(job["deadline_at"]) + timedelta(seconds=extra)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        runtime._write_running(runtime._job_id.get(), force=True, durable=True)
     async def tap(x, y):
         # No _phone_step here: a dispatched pay input is never repaired or retried.
         return await guard.inner.tap(x, y)
@@ -769,7 +814,7 @@ async def finish_agent(runtime, driver, config, app, handler, outcome, checkpoin
     if not payment_intent and (signs := await runtime._signs_after(driver, PAID)) is None:
         unverified.append("有没有下单付款")
     elif not payment_intent and (signs := signs - before):
-        outcome = {**outcome, "success": False, "answer": (
+        outcome = {**outcome, "success": False, "payment_outcome": "unknown", "answer": (
             f"【可能已付款】这次没有付款授权，但执行手机屏幕上出现了下单/付款的迹象（{'、'.join(sorted(signs))}）。"
             f"必须如实告诉用户这一单可能已经付款，请用户在订单列表里核对。代理自己的报告：{outcome['answer']}")[:4000]}
     if unverified:

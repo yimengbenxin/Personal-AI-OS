@@ -68,3 +68,17 @@ test('native success requires saved file and per-item read-back evidence, still 
     const value=structuredClone(result);change(value);assert.throws(()=>validateMacEditResult(value),/READ_BACK_REQUIRED/);
   }
 });
+
+test('review copy export binds its saved file and exact page without a window claim',()=>{
+  const snapshot=structuredClone(demo.snapshot),{window_id:_,...image}=snapshot.image!;
+  snapshot.image={...image,source:{kind:'keynote_review_copy_export',file_sha256:'a'.repeat(64),slide_id:snapshot.slide_id,
+    slide_number:snapshot.slide_number,deck_revision:snapshot.deck_revision,observed_at:image.captured_at}};
+  snapshot.cross_check='unavailable';validateSlideSnapshot(snapshot);
+  for(const change of [(v:any)=>{v.image.window_id=42;},(v:any)=>{v.image.source.file_sha256='invalid';},
+    (v:any)=>{v.image.source.slide_id='slide:other';},(v:any)=>{v.image.source.slide_number++;},
+    (v:any)=>{v.image.source.deck_revision='0'.repeat(64);},(v:any)=>{v.image.source.observed_at='2026-10-26T01:00:00Z';},
+    (v:any)=>{v.observed_at='2026-10-26T01:00:00Z';},
+    (v:any)=>{v.cross_check='matched';},(v:any)=>{v.image.expires_at=new Date(Date.parse(v.image.captured_at)+60001).toISOString();}]){
+    const changed=structuredClone(snapshot);change(changed);assert.throws(()=>validateSlideSnapshot(changed));
+  }
+});

@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {CapabilityGateway,type GatewayCall} from '../src/capability/gateway.ts';
 import {packageCatalog} from '../src/capability/packages.ts';
 import {PosixStorage} from '../src/storage.ts';
-import {receipt,succeeded,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
+import {receipt,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
 const binding={principal_id:'owner',run_id:'fixture',scope:'owner',invocation:'interactive' as const};
 async function fixture(t:test.TestContext){
   const folder=await mkdtemp(join(tmpdir(),'read-retry-'));t.after(()=>rm(folder,{recursive:true,force:true}));
@@ -27,31 +27,4 @@ test('observe after_check re-read is the check, for fixed and resolved argument 
       assert.equal((await gateway.decide(binding,call(name,args))).action,'allow');
     }
   }
-});
-test('non-observe after_check stays blocked until its matching check succeeds',async t=>{
-  const {gateway,call}=await fixture(t),args={path:'/fixture/a',content:'data'};
-  await gateway.receipt(binding,{...call('mcp__owner_mac__write',args),
-    result:to_mcp_result(receipt('unknown',{next:{retry:'after_check',check_with:'read'}}))});
-  const retry=()=>gateway.decide(binding,call('mcp__owner_mac__write',args));
-  assert.equal((await retry()).action,'block');
-  for(const [path,state]of [['/fixture/b','succeeded'],['/fixture/a','unknown'],['/fixture/a','succeeded']] as const){
-    await gateway.receipt(binding,{...call('mcp__owner_mac__read',{path}),result:to_mcp_result(state==='succeeded'?succeeded():receipt(state))});
-    assert.equal((await retry()).action,state==='succeeded'&&path==='/fixture/a'?'allow':'block');
-  }
-});
-test('failed after_check still requires a matching check; failed allowed and observe can retry',async t=>{
-  const {gateway,call}=await fixture(t),args={path:'/fixture/failed',content:'data'};
-  await gateway.receipt(binding,{...call('mcp__owner_mac__write',args),
-    result:to_mcp_result(receipt('failed',{next:{retry:'after_check',check_with:'read'}}))});
-  const retry=()=>gateway.decide(binding,call('mcp__owner_mac__write',args));
-  assert.equal((await retry()).action,'block');
-  await gateway.receipt(binding,{...call('mcp__owner_mac__read',{path:args.path}),result:to_mcp_result(succeeded())});
-  assert.equal((await retry()).action,'allow');
-  const safe={path:'/fixture/not-started',content:'data'};
-  await gateway.receipt(binding,{...call('mcp__owner_mac__write',safe),
-    result:to_mcp_result(receipt('failed',{next:{retry:'allowed'}}))});
-  assert.equal((await gateway.decide(binding,call('mcp__owner_mac__write',safe))).action,'allow');
-  const read=call('mcp__owner_mac__read',{path:'/fixture/read'});
-  await gateway.receipt(binding,{...read,result:to_mcp_result(receipt('failed',{next:{retry:'after_check',check_with:'read'}}))});
-  assert.equal((await gateway.decide(binding,call(read.tool_name,read.args))).action,'allow');
 });

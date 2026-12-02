@@ -107,7 +107,7 @@ final class AssistantContactsSyncTests: XCTestCase {
         AssistantContact(id: id, name: name, phones: [.init(number: "123", label: "手机")], relations: [])
     }
 }
-private actor ContactsFixture: AssistantContactsReading {
+actor ContactsFixture: AssistantContactsReading {
     var cards: [AssistantContact]
     var limited = false
     var denied = false

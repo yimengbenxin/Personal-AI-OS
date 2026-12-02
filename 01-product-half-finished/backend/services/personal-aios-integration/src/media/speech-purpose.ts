@@ -2,7 +2,7 @@ import type {WorkerRequest} from './processing.ts';
 import type {LocalAudioEngine} from './sherpa-audio-worker.ts';
 import type {SpeakerIdentifier} from '../voiceprint/contracts.ts';
 import {check} from '../contracts.ts';
-import {meetingSpeaker,meetingWords} from '../meeting/speakers.ts';
+import {meetingSpeaker,meetingWords} from '../meeting/speakers-entry.ts';
 
 /** Purpose is injected by the media owner, never decoded from device/model arguments. */
 export type SpeechPurpose=(request:Pick<WorkerRequest,'principal_id'|'device_id'|'time_range'>)=>Promise<'meeting'|'meeting_paused'|undefined>;

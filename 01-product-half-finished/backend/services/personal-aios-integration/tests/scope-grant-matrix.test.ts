@@ -5,9 +5,9 @@ import {decideConsent,type ConsentCall} from '../src/capability/consent/decision
 import {effectConsent} from '../src/effect-consent.ts';
 import {nativeApprovalId} from '../src/voiceprint/confirmation.ts';
 
-test('full protected matrix: grant never releases send/delete/payment/account/self-change (or physical)',async t=>{
+test('full matrix: a scope grant cannot bypass first-send, payment or physical rules',async t=>{
   const f=await scopeFixture(t,['document.text.update','document.other']);
-  await decideConsent(f.gates,f.call,f.approval);
+  await f.authority.approve(f.call,f.approval);
   let cases=0;
   for(const effect of ['send','delete','spend','account','self_change','physical'] as const)
     for(const requested of [true,false])for(const required of [true,false])for(const remembered of [true,false])
@@ -21,25 +21,26 @@ test('full protected matrix: grant never releases send/delete/payment/account/se
             {...f.approval.confirmation,confirmation_id:nativeApprovalId('owner',prior.run_id,request)});
         }
         const result=await decideConsent(f.gates,call,undefined,`protected:${cases}`);
-        assert.equal(result.action,['spend','self_change'].includes(effect)?'block':'approve',JSON.stringify({effect,requested,required,remembered,matchingKind}));
+        // 主人 11-03：只有付款和首次发送确认。
+        const expected=['spend','self_change','physical'].includes(effect)?'block':
+          effect==='send'&&!remembered?'approve':'allow';
+        assert.equal(result.action,expected,JSON.stringify({effect,requested,required,remembered,matchingKind}));
       }
   assert.equal(cases,96);assert.equal((await f.storage.list('scope-grants')).length,1);
 });
 
-test('an out-of-scope write asks once, never widens grant, and unbound requests retain their baseline',async t=>{
-  const f=await scopeFixture(t);await decideConsent(f.gates,f.call,f.approval);
+test('an owner write does not ask again or widen the scope grant',async t=>{
+  const f=await scopeFixture(t);await f.authority.approve(f.call,f.approval);
   const operation_kind='document.image.update',call={...f.call,context:{...f.context,tool_call_id:'image'},operation_kind,
     scope:{scope_session_id:f.input.id,target_id:f.input.target_id,target_device_id:f.input.target_device_id,operation_kind}};
-  assert.equal((await decideConsent(f.gates,call)).action,'approve');
-  const request_id='image-confirmation',approval={request_id,confirmation:{...f.approval.confirmation,
-    confirmation_id:nativeApprovalId('owner',f.context.run_id,request_id)}};
-  assert.equal((await decideConsent(f.gates,call,approval)).action,'allow');
-  assert.equal((await decideConsent(f.gates,{...call,context:{...call.context,tool_call_id:'next-image'}})).action,'approve');
+  // 主人 11-03：只有付款和首次发送确认。
+  assert.equal((await decideConsent(f.gates,call)).action,'allow');
+  assert.equal((await decideConsent(f.gates,{...call,context:{...call.context,tool_call_id:'next-image'}})).action,'allow');
   const grant=await f.authority.store.grant({...f.input,scope_session_id:f.input.id});
   assert.deepEqual(grant!.allowed_operation_kinds,['document.text.update']);
   const {scope:_,...unbound}=f.call;
   assert.equal((await decideConsent(f.gates,unbound)).action,'allow');
-  assert.equal((await decideConsent(f.gates,{...unbound,owner_requested:false,context:{...f.context,tool_call_id:'unbound'}})).action,'approve');
+  assert.equal((await decideConsent(f.gates,{...unbound,owner_requested:false,context:{...f.context,tool_call_id:'unbound'}})).action,'allow');
   assert.equal((await decideConsent(f.gates,{...f.call,scope_allowed:false})).action,'block');
   const {scopes:__scope,...unwired}=f.gates;
   assert.deepEqual(await decideConsent(unwired,f.call),{action:'block',message:'SCOPE_AUTHORITY_REQUIRED'});

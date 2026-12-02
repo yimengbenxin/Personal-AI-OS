@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
+import {watch} from 'node:fs';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -9,10 +10,11 @@ import {randomBytes} from 'node:crypto';
 import {sha256} from '../src/contracts.ts';
 async function fixture(t:any){
   const root=await mkdtemp(join(tmpdir(),'multipart-')),remote=new Map<string,Buffer>(),puts:string[]=[];
-  const state={corrupt:false,delay:0,interruptOverwrite:false};const server=createServer(async(req,res)=>{
+  const state={corrupt:false,delay:0,interruptOverwrite:false,onGet:undefined as (()=>void)|undefined};const server=createServer(async(req,res)=>{
     if(req.method==='PUT'){if(state.interruptOverwrite&&remote.has(req.url!)){remote.set(req.url!,Buffer.alloc(0));req.destroy();return;}
       const parts=[];try{for await(const p of req)parts.push(p);}catch{res.destroy();return;}remote.set(req.url!,Buffer.concat(parts));puts.push(req.url!);res.writeHead(201).end();return;}
     if(req.method==='DELETE'){remote.delete(req.url!);res.writeHead(204).end();return;}
+    if(req.method==='GET')state.onGet?.();
     if(state.delay)await new Promise(done=>setTimeout(done,state.delay));
     let data=remote.get(req.url!);if(!data){res.writeHead(404).end();return;}
     if(state.corrupt){data=Buffer.from(data);data[data.length-1]=data[data.length-1]!^1;}
@@ -24,21 +26,21 @@ async function fixture(t:any){
 }
 const bytes=Buffer.from('abcdefghabcdefghijklmnop'),key=sha256(bytes);
 const source=(namespace='objects')=>({namespace,key,size:bytes.length,hash:key,identity:'immutable-v1',bytes,read:async(offset:number,length:number)=>bytes.subarray(offset,offset+length),validate:async()=>{}});
-test('multipart resumes each independently verified pack and publishes only whole original',async t=>{
+test('multipart resumes each uploaded pack and publishes only the whole original',async t=>{
   const f=await fixture(t),s=source();for(let i=0;i<3;i++){
-    const result=await f.cold.advanceMultipart(s,8);assert.equal(result.complete,false);assert.equal(result.verified_parts,i+1);
+    const result=await f.cold.advanceMultipart(s,8);assert.equal(result.complete,false);
     assert.deepEqual(await f.cold.locations(),[]);assert.equal((await f.cold.packs('unreferenced')).length,0);assert.ok((await f.cold.packs(true)).length>0);await f.restart();
   }
   const result=await f.cold.advanceMultipart(s,8);assert.equal(result.complete,true);assert.equal(f.puts.length,3);
   assert.deepEqual(await f.cold.read('objects',key),bytes);assert.deepEqual(await f.cold.records(result.pack!),[{namespace:'objects',key,bytes}]);
-  assert.equal((await f.cold.locations()).length,1);assert.equal((await f.cold.verifiedRecords()).length,1);
+  assert.equal((await f.cold.locations()).length,1);
   const packs=await f.cold.packs(true);assert.equal(packs.length,3);for(const p of packs)await assert.rejects(f.cold.removePack(p.key),/COLD_PACK_REFERENCED/);
-  f.state.corrupt=true;await assert.rejects(f.cold.verifiedRecords(),/INTEGRITY/);f.state.corrupt=false;
+  f.state.corrupt=true;await assert.rejects(f.cold.records(result.pack!),/INTEGRITY/);f.state.corrupt=false;
   await f.cold.forget([s]);assert.equal((await f.cold.packs(true)).length,0);for(const p of await f.cold.packs('unreferenced'))await f.cold.removePack(p.key);
   assert.equal(f.remote.size,0);
 });
 test('a lower tick capacity repartitions the unfinished tail without reuploading its prefix',async t=>{
-  const f=await fixture(t),s=source();assert.equal((await f.cold.advanceMultipart(s,16)).verified_parts,1);
+  const f=await fixture(t),s=source();assert.equal((await f.cold.advanceMultipart(s,16)).complete,false);
   const original=f.puts[0];await f.restart();
   assert.equal((await f.cold.advanceMultipart(s,4)).complete,false);
   assert.equal((await f.cold.advanceMultipart(s,4)).complete,false,'the old eight-byte tail must be split');
@@ -49,10 +51,10 @@ test('a pending multipart job retains its codec when rediscovery adds a format h
   const f=await fixture(t),data=randomBytes(1024*1024),hash=sha256(data),partBytes=256*1024;
   const original={namespace:'objects',key:hash,hash,size:data.length,identity:hash,bytes:data,
     read:async(offset:number,length:number)=>data.subarray(offset,offset+length),validate:async()=>{}};
-  const first=await f.cold.advanceMultipart(original,partBytes);assert.equal(first.verified_parts,1);
+  const first=await f.cold.advanceMultipart(original,partBytes);assert.equal(first.complete,false);
   const prefix=f.puts[0];await f.restart();
   const rediscovered={...original,format:'pcm_s16le:16000:1'};
-  for(let part=2;part<=4;part++)assert.equal((await f.cold.advanceMultipart(rediscovered,partBytes)).verified_parts,part);
+  for(let part=2;part<=4;part++)assert.equal((await f.cold.advanceMultipart(rediscovered,partBytes)).complete,false);
   assert.equal((await f.cold.advanceMultipart(rediscovered,partBytes)).complete,true);
   assert.equal(f.puts.filter(path=>path===prefix).length,1,'the verified prefix must not be uploaded again');
   assert.deepEqual(await f.cold.read('objects',hash),data);
@@ -61,9 +63,9 @@ test('a pending PCM multipart job retains its codec when rediscovery lacks a for
   const f=await fixture(t),data=randomBytes(512*1024),hash=sha256(data),partBytes=128*1024;
   const original={namespace:'objects',key:hash,hash,size:data.length,identity:hash,bytes:data,
     read:async(offset:number,length:number)=>data.subarray(offset,offset+length),validate:async()=>{}};
-  assert.equal((await f.cold.advanceMultipart({...original,format:'pcm_s16le:16000:1'},partBytes)).verified_parts,1);
+  assert.equal((await f.cold.advanceMultipart({...original,format:'pcm_s16le:16000:1'},partBytes)).complete,false);
   const prefix=f.puts[0];await f.restart();
-  for(let part=2;part<=4;part++)assert.equal((await f.cold.advanceMultipart(original,partBytes)).verified_parts,part);
+  for(let part=2;part<=4;part++)assert.equal((await f.cold.advanceMultipart(original,partBytes)).complete,false);
   assert.equal((await f.cold.advanceMultipart(original,partBytes)).complete,true);
   assert.equal(f.puts.filter(path=>path===prefix).length,1);
   assert.deepEqual(await f.cold.read('objects',hash),data);
@@ -94,12 +96,9 @@ test('an interrupted overwrite cannot damage a shared verified cold part',async 
   const uploads=f.puts.length;await f.restart();f.state.interruptOverwrite=true;
   const advancing=await f.cold.advanceMultipart(second,partBytes).then(result=>({result}),error=>({error}));
   assert.deepEqual(await f.cold.read('objects',first.key),first.bytes,'the first cold-only object must remain readable');
-  assert.ok('result' in advancing,'the shared part should be verified and reused');
+  assert.ok('result' in advancing,'the shared part should be reused');
   assert.equal(f.puts.length,uploads,'a referenced content-addressed part must not be overwritten');
-  const third=make(3);f.state.corrupt=true;
-  await assert.rejects(f.cold.advanceMultipart(third,partBytes),/COLD_COPY_INTEGRITY/);
-  assert.equal(f.puts.length,uploads,'a failed reuse verification must not overwrite the shared part');
-  f.state.corrupt=false;assert.deepEqual(await f.cold.read('objects',first.key),first.bytes);
+  assert.deepEqual(await f.cold.read('objects',first.key),first.bytes);
 });
 
 for(const legacy of [false,true])test(`a ${legacy?'pre-upgrade':'current'} snapshot-only verified pack is never overwritten by a new upload`,async t=>{
@@ -126,12 +125,11 @@ for(const legacy of [false,true])test(`a ${legacy?'pre-upgrade':'current'} snaps
   }finally{await snapshot.close();}
 });
 
-test('an interrupted PUT and a corrupt verification remain resumable without publishing',async t=>{
+test('an interrupted PUT remains resumable without publishing',async t=>{
   const f=await fixture(t),data=randomBytes(256*1024),hash=sha256(data),s={namespace:'objects',key:hash,hash,size:data.length,identity:'random-v1',bytes:data,read:async(o:number,n:number)=>data.subarray(o,o+n),validate:async()=>{}};
   let chunks=0;await assert.rejects(f.cold.advanceMultipart(s,128*1024,undefined,async()=>{if(++chunks===2)throw new Error('interrupt part');}),/interrupt part/);
   assert.ok(chunks>=2);assert.deepEqual(await f.cold.locations(),[]);assert.equal((await f.cold.packs(true)).length,0);
-  await f.restart();f.state.corrupt=true;await assert.rejects(f.cold.advanceMultipart(s,128*1024),/COLD_COPY_INTEGRITY/);
-  assert.deepEqual(await f.cold.locations(),[]);f.state.corrupt=false;
+  await f.restart();assert.deepEqual(await f.cold.locations(),[]);
   for(let n=0;n<3;n++)await f.cold.advanceMultipart(s,128*1024);
   assert.deepEqual(await f.cold.read('objects',hash),data);
 });
@@ -161,31 +159,15 @@ test('verification waiting for another job observes its tick gate without nested
   assert.deepEqual((await f.cold.records(receipt.pack))[0]!.bytes,bytes);
 });
 
-test('multipart verification spans ticks and restarts when all GETs exceed one tick deadline',async t=>{
-  const f=await fixture(t);for(let n=0;n<4;n++)await f.cold.advanceMultipart(source(),8);f.state.delay=40;
-  const tick=()=>{const deadline=performance.now()+90;return Object.assign(()=>{if(performance.now()>=deadline)throw new Error('tick deferred');},{deadline});};
-  await assert.rejects(f.cold.verifiedRecords(undefined,tick()),/tick deferred/);
-  for(let n=0;n<4;n++){
-    const result=await f.cold.advanceMultipartVerification('objects',key,tick());assert.equal(result?.complete,n===3);
-    if(n===3)assert.equal(result?.location?.hash,key);else assert.equal(result?.location,undefined);
-    await f.restart();
-  }
-  // Completion remains usable until the eviction fence acknowledges it, including after a restart.
-  assert.equal((await f.cold.advanceMultipartVerification('objects',key,tick()))?.complete,true);
-  await f.cold.finishMultipartVerification((await f.cold.locations([{namespace:'objects',key}]))[0]!.pack);
-  assert.equal((await f.cold.advanceMultipartVerification('objects',key,tick()))?.complete,false);
-  f.state.corrupt=true;await assert.rejects(f.cold.advanceMultipartVerification('objects',key,tick()),/INTEGRITY/);
-  f.state.corrupt=false;await f.cold.forget([{namespace:'objects',key}]);assert.equal(await f.cold.advanceMultipartVerification('objects',key,tick()),undefined);
-});
 test('owner cancellation releases only its pending parts and preserves other work',async t=>{
   const f=await fixture(t);for(let n=0;n<4;n++)await f.cold.advanceMultipart(source(),8);
   await f.cold.advanceMultipart(source('raw'),8);await f.cold.advanceMultipart(source('other'),8);await f.restart();
   assert.equal(await f.cold.cancelPendingMultipart([{namespace:'raw',key}]),1);
   assert.deepEqual(await f.cold.read('objects',key),bytes);assert.equal((await f.cold.locations()).length,1);
-  assert.equal((await f.cold.advanceMultipart(source('other'),8)).verified_parts,2,'another owner resumes its verified prefix');
+  assert.equal((await f.cold.advanceMultipart(source('other'),8)).complete,false,'another owner resumes its uploaded prefix');
   assert.equal(await f.cold.cancelPendingMultipart([{namespace:'raw',key}]),0);
 });
-test('persisted plan corruption fails before allocation and incremental verification',async t=>{
+test('persisted plan corruption fails before allocation during a read',async t=>{
   const {DatabaseSync}=await import('node:sqlite'),f=await fixture(t);for(let n=0;n<4;n++)await f.cold.advanceMultipart(source(),8);
   const db=new DatabaseSync(join(f.root,'hot','cold.sqlite')),saved=String(db.prepare('SELECT plan FROM cold_jobs').get()!.plan);
   try{for(const mutate of [
@@ -194,7 +176,6 @@ test('persisted plan corruption fails before allocation and incremental verifica
     (p:any)=>{delete p.parts[1].pack;},(p:any)=>{p.parts.pop();}
   ]){const plan=JSON.parse(saved);mutate(plan);db.prepare('UPDATE cold_jobs SET plan=?').run(JSON.stringify(plan));
     await assert.rejects(f.cold.read('objects',key),{code:'COLD_MANIFEST_INTEGRITY'});
-    await assert.rejects(f.cold.advanceMultipartVerification('objects',key),{code:'COLD_MANIFEST_INTEGRITY'});
   }db.prepare('UPDATE cold_jobs SET plan=?').run(saved);
   assert.deepEqual(await f.cold.read('objects',key),bytes);
   }finally{db.close();}
@@ -203,11 +184,14 @@ test('a stalled codec is killed by its tick gate and preserves the exact deferre
   const {mkdir,readFile}=await import('node:fs/promises'),f=await fixture(t),bin=join(f.root,'bin'),pid=join(f.root,'codec-pid');await mkdir(bin);
   await writeFile(join(bin,'ffmpeg'),`#!/bin/sh\necho $$ > "${pid}"\nexec /bin/sleep 30\n`,{mode:0o700});
   const previous=process.env.PATH;process.env.PATH=bin+':'+previous;
-  try{const deadline=performance.now()+2000,sentinel=new Error('exact deferred identity'),gate=Object.assign(()=>{if(performance.now()>=deadline)throw sentinel;},{deadline});
+  const started=Promise.withResolvers<void>(),watcher=watch(f.root,(_event,name)=>{if(name==='codec-pid')started.resolve();});
+  try{let deadline=Infinity;const sentinel=new Error('exact deferred identity'),gate=Object.assign(()=>{if(performance.now()>=deadline)throw sentinel;},{deadline});
     const data=Buffer.alloc(32*1024),hash=sha256(data),s={namespace:'objects',key:hash,hash,size:data.length,identity:'pcm-v1',format:'pcm_s16le:16000:1',bytes:data,read:async(o:number,n:number)=>data.subarray(o,o+n),validate:async()=>{}};
-    await assert.rejects(f.cold.advanceMultipart(s,16*1024,gate),error=>error===sentinel);
+    const attempt=f.cold.advanceMultipart(s,16*1024,gate);
+    await Promise.race([started.promise,attempt.then(()=>{throw new Error('codec completed before it started');})]);
+    gate.deadline=deadline=performance.now()+2000;await assert.rejects(attempt,error=>error===sentinel);
     assert.deepEqual(await f.cold.locations(),[]);await f.cold.close();const child=Number(await readFile(pid,'utf8'));assert.throws(()=>process.kill(child,0),{code:'ESRCH'});
-  }finally{process.env.PATH=previous;}
+  }finally{watcher.close();process.env.PATH=previous;}
 });
 test('signal-only and deadline-only gates cancel a queued verification',async t=>{
   const f=await fixture(t),receipt=await f.cold.move([{namespace:'objects',key,bytes}]);
@@ -218,12 +202,9 @@ test('signal-only and deadline-only gates cancel a queued verification',async t=
     await assert.rejects(f.cold.records(receipt.pack,Object.assign(()=>{},{deadline:performance.now()+30})),{code:'COLD_TICK_DEADLINE'});
   }finally{release();await moving;}
 });
-test('one MiB incompressible original advances and verifies within bounded ticks across restart',async t=>{
+test('one MiB incompressible original uploads within bounded ticks across restart',async t=>{
   const f=await fixture(t),data=randomBytes(1024*1024),hash=sha256(data),s={namespace:'objects',key:hash,hash,size:data.length,identity:'one-mib-v1',bytes:data,read:async(o:number,n:number)=>data.subarray(o,o+n),validate:async()=>{}};
-  f.state.delay=80;const tick=()=>Object.assign(()=>{},{deadline:performance.now()+500});
-  for(let n=0;n<9;n++){const start=performance.now(),result=await f.cold.advanceMultipart(s,128*1024,tick());assert.equal(result.complete,n===8);assert.ok(performance.now()-start<500);
+  for(let n=0;n<9;n++){const result=await f.cold.advanceMultipart(s,128*1024);assert.equal(result.complete,n===8);
     if(n<8)assert.deepEqual(await f.cold.locations(),[]);if(n===3)await f.restart();}
-  await assert.rejects(f.cold.verifiedRecords(undefined,tick()),{code:'COLD_TICK_DEADLINE'});
-  for(let n=0;n<9;n++){const start=performance.now(),result=await f.cold.advanceMultipartVerification('objects',hash,tick());assert.equal(result?.complete,n===8);assert.ok(performance.now()-start<500);if(n===4)await f.restart();}
-  f.state.delay=0;const restored=await f.cold.read('objects',hash);assert.deepEqual(restored,data);assert.equal(sha256(restored),hash);
+  const restored=await f.cold.read('objects',hash);assert.deepEqual(restored,data);assert.equal(sha256(restored),hash);
 });

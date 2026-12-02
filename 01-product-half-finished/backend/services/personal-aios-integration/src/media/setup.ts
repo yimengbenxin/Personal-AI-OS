@@ -6,8 +6,8 @@ import type {DemuxPort} from './tracks.ts';
 import {SherpaSileroStreamFactory,type VadStreamFactory} from './silero-stream.ts';
 import {finiteVadSelection,type ContinuousBudget} from './continuous-source.ts';
 import { check } from '../contracts.ts';
-import { PosixStorage, type StoragePort } from '../storage.ts';
-import { RawArchive } from '../archive.ts';
+import { PosixStorage, type StoragePort } from '../memory/storage-entry.ts';
+import { RawArchive } from '../memory/archive-entry.ts';
 import { MediaProcessor, type WorkerPort } from './processing.ts';
 import { MediaService, type MediaServiceConfig, type MediaVadPort } from './service.ts';
 import { WindowsVisionWorker, windowsVisionCapability, type WindowsVisionSnapshot } from './windows-vision-worker.ts';
@@ -44,7 +44,7 @@ export interface MediaProviderPorts {
     detector?: VadStreamFactory;
 }
 export async function configureMediaReplay(storage: StoragePort, incoming: unknown, maxEventBytes: number,
-    fetcher: typeof fetch = fetch, source?: MediaCompositionSource, provided?: MediaProviderPorts, localModels?:ReturnType<typeof import('../model-settings-local-runtime.ts').localSpeechRuntime>, modelSettings?:import('../model-settings.ts').ModelSettingsAuthority) {
+    fetcher: typeof fetch = fetch, source?: MediaCompositionSource, provided?: MediaProviderPorts, localModels?:ReturnType<typeof import('../model-settings-authority-entry.ts').localSpeechRuntime>, modelSettings?:import('../model-settings-authority-entry.ts').ModelSettingsAuthority) {
     if(source?.continuous)source={...source,continuous:{...source.continuous,budget:{...source.continuous.budget}}};
     const config = parseMediaReplayConfiguration(incoming, !!source);
     let windows:import('./windows-vision-worker.ts').WindowsVisionConfig|undefined,windowsKey:string|undefined;

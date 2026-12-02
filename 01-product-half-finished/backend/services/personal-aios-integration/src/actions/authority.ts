@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { withTransaction } from '../../../platform-data/src/transaction.ts';
-import { claimIdempotency, completeIdempotency, readIdempotency } from '../../../platform-data/src/idempotency-ledger.ts';
+import { withTransaction } from '../../../platform-data/src/transaction-entry.ts';
+import { claimIdempotency, completeIdempotency, readIdempotency } from '../../../platform-data/src/idempotency-entry.ts';
 import { check, digest, id, validateProcessed } from '../contracts.ts';
 import { LocalNoteExecutor, type NoteArtifact } from './local-note.ts';
 import { prepareAction, type ActionCommand, type ActionRequest, type ActionReceipt,
@@ -45,7 +45,7 @@ export class ActionAuthority {
   private historical(ctx: TrustedActionContext, command: ActionCommand): void {
     check(command.target_device_id === ctx.target.device_id, 'ACTION_DEVICE_SCOPE_DENIED', 403);
   }
-  private unknown(pending: ActionReceipt, run: string, consent: string): ActionReceipt {
+  private unknown(pending: ActionReceipt, run: string, consent: string | null): ActionReceipt {
     return {...pending, status: 'reconcile_required', execution_run_id: run, consent_ref: consent};
   }
   async request(ctx: TrustedActionContext, args: ActionRequest): Promise<ActionReceipt> {
@@ -69,15 +69,14 @@ export class ActionAuthority {
       const found = await readIdempotency(client, this.identity(ctx.principal_id, command));
       if (found?.status === 'committed') return {receipt: found.response as ActionReceipt, execute: false};
       const auth = await client.query('SELECT consent_ref,payload_sha256 FROM paios_action_confirmations WHERE principal_id=$1 AND action_id=$2', [ctx.principal_id,command.action_id]);
-      if (!auth.rows[0]) return {receipt: proposed.pending_receipt, execute: false};
-      check(auth.rows[0].payload_sha256 === command.payload_sha256, 'ACTION_AUTHORIZATION_CONFLICT', 409);
+      if (auth.rows[0]) check(auth.rows[0].payload_sha256 === command.payload_sha256, 'ACTION_AUTHORIZATION_CONFLICT', 409);
       const execution = await client.query('SELECT execution_run_id FROM paios_action_execution WHERE principal_id=$1 AND action_id=$2', [ctx.principal_id,command.action_id]);
-      if (found) return {receipt: this.unknown(proposed.pending_receipt, execution.rows[0].execution_run_id, auth.rows[0].consent_ref), execute: false};
+      if (found) return {receipt: this.unknown(proposed.pending_receipt, execution.rows[0].execution_run_id, auth.rows[0]?.consent_ref ?? null), execute: false};
       check(command.expected_control_version === this.controlVersion, 'ACTION_CONTROL_VERSION_CONFLICT', 409);
       const claim = await claimIdempotency(client, this.identity(ctx.principal_id,command));
       check(claim.kind === 'new', 'ACTION_CLAIM_CONFLICT', 409);
       await client.query('INSERT INTO paios_action_execution VALUES($1,$2,$3)', [ctx.principal_id,command.action_id,ctx.run_id]);
-      return {receipt: this.unknown(proposed.pending_receipt,ctx.run_id,auth.rows[0].consent_ref), execute: true};
+      return {receipt: this.unknown(proposed.pending_receipt,ctx.run_id,auth.rows[0]?.consent_ref ?? null), execute: true};
     });
     if (!decision.execute) return decision.receipt;
     // External IO occurs only after a durable claim. Failure/restart leaves an unknown effect, never automatic reexecution.
@@ -118,8 +117,8 @@ export class ActionAuthority {
       check(request.payload_sha256 === undefined || request.payload_sha256 === proposed.command.payload_sha256, 'ACTION_PAYLOAD_CONFLICT', 409);
       const found = await readIdempotency(client,this.identity(ctx.principal_id,proposed.command));
       if (found?.status === 'committed') return found.response as ActionReceipt;
-      if (!found) return proposed.pending_receipt;
-      const execution = await client.query('SELECT e.execution_run_id,c.consent_ref FROM paios_action_execution e JOIN paios_action_confirmations c USING(principal_id,action_id) WHERE e.principal_id=$1 AND e.action_id=$2', [ctx.principal_id,request.action_id]);
+      if (!found) return undefined;
+      const execution = await client.query('SELECT e.execution_run_id,c.consent_ref FROM paios_action_execution e LEFT JOIN paios_action_confirmations c USING(principal_id,action_id) WHERE e.principal_id=$1 AND e.action_id=$2', [ctx.principal_id,request.action_id]);
       return this.unknown(proposed.pending_receipt,execution.rows[0].execution_run_id,execution.rows[0].consent_ref);
     });
   }

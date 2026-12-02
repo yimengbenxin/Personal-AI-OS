@@ -18,9 +18,8 @@ CONTRACT = {'PAIOS_MODEL_SETTINGS_SERVICE_URL', 'PAIOS_MODEL_SETTINGS_TOKEN_FILE
             'PAIOS_PHONE_PROVIDER'}
 
 
-@pytest.mark.parametrize('provider', ['mac-android', 'agentbay'])
 @pytest.mark.parametrize('single_host', [False, True])
-def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypatch, provider, single_host):
+def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypatch, single_host):
     secrets = tmp_path / 'secrets'
     secrets.mkdir()
     for name in ['agentbay.key', 'agentbay.adbkey', 'agentbay.adbkey.pub', 'model-settings-service.key',
@@ -32,7 +31,7 @@ def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypat
     monkeypatch.setenv('PAIOS_DEPLOYMENT', 'single-host' if single_host else 'cloud')
     monkeypatch.delenv('PAIOS_STAGE', raising=False)
     monkeypatch.setattr(cloud.os, 'chown', lambda *args: None)
-    binding = cloud.phone_runtime(tmp_path, ROOT / 'integrations/hermes/personal_aios', provider, time_zone='UTC')
+    binding = cloud.phone_runtime(tmp_path, ROOT / 'integrations/hermes/personal_aios', 'agentbay', time_zone='UTC')
     selection = {'capability_packages': {'enabled': ['phone'], 'gateway': ['phone']}}
     environment = {'PAIOS_PHONE_UNLOCK_FILE': str(secrets / 'unlock.pin')}
     servers, _, _ = load_packages(ROOT, selection, tmp_path, runtime_bindings={'phone': binding}, environ=environment)
@@ -47,8 +46,7 @@ def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypat
     declared = {secret['name'] for secret in manifest['secrets']}
     for name in phone['env'].keys() & declared:
         assert Path(phone['env'][name]).is_file()
-    if provider == 'agentbay':
-        assert Path(phone['env']['PAIOS_AGENTBAY_ADBKEY'] + '.pub').is_file()
+    assert Path(phone['env']['PAIOS_AGENTBAY_ADBKEY'] + '.pub').is_file()
     assert not {'PAIOS_EXECUTOR_FAST_KEY_FILE', 'PAIOS_EXECUTOR_THOROUGH_KEY_FILE', 'PAIOS_DEEPSEEK_KEY_FILE',
                 'PAIOS_OPENCODE_KEY_FILE', 'PAIOS_SILICONFLOW_KEY_FILE'} & phone['env'].keys()
     assert not (tmp_path / 'mobilerun-config.yaml').exists()
@@ -58,4 +56,3 @@ def test_loader_binds_the_executor_directory_and_host_values(tmp_path, monkeypat
     del binding['env']['PAIOS_ERRAND_SPOOL']
     with pytest.raises(KeyError, match='PAIOS_ERRAND_SPOOL'):
         load_packages(ROOT, selection, tmp_path, runtime_bindings={'phone': binding})
-

@@ -88,7 +88,7 @@ struct YimiRootView: View {
                         case .memory: YimiMemoryView(vm: vm, placeSensing: placeSensing)
                         case .health: YimiHealthView(vm: vm)
                         case .contacts: YimiContactsView(vm: vm)
-                        case .payment: YimiPaymentSettingsView(payment: vm.payment, ownerOverride: vm.ownerOverride, onVoice: { ui.path.append(.voiceprint) })
+                        case .payment: YimiPaymentSettingsView(payment: vm.payment, onVoice: { ui.path.append(.voiceprint) })
                         case .modelSettings: YimiModelSettingsView(model: vm.modelSettings)
                         case .voiceprint: YimiPaymentVoiceprintView(vm: vm)
                         case .appearance: YimiAppearanceView(state: vm.appearanceState, terminals: vm.terminalState.terminals,

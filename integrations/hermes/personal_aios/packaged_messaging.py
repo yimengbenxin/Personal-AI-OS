@@ -31,4 +31,3 @@ def register(ctx):
                              'properties': {'idempotency_key': {'type': 'string'}, 'owner_requested': {'type': 'boolean'}}}}
     ctx.register_tool('message_status', 'messaging', schema,
                       lambda args, **kw: json.dumps(to_mcp_result(delivery.status(args['idempotency_key'])), ensure_ascii=False))
-    # The explicit effect classifier is retired on this path; invoke a manifest-declared capability instead.

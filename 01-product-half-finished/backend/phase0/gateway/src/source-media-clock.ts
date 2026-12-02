@@ -1,8 +1,8 @@
-import {streamManifestRevision} from '../../../services/personal-aios-integration/src/stream-archive.ts';
+import {streamManifestRevision} from '../../../services/personal-aios-integration/src/memory/stream-entry.ts';
 import { canonical, check, digest, validateRange, type ArchivedEvent, type CaptureTiming, type RawEvent, type TimeRange } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { mappedRange, type ClockMap } from '../../../services/personal-aios-integration/src/media/align.ts';
-import type { StoragePort } from '../../../services/personal-aios-integration/src/storage.ts';
-import type { TrackChunk, StreamManifest } from '../../../services/personal-aios-integration/src/stream-archive.ts';
+import type { StoragePort } from '../../../services/personal-aios-integration/src/memory/storage-entry.ts';
+import type { TrackChunk, StreamManifest } from '../../../services/personal-aios-integration/src/memory/stream-entry.ts';
 import type { SourceMediaClockAuthority } from './source-media-admission.ts';
 import type { SourceMediaCaptureBinding } from './source-media-permission.ts';
 import { pcmEventId } from './personal-aios-formal-pcm.ts';

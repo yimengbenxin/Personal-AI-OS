@@ -18,6 +18,25 @@ from staging_model_settings import receipt as projection_receipt
 CORE = ('front', 'gateway', 'hermes', 'postgres', 'livekit', 'workshop', 'workshop-link')
 BUSINESS = ('chat.accepted', 'chat.timeline', 'call.playback', 'call.closed', 'call.settlement',
             *('effects.' + kind for kind in ('payment', 'message', 'phone_task', 'ride', 'login', 'email')), 'watch')
+REHEARSAL_READS = """
+import {DatabaseSync} from 'node:sqlite';
+import {readdir} from 'node:fs/promises';
+import {Timeline} from '/opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/timeline.ts';
+import {PosixStorage} from '/opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
+import {errandOutcomes} from '/opt/paios/01-product-half-finished/backend/phase0/gateway/src/self-errands.ts';
+const root='/var/lib/paios/central-storage', directory=root+'/timeline';
+const db = new DatabaseSync(directory+'/timeline.sqlite',{readOnly:true});
+const owners = db.prepare('SELECT DISTINCT principal_id FROM items').all();
+db.close();
+const timeline = new Timeline({directory},new PosixStorage(root),async()=>{throw Error('STAGING_READ_ONLY');},{readOnly:async()=>undefined});
+const timeline_sample = owners.reduce((n,owner)=>n+timeline.page(owner.principal_id,{limit:1}).items.length,0);
+await timeline.close();
+const path='/var/lib/paios/state/errands';
+const entries=await readdir(path);
+const outcomes=await Promise.all(owners.map(owner=>errandOutcomes(path,owner.principal_id,0,Date.now())));
+console.log(JSON.stringify({timeline_principals:owners.length,timeline_sample,errands_read:true,errand_files:entries.length,
+  errand_success:outcomes.reduce((n,x)=>n+(x.success??0),0),errand_failed:outcomes.reduce((n,x)=>n+(x.failed??0),0)}));
+"""
 
 
 def failure_reason(error):
@@ -53,7 +72,7 @@ def isolation(stack, source):
         if service['environment'].get('PAIOS_STAGE') != 'staging':
             raise ValueError('Staging environment is required')
     for name, image in source['candidate_images'].items():
-        if stack.definition['services'][name]['image'] != image:
+        if stack.definition['services'][name + '-staging']['image'] != image:
             raise ValueError('Candidate changed after restore')
     cloud = json.loads(Path(stack.config_mount()).read_text())
     if cloud['payment']['enabled'] or not cloud['payment']['staging']:
@@ -62,10 +81,12 @@ def isolation(stack, source):
         raise ValueError('Staging effect sink is required')
     if source.get('model_settings') != projection_receipt(projection):
         raise ValueError('Target model settings changed after restore; restore again before regression')
-    script = """import json,os,pathlib,yaml
+    script = """import sys
+sys.path.insert(0,'/opt/paios')
+import json,os,pathlib,yaml
 home=pathlib.Path(os.environ['HERMES_HOME'])
 print(json.dumps({group:yaml.safe_load((path/'config.yaml').read_text())['model_settings']
- for group,path in [('brain',home),('build',home/'workshop')]}))
+ for group,path in [('brain',home),('build',home/'profiles/yimi-build')]}))
 """
     native = json.loads(stack.run(['exec', '-T', 'hermes-staging', '/opt/hermes/.venv/bin/python', '-c', script],
                                  capture_output=True, text=True).stdout)
@@ -170,8 +191,9 @@ def health(stack, config, record):
     record('front.nginx', lambda: probe(stack, 'front', ['nginx', '-t']))
 
 
-def execute(settings, config, receipt):
+def execute(settings, config, receipt, smoke=False):
     source = json.loads(receipt.read_text())
+    rehearsal = source.get('consistency') == 'online-read-only-unfrozen'
     target = receipt.with_name(receipt.stem + '.regression.json')
     evidence = receipt.parent / (receipt.stem + '.regression')
     if evidence.exists():
@@ -207,9 +229,9 @@ def execute(settings, config, receipt):
         return 1
     stack = handles[0]
     record('isolation', lambda: isolation(stack, source))
-    if all(row['status'] == 'passed' for row in result['checks']):
+    if not smoke and all(row['status'] == 'passed' for row in result['checks']):
         record('isolation.evidence', lambda: isolation_evidence(stack, config, source))
-    if all(row['status'] == 'passed' for row in result['checks']):
+    if not smoke and all(row['status'] == 'passed' for row in result['checks']):
         from regression_turns import bootstrap
         def prepare():
             paired = bootstrap(stack, config)
@@ -218,9 +240,16 @@ def execute(settings, config, receipt):
             stack.run(['restart', 'gateway-staging'], capture_output=True, text=True)
             return paired
         record('fixture.pair', prepare)
-    if all(row['status'] == 'passed' for row in result['checks']):
+    if rehearsal or all(row['status'] == 'passed' for row in result['checks']):
         health(stack, config, record)
-    if all(row['status'] == 'passed' for row in result['checks']):
+    if rehearsal:
+        record('rehearsal.data', lambda: json.loads(stack.run(['exec', '-T', '--user', '10000', '--workdir', '/tmp',
+            'gateway-staging', 'node', '--input-type=module', '-e', REHEARSAL_READS], capture_output=True, text=True).stdout))
+    checks = {row['name']: row['status'] for row in result['checks']}
+    if rehearsal and 'failed' in checks.values():
+        result['diagnostic_continuation'] = True
+    isolated = rehearsal and all(checks.get(name) == 'passed' for name in ('isolation', 'isolation.evidence', 'fixture.pair'))
+    if not smoke and (isolated or all(row['status'] == 'passed' for row in result['checks'])):
         from regression_turns import run as turns
         from regression_effects import run as effects
         turns(stack, config, evidence, record)
@@ -228,11 +257,14 @@ def execute(settings, config, receipt):
     seen = {row['name'] for row in result['checks']}
     for name in BUSINESS:
         if name not in seen:
-            result['checks'].append({'name': name, 'status': 'not_run', 'reason': 'prerequisite failed'})
-    result['passed'] = all(row['status'] == 'passed' for row in result['checks'])
+            result['checks'].append({'name': name, 'status': 'not_run',
+                                     'reason': 'smoke only' if smoke else 'prerequisite failed'})
+    if smoke:
+        result['smoke_passed'] = all(row['status'] != 'failed' for row in result['checks'])
+    result['passed'] = not smoke and all(row['status'] == 'passed' for row in result['checks'])
     result['finished_at'] = datetime.now(timezone.utc).isoformat()
     save()
-    return 0 if result['passed'] else 1
+    return 0 if (result['smoke_passed'] if smoke else result['passed']) else 1
 
 
 def main():
@@ -240,6 +272,7 @@ def main():
     parser.add_argument('--settings', required=True, type=Path)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--smoke', action='store_true')
     args = parser.parse_args()
     if args.dry_run:
         print(json.dumps(plan(), indent=2))
@@ -253,7 +286,7 @@ def main():
     receipt = Path(os.environ['PAIOS_SNAPSHOT_RECEIPT']).resolve()
     if receipt.parent != Path(settings['evidence']).resolve():
         parser.error('Snapshot receipt must belong to the configured evidence directory')
-    return execute(settings, json.loads(args.config.read_text()), receipt)
+    return execute(settings, json.loads(args.config.read_text()), receipt, smoke=args.smoke)
 
 
 if __name__ == '__main__':

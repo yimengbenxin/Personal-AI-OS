@@ -46,6 +46,23 @@ test('explicit pause preserves forced owner reserve, survives restart and determ
   await usage.record({...base,attempt_id:'later',cost:{kind:'known',amount:1,currency:'CNY'}});
   assert.equal(usage.admission('staging','owner',false).allowed,true);db.close();
 });
+
+test('watchdog cost inspection does not resume paused work across a day boundary',async()=>{
+  const {usage,db,advance,resumed}=setup();usage.setPausePolicy('staging','owner',true);
+  await usage.record({...base,cost:{kind:'known',amount:11,currency:'CNY'}});
+  assert.equal(usage.watchdogView('staging')[0]!.known_cny,11);
+  advance(60000);assert.deepEqual(usage.watchdogView('staging'),[]);assert.equal(resumed(),0);
+  assert.equal(usage.admission('staging','owner',false).allowed,true);assert.equal(resumed(),1);db.close();
+});
+test('watchdog can report persisted spend when the original budget notice was interrupted',async()=>{
+  const {usage,db}=setup();
+  db.exec("CREATE TRIGGER interrupted_notice BEFORE INSERT ON model_budget_facts BEGIN SELECT RAISE(FAIL,'interrupted'); END");
+  await assert.rejects(usage.record({...base,cost:{kind:'known',amount:11,currency:'CNY'}}),/interrupted/);
+  db.exec('DROP TRIGGER interrupted_notice');
+  const notice=usage.watchdogNotice('staging','owner');assert.ok(notice);assert.match(notice.text,/11\.00 元/);
+  assert.deepEqual(usage.watchdogNotice('staging','owner'),notice);
+  assert.equal(usage.admission('staging','owner',false).allowed,true);db.close();
+});
 test('pause_on_limit defaults off, estimated reminders do not pause, opt-in evaluates known spend and opt-out drains queued work',async()=>{
  const {usage,db,notices,resumed}=setup();assert.equal(usage.summary('staging','owner').pause_on_limit,false);
  usage.setPausePolicy('staging','owner',true);

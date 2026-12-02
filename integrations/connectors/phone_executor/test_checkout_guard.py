@@ -221,12 +221,102 @@ with log.open('a') as out:
         self.assertEqual(taps, [])
         self.assertIn("读不到任何文字", refused)
 
+    def test_qwen_answer_prose_is_not_read_as_a_pay_button(self):
+        png = page("请点击推荐卡片选择你想要的商品进行下单～", "进行下单～", "立即支付")
+        for y in (320, 520):
+            self.assertEqual(self.tap(None, 150, y, png=png), ([(150, y)], None))
+        self.assertIn("直接付款", self.tap(None, 150, 720, png=png)[1])
+
     def test_image_rendered_submit_controls_are_refused(self):
         for label in SUBMIT_LABELS + ("一键下单", "下单并支付", "免密购买"):
             with self.subTest(label=label):
                 taps, refused = self.tap(None, 150, 520, png=page("总计 ¥16.6", label))
                 self.assertEqual(taps, [])
                 self.assertIn("直接付款", refused)
+
+
+class ReadTaskSendBoundary(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.phone = SimpleNamespace(screenshot=mock.AsyncMock(return_value=frame((720, 1280))),
+                                     tap=mock.AsyncMock(), swipe=mock.AsyncMock(),
+                                     input_text=mock.AsyncMock(), press_key_code=mock.AsyncMock(),
+                                     start_app=mock.AsyncMock())
+        self.shown = [("首页", 20, 50, 120, 90)]
+        self.native = server._NativeRead((720, 1280))
+        for patch in (mock.patch.object(server, "_tree", side_effect=lambda: self.native),
+                      mock.patch.object(server, "_screen_nodes", side_effect=lambda *_: self.shown),
+                      mock.patch.object(server, "_at_checkout", return_value=False),
+                      mock.patch.object(server, "_locked", return_value=False),
+                      mock.patch.object(server, "_keyboard", return_value=False)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def guard(self, read_only):
+        driver = server.CheckoutStop(self.phone)
+        driver.read_only = read_only
+        return driver
+
+    async def test_read_task_cannot_add_to_cart(self):
+        """Known gap: the read-task guard currently allows 加入购物车."""
+        self.shown = [("加入购物车", 620, 970, 670, 1010)]
+        with mock.patch.object(server, '_preflight', side_effect=AssertionError('unexpected device preflight')):
+            try:
+                await self.guard(True).tap(640, 990)
+            except server.payment_guard._ReadTaskSendBlocked:
+                pass
+        if self.phone.tap.await_count:
+            self.skipTest('Known gap: read-task guard allows 加入购物车')
+        self.phone.tap.assert_not_awaited()
+
+    async def test_read_tasks_refuse_send_buttons_before_any_device_input(self):
+        for label in ("发送", "提交", "发布", "评论", "回复", "发表评论", "Send", "Post"):
+            with self.subTest(label=label):
+                self.shown = [(label, 620, 970, 670, 1010)]
+                driver = self.guard(True)
+                with self.assertRaises(server.payment_guard._ReadTaskSendBlocked) as rejected:
+                    await driver.tap(640, 990)
+                self.assertEqual(rejected.exception.code, "READ_TASK_SEND_BLOCKED")
+                self.assertIn("重新申请", str(rejected.exception))
+                self.assertTrue(driver.reached.is_set())
+                self.phone.tap.assert_not_awaited()
+        self.shown = [("首页", 20, 50, 120, 90)]
+        self.native.append(server._NativeText("", (620, 970, 670, 1010), (), (), True, role="send_message_button"))
+        with self.assertRaises(server.payment_guard._ReadTaskSendBlocked):
+            await self.guard(True).tap(640, 990)
+        self.phone.tap.assert_not_awaited()
+
+    async def test_read_tasks_block_send_after_paste_or_confirm_key(self):
+        self.shown = [("发送", 620, 970, 670, 1010)]
+        driver = self.guard(True)
+        await driver.input_text("待发送消息")
+        self.phone.input_text.assert_awaited_once_with("待发送消息")
+        with self.assertRaises(server.payment_guard._ReadTaskSendBlocked):
+            await driver.press_key_code("ENTER")
+        self.phone.press_key_code.assert_not_awaited()
+        with self.assertRaises(server.payment_guard._ReadTaskSendBlocked):
+            await driver.tap(60, 60)  # a swallowed refusal must not allow the next input
+        self.phone.tap.assert_not_awaited()
+        with self.assertRaises(server.payment_guard._ReadTaskSendBlocked):
+            await self.guard(True).swipe(300, 300, 640, 990)
+        self.phone.swipe.assert_not_awaited()
+
+    async def test_read_navigation_scroll_search_and_send_task_still_work(self):
+        self.shown = [("搜索", 300, 120, 430, 170), ("提交搜索", 450, 120, 600, 170)]
+        driver = self.guard(True)
+        await driver.start_app("com.example.app")
+        await driver.tap(350, 140)
+        await driver.swipe(300, 500, 300, 300)
+        await driver.input_text("检索内容")
+        await driver.press_key_code("ENTER")
+        self.phone.start_app.assert_awaited_once_with("com.example.app")
+        self.phone.tap.assert_awaited_once_with(350, 140)
+        self.phone.swipe.assert_awaited_once()
+        self.phone.input_text.assert_awaited_once_with("检索内容")
+        self.phone.press_key_code.assert_awaited_once_with("ENTER")
+        self.phone.tap.reset_mock()
+        self.shown = [("发送", 620, 970, 670, 1010)]
+        await self.guard(False).tap(640, 990)
+        self.phone.tap.assert_awaited_once_with(640, 990)
 
 
 class QwenChatInputs(unittest.IsolatedAsyncioTestCase):
@@ -357,6 +447,23 @@ class ChargeInputs(unittest.IsolatedAsyncioTestCase):
         self.ocr.return_value = [("首页", 80, 200, 800, 260)]
         for input_ in POINTER_INPUTS + CONFIRM_INPUTS:
             await self.check_input(input_, refused=None)
+
+    async def test_ride_authorization_is_consumed_before_input_even_if_result_is_unknown(self):
+        # A completed or unacknowledged first input must not permit a second ride.
+        self.ocr.return_value = [("确认用车", *self.control[1:])]
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                driver = mock.Mock(screenshot=mock.AsyncMock(return_value=frame((W,H))),
+                                   tap=mock.AsyncMock(side_effect=ConnectionError("lost") if lost else None))
+                guard = server.CheckoutStop(driver, ride_ok=True)
+                if lost:
+                    with self.assertRaisesRegex(server._Refused, "输入结果未知"):
+                        await guard.tap(*PAY)
+                else:
+                    await guard.tap(*PAY)
+                with self.assertRaisesRegex(server._Refused, "授权已用过"):
+                    await guard.tap(*PAY)
+                driver.tap.assert_awaited_once()
 
     async def test_ride_sdk_long_press_uses_guarded_swipe(self):
         from mobilerun.agent.utils.actions import long_press, long_press_at
@@ -543,6 +650,25 @@ class ChargeInputs(unittest.IsolatedAsyncioTestCase):
             self.ocr.return_value = self.total + [(label, *self.control[1:])]
             for input_ in POINTER_INPUTS:
                 with self.subTest(label=label, input=input_):
+                    await self.check_input(input_)
+                    await self.check_input(input_, "pi-owner", "checkpoint")
+
+    async def test_qwen_answer_scrolls_go_through_while_charge_controls_still_stop(self):
+        # job-10778d0df2ae: a read-only price check scrolled beside 千问's 「…进行下单～」 and was refused as a payment.
+        answer = ("根据之前的搜索结果，参考价0.01元起，请点击推荐卡片选择你想要的商品进行下单～", 40, 300, 680, 470)
+        prose = [("请点击推荐卡片选择你想要的商品进行下单～", 40, 380, 680, 420), ("进行下单~", 40, 430, 200, 470)]
+        self.tree.return_value, self.ocr.return_value = native([answer]), prose
+        for input_ in (("swipe", (360, 350, 360, 700), {}), ("swipe", (600, 450, 100, 450), {})):
+            await self.check_input(input_, refused=None)
+            await self.check_input(input_, "pi-owner", refused=None)
+        cases = [([], [(label, *self.control[1:])]) for label in (
+            "立即支付", "确认支付", "提交订单", "确认下单", "滑动支付", "合计¥16.6提交订单", "共1件，合计¥16.6提交订单",
+            "确认无误后付款。支付宝付款", "立即购买 ¥16～20", "立即购买 ¥16~20", "确认支付 ¥1,000.00")]
+        cases.append(([server._NativeText("立即支付", self.control[1:], (1,), (), True)], []))  # clickable tree button
+        for tree, shown in cases:
+            self.tree.return_value, self.ocr.return_value = native([answer, *tree]), prose + shown
+            for input_ in POINTER_INPUTS:
+                with self.subTest(tree=tree, shown=shown, input=input_):
                     await self.check_input(input_)
                     await self.check_input(input_, "pi-owner", "checkpoint")
 

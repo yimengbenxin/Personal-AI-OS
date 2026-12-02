@@ -1,6 +1,6 @@
 import { check, digest } from '../contracts.ts';
 import type { ArchivedEvent, TimeRange } from '../contracts.ts';
-import type { StoredChunk } from '../stream-archive.ts';
+import type { StoredChunk } from '../memory/stream-entry.ts';
 export interface TrackSet {
     event_id: string;
     device_id: string;

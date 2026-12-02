@@ -69,11 +69,12 @@ final class NetworkPathMonitor: AssistantNetworkPathMonitoring,
 
     func cancel() {
         lock.lock()
-        continuation?.finish()
-        continuation = nil
+        let continuation = self.continuation
+        self.continuation = nil
         let shouldCancel = started
         started = false
         lock.unlock()
+        continuation?.finish()
         if shouldCancel {
             monitor.cancel()
         }

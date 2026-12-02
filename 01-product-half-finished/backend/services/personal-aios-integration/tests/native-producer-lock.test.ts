@@ -15,7 +15,7 @@ const repoRoot=fileURLToPath(new URL('../../../../../',import.meta.url));
 const lockDir=join(repoRoot,'integrations/hermes/personal_aios'), lockPath=join(lockDir,'producer.lock.json');
 const verifier=join(repoRoot,'integrations/hermes/verify-producer.mjs');
 interface ProducerLock {schema:string;contract:string;upstream:{repository:string;commit:string};patch:{path:string;sha256:string};
-  result_tree:string;shape_sha256:string;producer:{publisher:string;shape_schema:string};consumer:{pin:string;shape_schema:string}}
+  result_tree:string;shape_sha256:string;producer:{publisher:string};consumer:{pin:string;shape_schema:string}}
 const lock=JSON.parse(readFileSync(lockPath,'utf8')) as ProducerLock;
 const patchBytes=readFileSync(join(lockDir,lock.patch.path)), patch=patchBytes.toString('utf8');
 const consumerSchema=fileURLToPath(new URL('../src/native-run.shape.schema.json',import.meta.url));
@@ -46,7 +46,7 @@ function createdFile(path:string):string {
 }
 
 test('lock, consumer pin and consumer schema bytes are one fact',()=>{
-  assert.equal(lock.schema,'paios.hermes-producer-lock.v1');
+  assert.equal(lock.schema,'paios.hermes-producer-lock.v2');
   assert.equal(lock.contract,'hermes.run.v2');
   assert.match(lock.upstream.commit,/^[0-9a-f]{40}$/u); assert.match(lock.result_tree,/^[0-9a-f]{40}$/u);
   assert.equal(lock.shape_sha256,NATIVE_RUN_SHAPE_SHA256);
@@ -61,8 +61,6 @@ test('the archived patch is the single producer source and carries every contrac
   assert.equal(sha256(patchBytes),lock.patch.sha256);
   assert.deepEqual(readdirSync(lockDir).filter(name=>name.endsWith('.patch')),[lock.patch.path]);
   assert.deepEqual(readdirSync(join(repoRoot,'integrations/hermes')).filter(name=>name.endsWith('.patch')),[]);
-  // Shape bytes the producer publishes are byte-identical to the consumer's pinned schema.
-  assert.equal(sha256(createdFile(lock.producer.shape_schema)),lock.shape_sha256);
   const publisher=addedText(lock.producer.publisher);
   for(const literal of [`schema="${lock.contract}"`,`shape_sha256="${lock.shape_sha256}"`,'X-Hermes-Run-Contract','conversation_session_id'])
     assert.ok(publisher.includes(literal),`publisher hunk lacks ${literal}`);
@@ -70,7 +68,7 @@ test('the archived patch is the single producer source and carries every contrac
   assert.match(addedText('agent/turn_finalizer.py'),/result\["native_final_response"\] = proof/u);
   assert.doesNotMatch(publisher,/memory_receipt_source|begin_memory_effect_run|read_memory_effects/u);
   // The native producer publishes primitives; platform admission owns privacy and action grants.
-  const shape=JSON.parse(createdFile(lock.producer.shape_schema));
+  const shape=JSON.parse(readFileSync(consumerSchema,'utf8'));
   for(const field of ['run_scope','grant_toolsets','granted_toolsets','care_decision','guest_key'])
     assert.equal(Object.hasOwn(shape.$defs.run.properties,field),false,field);
   for(const path of ['gateway/run_scope.py','gateway/platforms/api_run_reporting.py','gateway/platforms/api_run_selfcheck.py','tools/personal_aios_dispatch.py'])
@@ -87,6 +85,27 @@ const verify=(...args:string[])=>{
   const run=spawnSync(process.execPath,[verifier,...args],{encoding:'utf8',timeout:600000});
   return {status:run.status,stdout:run.stdout,stderr:run.stderr};
 };
+
+test('verifier accepts a matching producer and rejects tracked drift',async t=>{
+  const parent=await mkdtemp(join(tmpdir(),'paios-producer-check-')); t.after(()=>rm(parent,{recursive:true,force:true}));
+  const producer=join(parent,'producer'), publisher=join(producer,lock.producer.publisher);
+  await mkdir(join(publisher,'..'),{recursive:true});
+  const body=`schema="${lock.contract}"\nshape_sha256="${lock.shape_sha256}"\nX-Hermes-Run-Contract\n`;
+  await writeFile(publisher,body);
+  const git=(...args:string[])=>{
+    const result=spawnSync('git',['-c','user.name=fixture','-c','user.email=fixture@example.invalid',...args],{cwd:producer,encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);return result.stdout.trim();
+  };
+  git('init','-q');git('add','.');git('commit','-qm','fixture');
+  const fixtureLock=join(parent,'producer.lock.json');
+  await writeFile(join(parent,lock.patch.path),patchBytes);
+  await writeFile(fixtureLock,JSON.stringify({...lock,result_tree:git('rev-parse','HEAD^{tree}')}));
+  const accepted=verify('--check-running',producer,'--lock',fixtureLock);
+  assert.equal(accepted.status,0,accepted.stderr);
+  await writeFile(publisher,body+'drift\n');
+  const rejected=verify('--check-running',producer,'--lock',fixtureLock);
+  assert.equal(rejected.status,1);assert.match(rejected.stderr,/RUNNING_TREE_DIRTY/u);
+});
 
 test('clean upstream pin + repo patch rebuilds the locked tree, the fixture producer and a gate-accepted checkout',{skip:rebuildSkip},async t=>{
   const parent=await mkdtemp(join(tmpdir(),'paios-producer-')); t.after(()=>rm(parent,{recursive:true,force:true}));
@@ -105,7 +124,7 @@ test('clean upstream pin + repo patch rebuilds the locked tree, the fixture prod
   assert.equal(drift.status,1); assert.match(drift.stderr,/RUNNING_TREE_DIRTY/u); assert.match(drift.stderr,/--export/u);
 });
 
-test('a tampered patch, or one without the shape producer, cannot pass as the locked producer',{skip:rebuildSkip},async t=>{
+test('a tampered patch, or one without the contract publisher, cannot pass as the locked producer',{skip:rebuildSkip},async t=>{
   const dir=await mkdtemp(join(tmpdir(),'paios-producer-tamper-')); t.after(()=>rm(dir,{recursive:true,force:true}));
   const tampered=patch.replace(`shape_sha256="${lock.shape_sha256}"`,`shape_sha256="${'0'.repeat(64)}"`);
   assert.notEqual(tampered,patch);
@@ -113,12 +132,12 @@ test('a tampered patch, or one without the shape producer, cannot pass as the lo
   const result=verify('--source',upstreamSource,'--lock',join(dir,'producer.lock.json'));
   assert.equal(result.status,1);
   for(const code of ['PATCH_SHA_MISMATCH','REBUILT_TREE_MISMATCH','PRODUCER_CONTRACT_MISSING'])assert.match(result.stderr,new RegExp(code,'u'));
-  // A self-consistent lock whose patch omits the shape producer is still refused.
-  const old=patch.split('\ndiff --git ').filter(part=>!part.includes('native-run.shape.schema.json')).join('\ndiff --git ');
+  // A self-consistent patch digest cannot hide a missing contract publisher.
+  const old=patch.split('\ndiff --git ').filter(part=>!part.startsWith(`a/${lock.producer.publisher} `)).join('\ndiff --git ');
   await writeFile(join(dir,lock.patch.path),old);
   await writeFile(join(dir,'producer.lock.json'),JSON.stringify({...lock,patch:{...lock.patch,sha256:sha256(old)}}));
   const partial=verify('--source',upstreamSource,'--lock',join(dir,'producer.lock.json'));
-  assert.equal(partial.status,1); assert.match(partial.stderr,/REBUILT_TREE_MISMATCH/u); assert.match(partial.stderr,/PRODUCER_SHAPE_MISMATCH/u);
+  assert.equal(partial.status,1); assert.match(partial.stderr,/REBUILT_TREE_MISMATCH/u); assert.match(partial.stderr,/PRODUCER_CONTRACT_MISSING/u);
 });
 
 test('image inventories accept only exact build paths, including ignored files and symlink targets',{skip:rebuildSkip},async t=>{

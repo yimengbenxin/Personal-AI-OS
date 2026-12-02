@@ -1,6 +1,7 @@
 import Foundation
 import os
 import DesktopKit
+import LocalAuthentication
 
 /// Presentation only: never expose server payloads, paths, or arbitrary error descriptions.
 @MainActor enum DesktopUserFacingError {
@@ -10,6 +11,13 @@ import DesktopKit
         if let error = error as? DesktopPairingError { return error.errorDescription! }
         if let error = error as? DesktopPairingCameraError { return error.errorDescription! }
         if let error = error as? CentralVoiceprintFailure { return code(error.code) }
+        if let error = error as? LAError {
+            switch error.code {
+            case .userCancel, .systemCancel, .appCancel: return "已取消 Touch ID，这次没有提交确认。"
+            case .biometryNotAvailable, .biometryNotEnrolled, .biometryLockout: return "Touch ID 暂不可用，请在这台 Mac 的系统设置中检查后重试。"
+            default: return "Touch ID 未通过，这次没有提交确认，请重试。"
+            }
+        }
         if let error = error as? CentralTextError {
             switch error {
             case .unavailable: return "暂时无法发送，请连接后重试。"
@@ -61,10 +69,11 @@ import DesktopKit
 
     static func code(_ code: String?) -> String {
         switch code {
-        case "VOICE_CONFIRMATION_APP_UPDATE_REQUIRED": return "这次需要验证是你本人，请更新依米后再试，或在已配对的手机上打字告诉她。"
-        case "VOICE_CONFIRMATION_BIOMETRIC_INVALID": return "没能确认是你，请更新依米后再试，或在已配对的手机上打字告诉她。"
-        case "FORMAL_VOICE_CONFIRM_INPUT_INVALID": return "当前服务还不支持这种身份确认，请升级服务后再试，或在已配对的手机上打字告诉她。"
-        case "VOICE_CONFIRMATION_EXPIRED": return "确认卡已过期，请重新说一次，或在已配对的手机上打字告诉她。"
+        case "VOICE_CONFIRMATION_APP_UPDATE_REQUIRED": return "这次需要 Touch ID 确认，请更新这台 Mac 上的依米后重试。"
+        case "VOICE_CONFIRMATION_BIOMETRIC_INVALID": return "没能确认是你，请更新这台 Mac 上的依米后重试。"
+        case "FORMAL_VOICE_CONFIRM_INPUT_INVALID": return "当前服务还不支持这种确认，请升级服务后在这台 Mac 重试。"
+        case "VOICE_CONFIRMATION_ALREADY_DECIDED": return "这项确认已处理，不用再点。"
+        case "VOICE_CONFIRMATION_EXPIRED": return "确认卡已过期，请重新发起这次操作。"
         case "VOICE_CONFIRMATION_TIMEOUT": return "还没收到确认结果，请先在对话里看看进度，再决定是否重试。"
         case "GUARD_SENSITIVE_PATH": return "这个位置受保护，请选择其他文件。"
         case "GUARD_PATH_NOT_AUTHORIZED", "GUARD_PERMISSION_REQUIRED": return "请到设置里添加这个文件夹，再试一次。"
@@ -73,7 +82,7 @@ import DesktopKit
         case "GUARD_EXISTS": return "已有同名文件，请更换名称后重试。"
         case "GUARD_TYPE_UNSUPPORTED": return "暂不支持这个文件类型，请选择其他文件。"
         case "GUARD_TOO_LARGE", "TRANSFER_TOO_LARGE", "DESKTOP_FRAME_TOO_LARGE": return "文件或内容过大，请缩小后重试。"
-        case "GUARD_CONSENT_DENIED": return "这次操作没有获得同意。需要的话请重新发起，并在手机上确认。"
+        case "GUARD_CONSENT_DENIED": return "这次操作没有获得同意。需要的话请重新发起。"
         case "GUARD_RECOVERY_REQUIRED": return "文件操作尚未恢复，请先查看活动记录并核实文件状态。"
         case "GUARD_RATE_LIMITED", "DESKTOP_BUSY": return "正在处理的事较多，请稍后再试。"
         case "DESKTOP_PAUSED": return "电脑操作已暂停，请恢复后重试。"

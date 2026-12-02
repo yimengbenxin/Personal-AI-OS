@@ -2,10 +2,12 @@
 import asyncio
 from copy import deepcopy
 import importlib
+import io
 import json
 import os
 from pathlib import Path
 import sys
+from urllib.error import HTTPError
 
 import jsonschema
 import pytest
@@ -149,6 +151,36 @@ def test_transport_exception_never_claims_failure_or_leaks_private_details():
     assert 'private transport' not in json.dumps(result)
 
 
+@pytest.mark.parametrize('tool,code,http,state', [
+    ('read_deck', 'MEETING_SESSION_NOT_FOUND', 404, 'failed'),
+    ('read_deck', 'MEETING_SESSION_ENDED', 409, 'failed'),
+    ('read_deck', 'MEETING_CONNECTION_REQUIRED', 409, 'failed'),
+    ('apply_text', 'MEETING_CONNECTION_REQUIRED', 409, 'unknown'),
+])
+def test_session_refusal_does_not_hide_a_read_or_guess_a_write(tool, code, http, state):
+    class Refused:
+        def invoke(self, *_):
+            raise HTTPError('http://127.0.0.1', http, 'fixture', {}, io.BytesIO(json.dumps({'error_code': code}).encode()))
+    host = Host(); module.register(host, Refused())
+    result = host.tools[tool][0](**args(CASES[0 if tool == 'read_deck' else 3]))
+    assert result['status']['state'] == state
+    assert result['status']['reason_code'] == (code if state == 'failed' else 'MEETING_TRANSPORT_UNKNOWN')
+    assert result['next']['retry'] == ('forbidden' if state == 'failed' else 'after_check')
+    assert not result['effects']
+
+
+def test_unexpected_errors_surface_for_reads_and_leave_writes_unconfirmed():
+    class Broken:
+        def invoke(self, *_):
+            raise KeyError('missing configuration')
+    host = Host(); module.register(host, Broken())
+    with pytest.raises(KeyError):
+        host.tools['read_deck'][0](**args(CASES[0]))
+    result = host.tools['apply_text'][0](**args(CASES[3]))
+    assert result['status'] == {'state': 'unknown', 'reason_code': 'MEETING_EXECUTION_UNCONFIRMED'}
+    assert result['next']['retry'] == 'after_check'
+
+
 @pytest.mark.parametrize('backend', ['fake', 'server'])
 def test_real_shared_stdio_contract(backend):
     from mcp import ClientSession, StdioServerParameters
@@ -186,3 +218,19 @@ def test_platform_bridge_uses_loopback_context_and_receipts_without_adding_autho
     assert bridge.prepare('apply_text', arguments)['consent']['preview_items'] == ['第2页：60家店']
     assert calls[0] == {'method': 'invoke', 'tool': 'read_deck', 'args': arguments}
     assert not any(key in calls[0] for key in ['principal_id', 'grant', 'execution', 'target_device_id'])
+
+
+def test_discovery_call_without_target_stays_with_the_platform_owner_authority():
+    observed = []
+    class DiscoveryPlatform:
+        def invoke(self, tool, arguments):
+            observed.append((tool, arguments))
+            return module.failed(status={'reason_code': 'OWNER_REQUEST_REQUIRED'})
+    host = Host()
+    module.register(host, DiscoveryPlatform())
+    result = host.tools['read_deck'][0](context=CONTEXT)
+    assert observed == [('read_deck', {'context': CONTEXT})]
+    assert result['status']['reason_code'] == 'OWNER_REQUEST_REQUIRED'
+    unwired = Host()
+    module.register(unwired)
+    assert unwired.tools['read_deck'][0](context=CONTEXT)['status']['reason_code'] == 'MEETING_ADAPTER_NOT_WIRED'

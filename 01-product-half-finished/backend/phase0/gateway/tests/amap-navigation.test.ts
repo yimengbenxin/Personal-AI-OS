@@ -126,7 +126,7 @@ test('WGS-84 crosses the public port unchanged within 1 m; GCJ is confined to re
   }
 });
 
-test('place search returns at most five candidates ordered by distance when near is given', async t => {
+test('place search returns at most five candidates in the provider order even when near is given', async t => {
   const navigation = createAmapNavigation({keyFile: await keyFile(t), fetch: (async (input: URL) => {
     assert.equal(input.pathname, '/v5/place/text'); assert.equal(input.searchParams.get('keywords'), '虚构广场');
     assert.equal(input.searchParams.get('page_size'), '5');
@@ -134,7 +134,8 @@ test('place search returns at most five candidates ordered by distance when near
   }) as typeof fetch});
   const places = await navigation.search('虚构广场', destination);
   assert.equal(places.length, 5);
-  assert.deepEqual(places.map(p=>p.name), ['虚构广场南区','虚构广场地下停车场','虚构广场','虚构广场南区地下停车场','虚构广场北区']);
+  assert.deepEqual(places.map(p=>p.name), [...recorded.text.pois].reverse().map(p=>p.name));
+  assert.equal(places.some(p=>p.name==='far'), false);
 });
 
 test('the formal maneuver enum maps turn phrases before cardinal orientation', async t => {

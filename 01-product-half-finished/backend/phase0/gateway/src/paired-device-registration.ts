@@ -3,7 +3,7 @@ import { assertCanonicalLiveKitCloudProjectUrl } from './livekit-cloud-token-sig
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { createPostgresPool } from '../../../services/platform-data/src/postgres-pool.ts';
+import type { createPostgresPool } from '../../../services/platform-data/src/postgres-pool-entry.ts';
 import type { RealtimeIdentityPort } from '../../../services/realtime-core/src/ports.ts';
 import { DEVICE_SESSION_PURPOSE, PairedDeviceAuthorityError, wireGovernanceOf } from './paired-device-authority.ts';
 import type { JsonRecord } from './realtime-public-control-runtime.ts';

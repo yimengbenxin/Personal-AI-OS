@@ -1,0 +1,74 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mcd",
+  "version": "0.1.0",
+  "description": "麦当劳官方 MCP 菜单与订单查询",
+  "extensions": {
+    "ai.yimi.capability": {
+      "schema": "yimi.capability.v1",
+      "receipt_schema": 1,
+      "compat": {
+        "hermes": ">=0.22.5 <0.24",
+        "gateway_api": 1
+      },
+      "maintainer": "lead",
+      "runtime": {
+        "server": "mcd",
+        "lazy": true,
+        "idle_timeout_seconds": 900,
+        "host": "dedicated"
+      },
+      "secrets": [
+        {
+          "name": "MCD_MCP_TOKEN"
+        }
+      ],
+      "network": {
+        "egress": [
+          "mcp.mcd.cn"
+        ]
+      },
+      "scopes": [
+        "owner"
+      ],
+      "tools": {
+        "mcd_query": {
+          "retry": "forbidden",
+          "effect_by_arg": {
+            "$.operation": {
+              "describe": "observe",
+              "query-nearby-stores": "observe",
+              "delivery-query-stores": "observe",
+              "query-meals": "observe",
+              "query-meal-detail": "observe",
+              "query-store-coupons": "observe",
+              "query-promotions": "observe",
+              "calculate-price": "observe",
+              "query-order": "observe",
+              "order-list": "observe",
+              "prepare-order": "spend"
+            }
+          }
+        }
+      },
+      "staging": {
+        "fake": {
+          "command": "python3",
+          "args": [
+            "fake/server.py"
+          ]
+        }
+      },
+      "tests": {
+        "contract": "tests/contract.yaml"
+      },
+      "provenance": {
+        "source_commit": "8906997cf",
+        "workshop_run": null,
+        "adapter_modules": [
+          "server/server.py"
+        ]
+      }
+    }
+  }
+}

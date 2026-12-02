@@ -9,12 +9,13 @@ final class PaymentFlowKeys: AssistantPaymentSigning {
     let key = P256.Signing.PrivateKey()
     var contexts: [LAContext?] = []
     var purposes: [String] = []
+    var roles: [AssistantPaymentKeys.Role] = []
     var registrations = 0
     var missing = false
     func publicKey(role: AssistantPaymentKeys.Role, context: LAContext?) throws -> Data { key.publicKey.x963Representation }
     func sign(_ bytes: Data, role: AssistantPaymentKeys.Role, context: LAContext?) throws -> Data {
         if missing { throw AssistantPaymentKeys.KeyError.missing }
-        contexts.append(context)
+        contexts.append(context); roles.append(role)
         purposes.append((try JSONSerialization.jsonObject(with: bytes) as? [String: Any])?["purpose"] as? String ?? "")
         return try key.signature(for: bytes).derRepresentation
     }
@@ -39,6 +40,7 @@ final class YimiPaymentFlowTests: XCTestCase {
         var presence: [String] = []
         var onPresence: ((String) -> Void)?
         var authenticated: [LAContext] = []
+        var policies: [LAPolicy] = []
         var settingsReply: [String: Any]?
         var onOutput: ((CentralTextPacket) -> Void)?
         var notDispatchedPay = false
@@ -80,7 +82,7 @@ final class YimiPaymentFlowTests: XCTestCase {
                 reply.merge(["operation": "payment_receipt", "control_id": id, "ok": true]) { _, value in value }
             }
             if failedPayReceipt, operation == "payment_decide", input["decision"] as? String == "pay" {
-                reply["ok"] = false; reply["error_code"] = "PAYMENT_TERMINAL_LOCKED"; reply["state"] = "awaiting_owner"
+                reply["ok"] = false; reply["error_code"] = "PAYMENT_TERMINAL_LOCKED"
             }
             let packet = try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: reply))
             onOutput?(packet)
@@ -117,8 +119,8 @@ final class YimiPaymentFlowTests: XCTestCase {
         var awaitingInitialSettings = true
         let model = YimiPaymentModel(appLock: YimiAppLock(defaults: defaults, notificationCenter: notificationCenter, protectedDataAvailable: true), notifications: notifications, timeout: 1,
             sender: { try await transport.send($0, $1, $2) }, presence: { transport.presence.append($0); transport.onPresence?($0) },
-            makeKeys: { _ in keys }, authenticate: { context, _ in
-                transport.authenticated.append(context)
+            makeKeys: { _ in keys }, authenticate: { context, _, policy in
+                transport.authenticated.append(context); transport.policies.append(policy)
                 if transport.holdAuthentication {
                     await withCheckedContinuation { transport.authenticationReply = $0; transport.authenticationEntered?() }
                 }
@@ -148,6 +150,35 @@ final class YimiPaymentFlowTests: XCTestCase {
         for (signed, authenticated) in zip(keys.contexts, transport.authenticated) { XCTAssertTrue(signed === authenticated) }
         XCTAssertEqual(keys.registrations, 0)
     }
+    func testApprovalContinuesAfterSameDeviceReconnectsDuringAuthentication() async throws {
+        let (model, transport, _) = try await fixture()
+        let approval = try XCTUnwrap(model.approvals.first)
+        let entered = expectation(description: "authentication started")
+        transport.holdAuthentication = true; transport.authenticationEntered = { entered.fulfill() }
+        let pending = Task { await model.approve(approval, allow: true) }
+        await fulfillment(of: [entered], timeout: 1)
+        let reconnected = expectation(description: "payment settings restored")
+        let onOutput = transport.onOutput
+        transport.onOutput = { packet in
+            onOutput?(packet)
+            if (try? packet.fields.value("operation", as: String.self)) == "payment_settings" { reconnected.fulfill() }
+        }
+        model.receive(.detached)
+        model.receive(.attached(CentralTransportBinding(sessionID: "session-1", deviceID: "phone-fixture", connectionEpoch: "epoch-2", expectedGatewayIdentity: "gateway", maxPacketBytes: 12288)))
+        await fulfillment(of: [reconnected], timeout: 1)
+        transport.authenticationReply?.resume(); transport.authenticationReply = nil
+        await pending.value
+        XCTAssertEqual(transport.requests.filter { $0["operation"] as? String == "payment_approval_decide" }.count, 1)
+        XCTAssertEqual(transport.authenticated.count, 1)
+    }
+    func testDisablingLocksStillRequiresBiometricAuthentication() async throws {
+        let (model, transport, _) = try await fixture()
+        await model.change(["kind": "phone_lock", "enabled": false])
+        await model.change(["kind": "glasses_lock", "device_id": "glasses-fixture", "enabled": false])
+        XCTAssertEqual(transport.authenticated.count, 2)
+        XCTAssertEqual(transport.requests.filter { $0["operation"] as? String == "payment_settings_set" }.count, 2)
+    }
+
     func testI7CancelOffDisputeAndDenyNeverAuthenticateOrSign() async throws {
         let (model, transport, keys) = try await fixture(locked: true)
         await model.change(["kind": "voice", "enabled": false])
@@ -172,17 +203,24 @@ final class YimiPaymentFlowTests: XCTestCase {
         XCTAssertTrue(keys.contexts.isEmpty)
         XCTAssertEqual(transport.requests.filter { $0["decision"] as? String == "deny" }.count, 1)
     }
-    func testI3LostPayReplyDoesNotMintSecondClientAuthorizationAndI7CancelStillWorks() async throws {
+    func testI3LostPayReplyReturnsThePayButtonToTheSnapshotAndI7CancelStillWorks() async throws {
         let (model, transport, keys) = try await fixture()
         let card = try XCTUnwrap(model.cards.first)
         transport.losePayReply = true
         await model.decide(card, decision: "pay")
-        try project("payment_cards", into: model)
+        XCTAssertFalse(model.submitted.contains(card.id), "A lost reply must not hide a card the snapshot still lets the owner answer")
+        transport.losePayReply = false
         await model.decide(card, decision: "pay")
-        XCTAssertEqual(keys.purposes, ["payment_decide"])
-        XCTAssertEqual(transport.requests.filter { $0["decision"] as? String == "pay" }.count, 1)
+        XCTAssertTrue(model.submitted.contains(card.id), "An accepted decision stays submitted until the snapshot moves the card")
+        XCTAssertEqual(keys.purposes, ["payment_decide", "payment_decide"])
+        XCTAssertEqual(keys.roles, [.user, .user])
+        XCTAssertEqual(transport.policies, [.deviceOwnerAuthenticationWithBiometrics, .deviceOwnerAuthenticationWithBiometrics])
+        XCTAssertTrue(keys.contexts.first! === transport.authenticated.first!)
+        XCTAssertEqual(transport.requests.filter { $0["decision"] as? String == "pay" }.count, 2)
         await model.decide(card, decision: "cancel")
         XCTAssertEqual(transport.requests.filter { $0["decision"] as? String == "cancel" }.count, 1)
+        model.receive(.detached)
+        XCTAssertFalse(model.submitted.contains(card.id), "A detach hands the buttons back to the next snapshot")
     }
     func testI5CoveredAppCannotSignPayAndI15MissingKeyRequiresRepairWithoutRegistration() async throws {
         let (model, transport, keys) = try await fixture(locked: true)
@@ -200,6 +238,18 @@ final class YimiPaymentFlowTests: XCTestCase {
         model.receive(.detached)
         XCTAssertFalse(model.available)
         XCTAssertFalse(model.appLock.covered, "Network loss alone is not a relock event; the configured timer and authoritative lease control the cover")
+    }
+    func testFirstPaymentRegistersUserKeyWithTheSameBiometricConfirmation() async throws {
+        let (model, transport, keys) = try await fixture()
+        try project("payment_settings", into: model) { $0["keys"] = ["device": true, "user": false] }
+        await model.decide(try XCTUnwrap(model.cards.first), decision: "pay")
+        XCTAssertNil(model.error)
+        XCTAssertEqual(transport.policies, [.deviceOwnerAuthenticationWithBiometrics])
+        XCTAssertEqual(keys.purposes, ["keys_register", "payment_decide"])
+        XCTAssertTrue(keys.contexts.allSatisfy { $0 === transport.authenticated.first })
+        let operations = transport.requests.compactMap { $0["operation"] as? String }
+        XCTAssertLessThan(try XCTUnwrap(operations.firstIndex(of: "payment_keys_register")),
+                          try XCTUnwrap(operations.firstIndex(of: "payment_decide")))
     }
     func testI6FirstPhoneLockRegistersUserKeyThenSignsSettingsAndUnlockWithOneContext() async throws {
         let (model, transport, keys) = try await fixture()

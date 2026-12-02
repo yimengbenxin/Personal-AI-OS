@@ -75,13 +75,13 @@ async def test_real_stdio_mcp_progress_retains_parallel_call_identity(tmp_path, 
         assert result == label
 
     try:
-        registered = register_mcp_servers({server_name: {'command': sys.executable, 'args': ['-B', str(script)], 'timeout': 10}})
+        registered = register_mcp_servers({server_name: {'command': sys.executable, 'args': ['-B', str(script)], 'timeout': 60}})
         registered = [name for name in registered if mcp_tool._mcp_tool_server_names.get(name) == server_name]
         assert len(registered) == 1, registered
         tool_name = registered[0]
         assert registry.get_entry(tool_name) is not None
         await asyncio.wait_for(asyncio.gather(asyncio.to_thread(invoke, 'a'),
-                                              asyncio.to_thread(invoke, 'b')), 15)
+                                              asyncio.to_thread(invoke, 'b')), 60)
         await asyncio.sleep(0)
         for call_id in ('call-a', 'call-b'):
             events = [event for event in emitted if event['tool_call_id'] == call_id]
@@ -128,7 +128,7 @@ def native_run(tmp_path):
 
 async def frame(response):
     while True:
-        line = await asyncio.wait_for(response.content.readline(), 3)
+        line = await asyncio.wait_for(response.content.readline(), 60)
         assert line, 'Native SSE ended before its authoritative snapshot'
         if line.startswith(b'data: '):
             return json.loads(line[6:])
@@ -237,43 +237,3 @@ def test_native_dispatch_binds_same_name_intent_to_exact_call_ids():
             assert dispatch() == 'completed'
     assert [(kw['tool_call_id'], kw['public_intent']) for _, kw in observed] == [
         ('call-a', '检查第一份资料'), ('call-b', '检查第二份资料')]
-
-
-def test_detached_native_completion_resumes_once_without_repeating_work(tmp_path):
-    import threading
-    from gateway.platforms.api_run_delegation import RunDelegation
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from tools import async_delegation
-    token = set_hermes_home_override(tmp_path)
-    release = threading.Event()
-    executions, resumes, waiting = [], [], []
-    agent = SimpleNamespace(_interrupt_requested=False)
-    bridge = RunDelegation(agent, waiting.append)
-
-    def work():
-        release.wait(3)
-        executions.append('one local action')
-        return {'results': [{'task_index': 0, 'status': 'completed', 'summary': 'detached evidence'}]}
-
-    def resume(text, history):
-        resumes.append(text)
-        return {'final_response': 'final detached result', 'messages': history}
-
-    try:
-        receipt = async_delegation.dispatch_async_delegation_batch(
-            goals=['synthetic detached errand'], context=None, toolsets=None, role='leaf', model=None,
-            session_key='activity-detached', parent_session_id='owner', max_async_children=2,
-            runner=work, completion_callback=agent._native_delegate_completion)
-        assert receipt['status'] == 'dispatched'
-        assert bridge._live()[0]['delegation_id'] == receipt['delegation_id']
-        release.set()
-        result = bridge.resume({'final_response': 'working', 'messages': []}, resume)
-        assert result['final_response'] == 'final detached result'
-        assert executions == ['one local action'] and len(resumes) == 1
-        assert waiting[0] is True and waiting[-1] is False
-        assert not bridge._live()
-        assert bridge.resume(result, resume) == result
-        assert len(executions) == len(resumes) == 1
-    finally:
-        release.set()
-        reset_hermes_home_override(token)

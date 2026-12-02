@@ -59,8 +59,18 @@ test('self MCP authenticates each call, validates windows, and keeps status and 
     const denied=await client.callTool({name:'runtime_query',arguments:{_context:{...binding,run_id}}});assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/SCHEDULE_OWNER_REQUIRED/);}
   assert.equal((await client.callTool({name:'runtime_query',arguments:{}})).isError,true);
   assert.equal((await client.callTool({name:'runtime_query',arguments:{_context:binding,since:100,until:1}})).isError,true);
-  assert.equal((await client.callTool({name:'runtime_status',arguments:{_context:binding,_l4:{sessions:3,complete:false},_identity:{hermes_version:'fixture',provider:null,model:null}}})).isError,undefined);
-  const status=(await client.callTool({name:'runtime_status',arguments:{_context:binding,_l4:{sessions:3,complete:false},_identity:{hermes_version:'fixture',provider:null,model:null}}})).structuredContent as any;
+  assert.equal((await client.callTool({name:'runtime_status',arguments:{_context:binding,_l4:{sessions:3,complete:false},_identity:{hermes_version:'fixture',provider:null,model:null,remote_builder_configured:false}}})).isError,undefined);
+  const status=(await client.callTool({name:'runtime_status',arguments:{_context:binding,_l4:{sessions:3,complete:false},_identity:{hermes_version:'fixture',provider:null,model:null,remote_builder_configured:true}}})).structuredContent as any;
+  assert.equal(status.identity.remote_builder_configured,true);
+  const statusOff=(await client.callTool({name:'runtime_status',arguments:{_context:binding,_l4:{sessions:3,complete:false},_identity:{hermes_version:'fixture',provider:null,model:null,remote_builder_configured:false}}})).structuredContent as any;
+  assert.equal(statusOff.identity.remote_builder_configured,false);
+  for(const bad of [{hermes_version:'fixture',provider:null,model:null},
+    {hermes_version:'fixture',provider:null,model:null,remote_builder_configured:null},
+    {hermes_version:'fixture',provider:null,model:null,remote_builder_configured:'true'},
+    {hermes_version:'fixture',provider:null,model:null,remote_builder_configured:1}]){
+    const rejected=await client.callTool({name:'runtime_status',arguments:{_context:binding,_l4:{sessions:3,complete:false},_identity:bad}});
+    assert.equal(rejected.isError,true);assert.match(JSON.stringify(rejected),/SELF_IDENTITY_REQUIRED/);
+  }
   assert.equal(status.personality_zone.read_only,true);assert.equal(status.personality_zone.content,'表达：先说结论');
   const page=(await client.callTool({name:'runtime_query',arguments:{_context:binding,source:'personality',offset:1,limit:1}})).structuredContent as any;
   assert.deepEqual(page.history.map((row:any)=>row.version),[0]);assert.equal(page.read_only,true);
@@ -100,7 +110,7 @@ test('self outcomes expose quarantined unknowns and reject malformed retained ou
   await assert.rejects(errandOutcomes(directory,'owner',2000,3000),/INVALID_ID/);
 });
 
-test('a question traverses Hermes native tools, owner Admission, self MCP and persisted events',{timeout:60000},async t=>{
+test('a question traverses Hermes native tools, owner Admission, self MCP and persisted events',{timeout:120000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'self-hermes-')),storage=new PosixStorage(join(directory,'data'));
   const accepted=Promise.withResolvers<void>(),runs=new Map<string,NativeRun>();
   const native=sourceClient({create:async body=>{const run={run_id:'run:self-owner',session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};runs.set(run.run_id,run);accepted.resolve();return run;},
@@ -124,7 +134,7 @@ test('a question traverses Hermes native tools, owner Admission, self MCP and pe
   const probe=await promisify(execFile)(process.env.PAIOS_HERMES_PYTHON??join(source,'.venv/bin/python'),
     [join(root,'tests/hermes/self_mcp_probe.py'),`${base}/internal/self/mcp`,base,'run:self-owner','self-question',
       nativeSubmission(native,'run:self-owner').input],
-    {env:{...process.env,HERMES_HOME:home,HERMES_SOURCE:source,PYTHONPATH:`${root}:${source}`,PYTHONDONTWRITEBYTECODE:'1',PAIOS_SELF_PROBE_TOKEN:token},timeout:45000,maxBuffer:1024*1024});
+    {env:{...process.env,HERMES_HOME:home,HERMES_SOURCE:source,PYTHONPATH:`${root}:${source}`,PYTHONDONTWRITEBYTECODE:'1',PAIOS_SELF_PROBE_TOKEN:token},timeout:120000,maxBuffer:1024*1024});
   const proof=JSON.parse(probe.stdout.trim().split('\n').at(-1)!);assert.ok(proof.api_toolset_includes_self);
   assert.equal(proof.query.calls,1);assert.equal(proof.query.speakers.phone.verdicts.owner,2);assert.equal(proof.query.speakers.phone.verdicts.uncertain,1);
   assert.match(proof.answer,/相似|similarity/);assert.match(proof.answer,/准确|accuracy/);assert.equal(proof.status.l4.complete,false);

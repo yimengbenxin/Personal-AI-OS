@@ -19,7 +19,7 @@ export interface L3Assertion {
 export type AssertionInput = Omit<L3Assertion, 'version' | 'previous_version' | 'created_at' | 'effective_at' | 'authorizing_context_ref'>;
 export interface L3Command {command_id: string; payload_sha256: string; operation: 'create' | 'correct' | 'review' | 'delete' | 'retract' | 'deny'; expected_version: number; assertion: AssertionInput; evidence_refs: EvidenceRef[]; }
 export interface TrustedL3Context {principal_id: string; run_id: string; context_ref: string; authenticated: boolean; authorize(command: L3Command): Promise<boolean>; evidenceAvailable(ref: EvidenceRef): Promise<boolean>; }
-export interface L3Receipt {receipt_ref: string; command_id: string; payload_sha256: string; status: 'committed'; assertion_id: string; version: number; previous_version: number | null; authority_watermark: string; committed_at: string; invalidated: string[]; }
+export interface L3Receipt {receipt_ref: string; command_id: string; payload_sha256: string; status: 'committed'; assertion_id: string; version: number; previous_version: number | null; authority_watermark: string; committed_at: string; invalidated: string[]; forget_result?: ForgetReceipt; }
 // Inspection is current metadata, not history retrieval or evidence availability validation.
 export interface L3InvalidationCause {
   reason: string; command_id: string; receipt: L3Receipt | null;
@@ -84,7 +84,7 @@ export function validateCommand(c: L3Command, principal: string): void {
 /** Explicit trusted host contract, not an ordinary delete or model tool argument. */
 export interface ForgetRequest {
  command_id:string; payload_sha256:string; principal_id:string; assertion_id:string;
- expected_version:number; scope:'l3_live_payloads_all_versions'; retention:'audit_metadata';
+ expected_version:number; scope:'l3_live_payloads_all_versions'; retention:'audit_metadata'; evidence_ref?:EvidenceRef;
 }
 export interface TrustedForgetContext {
  authenticated:boolean; principal_id:string; run_id:string; context_ref:string;

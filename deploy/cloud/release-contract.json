@@ -1,6 +1,10 @@
 {
-  "schema": "paios.release-contract.v1",
+  "schema": "paios.release-contract.v2",
+  "generation": 0,
+  "boundaries": [],
   "forward_only": true,
+  "task_watchdog": "required",
+  "required_capability_packages": ["messaging", "phone", "wechat-mac", "meeting-assistant", "owner-mac", "ts-delivery", "yimi"],
   "coordinated_apps": {"contract_version": 5, "clients": ["iphone", "mac", "watch"]},
   "store_backup": {
     "relative_path": "central-storage/timeline/timeline.sqlite",

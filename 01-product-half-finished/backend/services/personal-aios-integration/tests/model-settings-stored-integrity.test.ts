@@ -149,7 +149,7 @@ test('projection checks read security facts only: an output change is not a viol
   owner.bootstrap({...seed,roles:[...seed.roles,build]});
   writeModelSettingsProjection(owner,projections,'owner',1,'brain',true);writeModelSettingsProjection(owner,projections,'workshop',1,'build',true);
   owner.close();
-  const file=(name:string)=>join(projections,'revisions-v2','1',name);
+  const file=(name:string)=>join(projections,'revisions-v5','1',name);
   // A later projector adds an auxiliary slot: the files written by today's code must stay valid history.
   const changed=JSON.parse(readFileSync(file('owner.json'),'utf8'));changed.config.auxiliary.future_task={enabled:false};
   const workshop=readFileSync(file('workshop.json'),'utf8');
@@ -160,7 +160,7 @@ test('projection checks read security facts only: an output change is not a viol
   changed.config.model.provider_options={azure_api_key:secret};
   rmSync(file('owner.json'));writeFileSync(file('owner.json'),JSON.stringify(changed),{mode:0o400});
   reopened=ModelSettingsAuthority.open(home,options);t.after(()=>reopened.close());
-  assert.deepEqual(reopened.read().integrity!.objects.map((item:any)=>item.object_id),['revisions-v2/1/owner.json#1']);
+  assert.deepEqual(reopened.read().integrity!.objects.map((item:any)=>item.object_id),['revisions-v5/1/owner.json#1']);
   assert.ok(!existsSync(file('owner.json')),'no marker file in an immutable directory');
   assert.equal(readFileSync(file('workshop.json'),'utf8'),workshop);
   assert.equal(reopened.read().groups.build.error,null);assert.equal(reopened.read().groups.brain.error,null);

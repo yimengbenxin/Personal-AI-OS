@@ -1,14 +1,17 @@
 """The workshop's thin adapters to platform registration and read-only discovery."""
 import json
+import re
+import time
+from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
-from pathlib import Path
 
 
 def draft_files(name, files=None):
     from hermes_constants import get_hermes_home
     from hermes_cli.config import load_config
-    from .tool_lifecycle import _files
+    from .workshop_builder import _files
     home = get_hermes_home()
     terminal = load_config()['terminal']
     if terminal['backend'] != 'yimi-workshop' or terminal['owner_out'] is not False:
@@ -34,31 +37,97 @@ def draft_files(name, files=None):
     return {'success': True, 'files_written': len(files)}
 
 
-def registry_client(provider, kwargs):
-    from .call_context import tool_context
-    context = tool_context(provider)['context']
+def search_hermes_hub(query):
+    from tools.skills_hub_search import (
+        TRUST_RANK,
+        _dedupe_by_trust,
+        create_source_router,
+        parallel_search_sources,
+    )
+    try:
+        all_results, _, timed_out_ids = parallel_search_sources(
+            create_source_router(), query=query, source_filter='hermes-index', overall_timeout=10,
+        )
+    except TimeoutError:
+        return {'error': 'discovery_timeout'}
+    except (OSError, ValueError, RuntimeError):
+        return {'error': 'discovery_unavailable'}
+    deduped = _dedupe_by_trust(all_results)
+    deduped.sort(key=lambda r: -TRUST_RANK.get(r.trust_level, 0))
+    matches = [
+        {'name': r.name, 'identifier': r.identifier, 'source': r.source,
+         'trust_level': r.trust_level, 'description': r.description}
+        for r in deduped[:10]
+    ]
+    if not matches and 'hermes-index' in timed_out_ids:
+        return {'error': 'discovery_timeout'}
+    return {'matches': matches}
 
-    def request(action, body):
-        from integrations.hermes.yimi_call_context import current_call
-        return provider._gateway_request(action, {**body, **current_call(), 'context': context}, max_bytes=4 << 20)
-    return request
+
+def search_official_mcp(query):
+    seen_words, keywords = set(), []
+    for word in re.findall(r'[A-Za-z0-9][A-Za-z0-9_.-]*', query):
+        key = word.lower()
+        if key not in seen_words:
+            seen_words.add(key)
+            keywords.append(word)
+            if len(keywords) == 3:
+                break
+    if not keywords:
+        return {'error': 'no_english_keywords'}
+    deadline = time.monotonic() + 10.0
+    seen_names, matches = set(), []
+    succeeded, timed_out = 0, False
+    for word in keywords:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        url = 'https://registry.modelcontextprotocol.io/v0.1/servers?' + urlencode(
+            {'search': word, 'version': 'latest', 'limit': 10}
+        )
+        try:
+            with urlopen(url, timeout=remaining) as response:
+                data = json.load(response)
+            servers = data['servers']
+            if not isinstance(servers, list):
+                raise ValueError('servers must be a list')
+        except TimeoutError:
+            timed_out = True
+            continue
+        except URLError as error:
+            if isinstance(error.reason, TimeoutError):
+                timed_out = True
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        succeeded += 1
+        for entry in servers:
+            server = entry.get('server') if isinstance(entry, dict) else None
+            name = server.get('name') if isinstance(server, dict) else (
+                entry.get('name') if isinstance(entry, dict) else None
+            )
+            if isinstance(name, str):
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+            matches.append(entry)
+    if not matches and timed_out:
+        return {'error': 'discovery_timeout'}
+    if succeeded == 0:
+        return {'error': 'discovery_unavailable'}
+    return {'matches': matches}
 
 
 def local_discovery(query, source=None):
-    from .workshop import local_hub
-    results = [] if source else [{'source': 'installed', 'matches': [], 'scope': 'isolated_builder'}]
-    if source in (None, 'hermes_hub'):
-        try:
-            results.append({'source': 'hermes_hub', 'matches': local_hub('search', query)})
-        except (OSError, ValueError, RuntimeError):
-            results.append({'source': 'hermes_hub', 'error': 'discovery_unavailable'})
-    # The builder's existing egress policy/proxy is the only network path.
-    if source in (None, 'official_mcp'):
-        try:
-            with urlopen('https://registry.modelcontextprotocol.io/v0.1/servers?' +
-                         urlencode({'search': query, 'limit': 10}), timeout=15) as response:
-                data = json.load(response)
-            results.append({'source': 'official_mcp', 'matches': data['servers']})
-        except (OSError, ValueError, KeyError):
-            results.append({'source': 'official_mcp', 'error': 'discovery_unavailable'})
-    return results[0].get('matches', results[0]) if source else {'results': results}
+    if source == 'hermes_hub':
+        return search_hermes_hub(query)
+    if source == 'official_mcp':
+        return search_official_mcp(query)
+    if source is not None:
+        raise ValueError('Unknown discovery source')
+    return {'results': [
+        {'source': 'installed', 'matches': [], 'scope': 'isolated_builder'},
+        {'source': 'hermes_hub', **search_hermes_hub(query)},
+        {'source': 'official_mcp', **search_official_mcp(query)},
+    ]}

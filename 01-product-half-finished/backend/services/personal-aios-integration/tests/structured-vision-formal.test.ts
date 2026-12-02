@@ -1,3 +1,4 @@
+import {waitForCondition as eventually} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
@@ -40,10 +41,6 @@ function sourceFixture(registry:FormalTerminalSources){
     resolveSource:async()=>({device_type:'glasses',channel:'rtc_typed_text',capabilities:GLASSES_CAPABILITIES,
       consent_ref:'camera-consent',route_version:'camera-route',output_modes:['text']})});
   return {input,authority};
-}
-async function eventually(predicate:()=>boolean|Promise<boolean>){
-  const deadline=Date.now()+5000;
-  while(!await predicate()){if(Date.now()>deadline)throw new Error('FORMAL_CAMERA_TEST_TIMEOUT');await new Promise(resolve=>setTimeout(resolve,5));}
 }
 
 test('formal camera stream persists structured caption and person links; caption 502 rejects without acknowledging or publishing evidence',async t=>{
@@ -91,7 +88,7 @@ test('formal camera stream persists structured caption and person links; caption
       poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'structured-camera'})});
   const f=sourceFixture(sources),room=new Room() as any,packets:any[]=[],errors:unknown[]=[];
   Object.defineProperty(room,'isConnected',{value:true});
-  room.remoteParticipants.set('terminal',{identity:'terminal',trackPublications:new Map()});
+  room.remoteParticipants.set('terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()});
   room.localParticipant={trackPublications:new Map(),sendText:async()=>{},
     publishData:async(bytes:Uint8Array)=>{packets.push(JSON.parse(Buffer.from(bytes).toString('utf8')));}};
   bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{room.cleanupOnDisconnect();}} as unknown as LiveKitCloudParticipantPort,

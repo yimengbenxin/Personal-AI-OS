@@ -1,0 +1,60 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "didi",
+  "version": "0.3.0",
+  "description": "滴滴官方 MCP 地点、预估、行程及 App 叫车入口",
+  "extensions": {
+    "ai.yimi.capability": {
+      "schema": "yimi.capability.v1",
+      "receipt_schema": 1,
+      "compat": {
+        "hermes": ">=0.22.5 <0.24",
+        "gateway_api": 1
+      },
+      "maintainer": "lead",
+      "runtime": {
+        "server": "didi",
+        "lazy": true,
+        "idle_timeout_seconds": 900,
+        "host": "dedicated"
+      },
+      "secrets": [
+        {
+          "name": "DIDI_MCP_KEY"
+        }
+      ],
+      "network": {
+        "egress": [
+          "mcp.didichuxing.com"
+        ]
+      },
+      "scopes": [
+        "owner"
+      ],
+      "tools": {
+        "didi_query": {
+          "effect": "observe",
+          "retry": "forbidden"
+        }
+      },
+      "staging": {
+        "fake": {
+          "command": "python3",
+          "args": [
+            "fake/server.py"
+          ]
+        }
+      },
+      "tests": {
+        "contract": "tests/contract.yaml"
+      },
+      "provenance": {
+        "source_commit": "8906997cf",
+        "workshop_run": null,
+        "adapter_modules": [
+          "server/server.py"
+        ]
+      }
+    }
+  }
+}

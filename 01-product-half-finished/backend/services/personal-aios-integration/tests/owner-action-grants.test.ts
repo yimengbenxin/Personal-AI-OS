@@ -47,3 +47,19 @@ test('payment eligibility helper cannot attest paired PTT identity or grant nati
     assert.deepEqual(await ownerActionGrant(d,undefined,{payment_source:invalid}),[]);
   assert.deepEqual(await ownerActionGrant({...d,processing:{...d.processing,path_id:'local_split_media'}},undefined,{payment_source:source}),[]);
 });
+
+test('auto grants paired directed speech owner access but excludes echo and ambient speech',async()=>{
+  const speaker={identity_scope:'local_voiceprint',voiceprint:'owner_uncertain',score:0.6,speech_ms:1200,segments:1};
+  const directed=event({origin:'device_observation',media_type:'audio',user_identity:'unknown',device_type:'phone',
+    segment_basis:'wake_turn',content:{transcript:'查一下我的位置'},processing:{path_id:'local_split_media'} as ProcessedEvent['processing'],
+    speakers:[speaker]});
+  assert.equal(runScope(directed,'ask'),'owner_uncertain');
+  assert.deepEqual(await ownerActionGrant(directed,undefined,undefined,'ask'),[]);
+  assert.equal(runScope(directed,'auto'),'owner');
+  assert.deepEqual(await ownerActionGrant(directed,undefined,undefined,'auto'),grants);
+  for(const d of [{...directed,segment_basis:'speech_candidate'} as ProcessedEvent,
+    {...directed,speakers:[{...speaker,voiceprint:'assistant'}]}]){
+    assert.equal(runScope(d,'auto'),'guest');
+    assert.deepEqual(await ownerActionGrant(d,undefined,undefined,'auto'),[]);
+  }
+});

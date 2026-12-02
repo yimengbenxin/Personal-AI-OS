@@ -1,3 +1,4 @@
+import {waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -38,10 +39,9 @@ function fixture() {
     sameRef:(a,b)=>canonical(a)===canonical(b),now:()=>Date.parse(now),resolveSource:async()=>({device_type:'mac',channel:'rtc_typed_text',consent_ref:'submit-consent',route_version:route,output_modes:['text']})});
   return {input,current,authority,setRoute:(value:string)=>{route=value;},setFail:()=>{fail=true;}};
 }
-async function eventually(predicate:()=>boolean|Promise<boolean>){for(let i=0;i<200;i++){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('TEST_TIMEOUT');}
 function testRoom() {
   const callbacks=new Map<string,Set<(...args:readonly unknown[])=>void>>(),published:unknown[]=[];
-  return {isConnected:true,published,callbacks,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(event:string,callback:(...args:readonly unknown[])=>void)=>{
+  return {isConnected:true,published,callbacks,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(event:string,callback:(...args:readonly unknown[])=>void)=>{
     if(!callbacks.has(event))callbacks.set(event,new Set());callbacks.get(event)!.add(callback);},
     off:(event:string,callback:(...args:readonly unknown[])=>void)=>{callbacks.get(event)?.delete(callback);},
     emit:(event:string,...args:readonly unknown[])=>{for(const callback of [...callbacks.get(event)??[]])callback(...args);},
@@ -64,7 +64,7 @@ test('formal controls invoke original runtime authorities with real POSIX admiss
  assert.equal((await runtime.event(source,'continuity',d.processed_event_id)).admission.state,'running');
  const again=await send(request);assert.deepEqual(again,cancelled);assert.equal(creates,1);
  const reconciled=await send({...request,operation:'reconcile',control_id:'reconcile-1'});assert.equal(reconciled.receipt.run_id,run.run_id);assert.equal(creates,1);
- const other=await send({...request,processed_event_id:'unowned-D'});assert.equal(other.operation,'rejected');assert.equal(cancels,2);
+ const other=await send({...request,processed_event_id:'unowned-D'});assert.equal(other.operation,'rejected');assert.equal(cancels,1);
  await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:'reply'},args:{reply_mode:'text'}});
  run.status='completed';run.output='original immutable body';await runtime.result(source,'continuity',d.processed_event_id);const sealed=await runtime.result(source,'continuity',d.processed_event_id,{text_replay:'sealed'});assert.ok(sealed.chunks.length);
  const playback=await send({...request,operation:'cancel_playback',control_id:'playback-1',reply_epoch:sealed.result.reply_epoch});

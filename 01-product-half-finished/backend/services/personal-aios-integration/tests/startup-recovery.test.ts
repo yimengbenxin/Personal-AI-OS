@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,16 +15,13 @@ import {HermesClient,NATIVE_RUN_SHAPE_SHA256} from '../src/hermes-client.ts';
 import {StaticFixtureDeviceAuthority,PHONE_CAPABILITIES} from '../src/source-authority.ts';
 import {VoiceConfirmations} from '../src/voiceprint/confirmation.ts';
 import {canonical,digest,sha256} from '../src/contracts.ts';
+import {AdmissionHooks} from '../src/admission-hooks.ts';
 import type {Admission} from '../src/admission.ts';
 import type {FrozenCall} from '../src/capability/consent/call.ts';
 import {succeeded,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
 
 const realTimeout=globalThis.setTimeout;
 const sleep=(ms:number)=>new Promise<void>(resolve=>realTimeout(resolve,ms));
-async function until(read:()=>boolean|Promise<boolean>,timeout=10000){
-  const end=Date.now()+timeout;
-  while(!await read()){assert.ok(Date.now()<end,'recovery did not settle');await sleep(10);}
-}
 test('release order: central is healthy before Hermes, then pending admission and consent recover once across restart',
  {timeout:90000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'startup-recovery-')),storage=new PosixStorage(root);
@@ -49,6 +47,16 @@ test('release order: central is healthy before Hermes, then pending admission an
   await save('d-session-bindings',digest({principal_id:'owner',processed_event_id:pending.d.processed_event_id}),{session_id:pending.record.session_id});
   await save('admission-inputs',pending.key,{native_binding:pending.native_binding,d:pending.d,skill:'fixture'});await save('admissions',pending.key,pending.record);
   const original=await seed('consent-original','session-consent');
+  await save('admission-inputs',original.key,{native_binding:original.native_binding,d:original.d,skill:'fixture'});
+  await save('admissions',original.key,{...original.record,run_id:'original-run',state:'completed'});
+  await save('run-bindings',original.key,{run_id:'original-run',session_id:original.record.session_id,native_binding:original.native_binding});
+  const hooks=new AdmissionHooks(storage,original.native_binding.profile_home),input='fixture original input';
+  await hooks.reserve(original.key,original.record.session_id,input);
+  const parent={session_id:original.record.session_id,task_id:'fixture-parent',turn_id:'fixture-parent-turn'};
+  await hooks.event({hook:'pre_llm_call',payload:{...parent,input_sha256:sha256(input)}});
+  await hooks.event({hook:'subagent_start',payload:{parent_session_id:parent.session_id,parent_subagent_id:parent.task_id,
+    parent_turn_id:parent.turn_id,child_session_id:'fixture-child',child_subagent_id:'synthetic-task'}});
+  await hooks.event({hook:'pre_llm_call',payload:{session_id:'fixture-child',task_id:'synthetic-task',turn_id:'fixture-child-turn'}});
   const call:FrozenCall={tool_name:'mcp__messaging__send_message',task_id:'synthetic-task',package:'messaging',invocation:'interactive',
     args:{target:'fixture@example.invalid',message:'Synthetic'},idempotency_key:'synthetic-effect',check_with:'message_status',
     admission:{...original,record:{...original.record,run_id:'original-run',state:'completed'}},
@@ -58,6 +66,7 @@ test('release order: central is healthy before Hermes, then pending admission an
   const cards=new VoiceConfirmations(storage),card=await cards.openCall(call,'synthetic-request','Synthetic confirmation');
   await cards.decide(card.confirmation_id,phone,'approve');cards.close();
   let effects=0,earlyRequests=0,probes=0;
+  const firstProbe=Promise.withResolvers<void>();
   const runs=new Map<string,any>();
   const hermes=createServer((req,res)=>{
     const parts:Buffer[]=[];req.on('data',chunk=>parts.push(chunk));req.on('end',()=>{
@@ -67,6 +76,8 @@ test('release order: central is healthy before Hermes, then pending admission an
       if(path==='/v1/paios/capability/execute'){effects++;return json(to_mcp_result(succeeded()));}
       if(path==='/api/sessions'||path.endsWith('/messages'))return json({data:[]});
       if(path.endsWith('/events')){res.setHeader('Content-Type','text/event-stream');res.end();return;}
+      if(path==='/v1/runs/original-run')return json({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,
+        profile_home:'/fixture',run_id:'original-run',session_id:'session-consent',conversation_session_id:'session-consent',status:'completed',output:''});
       if(path==='/v1/runs'){
         const key=String(req.headers['idempotency-key']),body=JSON.parse(Buffer.concat(parts).toString());
         assert.ok(!runs.has(key),'a recovered admission must not be submitted twice');
@@ -80,7 +91,11 @@ test('release order: central is healthy before Hermes, then pending admission an
   const address=hermes.address();assert.ok(address&&typeof address!=='string');
   await new Promise<void>((resolve,reject)=>hermes.close(error=>error?reject(error):resolve()));
   const native=new HermesClient(`http://127.0.0.1:${address.port}`,'synthetic-native-key-abcdefghijklmnop',1000,65536,'/fixture',
-    async(input,init)=>{if(String(input).endsWith('/health/detailed'))probes++;else if(!hermes.listening)earlyRequests++;return fetch(input,init);});
+    async(input,init)=>{
+      if(String(input).endsWith('/health/detailed')){probes++;return fetch(input,init).finally(()=>firstProbe.resolve());}
+      if(!hermes.listening)earlyRequests++;
+      return fetch(input,init);
+    });
   const assemblies:ReturnType<typeof createPersonalAIOSAssembly>[]=[];
   const make=()=>{
     const a=createPersonalAIOSAssembly({storage,native,sourceAuthority:sources,skill:'fixture',max_event_bytes:65536,max_read_bytes:65536,
@@ -93,17 +108,21 @@ test('release order: central is healthy before Hermes, then pending admission an
   t.after(async()=>{for(const a of assemblies)await a.close();hermes.closeAllConnections();
     if(hermes.listening)await new Promise<void>(resolve=>hermes.close(()=>resolve()));await storage.close();await rm(root,{recursive:true,force:true});});
   const errors:unknown[]=[];t.mock.method(console,'error',(...args:unknown[])=>errors.push(args));
+  t.mock.timers.enable({apis:['setTimeout']});
   const a=make();await new Promise<void>(resolve=>a.server.listen(0,'127.0.0.1',resolve));
   const central=a.server.address();assert.ok(central&&typeof central!=='string');
-  await sleep(150);
+  await firstProbe.promise;
   assert.equal(a.server.listening,true,'recovery must never close central when Hermes is down');
   assert.equal((await fetch(`http://127.0.0.1:${central.port}/health`)).status,200);
   assert.equal(earlyRequests,0,'recovery must wait for the native readiness signal');assert.equal(probes,1);
   await new Promise<void>(resolve=>hermes.listen(address.port,'127.0.0.1',resolve));
-  await until(async()=>runs.size===2&&(await storage.list('capability-call-notifications')).length===1,75000);
+  await until(()=>{t.mock.timers.tick(60000);return probes>=2;});t.mock.timers.reset();
+  await until(async()=>runs.size===2&&(await storage.list('capability-call-notifications')).length===1);
   const notification=()=>storage.read('capability-call-notifications',card.confirmation_id).then(bytes=>JSON.parse(Buffer.from(bytes).toString()));
   await until(async()=>(await notification()).state==='admitted');
-  await until(async()=>(await storage.list('run-bindings')).length===2);assert.equal(effects,1);
+  await until(async()=>(await storage.list('run-bindings')).length===3);assert.equal(effects,1);
+  const result=JSON.parse(Buffer.from(await storage.read('capability-call-results',card.confirmation_id)).toString());
+  assert.equal(result.status.state,'succeeded');
   await a.close();const restarted=make();await new Promise<void>(resolve=>restarted.server.listen(0,'127.0.0.1',resolve));
   await until(()=>probes>=3);await sleep(100);
   assert.equal(restarted.server.listening,true);assert.equal(runs.size,2);assert.equal(effects,1);
@@ -140,5 +159,29 @@ test('a call that opens while native readiness is awaited defers durable recover
   await new Promise<void>(resolve=>a.server.listen(0,'127.0.0.1',resolve));
   await asked.promise;busy=true;ready.resolve(true);await sleep(50);
   assert.equal(admissions.mock.callCount()+activities.mock.callCount(),0);
+  assert.ok(paused.some(args=>args[0]==='L5_TIERING_PAUSED'&&args[1]==='realtime_busy'));
+});
+
+test('realtime_busy pauses L5 tiering and heavy recovery scans while reconcileDelegations still runs',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'startup-call-deleg-')),storage=new PosixStorage(root);
+  const archive=new RawArchive(storage,8192);
+  const native=new HermesClient('http://127.0.0.1:1','synthetic-native-key-abcdefghijklmnop',100,8192);
+  const a=createPersonalAIOSAssembly({storage,archive,realtime_busy:()=>true,native,archive_tiering:{hot_days:2},
+    admission:{max_pending_events:1,max_pending_bytes:8192,max_event_age_ms:1000,poll_interval_ms:50,native_idempotency_retention_ms:1000,policy_version:'call-busy'},
+    skill:'fixture',max_event_bytes:8192,max_read_bytes:8192,http:{internal_token:'synthetic-internal-key-abcdefghijklmnop',max_request_bytes:8192,request_timeout_ms:1000}});
+  const paused:unknown[][]=[],delegationsDone=Promise.withResolvers<void>();
+  t.mock.method(a.runtime,'wireCapabilities',async()=>{});
+  t.mock.method(native,'ready',async()=>true);
+  const runtime=a.runtime as unknown as {admission:{recover():Promise<void>}};
+  const admissions=t.mock.method(runtime.admission,'recover',async()=>{});
+  const activities=t.mock.method(a.runtime,'reconcileActivities',async()=>{});
+  const maintenance=t.mock.method(archive,'maintenance',async()=>({migrated:0,evicted:0,remaining:0}) as never);
+  const delegations=t.mock.method(a.runtime,'reconcileDelegations',async()=>{delegationsDone.resolve();});
+  t.mock.method(console,'info',(...args:unknown[])=>{paused.push(args);});t.mock.method(console,'error',()=>{});
+  t.after(async()=>{await a.close();await storage.close();await rm(root,{recursive:true,force:true});});
+  await new Promise<void>(resolve=>a.server.listen(0,'127.0.0.1',resolve));
+  await delegationsDone.promise;await sleep(50);
+  assert.equal(delegations.mock.callCount(),1);
+  assert.equal(admissions.mock.callCount()+activities.mock.callCount()+maintenance.mock.callCount(),0);
   assert.ok(paused.some(args=>args[0]==='L5_TIERING_PAUSED'&&args[1]==='realtime_busy'));
 });

@@ -1,6 +1,6 @@
 import {canonical,check,digest} from '../../contracts.ts';
-import type {StoragePort} from '../../storage.ts';
-import type {ScopeGrant,ScopeRunBinding,ScopeSession} from '../../../../../../../capability/contracts/scope-grant.ts';
+import type {StoragePort} from '../../memory/storage-entry.ts';
+import type {ScopeGrant,ScopeRunBinding,ScopeSession} from '../../../../../../../capability/sdk/ts/receipt.ts';
 
 /** Consent's existing StoragePort owns these records; this is not another database or ledger. */
 export class ScopeStore {

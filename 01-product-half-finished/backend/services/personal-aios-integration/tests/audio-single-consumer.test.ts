@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {sourceClient} from './native-source-fixture.ts';
 import {materialized} from './stream-materialized-fixture.ts';
 import assert from 'node:assert/strict';
@@ -83,7 +84,6 @@ async function fixture(t:test.TestContext,options:{consumer?:AudioRoute['consume
   {...event,time_range:window,clock_maps:[maps[0]!],...(revision?{revision}: {})});
  return {...f,runtime,device,native,append,process,errors,policy:(value:AudioRoute)=>{policy=value;},analyses:()=>analyses,vadCalls:()=>vadCalls,opens:()=>opens,creates:()=>creates};
 }
-async function until(run:()=>boolean){for(let i=0;i<100;i++){if(run())return;await new Promise(r=>setTimeout(r,5));}assert.fail('did not settle');}
 test('one finite consumer pins original D across cumulative revisions and duplicate native admission',async t=>{
  const f=await fixture(t);const first=await f.append();const a=await f.process(first.event);await until(()=>f.creates()===1);
  const next=await f.append(1);const b=await f.process(next.event,'later-op');
@@ -152,6 +152,7 @@ test('conflicting source bytes on the same authorized capture interval reject be
 test('parallel callers share immutable ownership; loser is unknown until original result is durable',async t=>{
  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
  const f=await fixture(t,{worker:{analyze:async(request,signal)=>{entered.resolve();await release.promise;return defaultWorker.analyze(request,signal);}}});
+ t.mock.timers.enable({apis:['setTimeout']});
  const a=await f.append();const first=f.process(a.event,'first');await entered.promise;
  await assert.rejects(f.process(a.event,'second'),/AUDIO_CONSUMER_ACCEPTANCE_UNKNOWN/);release.resolve();const result=await first;
  const replay=await f.process(a.event,'third');assert.deepEqual(replay.processed_events,result.processed_events);assert.equal(f.analyses(),1);

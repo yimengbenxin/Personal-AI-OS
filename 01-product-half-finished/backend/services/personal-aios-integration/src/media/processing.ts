@@ -1,10 +1,10 @@
 import type {SpeechPurpose} from './speech-purpose.ts';
-import {publishRawRecord} from '../stream-archive.ts';
+import {publishRawRecord} from '../memory/stream-entry.ts';
 import type {VoiceprintChannel} from '../voiceprint/contracts.ts';
-import {canonical, check, checkLocation, ContractError, digest, directedVoice, principalAttribution, sha256, utc, validateProcessed, voiceEvidence} from '../contracts.ts';
+import {canonical, check, checkLocation, ContractError, digest, principalAttribution, sha256, utc, validateProcessed, voiceEvidence} from '../contracts.ts';
 import type {CaptureLocation, Json, MediaSegment, ProcessedEvent, TimeRange, AudioReuseEvidence} from '../contracts.ts';
 import type {MediaView} from './align.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import {selectPcmView, selectedAudioTimeline} from './sample-timeline.ts';
 import {finalizeSampleTranscription} from './sample-results.ts';
 import type {SampleAudioResult} from './sample-results.ts';
@@ -426,30 +426,6 @@ export class MediaProcessor {
       intent_class:'explicit_request',reply_hint:'respond',
       processing:{...structuredClone(original.processing),reused_audio:reuse,path_id:'ambient_wake_request',completed_at:completedAt}};
     return replay(await this.publishFinalized(output,signal));
-  }
-  /** A server owner setting changes request authority, while its captured audio and speaker evidence stay intact. */
-  async overrideRequest(original:ProcessedEvent):Promise<ProcessedEvent> {
-    validateProcessed(original);
-    check(directedVoice(original)&&original.content.owner_override===undefined,'MEDIA_REQUEST_SOURCE_INVALID',409);
-    const sourceKey=digest([original.raw_ref,original.segment_id,original.revision]);
-    const stored=JSON.parse(Buffer.from(await this.storage.read('processed-media',sourceKey)).toString()) as ProcessedEvent;
-    check(digest(stored)===digest(original),'MEDIA_REQUEST_SOURCE_INVALID',409);
-    const input=JSON.parse(Buffer.from(await this.storage.read('processed-media-inputs',sourceKey)).toString()) as MediaInputRecord;
-    const reused_audio=original.processing.reused_audio??{schema:'paios.media.audio-reuse.v1' as const,raw_ref:original.raw_ref,
-      segment_id:original.segment_id!,revision:original.revision,processed_event_id:original.processed_event_id,
-      processed_sha256:digest(original),input_sha256:digest(input)};
-    check(input.selected_views,'MEDIA_AUDIO_REUSE_INPUT_MISMATCH',409);
-    await readReusedAudio(this.storage,reused_audio,original,input.selected_views);
-    const revision=original.revision+1,key=digest([original.raw_ref,original.segment_id,revision]);
-    const record={...input,reused_audio,revision,replaces:original.processed_event_id,
-      selected_input_sha256:digest({input_contract:input.input_contract,views:input.selected_views})};
-    const saved=await publishRawRecord(this.storage,original.raw_ref,'processed-media-inputs',key,Buffer.from(canonical(record)));
-    check(Buffer.from(saved).toString()===canonical(record),'MEDIA_REQUEST_REVISION_CONFLICT',409);
-    return this.publishFinalized({...structuredClone(original),revision,replaces_processed_event_id:original.processed_event_id,
-      processed_event_id:`processed:${digest([original.processed_event_id,'owner_override'])}`,
-      content:{...original.content,owner_override:{authority:'owner_override',source_processed_event_id:original.processed_event_id}},
-      continuation:{...original.continuation!,relation:'revises',previous_processed_event_ids:[original.processed_event_id]},
-      processing:{...original.processing,reused_audio}});
   }
   private async publishFinalized(output:ProcessedEvent,signal?:AbortSignal):Promise<ProcessedEvent> {
     check(!signal?.aborted,'MEDIA_CANCELLED',409);

@@ -6,37 +6,28 @@ from pathlib import Path
 import pytest
 
 from integrations.hermes.personal_aios.send_recipients import (
-    message_kind, prepare_phone, prepare_wechat, wechat_name, wechat_recipient,
+    message_kind, prepare_phone, wechat_name, wechat_recipient,
 )
 from capability.packages.messaging.server.server import prepare_call
 
 ROOT = Path(__file__).parents[2]
 DIRECTORY = {'platforms': {'wechat': [{'name': '测试·联系人'}, {'name': '另一个人'}]}}
-FILE_APPROVAL = {
-    'source': {'device': 1, 'inode': '23', 'size': 3, 'sha256': 'a' * 64},
-    'snapshot': {'device': 1, 'inode': '24', 'size': 3, 'sha256': 'a' * 64},
-    'snapshot_path': '/synthetic-owned-snapshot/uuid/fixture.pdf',
-}
-
-
 @pytest.fixture
 def directory(monkeypatch):
     from gateway import channel_directory
     monkeypatch.setattr(channel_directory, 'load_directory', lambda: DIRECTORY)
+
+
+def test_revocation_resolves_the_same_contact_as_sending(directory, monkeypatch):
+    from integrations.hermes.personal_aios.capability_runtime import operation
+    from gateway import channel_directory
+    monkeypatch.setattr(channel_directory, 'load_directory', lambda: {'platforms': {'wechat': [
+        {'id': 'wxid_fixture', 'name': '测试联系人'}]}})
+    resolved = operation('resolve-send-recipient', {'recipient': 'wechat:测试联系人'})
+    assert resolved == prepare_phone({'recipient': 'wechat:测试联系人', 'task_type': 'send_message'})['consent']
     server = importlib.import_module('capability.packages.wechat-mac.server.server')
-    monkeypatch.setattr(server, 'contact_search', lambda args: None)
-    monkeypatch.setattr(server, 'execute', lambda args: {
-        'file_identity': FILE_APPROVAL, 'device_id': 'fixture_mac'})
-
-
-@pytest.mark.parametrize('reference', ['wechat:测试联系人', '测试·联系人', 'wechat: 测试 • 联系人 🌟'])
-def test_display_only_identity_matches_app_card_and_pins_the_executed_recipient(directory, reference):
-    args = {'recipient': reference, 'task_type': 'invented', 'effect': {'recipient': 'somebody-else'}, 'command': 'fixture'}
-    prepared = prepare_wechat(args)
-    assert prepared['consent']['target'] == prepared['args']['recipient'] == 'wechat:name:测试联系人'
-    assert prepared['consent']['legacy_recipients'] == ['wechat:测试·联系人', 'wechat:测试联系人']
-    assert 'task_type' not in prepared['consent']
-    assert prepared['args']['command'] == 'fixture'
+    prepared = server.prepare_call('wechat_send_text', {'recipient': '测试联系人', 'text': 'fixture', 'context': {}})
+    assert resolved['target'] == prepared['consent']['target'] == 'wechat:name:测试联系人'
 
 
 def test_channel_id_survives_renames_and_ambiguous_display_names_require_the_id():
@@ -54,17 +45,12 @@ def test_channel_id_survives_renames_and_ambiguous_display_names_require_the_id(
 def test_wechat_preparation_is_the_real_package_hook_and_kind_is_only_in_manifest(directory, tool, kind):
     server = importlib.import_module('capability.packages.wechat-mac.server.server')
     field, content = ('path', '/tmp/fixture.pdf') if tool == 'wechat_send_file' else ('text', 'fixture')
-    args = {'recipient': '测试联系人', field: content, 'context': {}, 'task_type': 'opposite-kind'}
+    injected = {'preparation_id': 'c' * 64} if tool == 'wechat_send_file' else {}
+    args = {'recipient': '测试联系人', field: content, 'context': {}, 'task_type': 'opposite-kind', **injected}
     prepared = server.prepare_call(tool, args)
-    frozen_file = {'file_identity': FILE_APPROVAL,
-                   'device_id': 'fixture_mac'} if tool == 'wechat_send_file' else {}
-    assert prepared['args'] == {**prepare_wechat(args)['args'], **frozen_file, 'chat_identity': {
-        'display_name': '测试·联系人', 'unique': False, 'source': 'directory'}}
+    assert prepared['args'] == {'recipient': '测试联系人', field: content, 'context': {}, **injected}
     assert prepared['consent']['target'] == 'wechat:name:测试联系人'
-    assert prepared['consent']['legacy_recipients'] == []
     assert prepared['consent']['summary'] == content
-    assert prepared['consent']['force_once'] is True
-    assert '唯一性未核实' in prepared['consent']['confirmation_reason']
     manifest = json.loads((ROOT / 'capability/packages/wechat-mac/plugin.json').read_text())
     assert manifest['extensions']['ai.yimi.capability']['tools'][tool]['send_consent']['kind'] == kind
 
@@ -80,6 +66,7 @@ def test_wechat_preview_obeys_platform_utf16_limit_without_changing_the_frozen_t
     text = '🌟' * 200
     prepared = server.prepare_call('wechat_send_text', {'recipient': '测试联系人', 'text': text, 'context': {}})
     assert len(prepared['consent']['summary'].encode('utf-16-le')) <= 480
+    assert prepared['consent']['confirmation_content'] == text
     assert prepared['args']['text'] == text
 
 

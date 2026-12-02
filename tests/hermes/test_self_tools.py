@@ -18,7 +18,7 @@ IDS = {"session_id": "native-session", "task_id": "native-task", "turn_id": "nat
 @pytest.fixture
 def harness(monkeypatch):
     state = SimpleNamespace(run="native-run", allowed=True, calls=[], browse=[])
-    monkeypatch.setattr(self_tools, "runtime_identity", lambda: {"hermes_version": "fixture", "provider": "configured", "model": "configured"})
+    monkeypatch.setattr(self_tools, "runtime_identity", lambda: {"hermes_version": "fixture", "provider": "configured", "model": "configured", "remote_builder_configured": False})
     monkeypatch.syspath_prepend(str(SOURCE.parents[2]))
     from integrations.hermes import yimi_call_context as yimi_gateway
     def current_call(fields=None, **_kwargs):
@@ -89,7 +89,7 @@ def test_overwrites_spoofed_claims_and_drops_history(harness):
     assert result == {"action": "modify", "args": {
         "_context": {"run_id": "native-run", "session_id": IDS["session_id"], "tool_call_id": IDS["tool_call_id"]},
         "_l4": {"sessions": 4, "complete": False},
-        "_identity": {"hermes_version": "fixture", "provider": "configured", "model": "configured"}, "_local": None}}
+        "_identity": {"hermes_version": "fixture", "provider": "configured", "model": "configured", "remote_builder_configured": False}, "_local": None}}
     assert harness.browse == [{"query": "", "limit": 10, "current_session_id": IDS["session_id"]}]
     assert "private transcript" not in json.dumps(result)
 
@@ -103,11 +103,17 @@ def test_query_clears_spoofed_l4_without_browsing(harness):
 @pytest.mark.parametrize("model", ["configured-model", {"default": "configured-model", "provider": "configured-provider", "api_key": "never return"}])
 def test_runtime_identity_reads_only_configured_model_names(monkeypatch, model):
     from hermes_cli import config
+    monkeypatch.delenv("PAIOS_BUILDER_URL", raising=False)
     monkeypatch.setattr(config, "load_config_readonly", lambda: {"model": model, "api_key": "never return"})
     identity = self_tools.runtime_identity()
     assert identity["model"] == "configured-model"
-    assert set(identity) == {"hermes_version", "provider", "model"}
+    assert identity["remote_builder_configured"] is False
+    assert set(identity) == {"hermes_version", "provider", "model", "remote_builder_configured"}
     assert "never return" not in json.dumps(identity)
+    monkeypatch.setenv("PAIOS_BUILDER_URL", "https://builder.invalid:18664")
+    configured = self_tools.runtime_identity()
+    assert configured["remote_builder_configured"] is True
+    assert "builder.invalid" not in json.dumps(configured)
 
 
 def test_unrelated_tool_is_untouched(harness):

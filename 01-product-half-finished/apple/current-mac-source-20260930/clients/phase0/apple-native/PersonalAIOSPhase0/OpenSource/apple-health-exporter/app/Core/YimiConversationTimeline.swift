@@ -54,6 +54,8 @@ struct YimiItem: Codable, Identifiable, Equatable {
     var sourceClass: String? = nil
     /// Server call-end duration in milliseconds; absent on transcript lines and old caches.
     var callDuration: Int? = nil
+    var callMedia: String? = nil
+    var activeMicrophoneMode: String? = nil
 
     var processedEventID: String? {
         if let submissionProcessedID { return submissionProcessedID }
@@ -70,6 +72,22 @@ struct YimiItem: Codable, Identifiable, Equatable {
         let event = submissionEventID ?? (id.hasPrefix("me-") ? String(id.dropFirst(3)) : "")
         return consumer?.submissionProcessedID(eventID: event)
     }
+
+    /// A reply is final once the server timeline holds it or the consumer's final presentation is for its processed event.
+    func isFinalReply(consumer: AssistantCentralTextConsumer?) -> Bool {
+        if seq != nil { return true }
+        guard let presentation = consumer?.presentation, presentation.isFinal, let processed = processedEventID else { return false }
+        return (try? presentation.packet.fields.value("processed_event_id", as: String.self)) == processed
+    }
+
+    /// The live reply writes this row only until the server timeline holds it (seq); then the server's own, possibly split, text stands.
+    mutating func followLiveReply(text: String, privacy: AssistantReplyPrivacy?) {
+        guard seq == nil else { return }
+        self.text = text; self.privacy = privacy ?? self.privacy
+    }
+
+    /// The row shows the final reply `display`: its live text, or the server's first part once the timeline holds it.
+    func showsFinalReply(_ display: String) -> Bool { seq != nil || text == display }
 
     var isVoiceInput: Bool { via == "ptt" || via == "ambient" || via == "call" }
 
@@ -170,11 +188,17 @@ struct YimiCallSection: Identifiable, Equatable {
         let seconds = milliseconds / 1000
         return "\(seconds / 60) 分 " + String(format: "%02d 秒", seconds % 60)
     }
+    func title(live: Bool) -> String {
+        if live { return "通话中" }
+        if resumed { return "通话继续" }
+        let media = members.compactMap(\.callMedia) + [record?.callMedia, end?.callMedia].compactMap { $0 }
+        return media.contains("video") ? "视频通话" : media.contains("voice") ? "语音通话" : "通话"
+    }
     func accessibilityLabel(localDevice: String, live: Bool) -> String {
         let calendar = Calendar.current
         let time = String(format: "%d点%02d分", calendar.component(.hour, from: date), calendar.component(.minute, from: date))
         let duration = end.map { Self.durationLabel($0.callDuration!) + "，" } ?? ""
-        return "\(live ? "通话中" : resumed ? "通话继续" : "语音通话")，\(deviceName(localDevice: localDevice))，\(time)，\(duration)\(lines.count)句"
+        return "\(title(live: live))，\(deviceName(localDevice: localDevice))，\(time)，\(duration)\(lines.count)句"
     }
 }
 
@@ -521,11 +545,13 @@ struct YimiConversationTimeline {
             record.callID = callID
             record.via = call.isAmbient ? "ambient" : "call"
             record.ownerIdentity = ownerIdentity
+            record.activeMicrophoneMode = call.activeMicrophoneMode ?? record.activeMicrophoneMode
             if !call.isActive, record.endedAt == nil { record.endedAt = date }
             upsert(record)
         } else if call.isActive || !lines.isEmpty {
             upsert(YimiItem(id: id, kind: .call, text: "", date: date, endedAt: call.isActive ? nil : date,
-                via: call.isAmbient ? "ambient" : "call", callID: callID, ownerIdentity: ownerIdentity))
+                via: call.isAmbient ? "ambient" : "call", callID: callID, ownerIdentity: ownerIdentity,
+                activeMicrophoneMode: call.activeMicrophoneMode))
         }
         let via = call.isAmbient ? "ambient" : "call"
         for line in lines {
@@ -553,7 +579,7 @@ struct YimiConversationTimeline {
     }
 
     /// Server admission settles both typed and spoken rows, including a queued row merged into shared history.
-    @discardableResult mutating func settleTypedSends(_ consumer: AssistantCentralTextConsumer) -> Bool {
+    @discardableResult mutating func settleTypedSends(_ consumer: AssistantCentralTextConsumer, excluding outbox: Set<String> = []) -> Bool {
         let before = revision
         for id in unsettled {
             let item = item(id: id)!
@@ -561,6 +587,7 @@ struct YimiConversationTimeline {
             guard item.via == nil || item.via == "text" || item.submissionEventID != nil else { continue }
             var settled = item
             let event = item.submissionEventID ?? String(item.id.dropFirst("me-".count))
+            if outbox.contains(event) { continue }
             if let known = consumer.submissionDelivery(eventID: event) {
                 settled.setSubmissionDelivery(known, processedID: consumer.submissionProcessedID(eventID: event))
             } else { settled.delivery = .unconfirmed }
@@ -590,8 +617,9 @@ struct YimiConversationTimeline {
 
 
 /// Whether the chat list follows its newest content. `pinned` means the owner is at the bottom: a list that only grows or
-/// resizes under them (a reply from another device, streaming text, cards, typing dots, the keyboard) keeps them there, a
-/// drag toward history or a notification anchor releases them, and scrolling that settles near the bottom pins again.
+/// resizes under them (a reply from another device, streaming text, cards, typing dots, the keyboard) keeps them there.
+/// Only the owner's own scrolling releases it, never a size change: while the finger or its momentum moves the list,
+/// nothing follows. A notification anchor also releases it. A list that rests at the bottom, untouched, pins again.
 struct YimiChatScrollState {
     struct Metrics: Equatable, Sendable {
         var top: CGFloat
@@ -601,53 +629,42 @@ struct YimiChatScrollState {
         var nearBottom: Bool { bottom <= viewport + 72 }
         var nearTop: Bool { top >= -44 }
     }
-    private let tracksHistoryGestures: Bool
     private(set) var pinned = true
     private var metrics: Metrics?
-    private var historyGesture = false
+    private var interacting = false
     private var requestedHistory = false
 
-    init(tracksHistoryGestures: Bool = false) {
-        self.tracksHistoryGestures = tracksHistoryGestures
+    /// The owner started scrolling (finger down, or a momentum it started).
+    mutating func beginInteraction() {
+        guard !interacting else { return }
+        interacting = true
+        requestedHistory = false
+        pinned = false
     }
 
-    mutating func drag(towardHistory: Bool, began: Bool) -> Bool {
-        if began { requestedHistory = false }
-        historyGesture = towardHistory
-        if towardHistory { pinned = false }
-        return takeHistoryRequest()
-    }
-
-    /// Returns whether this layout asks for one older page. Offset changes during programmatic positioning or keyboard
-    /// adjustment are not reading intent for consumers that report history gestures. Geometry-only consumers infer
-    /// reading from stable-size offset changes, including AppKit clip-view scrolling.
-    mutating func update(_ next: Metrics) -> Bool {
-        let previous = metrics
-        metrics = next
-        let resized = previous.map { abs(next.height - $0.height) > 1 || next.viewport != $0.viewport } ?? true
-        if !resized, !requestedHistory, !tracksHistoryGestures || historyGesture || !pinned { pinned = next.nearBottom }
-        return takeHistoryRequest()
-    }
-
-    mutating func endDrag() {
+    /// The owner's scrolling came to rest: at the bottom it follows again, unless this gesture asked for older history.
+    mutating func endInteraction() {
+        guard interacting else { return }
+        interacting = false
         if !requestedHistory { pinned = metrics?.nearBottom == true }
+    }
+
+    /// Returns whether this layout asks for one older page: once per gesture, when the owner's scrolling reaches the top.
+    mutating func update(_ next: Metrics) -> Bool {
+        metrics = next
+        if !interacting, !requestedHistory, next.nearBottom { pinned = true }
+        guard interacting, !requestedHistory, next.nearTop else { return false }
+        requestedHistory = true
+        return true
     }
 
     mutating func showLatest() {
         pinned = true
-        historyGesture = false
         requestedHistory = false
     }
 
     mutating func readingHistory() {
         pinned = false
-        historyGesture = false
-    }
-
-    private mutating func takeHistoryRequest() -> Bool {
-        guard historyGesture, !requestedHistory, metrics?.nearTop == true else { return false }
-        requestedHistory = true
-        return true
     }
 }
 
@@ -657,7 +674,13 @@ struct YimiChatScrollState {
 struct YimiChatWindow: Equatable {
     static let tail = 150
     static let step = 100
-    private(set) var limit = tail
+    private let firstSize: Int
+    private let step: Int
+    private(set) var limit: Int
+
+    init(recentRows: Int = YimiChatWindow.tail, olderStep: Int = YimiChatWindow.step) {
+        firstSize = recentRows; step = olderStep; limit = recentRows
+    }
 
     func rows(_ items: [YimiItem]) -> [YimiItem] { Array(items.suffix(limit)) }
     func hides(_ loaded: Int) -> Bool { loaded > limit }
@@ -666,9 +689,11 @@ struct YimiChatWindow: Equatable {
     /// (and the widened window has room for the page that arrives).
     mutating func older(loaded: Int) -> Bool {
         let allShown = !hides(loaded)
-        limit += Self.step
+        limit += step
         return allShown
     }
+
+    mutating func showLatest() { limit = firstSize }
 }
 
 /// How much of one message a chat surface lays out. SwiftUI measures and draws a Text whole, on the main thread, several

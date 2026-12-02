@@ -21,8 +21,8 @@ import type {
 import type {
   CredentialFencePort,
   CredentialFenceTuple,
-} from "../../../services/platform-data/src/realtime-credential-fence.ts";
-import type { RealtimeMediaStopIntent } from "../../../services/platform-data/src/realtime-external-effect-coordinator.ts";
+} from "../../../services/platform-data/src/realtime-credential-fence-entry.ts";
+import type { RealtimeMediaStopIntent } from "../../../services/platform-data/src/realtime-external-effect-entry.ts";
 import type {
   LiveKitCloudParticipantBinding,
   LiveKitCloudParticipantPort,

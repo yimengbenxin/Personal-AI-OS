@@ -56,7 +56,7 @@ async function voiceFixture(t:test.TestContext,options:{failFirst?:boolean;block
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output,sourceAuthority:f.authority,skill:'fixed',max_read_bytes:8192});
   const listeners=new Map<string,(...args:readonly unknown[])=>void>(),packets:any[]=[],streams:{options:any;bytes:Buffer[];closed:boolean}[]=[],errors:unknown[]=[];
   let disconnected=false;
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(event:string,fn:(...args:readonly unknown[])=>void)=>listeners.set(event,fn),off:(event:string)=>listeners.delete(event),localParticipant:{
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(event:string,fn:(...args:readonly unknown[])=>void)=>listeners.set(event,fn),off:(event:string)=>listeners.delete(event),localParticipant:{
     sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array)=>{packets.push(JSON.parse(Buffer.from(bytes).toString()));},
     streamBytes:async(args:any)=>{const stream={options:args,bytes:[] as Buffer[],closed:false};streams.push(stream);return {
       write:async(bytes:Uint8Array)=>{if(options.blocked)await written.promise;if(disconnected)throw new Error('FFI_DISCONNECTED');stream.bytes.push(Buffer.from(bytes));},

@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {AudioSource,dispose} from '@livekit/rtc-node';
@@ -50,11 +51,11 @@ test('skip ends the thinking clip on the same track: a 40 ms fade once it starte
   t.mock.method(AudioSource.prototype,'captureFrame',()=>new Promise<void>(resolve=>gates.push(resolve)));
   const output=createCallPlayout({localParticipant:{publishTrack:async()=>{published++;return {sid:'hum',waitForSubscription:async()=>{}};},unpublishTrack:async()=>{}}},
     'skip',()=>{},error=>assert.fail(String(error)),undefined,pcm=>archived.push(...pcm));
-  const pump=async(samples:number)=>{while(archived.length<samples){if(gates.length)gates.shift()!();await new Promise(setImmediate);}};
+  const pump=async(samples:number)=>{await waitForCondition(()=>{if(archived.length>=samples)return true;if(gates.length)gates.shift()!();return false;});};
   try{
     await output.open();assert.equal(output.skip!(),0,'nothing to skip');
     output.push(new Int16Array(4800).fill(1000),undefined,true);
-    await pump(960);while(!gates.length)await new Promise(setImmediate);
+    await pump(960);await waitForCondition(()=>gates.length>0);
     assert.equal(output.skip!(),4800-1440-SKIP_FADE_SAMPLES,'two frames played and one queued; the rest after the fade never plays');
     assert.equal(output.skip!(),0,'a clip is skipped once');
     output.push(new Int16Array(480).fill(7));await pump(1440+SKIP_FADE_SAMPLES+480);

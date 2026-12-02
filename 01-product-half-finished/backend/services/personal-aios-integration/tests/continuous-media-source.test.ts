@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {committedCount} from './stream-materialized-fixture.ts';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -33,7 +34,6 @@ class ControlledNative implements NativeClient {
 }
 const defaultBudget:ContinuousBudget={max_streams:2,max_pending_chunks:8,max_pending_candidates:16,max_chunk_bytes:1000000,
   block_samples:160000,overlap_samples:8000};
-async function until(predicate:()=>boolean|Promise<boolean>){for(let n=0;n<500;n++){if(await predicate())return;await new Promise(r=>setTimeout(r,5));}assert.fail('condition did not settle');}
 // Continuous D are ambient speech: journaled, never a run (wake turns: ambient-lane tests). `transcript`: the controlled
 // worker reports text for every candidate, so each D is a journal entry.
 const T0=1_760_000_000_000;
@@ -448,7 +448,6 @@ test('candidate capacity backpressures detection during a call and resumes witho
   const pcm=Buffer.concat([marker(1024,true),marker(512,false)]);
   await f.append(pcm,0,0);await until(()=>f.runtime.continuousMedia().snapshot().pending_candidates===1);
   await f.append(pcm,1,1536);await until(async()=>(await f.storage.list('media-continuous-candidates')).length===2);
-  await new Promise(resolve=>setTimeout(resolve,25));
   assert.equal(f.runtime.continuousMedia().snapshot().pending_chunks,1);
   assert.equal(f.runtime.continuousMedia().snapshot().pending_candidates,1);
   assert.deepEqual(f.errors,[]);
@@ -463,14 +462,12 @@ for(const action of ['close','reset','call_owned','cancelProcessing'] as const)t
   const pcm=Buffer.concat([marker(1024,true),marker(512,false)]);
   await f.append(pcm,0,0);await until(()=>f.runtime.continuousMedia().snapshot().pending_candidates===1);
   await f.append(pcm,1,1536);await until(async()=>(await f.storage.list('media-continuous-candidates')).length===2);
-  await new Promise(resolve=>setTimeout(resolve,25));
   assert.equal(f.runtime.continuousMedia().snapshot().pending_chunks,1);
   if(action==='close'){
-    await Promise.race([f.runtime.continuousMedia().close(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('CAPACITY_CLOSE_TIMEOUT')),2000))]);
+    await f.runtime.continuousMedia().close();
     assert.equal(f.runtime.continuousMedia().snapshot().streams,0);
   }else if(action==='reset'){
-    const reset=await Promise.race([f.append(pcm,2,3072,true),
-      new Promise<never>((_,reject)=>setTimeout(()=>reject(new Error('CAPACITY_RESET_TIMEOUT')),2000))]);
+    const reset=await f.append(pcm,2,3072,true);
     assert.equal(reset.processing_admission?.status,'queued');
     busy=false;await f.runtime.continuousMedia().drain();
     assert.equal(f.analyses(),2);

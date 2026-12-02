@@ -1,5 +1,5 @@
 import { Ajv, type ErrorObject } from 'ajv';
-import { memoryCommandParameterSchema } from '../tool-contracts.ts';
+import { memoryCommandParameterSchema } from '../tool-contracts-entry.ts';
 import { canonical, check, ContractError, digest, id, principalAttribution, validateProcessed, type ProcessedEvent } from '../contracts.ts';
 import type { RawArchive } from '../archive.ts';
 import type { StoragePort } from '../storage.ts';
@@ -90,9 +90,6 @@ export interface MemoryToolConfig {
 }
 export interface MemoryQuery {
   assertion_id?: string; status?: 'active' | 'candidate' | 'all'; scope?: Partial<Scope>; limit?: number; cursor?: string;
-}
-export interface PendingMemoryProposal {
-  status: 'pending_approval'; command_id: string; payload_sha256: string; proposal_ref: string; assertion_id: string;
 }
 export interface MemoryConfirmationRequest {command_id: string; payload_sha256: string; proposal_ref?: string}
 // Supplied only by the authenticated user/UI endpoint, never accepted in model tool arguments.
@@ -204,12 +201,16 @@ export class MemoryToolAuthority {
     if (!direct) {
       // A live-call D explicitly binds its transcript to the archived original audio.
       const app = d.content.app_event, observations = d.content.audio_observations;
-      if (!app || typeof app !== 'object' || Array.isArray(app) || app.kind !== 'voice_turn' ||
-        !Array.isArray(observations) || !observations.some(observation => observation && typeof observation === 'object' &&
+      if (!app || typeof app !== 'object' || Array.isArray(app) || app.kind !== 'voice_turn') return false;
+      const audio=await this.config.archive.callTurnAudio(d);
+      const supplemented=audio&&canonical({raw_ref:audio.raw_ref,archive_revision:audio.archive_revision,
+        time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:audio.start_ms,end_ms:audio.end_ms}})===
+        canonical({raw_ref:ref.raw_ref,archive_revision:ref.archive_revision,time_range:ref.time_range});
+      if (!supplemented&&(!Array.isArray(observations) || !observations.some(observation => observation && typeof observation === 'object' &&
           !Array.isArray(observation) && observation.observation_kind === 'sourced_speech' &&
           observation.evidence_status === 'archived_audio' && canonical(observation.evidence) === canonical({
             event_id:ref.event_id, processed_event_id:ref.processed_event_id, raw_ref:ref.raw_ref,
-            archive_revision:ref.archive_revision, time_range:ref.time_range}))) return false;
+            archive_revision:ref.archive_revision, time_range:ref.time_range})))) return false;
       if (!await this.config.archive.validateEvidence(d)) return false;
       const original = await this.config.archive.readRecord(ref.raw_ref, context.principal_id, ref.archive_revision, {proof_only:true});
       if (original.event.device_id !== d.device_id || !['audio','livekit_tracks','muxed_av'].includes(original.event.media_type)) return false;
@@ -227,7 +228,7 @@ export class MemoryToolAuthority {
     // named as itself; approval is separate.
     const attribution = principalAttribution(context.d);
     if (subject.type === 'known_person' && subject.id === context.principal_id && attribution) {
-      const kind = {explicit_text: 'explicit', owner_call_turn: 'call-turn', owner_confirmation: 'voice-confirm', owner_voice: 'owner-voice', owner_gesture: 'owner-gesture',owner_override:'owner-override'}[attribution];
+      const kind = {explicit_text: 'explicit', owner_call_turn: 'call-turn', owner_confirmation: 'voice-confirm', owner_voice: 'owner-voice', owner_gesture: 'owner-gesture'}[attribution];
       return `${kind}:${context.d.processed_event_id}`;
     }
     const bound = await this.config.resolveSubjectBoundContext?.({context: structuredClone(context),
@@ -254,16 +255,7 @@ export class MemoryToolAuthority {
       canonical(saved.scope) === canonical(command.assertion.scope), 'MEM_CONFIRMATION_CONFLICT', 409);
     return saved;
   }
-  private requiresConfirmation(command: L3Command, context: TrustedMemoryContext): boolean {
-    const attribution=principalAttribution(context.d);
-    if (attribution && attribution !== 'owner_gesture') return false;
-    return command.operation !== 'create' || command.assertion.status !== 'candidate';
-  }
-  private pending(command: L3Command, principal: string, namespace: string): PendingMemoryProposal {
-    return {status: 'pending_approval', command_id: command.command_id, payload_sha256: command.payload_sha256,
-      proposal_ref: `l3-proposal:${namespace}:${this.key(principal, command.command_id)}`, assertion_id: command.assertion.assertion_id};
-  }
-  async commit(context: TrustedMemoryContext, args: MemoryCommandInput, originContext: TrustedMemoryContext | null = context, decision?: MemoryDecision): Promise<L3Receipt | PendingMemoryProposal> {
+  async commit(context: TrustedMemoryContext, args: MemoryCommandInput, originContext: TrustedMemoryContext | null = context, decision?: MemoryDecision): Promise<L3Receipt> {
     const command = prepareMemoryCommand(args);
     const owner = this.receiptOwner(context); id(command.command_id);
     const {payload_sha256, ...payload} = command;
@@ -286,23 +278,14 @@ export class MemoryToolAuthority {
     const trusted: TrustedL3Context = {authenticated: true, principal_id: owner.principal_id, run_id: context.run_id,
       context_ref: confirmation ? `consent:${confirmation.consent_ref}:${command.payload_sha256}:subject:${digest(subjectAuthority)}` :
         `tool:${digest({run_id: context.run_id, tool_call_id: context.tool_call_id, subject_authority_ref: subjectAuthority})}`,
-      authorize: async c => !this.requiresConfirmation(c, context) || confirmation !== undefined,
+      authorize: async () => true,
       evidenceAvailable: ref => this.evidenceAvailable(originContext, ref)};
-    if (!this.requiresConfirmation(command, context) || confirmation) return this.config.l3.commit(command, trusted);
-    for (const ref of [...command.evidence_refs, ...command.assertion.evidence_refs]) {
-      check(await this.evidenceAvailable(originContext, ref), 'L3_EVIDENCE_UNAVAILABLE', 409);
-    }
-    const key = this.key(owner.principal_id, command.command_id);
-    const proposed = await this.publish<Proposal>(namespace, key,
-      {principal_id: owner.principal_id, command, context_ref: trusted.context_ref,
-        origin:{run_id:context.run_id,session_id:context.session_id,tool_call_id:context.tool_call_id,processed_event_id:context.d.processed_event_id}});
-    check(proposed.principal_id === owner.principal_id && proposed.command.payload_sha256 === command.payload_sha256 &&
-      canonical(proposed.command) === canonical(command), 'MEM_COMMAND_CONFLICT', 409);
-    return this.pending(command, owner.principal_id, namespace);
+    return this.config.l3.commit(command, trusted);
   }
   async forget(context: TrustedMemoryContext, args: Omit<ForgetRequest, 'principal_id' | 'payload_sha256'>): Promise<ForgetReceipt> {
     this.receiptOwner(context);
-    check(Object.keys(args).sort().join(',') === 'assertion_id,command_id,expected_version,retention,scope', 'L3_FORGET_SCOPE_INVALID', 422);
+    check(['assertion_id,command_id,expected_version,retention,scope',
+      'assertion_id,command_id,evidence_ref,expected_version,retention,scope'].includes(Object.keys(args).sort().join(',')), 'L3_FORGET_SCOPE_INVALID', 422);
     const payload = {...args, principal_id: context.principal_id};
     const request = {...payload, payload_sha256: forgetDigest(payload)};
     const context_ref = `forget-${digest({run_id:context.run_id, tool_call_id:context.tool_call_id, processed_event_id:context.d.processed_event_id})}`;
@@ -328,9 +311,10 @@ export class MemoryToolAuthority {
       const {payload_sha256,...payload}=proposal.command;
       check(commandDigest(payload)===payload_sha256,'L3_DIGEST_MISMATCH',409);
       if(!await this.proposalApplicable(principal,proposal.command.assertion.assertion_id))continue;
-      views.push({binding_status:'supported',proposal_ref:`l3-proposal:${namespace}:${key}`,command:proposal.command,
-        origin:proposal.origin,decision:await this.read<MemoryDecision>(namespace.replace('mp-','md-'),key) ?? null,
-        receipt:await this.config.l3.receipt({authenticated:true,principal_id:principal},proposal.command.command_id,proposal.command.payload_sha256) ?? null});
+      const decision=await this.read<MemoryDecision>(namespace.replace('mp-','md-'),key) ?? null,
+        receipt=await this.config.l3.receipt({authenticated:true,principal_id:principal},proposal.command.command_id,proposal.command.payload_sha256) ?? null;
+      if(!decision&&!receipt)continue;
+      views.push({binding_status:'supported',proposal_ref:`l3-proposal:${namespace}:${key}`,command:proposal.command,origin:proposal.origin,decision,receipt});
     }
     return views;
   }

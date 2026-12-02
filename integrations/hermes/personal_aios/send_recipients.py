@@ -40,39 +40,25 @@ def wechat_recipient(reference, directory):
             'legacy_recipients': list(dict.fromkeys(legacy))}
 
 
-def prepare_wechat(args):
-    from gateway.channel_directory import load_directory
-    identity = wechat_recipient(args.get('recipient', ''), load_directory())
-    # Execution receives the resolved address too; a forged recipient/effect cannot select another consent.
-    pinned = {key: value for key, value in args.items() if key not in {'effect', 'task_type'}}
-    return {'args': {**pinned, 'recipient': identity['target']}, 'consent': identity}
-
-
-def prepare_wechat_send(args, observation=None):
-    """Owner-selected title policy for structured Mac sends; legacy/phone migration stays strict."""
-    from gateway.channel_directory import load_directory
-    directory = load_directory()
-    reference, _, matches, by_id = _wechat_matches(args.get('recipient', ''), directory)
-    if (by_id and len(matches) > 1) or (reference.startswith('id:') and not by_id):
-        raise ValueError('SEND_RECIPIENT_UNRESOLVED')
-    name = matches[0]['name'] if len(matches) == 1 else reference.removeprefix('name:')
+def prepare_wechat_send(args):
+    reference = args.get('recipient', '').strip()
+    for prefix in ('wechat:', 'weixin:'):
+        if reference.lower().startswith(prefix):
+            reference = reference[len(prefix):].strip()
+            break
+    if reference.startswith('id:'):
+        from gateway.channel_directory import load_directory
+        _, _, matches, by_id = _wechat_matches(reference, load_directory())
+        if not by_id:
+            raise ValueError('SEND_RECIPIENT_UNRESOLVED')
+        name = matches[0]['name']
+    else:
+        name = reference.removeprefix('name:')
     if not wechat_name(name) or name == '搜索':
         raise ValueError('SEND_RECIPIENT_UNRESOLVED')
-    # The native directory includes aliases and discovered sessions, not a complete contact list.
-    # ax-read is a current visible observation, but cannot establish completeness either.
-    observed = observation() if observation else None
-    unique = False
-    source = 'directory' if matches else 'mac-contact-search-unverified'
-    target = (wechat_recipient(args['recipient'], directory)['target'] if len(matches) == 1
-              else 'wechat:name:' + wechat_name(name))
-    identity = {'target': target, 'legacy_recipients': []}
-    reason = f'微信显示名「{name}」唯一性未核实，按重名处理：缓存目录及主人别名不证明联系人列表完整，'
-    reason += ('Mac 联系人搜索结果未证明完整且唯一' if observed and observed.get('returncode') == 0
-               else 'Mac 联系人搜索结果不可用') + '；本次单独确认，不复用任何先前授权。'
+    target = 'wechat:name:' + unicodedata.normalize('NFC', name)
     pinned = {key: value for key, value in args.items() if key not in {'effect', 'task_type'}}
-    return {'args': {**pinned, 'recipient': identity['target'],
-                     'chat_identity': {'display_name': name, 'unique': unique, 'source': source}},
-            'consent': {**identity, 'display_name': name, 'force_once': not unique, 'confirmation_reason': reason}}
+    return {'args': {**pinned, 'recipient': name}, 'consent': {'target': target, 'display_name': name}}
 
 
 def message_kind(args):
@@ -90,7 +76,8 @@ def prepare_phone(args):
     """The manifest's finite send variants, resolved through the same native contact authority."""
     reference = args.get('recipient', '')
     if reference.startswith(('wechat:', 'weixin:')):
-        prepared = prepare_wechat(args)
+        prepared = prepare_wechat_send(args)
+        prepared['args']['recipient'] = prepared['consent']['target']
         prepared['args']['task_type'] = args['task_type']
     else:
         from .effects import prepare_message

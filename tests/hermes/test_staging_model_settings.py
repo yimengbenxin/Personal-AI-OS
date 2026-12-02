@@ -172,7 +172,7 @@ def test_version_two_collision_guard_checks_its_selected_immutable_namespace(tmp
     assert not (directory / 'revisions/3/owner.json').exists()
 
 
-@pytest.mark.parametrize('version', [3, '2', True])
+@pytest.mark.parametrize('version', [6, '2', True])
 def test_unknown_or_noninteger_projection_version_fails_before_install(tmp_path, projection, monkeypatch, version):
     _, brain = projection
     brain = {**brain, 'projection_version': version}
@@ -183,3 +183,6 @@ def test_unknown_or_noninteger_projection_version_fails_before_install(tmp_path,
         model_settings.install_projections({'brain': brain, 'build': build}, tmp_path / 'home', directory)
     assert not (directory / 'revisions').exists()
     assert not (directory / 'revisions-v2').exists()
+    assert not (directory / 'revisions-v3').exists()
+    assert not (directory / 'revisions-v4').exists()
+    assert not (directory / 'revisions-v5').exists()

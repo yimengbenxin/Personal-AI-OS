@@ -77,7 +77,7 @@ test('cold index without credential configuration fails explicitly',async t=>{
 });
 test('an uncommitted durable capture refuses a partial window rather than losing its original',async t=>{
   const f=await fixture(t),payload=Buffer.from('uncommitted original'),hash=sha256(payload);
-  const bytes=Buffer.from(canonical({schema:'paios.raw-ingress.v1',record:{received_at:now},object_hash:hash,bytes:payload.length}));
+  const bytes=Buffer.from(canonical({schema:'paios.raw-ingress.v1',record:{kind:'original',raw:{event_id:'uncommitted'},trusted:owner,received_at:now},object_hash:hash,bytes:payload.length}));
   await f.storage.publishIngress(sha256(bytes),bytes,hash,payload);await f.archive.close();await f.storage.close();
   await assert.rejects(exportL5(f.source,f.dest,now),/RAW_INGRESS_PENDING/);
   const reader=new PosixStorage(f.source,{read_only:true});try{assert.deepEqual(Buffer.from(await reader.readHot('objects',hash)),payload);}finally{await reader.close();}

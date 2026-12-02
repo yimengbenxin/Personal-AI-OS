@@ -1,13 +1,13 @@
 import {canonical,check} from '../../contracts.ts';
-import type {StoragePort} from '../../storage.ts';
+import type {StoragePort} from '../../memory/storage-entry.ts';
 import {nativeApprovalId} from '../../voiceprint/confirmation.ts';
 import type {ConsentCall,ConsentApproval} from './decision.ts';
 import {ScopeStore} from './scope-store.ts';
 import {ScopeSessions} from './scope-session.ts';
-import type {ScopeCall,ScopeGrant,ScopeGrantRequest} from '../../../../../../../capability/contracts/scope-grant.ts';
+import type {ScopeCall,ScopeGrant,ScopeGrantRequest} from '../../../../../../../capability/sdk/ts/receipt.ts';
 
 export interface ScopeConsentPort {
-  check(call:ConsentCall):Promise<{allowed:boolean;force_once:boolean}>;
+  check(call:ConsentCall):Promise<{allowed:boolean}>;
   approve(call:ConsentCall,approval:ConsentApproval):Promise<void>;
 }
 /** Only platform composition prepares/binds calls; tool arguments never supply scope authority. */
@@ -49,15 +49,36 @@ export class ScopeGrants implements ScopeConsentPort {
     return {principal,session};
   }
   async check(call:ConsentCall,owner=this.owner) {
-    if(!call.scope||call.effect==='observe'||call.effect==='workspace')return {allowed:false,force_once:false};
+    if(!call.scope||call.effect==='observe'||call.effect==='workspace')return {allowed:false};
     return this.store.serial(call.scope.scope_session_id,async()=>{
       const {principal,session}=await this.bound(call,false,owner);
       // No class except owner_data can use a grant, even if a stored operation name matches.
-      if(call.effect!=='owner_data')return {allowed:false,force_once:true};
+      if(call.effect!=='owner_data')return {allowed:false};
       const grant=await this.store.grant({principal_id:principal,scope_session_id:session.id,target_id:call.target});
       const allowed=!!grant&&grant.target_device_id===call.scope!.target_device_id&&call.target===session.target_id&&
         this.now()<Date.parse(grant.expires_at)&&grant.allowed_operation_kinds.includes(call.operation_kind!);
-      return {allowed,force_once:!allowed};
+      return {allowed};
+    });
+  }
+  /** The authenticated owner request and the platform's selected card bind one meeting file. */
+  async authorizeOwnerSelection(context:ConsentCall['context'],selection:{principal_id:string;scope_session_id:string;
+    target_id:string;target_device_id:string;selection_id:string;selected_at:string},owner=this.owner,validate?:()=>Promise<void>) {
+    check(await owner(context)===selection.principal_id,'SCOPE_PRINCIPAL_MISMATCH',403);
+    return this.store.serial(selection.scope_session_id,async()=>{
+      const bound=await this.store.binding(context),session=await this.sessions.current(selection.principal_id,selection.scope_session_id,false);
+      check(bound&&bound.principal_id===selection.principal_id&&bound.scope_session_id===selection.scope_session_id&&
+        bound.target_id===selection.target_id&&bound.target_device_id===selection.target_device_id&&
+        session?.state==='active'&&!session.disconnected_at&&this.sessions.connected(session)&&
+        session.target_id===selection.target_id&&session.target_device_id===selection.target_device_id,
+        'SCOPE_CALL_BINDING_INVALID',403);
+      const grant:ScopeGrant={version:1,principal_id:selection.principal_id,scope_session_id:session.id,
+        target_id:session.target_id,target_device_id:session.target_device_id,expires_at:session.expires_at,
+        allowed_operation_kinds:[...session.allowed_operation_kinds],grant_id:selection.selection_id,
+        confirmation_id:selection.selection_id,confirmed_at:selection.selected_at};
+      const existing=await this.store.grant(grant);
+      await validate?.();
+      if(existing){check(canonical({...existing,confirmed_at:grant.confirmed_at})===canonical(grant),'SCOPE_GRANT_CONFLICT',409);return;}
+      await this.store.saveGrant(grant);
     });
   }
   /** Called after the existing per-invocation owner confirmation gate has accepted its receipt. */

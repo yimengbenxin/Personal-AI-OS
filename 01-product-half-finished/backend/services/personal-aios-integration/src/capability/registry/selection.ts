@@ -1,21 +1,25 @@
 import {readFileSync} from 'node:fs';
 import {readPackage} from './registry.ts';
 import type {EnabledPackageAuthority,PackageVersion,PackageContext} from './interfaces.ts';
-import type {StoragePort} from '../../storage.ts';
+import type {StoragePort} from '../../memory/storage-entry.ts';
 import type {HermesClient} from '../../hermes-client.ts';
 import type {CapabilityGateway} from '../gateway.ts';
 import {mcpIdentity,type PackageTool} from '../packages.ts';
 import {canonical,check,digest} from '../../contracts.ts';
+import {BundledPackages} from './bundled.ts';
 
 /** The live projection of capability_packages. Registration owns evidence; this owner owns enabled CAS and transports. */
 export class EnabledPackages implements EnabledPackageAuthority {
   private tail:Promise<unknown>=Promise.resolve();
   private readonly uncertain=new Set<string>();
   private storage:StoragePort;private gateway:CapabilityGateway;private native:HermesClient;
-  private builtins:PackageVersion[];
-  constructor(storage:StoragePort,gateway:CapabilityGateway,native:HermesClient){
+  private bundled:BundledPackages;
+  constructor(storage:StoragePort,gateway:CapabilityGateway,native:HermesClient,bundled=new BundledPackages(gateway,native)){
     this.storage=storage;this.gateway=gateway;this.native=native;
-    this.builtins=[...new Set([...gateway.tools.values()].map(row=>row.package))].map(name=>{
+    this.bundled=bundled;
+  }
+  private builtins():PackageVersion[]{
+    return [...new Set([...this.gateway.tools.values()].filter(row=>!row.principal_id).map(row=>row.package))].map(name=>{
       const root=new URL(`../../../../../../../capability/packages/${name}/`,import.meta.url);
       const manifest=JSON.parse(readFileSync(new URL('plugin.json',root),'utf8'));
       return {name,version:manifest.version,digest:digest(manifest),root:root.pathname,manifest};
@@ -39,14 +43,15 @@ export class EnabledPackages implements EnabledPackageAuthority {
       for(const [name,policy] of Object.entries(cap.tools)){
         const identity=mcpIdentity('yimi_shared',`${digest(principal).slice(0,8)}_${version.digest}_${version.name}__${name}`);
         this.gateway.tools.set(identity,{...policy as PackageTool,package:version.name,server:cap.runtime.server,name,
-          scopes:cap.scopes,principal_id:principal,version_digest:version.digest,transport_name:identity});
+          scopes:cap.scopes,network:cap.network,send_applications:cap.send_applications,
+          principal_id:principal,version_digest:version.digest,package_version:version.version,transport_name:identity});
       }
     }
   }
-  async installed(principal:string){return this.enabled(principal);}
+  async installed(principal:string){await this.bundled.refresh();return this.enabled(principal);}
   enabled(principal:string){return this.serial(async()=>{
     if(this.uncertain.has(principal))await this.reconcile(principal);
-    return [...this.builtins,...(await this.state(principal)).versions];
+    return [...this.builtins(),...(await this.state(principal)).versions];
   });}
   private async reconcile(principal:string){
     this.uncertain.add(principal);this.project(principal,[]);

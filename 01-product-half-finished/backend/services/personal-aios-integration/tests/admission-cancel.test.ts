@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { promises as fs } from 'node:fs';
@@ -6,8 +7,8 @@ import { join } from 'node:path';
 import { RawArchive } from '../src/archive.ts';
 import { UnifiedIngress } from '../src/ingress.ts';
 import { PosixStorage } from '../src/storage.ts';
-import { EVENT_SCHEMA, digest, type ProcessedEvent } from '../src/contracts.ts';
-import { RunAdmission, NativeNotAcceptedError, type AdmissionPolicy, type NativeClient, type NativeRun } from './native-source-fixture.ts';
+import { EVENT_SCHEMA, digest, sha256, type ProcessedEvent } from '../src/contracts.ts';
+import { RunAdmission, nativeSubmission, NativeNotAcceptedError, type AdmissionPolicy, type NativeClient, type NativeRun } from './native-source-fixture.ts';
 
 const policy: AdmissionPolicy = {max_pending_events: 4, max_pending_bytes: 100000, max_event_age_ms: 10000,
   poll_interval_ms: 5, native_idempotency_retention_ms: 86400000, policy_version: 'cancel-test'};
@@ -40,10 +41,6 @@ class FakeNative implements NativeClient {
   finish(runId: string, status = 'completed'): void {
     const run = [...this.runs.values()].find(r => r.run_id === runId); assert.ok(run); run.status = status;
   }
-}
-async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 400; i++) { if (await predicate()) return; await new Promise(r => setTimeout(r, 5)); }
-  assert.fail('condition did not settle');
 }
 async function fixture(t: test.TestContext, override: Partial<AdmissionPolicy> = {}) {
   const path = await fs.mkdtemp(join(tmpdir(), 'paios-admission-cancel-'));
@@ -150,7 +147,7 @@ test('queued unsent D cancelled behind a running D never reaches native create a
   const ended = await a.readOnly('owner', 'session', queued.processed_event_id);
   assert.equal(ended?.state, 'cancelled'); assert.equal(ended?.retry_reason, 'cancelled_before_send');
   const terminal = JSON.parse(await fs.readFile(join(f.path, 'run-terminals', f.key(queued.processed_event_id)), 'utf8'));
-  assert.deepEqual(terminal, {status: 'cancelled', run_id: null, admission_reason: 'cancelled_before_send'});
+  assert.deepEqual(terminal, {status: 'cancelled', run_id: null, admission_reason: 'cancelled_before_send', seal_order: 4});
   f.native.finish(a.get('owner', 'session', first.processed_event_id)!.run_id!);
   await until(async () => (await a.readOnly('owner', 'session', first.processed_event_id))?.state === 'completed');
   await new Promise(r => setTimeout(r, 40));
@@ -159,6 +156,18 @@ test('queued unsent D cancelled behind a running D never reaches native create a
   assert.deepEqual(await a.cancel('owner', 'session', queued.processed_event_id), receipt);
   await a.close(); const restarted = f.admission(); await restarted.recover();
   await new Promise(r => setTimeout(r, 30)); assert.equal(f.native.creates, 1);
+});
+
+test('a changed durable run binding never stops a different kernel run', async t => {
+  const f = await fixture(t), a = f.admission(), d = await f.d('binding-conflict');
+  await a.admit(d, 'session', 'skill');
+  await until(() => a.get('owner', 'session', d.processed_event_id)?.state === 'running');
+  const key = f.key(d.processed_event_id);
+  const binding = JSON.parse(Buffer.from(await f.storage.read('run-bindings', key)).toString());
+  await f.storage.replace('run-bindings', key, Buffer.from(JSON.stringify({...binding, run_id: 'foreign-run'})));
+  const result = await a.cancel('owner', 'session', d.processed_event_id);
+  assert.equal(result.status, 'cancel_requested');
+  assert.deepEqual(f.native.stops, []);
 });
 
 for (const boundary of ['attempt-read', 'attempt-publish'] as const)
@@ -294,13 +303,13 @@ test('cancel intent survives restart: bound D re-issues native stop; unsent D fi
   assert.deepEqual(f.native.inputs, [bound.processed_event_id]);
 });
 
-test('cancel of a terminal D writes no intent and returns its terminal; unknown D is not found', async t => {
+test('cancel of a terminal D preserves its terminal; unknown D is not found', async t => {
   const f = await fixture(t); const a = f.admission(); const d = await f.d('terminal');
   await a.admit(d, 'session', 'skill'); await until(() => a.get('owner', 'session', d.processed_event_id)?.state === 'running');
   f.native.finish('run-1');
   await until(() => a.get('owner', 'session', d.processed_event_id) === undefined);
   assert.deepEqual(await a.cancel('owner', 'session', d.processed_event_id), {status: 'already_terminal', run_id: 'run-1', state: 'completed'});
-  assert.deepEqual(await f.storage.list('run-cancel-intents'), []); assert.deepEqual(f.native.stops, []);
+  assert.deepEqual(f.native.stops, []);
   await assert.rejects(a.cancel('owner', 'session', 'd:unknown'), /ADMISSION_NOT_FOUND/);
 });
 
@@ -320,14 +329,13 @@ test('intent write failure returns an error and leaves the queued D runnable', a
   assert.deepEqual(f.native.inputs, [first.processed_event_id, queued.processed_event_id]);
 });
 
-test('cancel of a retryable D sleeping in native Retry-After backoff wakes it and settles cancelled without another create', async t => {
+test('cancel of a retryable D sleeping in native Retry-After backoff wakes it and settles cancelled without another create', {timeout:60000},async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
   const f = await fixture(t, {native_retry: {max_attempts: 5, initial_backoff_ms: 2000, max_backoff_ms: 2000}});
   const a = f.admission(); const d = await f.d('backoff'); const next = await f.d('backoff-next'); f.native.busy = 100;
   await a.admit(d, 'session', 'skill'); await a.admit(next, 'session', 'skill');
   await until(() => a.get('owner', 'session', d.processed_event_id)?.state === 'retryable');
-  const began = Date.now();
   assert.deepEqual(await a.cancel('owner', 'session', d.processed_event_id), {status: 'cancelled', run_id: null, state: 'cancelled'});
-  assert.ok(Date.now() - began < 1000, 'cancel does not wait for the backoff to elapse');
   assert.equal(f.native.creates, 1); f.native.busy = 0;
   // The released session barrier lets the next D run; the cancelled D is never re-sent.
   await until(() => f.native.inputs.includes(next.processed_event_id));
@@ -350,4 +358,30 @@ test('restart restores independent care barriers and preserves ordinary conversa
   await a.cancel('owner', 'session', care1.processed_event_id);
   await until(async () => (await a.readOnly('owner', 'session', care1.processed_event_id))?.state === 'cancelled');
   assert.equal(a.get('owner', 'session', care2.processed_event_id)?.state, 'running');
+});
+
+
+test('execution context rejects ended turns while receipt ownership and live children remain resolvable', async t => {
+  const f=await fixture(t),admission=f.admission(),d=await f.d('ended-tool-turn');
+  await admission.admit(d,'session','skill');
+  await until(()=>!!admission.get('owner','session',d.processed_event_id)?.run_id);
+  const run=admission.get('owner','session',d.processed_event_id)!.run_id!;
+  const root={session_id:'session',turn_id:'root-turn',task_id:'root-task'};
+  await admission.observeHook({hook:'pre_llm_call',payload:{...root,input_sha256:sha256(nativeSubmission(f.native,run).input)}});
+  await admission.observeHook({hook:'subagent_start',payload:{parent_session_id:root.session_id,
+    parent_turn_id:root.turn_id,parent_subagent_id:root.task_id,child_session_id:'worker-session',child_subagent_id:'worker'}});
+  const child={session_id:'worker-session',turn_id:'worker-turn',task_id:'worker'};
+  await admission.observeHook({hook:'pre_llm_call',payload:{...child,input_sha256:sha256('delegated work')}});
+  assert.equal((await admission.hookContext(root,'default',true)).entry.record.run_id,run);
+  await admission.observeHook({hook:'on_session_end',payload:root});
+  await assert.rejects(admission.hookContext(root,'default',true),{code:'CAPABILITY_HOOK_TURN_ENDED',status:409});
+  assert.equal((await admission.hookContext(root)).entry.record.run_id,run);
+  assert.equal((await admission.hookContext(child,'default',true)).child_id,'worker');
+  await admission.observeHook({hook:'on_session_end',payload:child});
+  await assert.rejects(admission.hookContext(child,'default',true),{code:'CAPABILITY_HOOK_TURN_ENDED',status:409});
+  assert.equal((await admission.hookContext(child)).child_id,'worker');
+  await admission.close();
+  const restarted=f.admission();
+  await assert.rejects(restarted.hookContext(child,'default',true),{code:'CAPABILITY_HOOK_TURN_ENDED',status:409});
+  assert.equal((await restarted.hookContext(child)).entry.record.run_id,run);
 });

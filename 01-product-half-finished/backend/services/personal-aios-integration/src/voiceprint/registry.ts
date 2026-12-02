@@ -3,17 +3,17 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { basename } from 'node:path';
 import { check, ContractError, digest, isIdentifier, utc } from '../contracts.ts';
-import type { StoragePort } from '../storage.ts';
+import type { StoragePort } from '../memory/storage-entry.ts';
 import { resolveSpeaker } from '../ambient/lane.ts';
 import type { VisualMemory } from '../visual/store.ts';
 import { CALL_INTERRUPT_MIN_SPEECH_MS, type IdentifyInput, type SpeakerIdentifier, type SpeakerIdentity, type VoiceprintChannel } from './contracts.ts';
 import { isSealedRegistry, type RegistryCipher } from './cipher.ts';
 
-export interface VoiceprintTrustScope {principal_id: string; device_id: string}
+export interface VoiceprintTrustScope {principal_id: string; device_id: string; microphone_id?: string}
 interface TrustWindow {opened: number; expires: number; calls: Set<string>; closed_calls: Set<string>; anchors: Map<string, Float32Array>}
 export interface DeviceOwnerConfirmationInput {
   speaker_model: SpeakerModel; channel: VoiceprintChannel; speech_ms: number; observed_at: string;
-  evidence_start_at?: string; quality?: number; trust_scope?: VoiceprintTrustScope; call_id?: string;
+  evidence_start_at?: string; quality?: number; trust_scope?: VoiceprintTrustScope; call_id?: string; learning_call_id?: string;
 }
 export interface SpeakerModel {id: string; sha256: string; dim: number}
 /** Calibrated cosine lines belong to this exact model and capture channel; absent channels stay locked. */
@@ -46,17 +46,7 @@ export interface VoiceprintPolicy {
   min_turn_ms: number;
   trust_window_ms: number;
 }
-/** Real speech can score lower than synthetic speech: calibrate from the owner's enrollment consistency
- *  before trusting the verified band. Assistant-voice scores also depend on reply length and capture channel.
- *  Adaptive verified line: after 8 confirmed same-chain samples, each additional sample permits a 0.0025 rise from
- *  the configured floor; cap it at both minimum leave-one-out cosine across that channel's sets minus 0.04 and 0.68.
- *  Historical calibration supplied in the requirement: same-chain owner 0.69-0.89, impostors <=0.61, call 0.46-0.69.
- *  A low-consistency set (minimum <=0.69) cannot raise the line. Eight samples delay adaptation beyond the five-sample
- *  enrollment minimum; the 0.04 reserve and 0.68 ceiling leave room below those observed owner scores.
- *  Persist max(previous, candidate) in the channel's sets only when confirmed evidence joins; enrollment replacement,
- *  invalidation, restart and lower policy reload retain that watermark. A higher configured floor is persisted on load.
- *  These calibration ranges justify a conservative candidate, not held-out human recall: replay the owner's store
- *  offline before release and require zero additional confirmed-owner rejections against fixed 0.65. */
+/** Enrollment samples are not independent evidence of the owner's rejection rate. */
 export const DEFAULT_VOICEPRINT_POLICY: VoiceprintPolicy = Object.freeze({
   thresholds: Object.freeze({owner_verified: 0.65, owner_uncertain: 0.45, cluster: 0.65, enroll_consistency: 0.6, assistant: 0.5,
     call_anchor: 0.65, trusted_centroid: 0.65, enroll_match: 0.65}),
@@ -66,11 +56,9 @@ export const DEFAULT_VOICEPRINT_POLICY: VoiceprintPolicy = Object.freeze({
   // Short wake-word requests need a lower minimum than ordinary utterances; their request evidence is checked separately.
   min_turn_ms: 800, trust_window_ms: 60000,
 });
-/** Shared by live admission and the read-only historical evaluator; never infer evidence on reload. */
-export function advanceVerifiedThreshold(previous: number, evidence: {samples: number; min: number}, policy = DEFAULT_VOICEPRINT_POLICY): number {
-  const {min_samples, margin, step, ceiling} = policy.adaptive_verified, floor = policy.thresholds.owner_verified;
-  return Math.max(previous, floor, evidence.samples < min_samples ? floor :
-    Math.min(ceiling, floor + (evidence.samples - min_samples + 1) * step, evidence.min - margin));
+/** Retained enrollment samples cannot establish the rejection rate required to raise the line. */
+export function advanceVerifiedThreshold(previous: number, _evidence: {samples: number; min: number}, policy = DEFAULT_VOICEPRINT_POLICY): number {
+  return Math.max(previous, policy.thresholds.owner_verified);
 }
 
 export type VoiceprintPolicyOptions = Partial<Omit<VoiceprintPolicy, 'thresholds'|'adaptive_verified'>> & {
@@ -118,7 +106,10 @@ export interface OwnerSetDoc {
   verified_threshold?: number;
   enrollment_generation?: number;
 }
-export type LearnedSetDoc = Omit<OwnerSetDoc, 'channel'> & {channel: VoiceprintChannel; source_sets: string; provenance?: 'biometric_confirmed'};
+export type LearnedSetDoc = Omit<OwnerSetDoc, 'channel'> & {channel: VoiceprintChannel; source_sets: string; provenance?: 'biometric_confirmed'; device_scope?: VoiceprintTrustScope};
+interface MeasuredCall {score:number; rejected:boolean; threshold:number; call:string; fixed?:boolean}
+interface MicrophoneLine {channel:VoiceprintChannel; scope:VoiceprintTrustScope; model:SpeakerModel; threshold:number; results:MeasuredCall[]}
+type CallOutcome = {embedding:Float32Array; input:IdentifyInput & {learning_call_id:string;principal_id:string;device_id:string}; result:MeasuredCall; text?:string; other?:true};
 interface ClusterDoc {
   cluster_id: string; model_sha256: string; centroid: string; count: number; speech_ms: number;
   created_at: string; last_seen: string; display_name?: string; known_person_id?: string;
@@ -131,13 +122,14 @@ export interface RegistryDoc {
   schema: 'paios.voiceprint.registry.v2'; revision: number; next_number: number;
   /** The owner's enrollment sets, at most one per capture channel; none: not enrolled. */
   call_owner?: LearnedSetDoc & {channel: 'call'};
-  learned_owner?: Partial<Record<VoiceprintChannel, LearnedSetDoc>>;
+  learned_owner?: Record<string, LearnedSetDoc>;
   conversation_owner?: OwnerSetDoc[];
   owner_sets: OwnerSetDoc[]; clusters: ClusterDoc[]; assistant: AssistantDoc[]; face_recognition?: boolean; recognition_hints?: boolean;
   face_people?: ClusterDoc[];
   face_model_space?:string; face_baseline_space?:string;
   /** Template replacement must not erase an established model/channel operating line. No vectors are retained here. */
   verified_lines?: VerifiedLineDoc[];
+  microphone_lines?:Record<string,MicrophoneLine>;
 }
 /** v1 held one owner set (enrolled from WAV files) and no assistant voices before those existed. */
 export interface RegistryDocV1 {
@@ -167,7 +159,7 @@ export function validVerifiedLines(lines:unknown):boolean {
 export function channelVerifiedLine(doc: RegistryDoc, channel: VoiceprintChannel, model:SpeakerModel,
   floor = DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified): number {
   return Math.max(floor,...(doc.verified_lines??[]).filter(line=>line.channel===channel&&sameSpeakerModel(line.model,model)).map(line=>line.threshold),
-    ...registryOwnerSets(doc).filter(set=>set.channel===channel&&sameSpeakerModel(set.model,model)).map(set=>set.verified_threshold??floor));
+    ...registryOwnerSets(doc).filter(set=>set.channel===channel&&sameSpeakerModel(set.model,model)&&!('device_scope' in set && set.device_scope)).map(set=>set.verified_threshold??floor));
 }
 /** Decoded vectors exist only for profiles of the current speaker model; others stay opaque until re-enrolled or forgotten. */
 interface State {doc: RegistryDoc; owner: Map<OwnerChannel, Float32Array>; clusters: Map<string, Float32Array>; assistant: Map<string, Float32Array>}
@@ -269,7 +261,6 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   private dirty = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
-  private readonly ownerOverrideActive: (() => Promise<boolean>) | undefined;
   private readonly modelActive: (() => boolean) | undefined;
   private readonly verification: ModelVerification | undefined;
   private readonly enrollmentGeneration: number | undefined;
@@ -277,12 +268,13 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   private faceGeneration = 0;
   private visual: VisualMemory | undefined;
   private readonly trustWindows = new Map<string, TrustWindow>();
+  private readonly callEvidence = new Map<string, Map<string,{embedding:Float32Array; input:IdentifyInput; biometric:boolean; direct:boolean}[]>>();
+  private readonly rejectedCallOutcomes = new Map<string,CallOutcome[]>();
   private readonly nearbySeen = new Map<string, string>();
   constructor(storage: StoragePort, model: SpeakerModel, options: {policy?: VoiceprintPolicyOptions;
     onError?: (error: unknown) => void; cipher?: RegistryCipher; call_learning?: boolean; scoring?: VoiceprintScoring;
-    owner_override_active?:()=>Promise<boolean>; model_active?:()=>boolean; verification?:ModelVerification; enrollment_generation?:number;
+    model_active?:()=>boolean; verification?:ModelVerification; enrollment_generation?:number;
     prior_model_thresholds?:{speaker_model:SpeakerModel; owner_verified:number}[]} = {}) {
-    this.ownerOverrideActive=options.owner_override_active;
     this.modelActive=options.model_active;
     check(options.enrollment_generation===undefined||Number.isSafeInteger(options.enrollment_generation)&&options.enrollment_generation>=0,
       'VOICEPRINT_ENROLLMENT_GENERATION_INVALID');
@@ -339,6 +331,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   private archiveVerifiedLines(doc:RegistryDoc):boolean {
     let changed=false;
     for(const set of this.ownerEvidence(doc)){
+      if('device_scope' in set && set.device_scope)continue;
       const matching=this.priorModelThresholds.filter(prior=>this.sameModel(set.model,prior.speaker_model)).map(prior=>prior.owner_verified);
       if(this.sameModel(set.model,this.model))matching.push(this.policy.thresholds.owner_verified);
       const floor=matching.length?Math.max(...matching):undefined;
@@ -347,9 +340,10 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     }
     return changed;
   }
-  private paymentLine(state: State, channel: OwnerChannel): number | undefined {
+  private paymentLine(state: State, channel: OwnerChannel, scope?:VoiceprintTrustScope): number | undefined {
     const calibrated = this.verification?.channels[channel];
     if (calibrated === undefined) return undefined;
+    if(scope)return this.verifiedLine(state,channel==='phone_app'?'call':channel,scope);
     return this.modelLine(state.doc,this.model,channel,Math.max(calibrated,this.policy.thresholds.owner_verified));
   }
   /** Payment has no learned-call or conversation fallback. Model-settings can intentionally supply no calibrated lines. */
@@ -362,8 +356,6 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     });
   }
   async requireLearning():Promise<void> {
-    this.requireModelActive();
-    check(!await this.ownerOverrideActive?.(),'VOICEPRINT_LEARNING_FROZEN',409);
     this.requireModelActive();
   }
   setVisualMemory(visual: VisualMemory | undefined): void {this.visual = visual;}
@@ -399,10 +391,18 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
         Array.isArray(doc.call_owner.samples) && doc.call_owner.samples.length <= this.policy.max_owner_samples) &&
       new Set(doc.owner_sets.map(set => set.channel)).size === doc.owner_sets.length &&
       Array.isArray(doc.assistant) && doc.assistant.every(v => validVoice(v?.voice)), 'VOICEPRINT_REGISTRY_CORRUPT', 503);
-    check(doc.learned_owner === undefined || Object.entries(doc.learned_owner).every(([channel, set]) =>
-      ['file','phone_app','video','ambient','glasses','journal','mac'].includes(channel) && set && set.channel === channel && validModel(set.model) &&
+    check(doc.learned_owner === undefined || Object.entries(doc.learned_owner).every(([key, set]) =>
+      set && (set.device_scope ? isIdentifier(set.device_scope.principal_id) && isIdentifier(set.device_scope.device_id) &&
+        (set.device_scope.microphone_id === undefined || typeof set.device_scope.microphone_id === 'string' && set.device_scope.microphone_id.length > 0 && set.device_scope.microphone_id.length <= 512) && key === this.deviceSetKey(set.channel,set.device_scope) :
+        ['file','phone_app','video','ambient','glasses','journal','mac'].includes(key) && set.channel === key) && validModel(set.model) &&
       typeof set.source_sets === 'string' && Array.isArray(set.samples) && set.samples.length <= this.policy.max_owner_samples),
       'VOICEPRINT_REGISTRY_CORRUPT', 503);
+    check(doc.microphone_lines===undefined||Object.entries(doc.microphone_lines).every(([key,line])=>
+      validModel(line.model)&&key===this.deviceSetKey(line.channel,line.scope)&&Number.isFinite(line.threshold)&&line.threshold>=.65&&line.threshold<1&&
+      Array.isArray(line.results)&&line.results.every(result=>Number.isFinite(result.score)&&result.score>=-1&&result.score<=1&&
+        typeof result.rejected==='boolean'&&Number.isFinite(result.threshold)&&result.threshold>=.65&&result.threshold<1&&typeof result.call==='string'&&
+        (result.fixed===undefined||typeof result.fixed==='boolean'))&&new Set(line.results.map(result=>result.call)).size<=512),
+      'VOICEPRINT_REGISTRY_CORRUPT',503);
     check(doc.conversation_owner === undefined || Array.isArray(doc.conversation_owner) &&
       doc.conversation_owner.every(set => set.channel !== 'call' && validChannel(set.channel) && validModel(set.model) &&
         Array.isArray(set.samples) && set.samples.length <= this.policy.max_owner_samples) &&
@@ -435,7 +435,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     for (const set of this.ownerSets(state)) {
       check(set.verified_threshold === undefined || Number.isFinite(set.verified_threshold) &&
         set.verified_threshold >= DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified && set.verified_threshold < 1, 'VOICEPRINT_REGISTRY_CORRUPT', 503);
-      const threshold = this.modelLine(doc,set.model,set.channel,this.sameModel(set.model,this.model)?
+      const threshold = 'device_scope' in set && set.device_scope ? Math.max(set.verified_threshold??0,DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified) : this.modelLine(doc,set.model,set.channel,this.sameModel(set.model,this.model)?
         this.policy.thresholds.owner_verified:DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified);
       if (set.verified_threshold !== threshold && (set.verified_threshold !== undefined ||
         threshold > DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified)) {set.verified_threshold = threshold; thresholdChanged = true;}
@@ -491,6 +491,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     if (this.closed) return;
     if (this.timer) {clearTimeout(this.timer); this.timer = undefined;}
     const flushed = this.flush();
+    this.callEvidence.clear();this.rejectedCallOutcomes.clear();
     this.clearTrustWindows();
     this.closed = true;
     await flushed;
@@ -511,23 +512,24 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
       check(input.channel === undefined || ['file','phone_app','call','video','ambient','glasses','journal','mac'].includes(input.channel), 'VOICEPRINT_CHANNEL_INVALID');
       check(input.principal_id === undefined && input.device_id === undefined ||
         isIdentifier(input.principal_id) && isIdentifier(input.device_id), 'VOICEPRINT_TRUST_SCOPE_INVALID');
+      check(input.microphone_id === undefined || !!input.principal_id && typeof input.microphone_id === 'string' && input.microphone_id.length > 0 && input.microphone_id.length <= 512, 'VOICEPRINT_TRUST_SCOPE_INVALID');
       check(input.call_id === undefined || isIdentifier(input.call_id), 'INVALID_ID');
+      check(input.learning_call_id === undefined || isIdentifier(input.learning_call_id) && input.mode === 'call' && !!input.principal_id && !!input.device_id, 'INVALID_ID');
       check(input.quality === undefined || Number.isFinite(input.quality) && input.quality > 0 && input.quality <= 1, 'VOICEPRINT_QUALITY_INVALID');
       utc(input.observed_at);
       if(input.evidence_start_at !== undefined){utc(input.evidence_start_at);check(Date.parse(input.evidence_start_at) <= Date.parse(input.observed_at), 'VOICEPRINT_IDENTIFY_INPUT_INVALID');}
     } catch (error) {return Promise.reject(error);}
     return this.exclusive<SpeakerIdentity>(async state => {
-      const frozen=await this.ownerOverrideActive?.()??false;
       this.requireModelActive();
       input.signal?.throwIfAborted();
-      const effective=frozen?{...input,learning:false as const}:input;
-      const trusted = this.trustIdentify(state, embedding, effective);
-      let identity = trusted ?? await this.decide(state, embedding, effective,frozen);
+      const trusted = this.trustIdentify(state, embedding, input);
+      let identity = trusted ?? await this.decide(state, embedding, input);
       this.requireModelActive();
       if (input.mode === 'payment' && this.verification) {
         const channel = input.channel as OwnerChannel | undefined;
         const set = state.doc.owner_sets.find(set => set.channel === channel && this.ownerLive(set));
-        const line = channel === undefined ? undefined : this.paymentLine(state, channel);
+        const scope=input.principal_id&&input.device_id?{principal_id:input.principal_id,device_id:input.device_id,...(input.microphone_id?{microphone_id:input.microphone_id}:{})}:undefined;
+        const line = channel === undefined ? undefined : this.paymentLine(state, channel,scope);
         if (!set || line === undefined) return {kind: 'unknown', reason: 'no_enrollment'};
         if (identity.kind === 'owner' && identity.band === 'verified' &&
           dot(unit(embedding)!, decodeEmbedding(set.centroid, this.model.dim)) < line)
@@ -554,25 +556,36 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     return registryOwnerSets(state.doc);
   }
   /** The one per-channel line, shared by enrollment, conversation and learned sets of that capture chain. */
-  private verifiedLine(state: State, channel: VoiceprintChannel): number {
-    return this.modelLine(state.doc,this.model,channel,this.policy.thresholds.owner_verified);
+  private verifiedLine(state: State, channel: VoiceprintChannel, scope?:VoiceprintTrustScope): number {
+    const line=this.modelLine(state.doc,this.model,channel,this.policy.thresholds.owner_verified);
+    const key=scope&&this.deviceSetKey(channel,scope), measured=key&&state.doc.microphone_lines?.[key];
+    if(measured&&this.sameModel(measured.model,this.model))return measured.threshold;
+    const scoped=key&&state.doc.learned_owner?.[key];
+    return scoped&&this.sameModel(scoped.model,this.model)?Math.max(DEFAULT_VOICEPRINT_POLICY.thresholds.owner_verified,scoped.verified_threshold??line):line;
   }
   private updateVerifiedLine(state: State, set: OwnerSetDoc|LearnedSetDoc): void {
-    const currentSets=this.ownerSets(state).filter(current=>current.channel===set.channel&&this.ownerLive(current));
+    if('device_scope' in set && set.device_scope){
+      set.verified_threshold=this.verifiedLine(state,set.channel,set.device_scope);return;
+    }
+    const currentSets=this.ownerSets(state).filter(current=>current.channel===set.channel&&this.ownerLive(current)&&!('device_scope' in current && current.device_scope));
     const threshold = advanceVerifiedThreshold(this.verifiedLine(state, set.channel),
       {samples: set.samples.length, min: Math.min(...currentSets.map(current=>current.consistency.min))}, this.policy);
     for (const current of currentSets) current.verified_threshold = threshold;
     this.rememberLine(state.doc,this.model,set.channel,threshold);
   }
-  private ownerVerified(state: State, e: Float32Array, conversation = false): boolean {
+  private ownerVerified(state: State, e: Float32Array, conversation = false, minimum?: number): boolean {
     return [...state.doc.owner_sets, ...(conversation ? state.doc.conversation_owner ?? [] : [])].some(set =>
-      this.ownerLive(set) && dot(e, decodeEmbedding(set.centroid, this.model.dim)) >= this.verifiedLine(state, set.channel));
+      this.ownerLive(set) && dot(e, decodeEmbedding(set.centroid, this.model.dim)) >= (minimum??this.verifiedLine(state, set.channel)));
   }
   private callSources(state: State): string {
     return (this.enrollmentGeneration===undefined?'':`${this.enrollmentGeneration}|`)+state.doc.owner_sets.map(set => `${set.channel}:${set.model.sha256}:${set.enrolled_at}:${set.updated_at}:${set.centroid}`).join('|');
   }
-  private callSet(state: State, channel: VoiceprintChannel = 'call') {
-    const call = channel === 'call' ? state.doc.call_owner : state.doc.learned_owner?.[channel];
+  private deviceSetKey(channel:VoiceprintChannel,scope:VoiceprintTrustScope):string {
+    const capture=scope.microphone_id&&channel==='video'?'call':channel;
+    return `device:${digest(scope.microphone_id === undefined ? [capture,scope.principal_id,scope.device_id] : [capture,scope.principal_id,scope.device_id,scope.microphone_id])}`;
+  }
+  private callSet(state: State, channel: VoiceprintChannel = 'call', scope?:VoiceprintTrustScope) {
+    const call = scope ? state.doc.learned_owner?.[this.deviceSetKey(channel,scope)] : channel === 'call' ? state.doc.call_owner : state.doc.learned_owner?.[channel];
     return call && this.ownerLive(call) && call.source_sets === this.callSources(state) ? call : undefined;
   }
   /** Diagnostics use the same unit/cosine math as admission; no identity or profile mutation. */
@@ -590,10 +603,10 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   diagnostics(now = Date.now()) {
     return this.exclusive(state => {
       const view = (kind:'enrolled'|'conversation'|'learned', set:OwnerSetDoc|LearnedSetDoc) => ({kind, channel:set.channel,
-        samples:set.samples.length, verified_threshold:this.verifiedLine(state,set.channel), speech_ms:set.samples.reduce((n,sample)=>n+sample.speech_ms,0),
+        samples:set.samples.length, verified_threshold:this.verifiedLine(state,set.channel,'device_scope' in set?set.device_scope:undefined), speech_ms:set.samples.reduce((n,sample)=>n+sample.speech_ms,0),
         enrolled_age_ms:now-Date.parse(set.enrolled_at), centroid_age_ms:now-Date.parse(set.updated_at),
         model:{...set.model}, stale_model:!this.ownerLive(set),
-        source_sets_current:kind==='learned'?this.callSet(state,set.channel)===set:null});
+        source_sets_current:kind==='learned'?this.callSet(state,set.channel,'device_scope' in set?set.device_scope:undefined)===set:null});
       return {revision:state.doc.revision, model:{...this.model}, min_identify_ms:this.policy.min_identify_ms,
         min_enroll_samples:this.policy.min_enroll_samples, thresholds:{...this.policy.thresholds}, sets:[
           ...state.doc.owner_sets.map(set=>view('enrolled',set)),
@@ -605,46 +618,139 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   }
   /** Bounded per-channel evidence, admitted only by the independent enrolled sets. Never train on its own verdict.
    *  Keep the v2 owner_sets unchanged so legacy readers can still read the document. */
-  private learnVerified(state: State, e: Float32Array, input: IdentifyInput): void {
+  private learnVerified(state: State, e: Float32Array, input: IdentifyInput, biometric=false, deviceScoped=false, direct=false): void {
     if (!this.callLearning || input.learning === false || input.mode === 'interrupt' || input.mode === 'payment' ||
       input.mode !== 'call' && !input.channel || input.speech_ms < this.policy.min_identify_ms) return;
     if(input.request){const request = input.request.embedding && unit(input.request.embedding);
       if(!request || (input.request.speech_ms ?? 0) < this.policy.min_identify_ms || !this.ownerVerified(state, request)) return;}
-    const channel = input.channel ?? 'call', current = this.callSet(state, channel);
+    const channel = input.channel ?? 'call', scope=deviceScoped||input.learning_call_id?{principal_id:input.principal_id!,device_id:input.device_id!,...(input.microphone_id?{microphone_id:input.microphone_id}:{})}:undefined;
     if (input.quality !== undefined && input.quality < .5) return;
-    if (current && current.samples.length >= this.policy.max_owner_samples) return;
+    if(input.learning_call_id){
+      if(!biometric)return;
+      const groups=this.callEvidence.get(input.learning_call_id)??new Map<string,{embedding:Float32Array;input:IdentifyInput;biometric:boolean;direct:boolean}[]>(),
+        key=this.deviceSetKey(channel,scope!),pending=groups.get(key)??[];
+      const existing=pending.find(sample=>sample.input.observed_at===input.observed_at&&encodeEmbedding(sample.embedding)===encodeEmbedding(e));
+      if(existing){existing.direct||=direct;return;}
+      const {signal:_signal,...retained}=input;
+      pending.push({embedding:e.slice(),input:retained,biometric,direct});
+      if(pending.length>this.policy.max_owner_samples){const follow=pending.findIndex(sample=>!sample.direct);pending.splice(follow<0?0:follow,1);}
+      groups.set(key,pending);this.callEvidence.set(input.learning_call_id,groups);return;
+    }
+    const current = this.callSet(state, channel,scope);
+    if (!scope && current && current.samples.length >= this.policy.max_owner_samples) return;
     const previous = current?.samples.at(-1);
     const start = input.evidence_start_at === undefined ? Date.parse(input.observed_at) - input.speech_ms : Date.parse(input.evidence_start_at);
     if (previous && start < Date.parse(previous.added_at)) return;
     const sample = {embedding: encodeEmbedding(e), speech_ms: Math.round(input.speech_ms), added_at: input.observed_at, ...(input.quality === undefined ? {} : {quality: input.quality}), ...(input.evidence_start_at ? {evidence_start_at: input.evidence_start_at} : {})};
     if (current?.samples.some(s => s.embedding === sample.embedding)) return;
-    const samples = [...(current?.samples ?? []), sample];
+    const samples = [...(current?.samples ?? []), sample].slice(-this.policy.max_owner_samples);
     const vectors = samples.map(s => decodeEmbedding(s.embedding, this.model.dim));
     const consistency = vectors.length < 2 ? [1] : vectors.map((v, i) => dot(v,
       blend(vectors.filter((_, n) => n !== i).map(vector => ({vector, weight: 1})))));
     if (consistency.some(score => score < this.policy.thresholds.enroll_consistency)) return;
     const centroid = blend(vectors.map(vector => ({vector, weight: 1})));
-    const learned: LearnedSetDoc = {channel, source_sets: this.callSources(state), ...(current?.provenance ? {provenance: current.provenance} : {}), model: {...this.model}, samples, centroid: encodeEmbedding(centroid),
+    const learned: LearnedSetDoc = {channel, source_sets: this.callSources(state), ...(current?.provenance||biometric ? {provenance:'biometric_confirmed' as const} : {}), ...(scope?{device_scope:scope}:{}), model: {...this.model}, samples, centroid: encodeEmbedding(centroid),
         enrolled_at: current?.enrolled_at ?? input.observed_at, updated_at: input.observed_at,
         consistency: {min: round(Math.min(...consistency)), mean: round(consistency.reduce((a, b) => a + b, 0) / consistency.length)},
-        verified_threshold: this.verifiedLine(state, channel)};
+        verified_threshold: this.verifiedLine(state, channel,scope)};
     if(this.enrollmentGeneration!==undefined)learned.enrollment_generation=this.enrollmentGeneration;
-    if(channel === 'call') state.doc.call_owner = {...learned, channel: 'call'}; else (state.doc.learned_owner ??= {})[channel] = learned;
+    if(scope)(state.doc.learned_owner??={})[this.deviceSetKey(channel,scope)]=learned;
+    else if(channel === 'call') state.doc.call_owner = {...learned, channel: 'call'}; else (state.doc.learned_owner ??= {})[channel] = learned;
     this.updateVerifiedLine(state, learned);
     this.scheduleFlush();
   }
+  /** A call's confirmed embeddings stay transient until its existing archive lifecycle seals it. */
+  sealCallLearning(callId:string):Promise<void> {
+    const pending=this.callEvidence.get(callId);this.rejectedCallOutcomes.delete(callId);if(!pending)return Promise.resolve();
+    this.callEvidence.delete(callId);
+    return this.exclusive(async state=>{
+      this.requireModelActive();
+      await this.commit(state,next=>{
+        for(const samples of pending.values())for(const sample of samples.sort((a,b)=>a.input.observed_at.localeCompare(b.input.observed_at))){
+          // Followed speech needs the call voice profile to exclude the assistant's echo.
+          if((!sample.direct&&!next.assistant.has('realtime_call'))||this.assistantMatch(next,sample.embedding))continue;
+          const {learning_call_id:_call,signal:_signal,...input}=sample.input;
+          this.learnVerified(next,sample.embedding,input,sample.biometric,true);
+          const scope={principal_id:input.principal_id!,device_id:input.device_id!,...(input.microphone_id?{microphone_id:input.microphone_id}:{})};
+          if(this.callSet(next,input.channel??'call',scope)?.samples.some(s=>s.embedding===encodeEmbedding(sample.embedding)))
+            this.absorbConfirmedVoice(next,sample.embedding,true);
+        }
+      });
+    });
+  }
+  recordCallFollow(embedding:Float32Array,anchor:Float32Array,input:IdentifyInput & {learning_call_id:string;principal_id:string;device_id:string}):Promise<void> {
+    return this.exclusive(async state=>{
+      const matched=this.matchCallAnchor(embedding,{anchor,speech_ms:input.speech_ms,channel:input.channel??'call',scope:input});if(matched.kind!=='owner')return;
+      const e=unit(embedding)!;
+      this.learnVerified(state,e,input,true);
+    });
+  }
+  private recordOwnerScore(state:State,input:CallOutcome['input'],result:MeasuredCall):void {
+    const channel=input.channel??'call',scope={principal_id:input.principal_id,device_id:input.device_id,...(input.microphone_id?{microphone_id:input.microphone_id}:{})};
+    const key=this.deviceSetKey(channel,scope),lines=state.doc.microphone_lines??={};
+    let line=lines[key];
+    if(!line||!this.sameModel(line.model,this.model))line=lines[key]={channel,scope,model:{...this.model},threshold:this.verifiedLine(state,channel,scope),results:[]};
+    line.results.push(result);
+    const calls=new Map<string,number>();for(const result of line.results)calls.set(result.call,(calls.get(result.call)??0)+1);
+    if(calls.size>512){const oldest=line.results[0]!.call;line.results=line.results.filter(result=>result.call!==oldest);calls.delete(oldest);}
+    const results=line.results,n=results.length,failed=(value:number)=>results.filter(item=>item.score<value||item.rejected&&(item.fixed||value>=item.threshold)).length;
+    const failures=failed(line.threshold);
+    if(failures/n>.02){
+      const sorted=results.map(item=>item.score).sort((a,b)=>a-b),index=Math.max(0,Math.ceil(n*.01)-1);
+      line.threshold=Math.max(.65,Math.min(line.threshold-this.policy.adaptive_verified.step,sorted[index]!));
+    }else if(failures/n<.01){
+      const candidate=Math.min(this.policy.adaptive_verified.ceiling,line.threshold+this.policy.adaptive_verified.step);
+      const effective=n*n/[...calls.values()].reduce((sum,count)=>sum+count*count,0),p=failed(candidate)/n,z=1.96,z2=z*z;
+      const upper=(p+z2/(2*effective)+z*Math.sqrt((p*(1-p)+z2/(4*effective))/effective))/(1+z2/effective);
+      if(upper<.01)line.threshold=candidate;
+    }
+    this.scheduleFlush();
+  }
+  private resolveRejectedCalls(state:State,callId:string,scope:VoiceprintTrustScope,channel:VoiceprintChannel,anchor:Float32Array,text?:string,at?:string,biometric=false,repeated?:Float32Array):void {
+    const pending=this.rejectedCallOutcomes.get(callId);if(!pending)return;
+    const key=this.deviceSetKey(channel,scope),remaining:CallOutcome[]=[];let repeatedMatch=false;
+    for(const item of pending.toReversed()){
+      const elapsed=at?Date.parse(at)-Date.parse(item.input.observed_at):Infinity;
+      const repeat=!repeatedMatch&&!!text&&text.length>=4&&text===item.text&&elapsed>=0&&elapsed<=5000&&!!repeated&&
+        dot(item.embedding,repeated)>=this.policy.thresholds.owner_uncertain;
+      if(this.deviceSetKey(item.input.channel??'call',item.input)===key&&
+        (repeat||(!item.other||biometric)&&this.matchCallAnchor(item.embedding,{anchor,speech_ms:item.input.speech_ms}).kind==='owner')){
+        if(repeat)repeatedMatch=true;this.recordOwnerScore(state,item.input,item.result);
+      }else remaining.push(item);
+    }
+    if(remaining.length)this.rejectedCallOutcomes.set(callId,remaining.reverse());else this.rejectedCallOutcomes.delete(callId);
+  }
+  /** One completed call segment; only an established owner anchor can label previously rejected speech. */
+  recordCallOutcome(embedding:Float32Array,input:CallOutcome['input'],accepted:boolean,anchor?:Float32Array,score?:number,text?:string,knownOther?:boolean):Promise<void> {
+    if(input.speech_ms<CALL_INTERRUPT_MIN_SPEECH_MS)return Promise.resolve();
+    return this.exclusive(async state=>{
+      const e=unit(embedding)!;if(this.assistantMatch(state,e))return;
+      const channel=input.channel??'call',scope={principal_id:input.principal_id,device_id:input.device_id,...(input.microphone_id?{microphone_id:input.microphone_id}:{})};
+      const call=this.callSet(state,channel,scope),value=score??Math.max(this.ownerScore(state,e,true),call?dot(e,decodeEmbedding(call.centroid,this.model.dim)):-1,anchor?dot(e,unit(anchor)!):-1);
+      const result={score:Math.max(-1,Math.min(1,value)),rejected:!accepted,threshold:this.verifiedLine(state,channel,scope),call:digest(input.learning_call_id),
+        ...(!accepted&&(knownOther||!anchor&&input.speech_ms<this.policy.min_identify_ms||(input.quality??1)<.5)?{fixed:true}:{})};
+      const matched=!knownOther&&!!anchor&&this.matchCallAnchor(e,{anchor,speech_ms:input.speech_ms}).kind==='owner';
+      if(accepted||matched)this.recordOwnerScore(state,input,result);
+      const phrase=text?.normalize('NFKC').replace(/[\p{P}\p{Z}\s]/gu,'').toLowerCase();
+      if(!accepted&&!matched){
+        const pending=this.rejectedCallOutcomes.get(input.learning_call_id)??[];pending.push({embedding:e.slice(),input,result,...(phrase?{text:phrase}:{}),...(knownOther?{other:true as const}:{})});
+        if(pending.length>512)pending.shift();this.rejectedCallOutcomes.set(input.learning_call_id,pending);}
+      if(anchor)this.resolveRejectedCalls(state,input.learning_call_id,scope,channel,anchor,accepted?phrase:undefined,input.observed_at,false,accepted?e:undefined);
+    });
+  }
   private trustKey(scope: VoiceprintTrustScope): string {
-    check(isIdentifier(scope.principal_id) && isIdentifier(scope.device_id), 'VOICEPRINT_TRUST_SCOPE_INVALID');
+    check(isIdentifier(scope.principal_id) && isIdentifier(scope.device_id) && (scope.microphone_id === undefined ||
+      typeof scope.microphone_id === 'string' && scope.microphone_id.length > 0 && scope.microphone_id.length <= 512), 'VOICEPRINT_TRUST_SCOPE_INVALID');
     return JSON.stringify([scope.principal_id, scope.device_id]);
   }
   /** Called only after the paired device has approved its owner biometric challenge. Process-local by design. */
-  openTrustWindow(scope: VoiceprintTrustScope, options: {channel?: VoiceprintChannel; call_id?: string; at?: string} = {}): void {
+  openTrustWindow(scope: VoiceprintTrustScope, options: {channel?: VoiceprintChannel; call_id?: string; at?: string; manual?: true} = {}): void {
     const key = this.trustKey(scope), at = options.at === undefined ? Date.now() : (utc(options.at), Date.parse(options.at));
     check(options.call_id === undefined || isIdentifier(options.call_id), 'INVALID_ID');
     const prior = this.trustWindows.get(key);
     const window: TrustWindow = prior && (prior.calls.size || prior.expires > at) ? prior :
       {opened: at, expires: at, calls: new Set(), closed_calls: new Set(), anchors: new Map()};
-    window.expires = Math.max(window.expires, at + this.policy.trust_window_ms);
+    if (!options.call_id || options.manual) window.expires = Math.max(window.expires, at + this.policy.trust_window_ms);
     if (options.call_id) window.calls.add(options.call_id);
     this.trustWindows.set(key, window);
   }
@@ -676,12 +782,20 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     check(input.quality === undefined || Number.isFinite(input.quality) && input.quality > 0 && input.quality <= 1, 'VOICEPRINT_QUALITY_INVALID');
     if (input.trust_scope) this.trustKey(input.trust_scope);
     check(input.call_id === undefined || isIdentifier(input.call_id), 'INVALID_ID');
+    check(input.learning_call_id === undefined || isIdentifier(input.learning_call_id) && !!input.trust_scope, 'INVALID_ID');
     const e = unit(embedding);
     if (!e || input.speech_ms < CALL_INTERRUPT_MIN_SPEECH_MS || (input.quality ?? 1) < .5 || !this.callLearning) return Promise.resolve({accepted: false});
     return this.exclusive(async state => {
-      const frozen = await this.ownerOverrideActive?.();
       this.requireModelActive();
-      return frozen ? {accepted: false} : this.commit(state, next => {
+      if(input.learning_call_id){
+        if(this.assistantMatch(state,e))return {accepted:false};
+        if(input.trust_scope&&this.trustWindowActive(input.trust_scope))this.trustWindows.get(this.trustKey(input.trust_scope))!.anchors
+          .set(JSON.stringify([input.channel,input.call_id??'']),e);
+        this.resolveRejectedCalls(state,input.learning_call_id,input.trust_scope!,input.channel,e,undefined,undefined,true);
+        if(input.speech_ms>=this.policy.min_identify_ms)this.learnVerified(state,e,{...input,...input.trust_scope!,mode:'call'},true,false,true);
+        return {accepted:true};
+      }
+      return this.commit(state, next => {
       if (this.assistantMatch(next, e)) return {accepted: false};
       if (input.trust_scope && this.trustWindowActive(input.trust_scope)) {
         this.trustWindows.get(this.trustKey(input.trust_scope))!.anchors
@@ -703,9 +817,9 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     return this.confirmDeviceOwner(embedding, {...input, channel: 'call'});
   }
   /** Confirmed same-chain evidence repairs anonymous owner clusters heard before that chain was enrolled. */
-  private absorbConfirmedVoice(state: State, e: Float32Array): void {
+  private absorbConfirmedVoice(state: State, e: Float32Array, exact=false): void {
     const absorbed = new Set(state.doc.clusters.filter(cluster => !cluster.display_name && !cluster.known_person_id &&
-      state.clusters.has(cluster.cluster_id) && dot(e, state.clusters.get(cluster.cluster_id)!) >= this.policy.thresholds.cluster)
+      state.clusters.has(cluster.cluster_id) && (exact ? cluster.centroid===encodeEmbedding(e) : dot(e, state.clusters.get(cluster.cluster_id)!) >= this.policy.thresholds.cluster))
       .map(cluster => cluster.cluster_id));
     state.doc.clusters = state.doc.clusters.filter(cluster => !absorbed.has(cluster.cluster_id));
     for (const id of absorbed) state.clusters.delete(id);
@@ -718,7 +832,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   }
   private trustIdentify(state: State, embedding: Float32Array, input: IdentifyInput): SpeakerIdentity | undefined {
     if (!input.principal_id || !input.device_id || input.mode === 'payment' || input.mode === 'interrupt') return;
-    const scope = {principal_id: input.principal_id, device_id: input.device_id};
+    const scope = {principal_id: input.principal_id, device_id: input.device_id,...(input.microphone_id?{microphone_id:input.microphone_id}:{})};
     const window = this.trustWindows.get(this.trustKey(scope)), observed = Date.parse(input.observed_at), now = Date.now();
     if (window && input.call_id && window.closed_calls.has(input.call_id)) return {kind: 'unknown', reason: 'unmatched'};
     if (!window || observed < window.opened || observed > now || !window.calls.size && observed >= window.expires) return;
@@ -727,18 +841,24 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     const e = unit(embedding);
     if (!e) return {kind: 'unknown', reason: 'low_quality'};
     const channel = input.channel ?? 'call', key = JSON.stringify([channel, input.call_id ?? '']);
-    const anchor = window.anchors.get(key), current = this.callSet(state, channel);
+    const anchor = window.anchors.get(key), current = this.callSet(state, channel,input.learning_call_id?scope:undefined);
     const score = anchor ? dot(e, anchor) : 1;
     const assistant = this.assistantMatch(state, e, Math.max(this.ownerScore(state, e, true), anchor ? score : -1,
       current ? dot(e, decodeEmbedding(current.centroid, this.model.dim)) : -1));
     if (assistant) return assistant;
+    if(input.mode==='call'){
+      if(!anchor)return;
+      const matched=this.matchCallAnchor(e,{anchor,speech_ms:input.speech_ms,...(input.learning_call_id?{channel,scope}:{})});
+      if(matched.kind==='speaker'||matched.kind==='assistant')return matched;
+      if(matched.kind!=='owner')return;
+    }
     const independent = input.speech_ms >= this.policy.min_identify_ms && (input.quality ?? 1) >= .5 &&
       (input.evidence_start_at === undefined ? observed - input.speech_ms : Date.parse(input.evidence_start_at)) >= window.opened;
-    if (independent && score >= this.policy.thresholds.call_anchor &&
+    if (independent && !input.learning_call_id && score >= this.policy.thresholds.call_anchor &&
       (!current || dot(e, decodeEmbedding(current.centroid, this.model.dim)) >= this.policy.thresholds.trusted_centroid)) {
       if (!anchor && input.learning !== false) window.anchors.set(key, e);
       if (input.learning !== false) {
-        this.learnVerified(state, e, input);
+        this.learnVerified(state, e, input,true);
         const learned = this.callSet(state, channel);
         if (learned?.samples.some(sample => sample.embedding === encodeEmbedding(e))) {
           learned.provenance = 'biometric_confirmed';
@@ -749,15 +869,23 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     return {kind: 'owner', band: 'verified', score: round(score), call_only: true, trust_window: true};
   }
   /** Per-call anchors are owned by the call lifecycle; this read-only match grants call scope only. */
-  matchCallAnchor(embedding: Float32Array, input: {anchor: Float32Array; speech_ms: number}): SpeakerIdentity {
+  matchCallAnchor(embedding: Float32Array, input: {anchor: Float32Array; speech_ms: number; channel?:VoiceprintChannel; scope?:VoiceprintTrustScope}): SpeakerIdentity {
     this.requireModelActive();
     check(embedding.length === this.model.dim && input.anchor.length === this.model.dim, 'VOICEPRINT_EMBEDDING_INVALID');
     check(Number.isFinite(input.speech_ms) && input.speech_ms >= 0, 'VOICEPRINT_IDENTIFY_INPUT_INVALID');
     if (input.speech_ms < CALL_INTERRUPT_MIN_SPEECH_MS) return {kind: 'unknown', reason: 'too_short'};
     const e = unit(embedding), anchor = unit(input.anchor);
     if (!e || !anchor) return {kind: 'unknown', reason: 'low_quality'};
-    const score = dot(e, anchor);
-    return score >= this.policy.thresholds.call_anchor ? {kind: 'owner', band: 'verified', score: round(score), call_only: true} :
+    const score=dot(e,anchor);
+    if(input.scope){
+      const state=this.state!,call=this.callSet(state,input.channel??'call',input.scope);
+      const owner=Math.max(score,this.ownerScore(state,e,true),call?dot(e,decodeEmbedding(call.centroid,this.model.dim)):-1);
+      const assistant=this.assistantMatch(state,e,owner);if(assistant)return assistant;
+      for(const cluster of state.doc.clusters){const other=state.clusters.get(cluster.cluster_id);if(!other)continue;
+        const match=dot(e,other);if(match>=this.policy.thresholds.cluster&&match>owner)return this.identity(cluster,match);}
+    }
+    const line=input.scope?this.verifiedLine(this.state!,input.channel??'call',input.scope):this.policy.thresholds.call_anchor;
+    return score >= line ? {kind: 'owner', band: 'verified', score: round(score), call_only: true} :
       {kind: 'unknown', reason: 'unmatched'};
   }
   /** Independent sets are rechecked against current enrollment; biometric provenance remains independently trusted.
@@ -778,7 +906,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
       set.source_sets = this.callSources(state);
     }
   }
-  private async decide(state: State, embedding: Float32Array, input: IdentifyInput, frozen=false): Promise<SpeakerIdentity> {
+  private async decide(state: State, embedding: Float32Array, input: IdentifyInput): Promise<SpeakerIdentity> {
     // Interruption and payment never learn. Other channels use independent enrollment evidence only.
     const streaming=input.mode==='interrupt';
     const minimum = streaming ? CALL_INTERRUPT_MIN_SPEECH_MS : this.policy.min_assistant_ms;
@@ -789,11 +917,17 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     if (!e) return {kind: 'unknown', reason: 'low_quality'};
     const t = this.policy.thresholds;
     const ownerScore = this.ownerScore(state, e, input.mode !== 'payment');
-    const calibration = input.mode === 'payment' ? undefined : this.scoring.calibration?.[input.channel ?? (input.mode === 'call' ? 'call' : 'ambient')];
+    const scope=input.principal_id&&input.device_id&&(input.learning_call_id||input.mode==='interrupt'||input.mode==='payment')?
+      {principal_id:input.principal_id,device_id:input.device_id,...(input.microphone_id?{microphone_id:input.microphone_id}:{})}:undefined;
+    const calibration = input.mode === 'payment'||scope ? undefined : this.scoring.calibration?.[input.channel ?? (input.mode === 'call' ? 'call' : 'ambient')];
     const normalized = calibration && this.scoring.cohort ? Math.max(-Infinity, ...[...state.owner.values(), ...(state.doc.conversation_owner ?? []).filter(s => this.ownerLive(s)).map(s => decodeEmbedding(s.centroid, this.model.dim))].map(c =>
       normalizedScore(e, c, this.scoring.cohort!, this.scoring.cohort_top_k))) : ownerScore;
-    const verified = this.ownerVerified(state, e, input.mode !== 'payment') && (!calibration || normalized >= calibration.verified);
+    const thresholdChannel=input.mode==='payment'&&input.channel==='phone_app'?'call':input.channel??'call';
+    const verified = this.ownerVerified(state, e, input.mode !== 'payment',scope?this.verifiedLine(state,thresholdChannel,scope):undefined) &&
+      (!calibration || normalized >= calibration.verified);
     const uncertain = ownerScore >= t.owner_uncertain && (!calibration || normalized >= calibration.uncertain);
+    const call=this.callSet(state,input.channel??'call',scope);
+    const scopedScore=scope&&call?.provenance==='biometric_confirmed'?dot(e,decodeEmbedding(call.centroid,this.model.dim)):-1;
     let best: {cluster: ClusterDoc; centroid: Float32Array; score: number} | undefined;
     for (const cluster of state.doc.clusters) {
       const centroid = state.clusters.get(cluster.cluster_id);
@@ -805,22 +939,17 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     // voice is steady, so shorter speech is checked against it too — and only against it.
     let assistant = -1;
     for (const centroid of state.assistant.values()) assistant = Math.max(assistant, dot(e, centroid));
-    if (assistant >= t.assistant && assistant > ownerScore && assistant > (best?.score ?? -1)) return {kind: 'assistant', score: round(assistant)};
+    if (assistant >= t.assistant && assistant > Math.max(ownerScore,scopedScore) && assistant > (best?.score ?? -1)) return {kind: 'assistant', score: round(assistant)};
     if (short) return {kind: 'unknown', reason: 'too_short'};
-    const trustedCall = input.mode === 'call' && this.callSet(state, input.channel ?? 'call');
+    const trustedCall = input.mode === 'call' && call;
     if (trustedCall && trustedCall.provenance === 'biometric_confirmed' &&
       dot(e, decodeEmbedding(trustedCall.centroid, this.model.dim)) >= t.trusted_centroid &&
-      dot(e, decodeEmbedding(trustedCall.centroid, this.model.dim)) > Math.max(best?.score ?? -1, assistant)) this.learnVerified(state, e, input);
-    if (verified) {
-      // A better known voice cannot seed the call set, even when also adjacent to the owner.
-      if (this.ownerVerified(state, e) && ownerScore > Math.max(best?.score ?? -1, assistant)) this.learnVerified(state, e, input);
-      return {kind: 'owner', band: 'verified', score: round(ownerScore)};
-    }
+      dot(e, decodeEmbedding(trustedCall.centroid, this.model.dim)) > Math.max(best?.score ?? -1, assistant) && !input.learning_call_id) this.learnVerified(state, e, input);
     const nearOwner = uncertain;
     // A known other voice that matches better than the owner centroid is that person, never an uncertain owner.
-    if (best && best.score >= t.cluster && (!nearOwner || best.score > ownerScore)) {
+    if (best && best.score >= t.cluster && (scope?best.score>Math.max(ownerScore,scopedScore):!nearOwner || best.score > ownerScore)) {
       // Owner-adjacent speech never moves another person's centroid.
-      if (!frozen && input.mode === 'observe' && !nearOwner) {
+      if (input.mode === 'observe' && !nearOwner) {
         const weight = Math.min(best.cluster.count, this.policy.centroid_cap);
         const centroid = blend([{vector: best.centroid, weight}, {vector: e, weight: 1}]);
         state.clusters.set(best.cluster.cluster_id, centroid);
@@ -831,17 +960,23 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
       }
       return this.identity(best.cluster, best.score);
     }
-    const call = this.callSet(state, input.channel ?? 'call');
+    if (verified) {
+      if (this.ownerVerified(state, e) && ownerScore > Math.max(best?.score ?? -1, assistant)) this.learnVerified(state, e, input);
+      return {kind: 'owner', band: 'verified', score: round(ownerScore)};
+    }
     if (this.callLearning && (input.mode === 'call' || input.channel && input.mode !== 'payment' && input.mode !== 'interrupt') && call && (nearOwner || call.provenance === 'biometric_confirmed') && this.ownerLive(call) &&
-      call.samples.length >= this.policy.min_enroll_samples) {
+      (scope || call.samples.length >= this.policy.min_enroll_samples)) {
       const score = dot(e, decodeEmbedding(call.centroid, this.model.dim));
-      if (score >= this.verifiedLine(state, call.channel) && score > Math.max(best?.score ?? -1, assistant)) {
-        if (call.provenance === 'biometric_confirmed') this.learnVerified(state, e, input);
-        return {kind: 'owner', band: 'verified', score: round(score), call_only: true};
+      if (score > Math.max(scope?ownerScore:-1,best?.score ?? -1, assistant)) {
+        if(score >= this.verifiedLine(state,call.channel,scope) && call.samples.length >= this.policy.min_enroll_samples){
+          if (call.provenance === 'biometric_confirmed' && !input.learning_call_id) this.learnVerified(state, e, input);
+          return {kind: 'owner', band: 'verified', score: round(score), call_only: true};
+        }
+        if(scope&&call.provenance==='biometric_confirmed')return {kind:'owner',band:'uncertain',score:round(score),call_only:true};
       }
     }
     if (nearOwner) return {kind: 'owner', band: 'uncertain', score: round(ownerScore)};
-    if (!frozen && input.mode === 'observe' && input.speech_ms >= this.policy.min_cluster_ms) {
+    if (input.mode === 'observe' && input.speech_ms >= this.policy.min_cluster_ms) {
       const created = await this.createCluster(state, e, input);
       if (created) return this.identity(created, 1);
     }
@@ -971,7 +1106,6 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     } catch (error) {return Promise.reject(error);}
     const at = input.at ?? new Date().toISOString();
     return this.exclusive(async state => {
-      check(input.check_only||!await this.ownerOverrideActive?.(),'VOICEPRINT_LEARNING_FROZEN',409);
       this.requireModelActive();
       const conversation = input.purpose === 'conversation';
       const set = (conversation ? state.doc.conversation_owner ?? [] : state.doc.owner_sets).find(s => s.channel === input.channel),
@@ -1028,9 +1162,9 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
   /** "忘记我的声音": every channel, or only the selected capture channel. */
   forgetOwner(channel?: OwnerChannel): Promise<OwnerStatus> {
     if (channel !== undefined && !validChannel(channel)) return Promise.reject(new ContractError('VOICEPRINT_CHANNEL_INVALID'));
-    this.clearTrustWindows();
+    this.callEvidence.clear();this.rejectedCallOutcomes.clear();this.clearTrustWindows();
     return this.exclusive(state => this.commit(state, next => {
-      delete next.doc.call_owner; delete next.doc.learned_owner;
+      delete next.doc.call_owner; delete next.doc.learned_owner;delete next.doc.microphone_lines;
       next.doc.conversation_owner = (next.doc.conversation_owner ?? []).filter(set => channel !== undefined && set.channel !== channel);
       next.doc.owner_sets = next.doc.owner_sets.filter(set => channel !== undefined && set.channel !== channel);
       if(channel===undefined)delete next.doc.verified_lines;
@@ -1071,7 +1205,7 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
         verified_thresholds:Object.fromEntries(this.ownerSets(state).map(set=>[set.channel,this.verifiedLine(state,set.channel)])),
         learned_samples: Object.fromEntries([
           ...(this.callSet(state) ? [['call', this.callSet(state)!.samples.length]] : []),
-          ...Object.keys(state.doc.learned_owner ?? {}).map(channel => [channel, this.callSet(state, channel as VoiceprintChannel)?.samples.length ?? 0])]),
+          ...Object.entries(state.doc.learned_owner ?? {}).map(([key,set]) => [key, this.callSet(state,set.channel,set.device_scope)?.samples.length ?? 0])]),
         recent_verdicts: {scope: 'current_process_last_200', count: this.recent.length, distribution}, last_harness_result: harness};
     });
   }
@@ -1292,3 +1426,4 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     });
   }
 }
+export type {VoiceprintScoring} from './scoring.ts';

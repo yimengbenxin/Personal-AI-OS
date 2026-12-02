@@ -1,13 +1,10 @@
 import type {ModelFile} from '../voiceprint/engine.ts';
 
 export interface CallTurnConfiguration {
-  enabled:boolean;model:ModelFile;thinking_sound:ModelFile&{model:string;voice:string};
-  threshold?:number;max_wait_ms?:number;thinking_reply_ms?:number;
+  enabled:boolean;model:ModelFile;
+  threshold?:number;max_wait_ms?:number;thinking_reply_ms?:number;interrupt_min_speech_ms?:number;
 }
-export const THINKING_MAX_BYTES:number;
 export function parseCallTurnConfiguration(value:unknown):CallTurnConfiguration;
-export function callThinkingSoundFits(config:CallTurnConfiguration|undefined,model:string|undefined,voice:string|undefined):boolean;
-export const CALL_THINKING_SOUND_OFF_TEXT:string;
 export function openTurnModel(config:ModelFile):Promise<{
   score(samples:Float32Array,signal?:AbortSignal):Promise<number>;
   snapshot():{

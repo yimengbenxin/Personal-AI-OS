@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "mcd": {
+      "command": "python3",
+      "args": [
+        "server/server.py"
+      ],
+      "type": "stdio",
+      "env": {
+        "MCD_MCP_TOKEN": "${MCD_MCP_TOKEN}"
+      }
+    }
+  }
+}

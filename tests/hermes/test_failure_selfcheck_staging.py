@@ -21,7 +21,12 @@ def fake(tmp_path, monkeypatch):
     return module
 
 
-def test_stall_once_persists_real_async_wait_and_exact_owner_query(fake):
+def test_stall_once_persists_real_async_wait_and_exact_owner_query(fake, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT / 'integrations/connectors/phone_executor'))
+    import step_trace
+    clock = [100.0]
+    monkeypatch.setattr(step_trace, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     async def run():
         args = dict(goal='读取店铺', title='查询店铺', app='千问', principal_id='owner',
                     effect={'kind': 'read', 'task_type': 'query', 'requested': True})
@@ -32,6 +37,7 @@ def test_stall_once_persists_real_async_wait_and_exact_owner_query(fake):
         await asyncio.sleep(0)
         running = await fake.phone_status(principal_id='owner', job_id=first['job_id'])
         assert running['jobs'][0]['trace']['in_progress']['waiting_for'] == 'model'
+        clock[0] += 1
         await task
         status = await fake.phone_status(principal_id='owner', job_id=first['job_id'])
         job = status['jobs'][0]
@@ -40,7 +46,7 @@ def test_stall_once_persists_real_async_wait_and_exact_owner_query(fake):
         assert job['evidence_ref'] == {'tool': 'phone_status', 'job_id': first['job_id']}
         step = job['trace']['in_progress']
         assert step['index'] == 1 and step['waiting_for'] == 'model'
-        assert 0.05 <= step['model_wait_seconds'] < 2
+        assert step['model_wait_seconds'] == 1
         assert step['status'] == 'stalled'
         persisted = json.loads((Path(fake.os.environ['PAIOS_ERRAND_SPOOL']) / (first['job_id'] + '.done.json')).read_text())
         assert persisted['origin_processed_event_id'] == 'event-1'

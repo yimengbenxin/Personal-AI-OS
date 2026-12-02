@@ -25,6 +25,7 @@ struct DesktopActivityView: View {
                 } else { Picker("显示", selection: $filter) {
                     ForEach(["全部", "文件", "拦下的"], id: \.self) { Text($0) }
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 300) }
+                DesktopVoiceConfirmationCards(model: model)
                 ForEach(model.confirmations) { DesktopConfirmationCard(confirmation: $0) }
             }.padding(16)
             Divider()
@@ -131,15 +132,16 @@ struct DesktopMenuContents: View {
         ForEach(Array(model.errands.prefix(5))) { errand in
             if rendering { Text(errand.title) }
             else { Menu(errand.title) {
-                Text("第 \(errand.step) 步 · \(errand.step)/\(errand.maxSteps)")
+                Text(YimiErrandDisplay(app: errand.app, state: errand.state, step: errand.step, startedAt: errand.startedAt, now: Date()).detail)
                 Button("停下", role: .destructive) { Task { await model.cancelErrand(errand.id) } }
             } }
         }
         if model.inFlight > 0 { Text("正在办 · \(model.inFlight) 项操作") }
-        if !model.confirmations.isEmpty {
-            if rendering { Text("等你在手机上确认（\(model.confirmations.count)）") }
-            else { Menu("等你在手机上确认（\(model.confirmations.count)）") {
-                ForEach(Array(model.confirmations.prefix(5))) { confirmation in Text(confirmation.text ?? "请在手机上查看") }
+        if !model.confirmations.isEmpty || !model.voiceConfirmations.isEmpty {
+            if rendering { Text("等你确认（\(model.confirmations.count + model.voiceConfirmations.count)）") }
+            else { Menu("等你确认（\(model.confirmations.count + model.voiceConfirmations.count)）") {
+                ForEach(Array(model.voiceConfirmations.prefix(5))) { confirmation in Text(confirmation.text ?? "请查看确认卡") }
+                ForEach(Array(model.confirmations.prefix(5))) { confirmation in Text(confirmation.text ?? "请查看确认卡") }
                 Button("全部…") { openWindow(id: "activity") }
             } }
         }

@@ -2,7 +2,7 @@ import Ajv2020Module from 'ajv/dist/2020.js';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {canonical, check, checkLocation, digest, utc, type CaptureLocation} from './contracts.ts';
-import {inTransaction, openOwnerDatabase} from './owner-db.ts';
+import {inTransaction, openOwnerDatabase} from './memory/owner-db-entry.ts';
 import {localDay} from './health/calendar.ts';
 
 /** How long a device's latest fix locates what that device captures (a chat turn, a call, a wake turn heard on it). */

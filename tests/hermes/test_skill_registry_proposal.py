@@ -57,7 +57,7 @@ def setup_profile(tmp_path, monkeypatch):
         reset_hermes_home_override(token)
 
 
-@pytest.mark.parametrize('groups,count', [(['errands', 'shared-skills'], 11), (['shared-skills'], 3), ([], 0)])
+@pytest.mark.parametrize('groups,count', [(['errands', 'shared-skills'], 10), (['shared-skills'], 3), ([], 0)])
 def test_actual_registry_selection_and_full_metadata(setup_profile, groups, count):
     _, manager, _, _ = setup_profile(groups)
     metadata = manager.list_plugin_skill_metadata()

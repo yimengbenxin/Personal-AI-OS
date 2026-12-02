@@ -3,7 +3,7 @@ import {readFile,realpath} from 'node:fs/promises';
 import {resolve,relative,isAbsolute} from 'node:path';
 import {check} from '../src/contracts.ts';
 import {verifyModelFile,VAD_POLICY} from '../src/voiceprint/engine.ts';
-import {SpeechWorker} from '../src/voiceprint/worker.ts';
+import {SpeechWorker} from '../src/voiceprint/engine.ts';
 import {registryOwnerSets,sameSpeakerModel,validVerifiedLines,type RegistryDoc,type SpeakerModel} from '../src/voiceprint/registry.ts';
 
 /** A registry has no active-model pointer. Infer only an unambiguous identity; never use timestamps. */

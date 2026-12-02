@@ -10,7 +10,8 @@ struct DesktopChatView: View {
     @State private var expandedCalls: Set<String> = []
     @State private var scroll = YimiChatScrollState()
     @State private var viewportHeight: CGFloat = 0
-    @State private var contentHeight: CGFloat = 0
+    @State private var listMetrics = YimiChatScrollState.Metrics(top: 0, bottom: 0, viewport: 0)
+    @State private var windowVisible = false
     @AppStorage("desktop.chatTextSize") private var chatTextSize = 14.0
     var body: some View {
         VStack(spacing: 0) {
@@ -22,7 +23,7 @@ struct DesktopChatView: View {
                     Button("重新添加这台电脑") { openWindow(id: "pairing") }.buttonStyle(.borderedProminent)
                 }.padding(28).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-            if model.pause.paused || !model.connected {
+            if model.pause.paused || (!model.connected && !model.connectionLabel.isEmpty) {
                 HStack {
                     Label(model.pause.paused ? "已暂停操作电脑 · 聊天照常" : model.connectionLabel,
                           systemImage: model.pause.paused ? "pause.circle" : "wifi.slash")
@@ -36,7 +37,7 @@ struct DesktopChatView: View {
                 DesktopScreenSharingControls(sharing: sharing).padding(12).background(Yimi.surface)
             }
             HStack {
-                Text(model.toolLockReason ?? (model.pause.paused ? "电脑操作 · 已暂停" : !model.desktopReady ? "电脑操作 · 连接中" : model.inFlight > 0 ? "电脑操作 · 进行中 · 可手动暂停" : "电脑操作 · 就绪 · 可手动暂停"))
+                Text(model.toolLockReason ?? (model.pause.paused ? "电脑操作 · 已暂停" : model.inFlight > 0 ? "电脑操作 · 进行中 · 可手动暂停" : "电脑操作 · 可手动暂停"))
                     .font(.caption).foregroundStyle(Yimi.ink2)
                     .accessibilityIdentifier("mac.operations.status")
                 Spacer()
@@ -61,7 +62,7 @@ struct DesktopChatView: View {
                         ForEach(entries) { entry in
                             switch entry {
                             case .message(let item):
-                                DesktopMessageRow(item: item, textSize: chatTextSize, retry: model.canRetry(item) ? { Task { await model.retry(item) } } : nil)
+                                DesktopMessageRow(item: item, textSize: chatTextSize, replyFinal: item.isFinalReply(consumer: model.central), retry: model.canRetry(item) ? { Task { await model.retry(item) } } : nil)
                                     .disabled(model.sending).id(entry.id)
                                     .onAppear { if !rendering { Task { await model.shown(item) } } }
                                     .onChange(of: item.text) { _, _ in if !rendering { Task { await model.shown(item) } } }
@@ -85,11 +86,13 @@ struct DesktopChatView: View {
                                         if !rendering { Task { for line in section.displayedLines(expanded: expandedCalls.contains(section.id)) { await model.shown(line) } } }
                                     }
                             case .activity(let activity, let collapsed):
-                                DesktopActivityCard(activity: activity, collapsed: collapsed).id(entry.id)
+                                DesktopActivityCard(activity: activity, collapsed: collapsed, windowVisible: windowVisible).id(entry.id)
                             case .file(let entry):
                                 if let file = entry.reveal { DesktopFileResultCard(url: file) }
                             }
                         }
+                        ForEach(model.payment.cards) { DesktopPaymentCard(payment: model.payment, card: $0) }
+                        ForEach(model.externalCheckouts) { YimiExternalCheckoutCard(card: $0).frame(maxWidth: 420) }
                         ForEach(model.confirmations) { DesktopConfirmationCard(confirmation: $0) }
                         Color.clear.frame(height: 1).id("chat.bottom")
                     }
@@ -97,8 +100,12 @@ struct DesktopChatView: View {
                         let frame = content.frame(in: .named("chat.viewport"))
                         return .init(top: frame.minY, bottom: frame.maxY, viewport: viewport)
                     } action: { metrics in
+                        // This eager list moves at a constant size and viewport only when the owner scrolls it (a scroll
+                        // to the bottom lands there): that move is the owner's gesture on this list.
+                        let scrolled = abs(metrics.height - listMetrics.height) <= 1 && metrics.viewport == listMetrics.viewport
                         _ = scroll.update(metrics)
-                        contentHeight = metrics.height
+                        if scrolled { scroll.beginInteraction(); scroll.endInteraction() }
+                        listMetrics = metrics
                     }
                 }
                 .coordinateSpace(.named("chat.viewport"))
@@ -106,7 +113,7 @@ struct DesktopChatView: View {
                 // Rows, streaming text, cards, confirmations and a banner under the list all change these two sizes: a list
                 // that was at the bottom stays there, one the owner is reading does not move. A line sent from here always
                 // shows.
-                .onChange(of: contentHeight) { _, _ in followLatest(reader) }
+                .onChange(of: listMetrics.height) { _, _ in followLatest(reader) }
                 .onChange(of: viewportHeight) { _, _ in followLatest(reader) }
                 .onChange(of: entries.last?.id) { _, _ in
                     if case .message(let item)? = entries.last, item.kind == .me, item.seq == nil {
@@ -118,7 +125,7 @@ struct DesktopChatView: View {
             DesktopComposerView(model: model, composer: model.composer)
             }
         }
-        .background(Yimi.ground).foregroundStyle(Yimi.ink).tint(Yimi.klein)
+        .background(Yimi.ground).background(DesktopActivityWindowVisibility(visible: $windowVisible).allowsHitTesting(false)).foregroundStyle(Yimi.ink).tint(Yimi.klein)
         .frame(minWidth: 360, minHeight: 480)
         .navigationTitle("依米")
         .toolbar {
@@ -148,12 +155,14 @@ extension DesktopChatView {
 struct DesktopMessageRow: View {
     let item: YimiItem
     var textSize: Double = 14
+    var replyFinal = false
     var retry: (() -> Void)? = nil
     var body: some View {
         HStack(alignment: .top) {
             if item.kind == .me { Spacer(minLength: 70) }
             VStack(alignment: .leading, spacing: 8) {
                 Text(item.text).font(.system(size: textSize)).textSelection(.enabled)
+                    .accessibilityIdentifier("yimi.message.\(item.kind.rawValue)#\(item.processedEventID ?? "unknown")#\(item.id)#\(replyFinal ? "final" : "partial")")
                 ForEach(Array((item.attachments ?? []).enumerated()), id: \.offset) { _, file in
                     Label(file.name, systemImage: "doc").font(.callout).padding(7)
                         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
@@ -179,52 +188,27 @@ struct DesktopMessageRow: View {
     }
 }
 
-struct DesktopConfirmationCard: View {
-    let confirmation: CentralPendingConfirmation
-    @State private var receivedAt = Date()
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("等你在手机上确认", systemImage: "iphone").fontWeight(.semibold)
-                Spacer()
-                TimelineView(.periodic(from: receivedAt, by: 1)) { context in
-                    let remaining = max(0, confirmation.expires_in_ms / 1000 - Int(context.date.timeIntervalSince(receivedAt)))
-                    Text(remaining > 0 ? "还剩 \(remaining / 60):" + String(format: "%02d", remaining % 60) : "已过期")
-                        .font(.caption).monospacedDigit().foregroundStyle(Yimi.ink2)
-                }
-            }
-            if let text = confirmation.text { Text(text).textSelection(.enabled) }
-            Label("在手机上确认", systemImage: "iphone").font(.callout.weight(.semibold)).foregroundStyle(Yimi.klein)
-            Text("请到手机上回答，这里只显示进度。").font(.callout).foregroundStyle(Yimi.ink2)
-            Text("付款只在手机上确认 · 电脑上不会出现付款按钮").font(.caption).foregroundStyle(Yimi.ink3)
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Yimi.tint, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Yimi.tint2))
-            .onChange(of: confirmation.expires_in_ms) { _, _ in receivedAt = Date() }
-    }
-}
-
 struct DesktopErrandStrip: View {
     let errand: CentralErrand
-    @Environment(\.desktopRendering) private var rendering
     var stop: () -> Void
+    private func display(at now: Date) -> YimiErrandDisplay {
+        YimiErrandDisplay(app: errand.app, state: errand.state, step: errand.step, startedAt: errand.startedAt, now: now)
+    }
     var body: some View {
         HStack(spacing: 12) {
+            ProgressRing(progress: nil).scaleEffect(0.7).frame(width: 32, height: 32)
             VStack(alignment: .leading, spacing: 6) {
                 Text(errand.title).fontWeight(.medium)
-                if errand.maxSteps > 0 {
-                    if rendering {
-                        GeometryReader { geometry in
-                            Capsule().fill(Yimi.hair).overlay(alignment: .leading) {
-                                Capsule().fill(Yimi.klein).frame(width: geometry.size.width * min(1, max(0, Double(errand.step) / Double(errand.maxSteps))))
-                            }
-                        }.frame(height: 4)
-                    } else { ProgressView(value: Double(errand.step), total: Double(errand.maxSteps)) }
-                    Text("第 \(errand.step) 步 · \(errand.step)/\(errand.maxSteps)").font(.caption).foregroundStyle(Yimi.ink2)
-                } else { ProgressView().controlSize(.small) }
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(display(at: context.date).detail).font(.caption.monospacedDigit()).foregroundStyle(Yimi.ink2)
+                }
             }
             Spacer()
-            Button("停下", role: .destructive, action: stop).buttonStyle(.plain).foregroundStyle(Yimi.danger)
+            if display(at: .now).stopping {
+                Text("正在停下").font(.caption).foregroundStyle(Yimi.ink3)
+            } else {
+                Button("停下", role: .destructive, action: stop).buttonStyle(.plain).foregroundStyle(Yimi.danger)
+            }
         }.padding(14).background(Yimi.surface)
     }
 }
@@ -254,17 +238,5 @@ struct DesktopFileResultCard: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Yimi.hair))
             .onDrag { NSItemProvider(object: url as NSURL) }
             .accessibilityHint("可以把文件拖到访达")
-    }
-}
-
-/// The same display component as the phone; width only changes how many items are visible.
-private struct DesktopActivityCard: View {
-    let activity: ActivityPresentation
-    let collapsed: Bool
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            YimiActivityCard(activity: activity, collapsed: collapsed, wide: true).frame(width: 560)
-            YimiActivityCard(activity: activity, collapsed: collapsed)
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }

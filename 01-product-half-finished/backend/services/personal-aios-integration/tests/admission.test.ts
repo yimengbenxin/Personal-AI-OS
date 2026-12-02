@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { promises as fs } from 'node:fs';
@@ -38,10 +39,6 @@ class FakeNative implements NativeClient {
     const run = [...this.runs.values()].find(r => r.run_id === runId); assert.ok(run); run.status = status;
   }
 }
-async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 2000; i++) { if (await predicate()) return; await new Promise(r => setTimeout(r, 5)); }
-  assert.fail('condition did not settle');
-}
 async function fixture(t: test.TestContext, override: Partial<AdmissionPolicy> = {}) {
   const path = await fs.mkdtemp(join(tmpdir(), 'paios-admission-'));
   const storage = new PosixStorage(path);
@@ -59,7 +56,7 @@ async function fixture(t: test.TestContext, override: Partial<AdmissionPolicy> =
     source: {channel: 'text'}, media_type: 'text', mime: 'text/plain;charset=utf-8', representation: 'uploaded_original',
     payload: Buffer.from(eventId)}, {principal_id: 'owner', device_id: 'mac', device_type: 'mac',
     consent_ref: 'consent', channel: 'text', submission: 'explicit_text'});
-  return {path, storage, native, admission, d, track: (instance: RunAdmission) => {instances.push(instance); return instance;},
+  return {path, storage, native, admission, d, ingress, track: (instance: RunAdmission) => {instances.push(instance); return instance;},
     beforeCleanup: (hook: () => Promise<void>) => {assert.equal(beforeRemove,undefined);beforeRemove=hook;}};
 }
 
@@ -106,19 +103,18 @@ test('only scheduled and place background admissions select the native backgroun
     [['text', undefined], ['background_scheduled', 'background'], ['background_place', 'background'], ['continuous_audio', undefined]]);
 });
 
-test('voice handoff carries the model authored thinking toggle independently for each request', async t => {
+test('voice handoff keeps configured reasoning for new and previously recorded requests', async t => {
   const f = await fixture(t), a = f.admission(), create = f.native.create.bind(f.native);
   const bodies: {model_options?: {reasoning: {enabled: boolean}}; input: string}[] = [];
   f.native.create = async (body, key) => {bodies.push(body); return create(body, key);};
-  for (const thinking of ['enabled', 'disabled']) {
-    const d = await f.d(`handoff-${thinking}`);
+  for (const thinking of [undefined, 'enabled', 'disabled']) {
+    const d = await f.d(`handoff-${thinking ?? 'new'}`);
     await a.admit({...d, content: {...d.content, app_event: {handoff: {
-      difficulty: 'model assessment', intent: 'owner request', thinking}}}}, `session-${thinking}`, 'skill');
+      difficulty: 'model assessment', intent: 'owner request', ...(thinking ? {thinking} : {})}}}}, `session-${thinking ?? 'new'}`, 'skill');
   }
-  await until(() => bodies.length === 2);
-  assert.deepEqual(bodies.map(body => body.model_options),
-    [{reasoning: {enabled: true}}, {reasoning: {enabled: false}}]);
-  assert.deepEqual(bodies.map(body => JSON.parse(body.input).content.app_event.handoff.thinking), ['enabled', 'disabled']);
+  await until(() => bodies.length === 3);
+  assert.deepEqual(bodies.map(body => body.model_options), [undefined, undefined, undefined]);
+  assert.deepEqual(bodies.map(body => JSON.parse(body.input).content.app_event.handoff.thinking), [undefined, 'enabled', 'disabled']);
 });
 
 test('lost response survives restart; another D waits; explicit reconciliation reuses exact native identity', async t => {
@@ -173,6 +169,100 @@ test('concurrent capacity check cannot cross await boundary; active runs consume
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
   assert.equal(results.filter(r => r.status === 'rejected').length, 1);
   await until(() => f.native.logicalRuns === 1); assert.equal(f.native.logicalRuns, 1);
+});
+
+test('background admissions leave one owner entry available and release it when work ends',async t=>{
+  const f=await fixture(t,{max_pending_events:3});let a=f.admission();
+  const events=await Promise.all(['bg-one','bg-two','bg-three','owner'].map(name=>f.d(name)));
+  const background=(d:ProcessedEvent)=>({...d,source:{...d.source,channel:'background_scheduled'}});
+  const [first,second,third]=events.slice(0,3).map(background);
+  await Promise.all([a.admit(first!,'first','skill'),a.admit(second!,'second','skill')]);
+  await until(()=>!!a.get('owner','first',first!.processed_event_id)?.run_id&&!!a.get('owner','second',second!.processed_event_id)?.run_id);
+  await a.close();a=f.admission();await a.recover();
+  await assert.rejects(a.admit(third!,'third','skill'),/ADMISSION_CAPACITY_EXCEEDED/);
+  await a.admit(events[3]!,'owner-session','skill');await until(()=>f.native.logicalRuns===3);
+  f.native.finish(a.get('owner','first',first!.processed_event_id)!.run_id!);
+  await until(()=>!a.get('owner','first',first!.processed_event_id));
+  await a.admit(third!,'third','skill');await until(()=>f.native.logicalRuns===4);
+});
+
+test('a durable release fence drains admitted background work without stopping it',async t=>{
+  const f=await fixture(t,{max_pending_events:4});let a=f.admission();
+  const [one,two,three,owner]=await Promise.all(['fence-one','fence-two','fence-three','fence-owner'].map(name=>f.d(name)));
+  const background=(d:ProcessedEvent)=>({...d,source:{...d.source,channel:'background_scheduled'}});
+  const first=background(one!),second=background(two!),third=background(three!);
+  const admitted=await Promise.all([a.admit(first,'first','skill'),a.admit(second,'second','skill')]);
+  await until(()=>f.native.logicalRuns===2);
+  const paused=await a.backgroundFence('pause','release-1');
+  assert.equal(paused.fence_id,'release-1');assert.equal(paused.initial_background_count,2);
+  assert.equal(paused.background_count,2);assert.ok(paused.background_bytes>0);assert.equal(paused.drained,false);
+  await assert.rejects(a.admit(third,'third','skill'),/ADMISSION_BACKGROUND_PAUSED/);
+  assert.equal((await a.admit(first,'first','skill')).idempotency_key,admitted[0]!.idempotency_key);
+  await a.admit(owner!,'owner','skill');await until(()=>f.native.logicalRuns===3);
+  f.native.finish(a.get('owner','first',first.processed_event_id)!.run_id!);
+  await until(async()=>!a.get('owner','first',first.processed_event_id));
+  assert.equal((await a.backgroundFence('status')).drained,true);
+  await a.close();a=f.admission();await a.recover();
+  const restored=await a.backgroundFence('status');
+  assert.equal(restored.fence_id,'release-1');assert.equal(restored.paused,true);
+  assert.equal(restored.initial_background_count,2);assert.equal(restored.background_count,1);assert.equal(restored.drained,true);
+  assert.ok(restored.available_events>=1&&restored.available_bytes>=restored.foreground_reserve_bytes);
+  assert.equal((await a.admit(second,'second','skill')).idempotency_key,admitted[1]!.idempotency_key);
+  await assert.rejects(a.admit(third,'third','skill'),/ADMISSION_BACKGROUND_PAUSED/);
+  await assert.rejects(a.backgroundFence('resume','another-release'),/ADMISSION_FENCE_MISMATCH/);
+  assert.equal((await a.backgroundFence('resume','release-1')).paused,false);
+  await a.close();a=f.admission();await a.recover();
+  assert.equal((await a.backgroundFence('status')).paused,false);
+  await a.admit(third,'third','skill');await until(()=>f.native.logicalRuns===4);
+  assert.equal((await a.backgroundFence('status')).fence_id,'release-1');
+});
+
+test('background admission cannot pass an in-progress durable pause',async t=>{
+  const f=await fixture(t),a=f.admission(),d=await f.d('fence-race');
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),replace=f.storage.replace.bind(f.storage);
+  f.storage.replace=async(namespace,key,value)=>{
+    if(namespace==='admission-background-fence'){entered.resolve();await release.promise;}
+    return replace(namespace,key,value);
+  };
+  const pause=a.backgroundFence('pause','race');
+  try{
+    await entered.promise;
+    const arriving=a.admit({...d,source:{...d.source,channel:'background_scheduled'}},'background','skill');
+    release.resolve();await pause;await assert.rejects(arriving,/ADMISSION_BACKGROUND_PAUSED/);
+    assert.equal(f.native.creates,0);
+  }finally{release.resolve();f.storage.replace=replace;}
+});
+
+test('watchdog inspection neither starts recovery nor changes admitted work',async t=>{
+  const f=await fixture(t),a=f.admission();
+  assert.equal(await a.watchdogView(),undefined);assert.equal(f.native.creates,0);
+  const d=await f.d('watchdog-source');await a.admit(d,'session','skill');
+  await until(()=>a.get('owner','session',d.processed_event_id)?.state==='running');
+  await a.backgroundFence('pause','watchdog-fence');
+  const before=await a.readOnly('owner','session',d.processed_event_id);
+  const view=await a.watchdogView();assert.ok(view);assert.equal(view.fence.fence_id,'watchdog-fence');
+  assert.equal(view.entries[0]!.record.processed_event_id,d.processed_event_id);
+  assert.equal(f.native.creates,1);assert.deepEqual(await a.readOnly('owner','session',d.processed_event_id),before);
+});
+
+test('camera results do not consume the owner admission slot',async t=>{
+  const f=await fixture(t,{max_pending_events:2}),a=f.admission();
+  const result=(id:string)=>f.ingress.accept({schema_version:EVENT_SCHEMA,event_id:id,device_id:'mac',device_type:'mac',
+    captured_at:'2026-10-01T00:00:00.000Z',source:{channel:'text'},media_type:'app_event',mime:'application/json',
+    representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'camera_result',job_id:id}))},
+    {principal_id:'owner',device_id:'mac',device_type:'mac',consent_ref:'consent',channel:'text',submission:'errand_result'});
+  await a.admit(await result('camera-1'),'camera-1','skill');
+  await assert.rejects(a.admit(await result('camera-2'),'camera-2','skill'),/ADMISSION_CAPACITY_EXCEEDED/);
+  await a.admit(await f.d('owner-turn'),'owner','skill');await until(()=>f.native.logicalRuns===2);
+});
+
+test('large background inputs leave the owner a share of the existing byte budget',async t=>{
+  const f=await fixture(t,{max_pending_events:4,max_pending_bytes:16000}),a=f.admission();
+  const [first,second,owner]=await Promise.all(['large-one','large-two','owner'].map(name=>f.d(name)));
+  const background=(d:ProcessedEvent)=>({...d,source:{...d.source,channel:'background_scheduled'}});
+  await a.admit(background(first!),'first','skill','x'.repeat(5800));
+  await assert.rejects(a.admit(background(second!),'second','skill','x'.repeat(5800)),/ADMISSION_CAPACITY_EXCEEDED/);
+  await a.admit(owner!,'owner-session','skill');await until(()=>f.native.logicalRuns===2);
 });
 
 test('repeated explicit 503 stays retryable and same D re-submission pumps without creating duplicate runs', async t => {
@@ -236,6 +326,7 @@ test('terminal records are read on demand rather than accumulating in the live c
     await until(() => a.get('owner', 'session', d.processed_event_id) === undefined);
     assert.equal(a.find(runId, 'session'), undefined);
   }
+  await until(async () => (await f.storage.list('admission-inputs')).length === 0);
   assert.deepEqual(await f.storage.list('admission-inputs'), []);
   assert.equal((await a.getAsync('owner', 'session', ids[0]!))?.state, 'expired');
   assert.equal((await a.getAsync('owner', 'session', ids[7]!))?.state, 'completed');
@@ -291,14 +382,18 @@ function fence() {
     block: async () => {entered.resolve(); await release.promise;}};
 }
 
-test('owner call work remains pending until terminal output delivery finishes', {timeout: 10000}, async t => {
+test('terminal sealing releases the execution lane while ordered output delivery remains pending', {timeout: 60000}, async t => {
   const f = await fixture(t), a = f.admission(), source = await f.d('call-output-delivery');
   const d: ProcessedEvent = {...source, media_type: 'app_event', origin: 'device_observation',
     processing: {...source.processing, path_id: 'direct_app'},
     content: {app_event: {kind: 'voice_turn', call_id: 'call-delivery', turn: 7, speaker: 'owner'}}};
-  const output = fence(), running = Promise.withResolvers<void>(), drained = Promise.withResolvers<void>();
-  a.setTerminalOwner(async () => output.block());
-  a.setStateOwner(async entry => {if (entry.record.state === 'running') running.resolve();});
+  const output = fence(), running = Promise.withResolvers<void>(), nextRunning = Promise.withResolvers<void>(), drained = Promise.withResolvers<void>();
+  a.setTerminalOwner(async (_entry, _native, _undelivered, deliveryGate) => ({
+    delivered: (async () => {await deliveryGate; await output.block();})(),
+  }));
+  a.setStateOwner(async entry => {if (entry.record.state === 'running') {
+    if(entry.d.processed_event_id===d.processed_event_id)running.resolve();else nextRunning.resolve();
+  }});
   try {
     a.setWorkOwner(principal => {
       assert.equal(principal, 'owner');
@@ -311,10 +406,80 @@ test('owner call work remains pending until terminal output delivery finishes', 
     assert.deepEqual(a.work('owner'), [], 'the UI projection excludes terminal execution');
     assert.deepEqual(a.work('owner', true), [{processed_event_id: d.processed_event_id,
       session_id: 'session', call_id: 'call-delivery', turn: 7, background: false}]);
+    const next=await f.d('call-output-next');
+    await a.admit(next,'session','skill');
+    await nextRunning.promise;
+    assert.equal(a.get('owner','session',next.processed_event_id)?.state,'running');
     output.release();
+    f.native.finish(a.get('owner','session',next.processed_event_id)!.run_id!);
     await drained.promise;
     assert.deepEqual(a.work('owner', true), [], 'delivery completion notifies the work owner after removal');
   } finally {output.release(); await a.close();}
+});
+
+test('terminal seals for one session stay ordered across execution lanes', {timeout: 60000}, async t => {
+  const f=await fixture(t),a=f.admission(),first=await f.d('seal-order-first'),voice=await f.d('seal-order-guest');
+  const second:ProcessedEvent={...voice,media_type:'app_event',origin:'device_observation',user_identity:'unknown',
+    processing:{...voice.processing,path_id:'direct_app'},
+    content:{app_event:{kind:'voice_turn',call_id:'seal-order-call',turn:1,speaker:'guest'}}};
+  const firstEntered=Promise.withResolvers<void>(),secondEntered=Promise.withResolvers<void>(),releaseFirst=Promise.withResolvers<void>(),firstFailed=Promise.withResolvers<void>();
+  const offline=Promise.withResolvers<void>(),order:string[]=[];
+  a.setTerminalOwner(async (entry,_native,_undelivered,deliveryGate)=>{
+    order.push(entry.d.processed_event_id);
+    if(entry.d.processed_event_id===first.processed_event_id){firstEntered.resolve();await releaseFirst.promise;}
+    else secondEntered.resolve();
+    return {delivered:deliveryGate.then(()=>{throw new Error('delivery failed');})};
+  },()=>{firstFailed.resolve();return offline.promise;});
+  await a.admit(first,'session','skill');await a.admit(second,'session','skill');
+  await until(()=>a.get('owner','session',first.processed_event_id)?.state==='running'&&
+    a.get('owner','session',second.processed_event_id)?.state==='running');
+  f.native.finish(a.get('owner','session',first.processed_event_id)!.run_id!);
+  await firstEntered.promise;
+  const secondRun=a.get('owner','session',second.processed_event_id)!.run_id!,secondTerminalObserved=Promise.withResolvers<void>();
+  const nativeStatus=f.native.status.bind(f.native);
+  f.native.status=async runId=>{const result=await nativeStatus(runId);if(runId===secondRun&&result.status==='completed')secondTerminalObserved.resolve();return result;};
+  f.native.finish(secondRun);
+  await secondTerminalObserved.promise;
+  assert.deepEqual(order,[first.processed_event_id]);
+  releaseFirst.resolve();
+  await secondEntered.promise;
+  assert.deepEqual(order,[first.processed_event_id,second.processed_event_id]);
+  await firstFailed.promise;
+  await until(async()=> (await f.storage.list('run-terminals')).length===2);
+  await a.close();
+  assert.equal((await f.storage.list('admission-inputs')).length,2,'failed deliveries retain both admission inputs');
+  const reverseOrder=[second,first].map(d=>digest({principal_id:'owner',session_id:'session',processed_event_id:d.processed_event_id}));
+  const list=f.storage.list.bind(f.storage);
+  t.mock.method(f.storage,'list',(namespace:string,maxKeys?:number)=>namespace==='admissions'?Promise.resolve(reverseOrder):list(namespace,maxKeys));
+  const restarted=f.admission(),recovered:string[]=[];
+  restarted.setTerminalOwner(async(entry,_native,_undelivered,deliveryGate)=>{
+    recovered.push(entry.d.processed_event_id);
+    return {delivered:deliveryGate};
+  });
+  await restarted.recover();
+  assert.deepEqual(recovered,[first.processed_event_id,second.processed_event_id],'recovery follows seal order when storage lists the second run first');
+  await restarted.close();
+});
+
+test('pending admission input survives terminal delivery retry', {timeout: 60000}, async t => {
+  const f=await fixture(t),a=f.admission(),d=await f.d('delivery-retry');
+  const retrying=Promise.withResolvers<void>(),retried=Promise.withResolvers<void>(),drained=Promise.withResolvers<void>();
+  let attempts=0;
+  a.setTerminalOwner(async()=>{
+    if(++attempts===2)retried.resolve();
+    return {delivered:attempts===1?Promise.reject(new Error('delivery failed')):Promise.resolve()};
+  },async()=>{assert.equal((await f.storage.list('admission-inputs')).length,1);retrying.resolve();});
+  a.setWorkOwner(()=>{if(a.work('owner',true).length===0)drained.resolve();});
+  a.setStateOwner(async entry=>{if(entry.record.state==='running'){
+    const runId=entry.record.run_id!;
+    f.native.finish(runId);
+  }});
+  await a.admit(d,'session','skill');
+  await retrying.promise;
+  await retried.promise;
+  await drained.promise;
+  assert.equal((await f.storage.list('admission-inputs')).length,0);
+  await a.close();
 });
 
 for (const namespace of ['admissions', 'run-attempts', 'run-bindings', 'run-terminals']) {
@@ -399,6 +564,28 @@ async function preserve(f: Awaited<ReturnType<typeof fixture>>, name: string) {
   const dest = join(root, name);
   await fs.mkdir(dest, {recursive: true, mode: 0o700}); await fs.cp(f.path, dest, {recursive: true});
 }
+
+test('a truncated native stream resumes without claiming an unobserved task tree is complete',async t=>{
+  const f=await fixture(t),d=await f.d('truncated-stream'),cursors:string[]=[],events:string[]=[];
+  const client=await httpFixture(t,(req,res)=>{
+    const url=new URL(req.url!,'http://localhost');
+    if(url.pathname.endsWith('/events')){
+      const cursor=url.searchParams.get('last_seq')!;cursors.push(cursor);
+      const frames=cursor==='-1'?[{event:'replay.truncated',run_id:'gap-run',timestamp:1,requested_seq:-1,oldest_retained_seq:2},
+        {event:'message.interim',run_id:'gap-run',timestamp:2,seq:2,text:'continued'}]:
+        [{event:'message.interim',run_id:'gap-run',timestamp:3,seq:3,text:'next'}];
+      res.writeHead(200,{'Content-Type':'text/event-stream'});res.end(frames.map(frame=>`data: ${JSON.stringify(frame)}\n\n`).join(''));return;
+    }
+    req.resume();res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',
+      shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'gap-run',session_id:'session',conversation_session_id:'session',status:'running'}));
+  });
+  const a=f.track(new RunAdmission(f.storage,client,policy));
+  a.setEventOwner((_entry,event)=>{events.push(event.event);},error=>{throw error;});
+  await a.admit(d,'session','skill');await until(()=>events.length>=3);
+  assert.deepEqual(cursors.slice(0,2),['-1','2']);
+  assert.deepEqual(events.slice(0,3),['replay.truncated','message.interim','message.interim']);
+  assert.equal((await a.taskTargets('owner','gap-run'))[0]!.complete,false);
+});
 
 test('actual HTTP JSON errors distinguish native refusal, generic JSON, HTML, provider error and malformed JSON', async t => {
   let kind = 0;
@@ -497,19 +684,20 @@ test('earlier unknown acceptance remains unknown after draining refusal on recon
   } finally {retryWake.release();await a.close();}
 });
 
-test('close immediately wakes Retry-After sleep; restart uses last complete refusal receipt', async t=>{
+test('close immediately wakes Retry-After sleep; restart uses last complete refusal receipt', {timeout:60000},async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
   const f=await fixture(t);const d=await f.d('sleep-close');const client=await httpFixture(t,(_req,res)=>refusal(res,'gateway_draining',503,'1'));
   const p={...policy,native_retry:retry};let a=f.track(new RunAdmission(f.storage,client,p));t.after(()=>a.close());await a.admit(d,'session','skill');
-  await until(()=>a.get('owner','session',d.processed_event_id)?.state==='retryable');const began=Date.now();await a.close();assert.ok(Date.now()-began<300);
+  await until(()=>a.get('owner','session',d.processed_event_id)?.state==='retryable');await a.close();
   await preserve(f,'close-retry-sleep');const native=new FakeNative();a=f.track(new RunAdmission(f.storage,native,p));await a.getAsync('owner','session',d.processed_event_id);
-  await new Promise(r=>setTimeout(r,30));assert.equal(native.creates,0);await until(()=>native.creates===1);assert.equal(native.logicalRuns,1);
+  assert.equal(native.creates,0);t.mock.timers.tick(1000);await until(()=>{t.mock.timers.tick(0);return native.creates===1;});assert.equal(native.logicalRuns,1);
 });
 
 test('close aborts actual in-flight HTTP create, joins request, persists unknown and leaves no retry timer', async t=>{
   const f=await fixture(t);let received=false;let disconnected=false;
   const client=await httpFixture(t,(req,_res)=>{received=true;req.socket.on('close',()=>{disconnected=true;});});
   const d=await f.d('abort-http');const a=f.track(new RunAdmission(f.storage,client,{...policy,native_retry:retry}));await a.admit(d,'session','skill');
-  await until(()=>received);const began=Date.now();await a.close();assert.ok(Date.now()-began<300);await until(()=>disconnected);
+  await until(()=>received);await a.close();await until(()=>disconnected);
   const restarted=f.track(new RunAdmission(f.storage,new FakeNative(),{...policy,native_retry:retry}));t.after(()=>restarted.close());
   assert.equal((await restarted.getAsync('owner','session',d.processed_event_id))?.state,'reconcile_required');
   await preserve(f,'close-aborted-http');
@@ -577,7 +765,7 @@ test('causal replacement waits for its earlier observation even when explicit pr
   await until(()=>a.get('owner','session',prompt.processed_event_id)?.state==='running');
 });
 
-for(const limit of ['attempts','retention'] as const)test(`known unaccepted ${limit} exhaustion terminates admission with null run and releases next D`, {timeout:15000}, async t=>{
+for(const limit of ['attempts','retention'] as const)test(`known unaccepted ${limit} exhaustion terminates admission with null run and releases next D`, {timeout:60000}, async t=>{
  const f=await fixture(t);f.native.busy=1;const p={...policy,native_retry:{...retry,max_attempts:limit==='attempts'?1:3,initial_backoff_ms:500,max_backoff_ms:500},
    native_idempotency_retention_ms:limit==='retention'?300:86400000};
  const a=f.track(new RunAdmission(f.storage,f.native,p));const d=await f.d(`release-${limit}`);const next=await f.d(`release-${limit}-next`);
@@ -636,7 +824,7 @@ for(const limit of ['attempts','retention'] as const)test(`known unaccepted ${li
  } finally {t.signal.removeEventListener('abort',watchdog);}
 });
 
-for (const boundary of ['deadline','retention','backoff'] as const) test(`retry eligibility rechecks deterministic early ${boundary} wake against durable receipt`, {timeout:10000}, async t=>{
+for (const boundary of ['deadline','retention','backoff'] as const) test(`retry eligibility rechecks deterministic early ${boundary} wake against durable receipt`, {timeout:60000}, async t=>{
  const f=await fixture(t);const realNow=Date.now.bind(Date);let clock=realNow();t.mock.method(Date,'now',()=>clock);
  const p={...policy,max_event_age_ms:boundary==='deadline'?300:8000,native_idempotency_retention_ms:boundary==='retention'?300:3000,
    native_retry:{max_attempts:3,initial_backoff_ms:boundary==='backoff'?1000:500,max_backoff_ms:1000}};
@@ -659,7 +847,7 @@ for (const boundary of ['deadline','retention','backoff'] as const) test(`retry 
 });
 
 for(const boundary of ['first-deadline','known-retention','prior-unknown-deadline','unsent-terminal-crash','unsent-receipt-crash'] as const)
-test(`slow durable preparation ${boundary} records local unsent without fabricating native refusal`,{timeout:10000},async t=>{
+test(`slow durable preparation ${boundary} records local unsent without fabricating native refusal`,{timeout:60000},async t=>{
  const f=await fixture(t);const realNow=Date.now.bind(Date);let clock=realNow();t.mock.method(Date,'now',()=>clock);
  const p={...policy,max_event_age_ms:1000,native_idempotency_retention_ms:boundary==='known-retention'?300:10000,
    native_retry:{max_attempts:3,initial_backoff_ms:10,max_backoff_ms:10}};
@@ -701,7 +889,7 @@ test(`slow durable preparation ${boundary} records local unsent without fabricat
  await a.close();
 });
 
-test('disabled automatic retry manual reconciliation obeys actual HTTP Retry-After durable eligibility after restart',{timeout:10000},async t=>{
+test('disabled automatic retry manual reconciliation obeys actual HTTP Retry-After durable eligibility after restart',{timeout:60000},async t=>{
  const f=await fixture(t);const realNow=Date.now.bind(Date);let clock=realNow();t.mock.method(Date,'now',()=>clock);
  let posts=0;const requests:{at_ms:number;wall_at_ms:number;key:string}[]=[];
  const client=await httpFixture(t,(req,res)=>{

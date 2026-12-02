@@ -357,13 +357,12 @@ class ExamTests(unittest.TestCase):
                 self.assertEqual(initialized["desktop_mcp"]["serverInfo"]["name"], "paios-desktop")
                 self.assertEqual(initialized["desktop_mcp"]["list_allowed_directories"]["structuredContent"],
                                  {"directories": []})
-                self.assertEqual([body.get("method") for _, body in fake.requests[:-1]],
+                self.assertEqual([body.get("method") for _, body in fake.requests],
                                  ["initialize", "notifications/initialized", "tools/call"])
-                self.assertEqual(fake.requests[-1], ("/internal/desktop/mcp", {"session": "fixture-desktop"}))
                 fake.fault = "desktop_offline"
                 with self.assertRaisesRegex(ValueError, "DESKTOP_OFFLINE"):
                     exam.preflight(config, desktop=True)
-                self.assertEqual(fake.requests[-1], ("/internal/desktop/mcp", {"session": "fixture-desktop"}))
+                self.assertEqual(fake.requests[-1][1].get("method"), "tools/call")
                 fake.fault = "desktop_401"
                 with self.assertRaises(HTTPError) as rejected:
                     exam.preflight(config, desktop=True)
@@ -379,7 +378,8 @@ class ExamTests(unittest.TestCase):
             fake.fault = "desktop_missing_result"
             with self.assertRaisesRegex(ValueError, "list_allowed_directories failed"):
                 initialize_desktop(fake.origin, "fixture-api")
-            self.assertEqual(fake.requests[-1], ("/internal/desktop/mcp", {"session": "fixture-desktop"}))
+            self.assertEqual([body.get("method") for _, body in fake.requests],
+                             ["initialize", "notifications/initialized", "tools/call"])
 
     def test_revert_does_not_ignore_typescript_or_binary_tool_resources(self):
         with FakeHermes(self.root, self.data) as fake:

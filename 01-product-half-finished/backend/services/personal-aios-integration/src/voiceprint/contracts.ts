@@ -24,7 +24,7 @@ export const CALL_INTERRUPT_MIN_SPEECH_MS = 200;
  *  playback; never use its result to grant owner scope. `call` may retain bounded, independently verified call-chain samples for the turn manager:
  *  verified matches may answer; `call_only` evidence cannot authorize guests and is never used by payment or guest authorization; a short unmatched window remains undecided until min_identify_ms. */
 export type VoiceprintChannel = 'file' | 'phone_app' | 'call' | 'video' | 'ambient' | 'glasses' | 'journal' | 'mac';
-export interface IdentifyInput {signal?: AbortSignal; principal_id?: string; device_id?: string; call_id?: string; quality?: number; learning?: false; evidence_start_at?: string; channel?: VoiceprintChannel; speech_ms: number; observed_at: string; mode: 'observe' | 'verify' | 'interrupt' | 'call' | 'payment'; request?: {embedding: Float32Array | null; speech_ms?: number}}
+export interface IdentifyInput {signal?: AbortSignal; principal_id?: string; device_id?: string; microphone_id?: string; call_id?: string; learning_call_id?: string; quality?: number; learning?: false; evidence_start_at?: string; channel?: VoiceprintChannel; speech_ms: number; observed_at: string; mode: 'observe' | 'verify' | 'interrupt' | 'call' | 'payment'; request?: {embedding: Float32Array | null; speech_ms?: number}}
 /** The longest audio one turn analysis reads (the turn consumer's budget): a wake turn (the lane caps it at 20 s) or a
  *  follow-up whose window opens with the replied request's speech and ends with the follow-up's words. */
 export const TURN_WINDOW_MAX_MS = 60000;

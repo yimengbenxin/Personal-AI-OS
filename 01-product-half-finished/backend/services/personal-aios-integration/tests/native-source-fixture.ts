@@ -4,14 +4,38 @@ import {RunAdmission as SourceAdmission,type AdmissionPolicy} from '../src/admis
 import {PersonalAIOSRuntime as SourceRuntime} from '../src/runtime.ts';
 import type {NativeProfile} from '../src/owner-authority.ts';
 import type {StoragePort} from '../src/storage.ts';
+import type {OutputAuthority,OutputContext} from '../src/output.ts';
+import {setTimeout as delay} from 'node:timers/promises';
 export * from '../src/hermes-client.ts';
 export * from '../src/admission.ts';
 export * from '../src/runtime.ts';
+
+export async function receiptSeal(out:OutputAuthority,ctx:OutputContext,run:Parameters<OutputAuthority['seal']>[1]) {
+  const finished=Promise.withResolvers<void>();let updates=0;
+  out.setTimeline(context=>{if(context.run_id===ctx.run_id&&++updates===2)finished.resolve();});
+  await out.seal(ctx,run);await finished.promise;return (await out.readFinalized(ctx)).result;
+}
+
+/** WP0 uses the same numbered traffic for both routing arms; only requests start timed fake work. */
+export function wp0Traffic() {
+  const requests=['整理示例文档','比较示例商品','核对示例日程','检查示例资料'];
+  return Array.from({length:20},(_,index)=>{
+    const job_id=`wp0-job-${index+1}`;
+    return [
+      {kind:'request',job_id,text:`请${requests[index%requests.length]} ${index+1}，并报告结果。`},
+      ...Array.from({length:4},()=>({kind:'chatter',text:'闲聊'})),
+      {kind:'progress',job_id,seq:1}, {kind:'amendment',job_id,text:'补充条件一'},
+      ...Array.from({length:4},()=>({kind:'chatter',text:'闲聊'})),
+      {kind:'amendment',job_id,text:'补充条件二'}, {kind:'progress',job_id,seq:2},
+      index%5===4?{kind:'stop',job_id}:{kind:'chatter',text:'闲聊'}, {kind:'result',job_id,seq:3},
+    ];
+  }).flat();
+}
+export async function wp0FakeTool(signal:AbortSignal):Promise<void>{await delay(100,undefined,{signal});}
 export interface NativeClient {
   create(body:Parameters<HermesClient['create']>[0],key:string,signal?:AbortSignal):Promise<NativeRun>;
   status(runId:string):Promise<NativeRun>;
   cancel(runId:string):Promise<NativeRun>;
-  steer?:HermesClient['steer'];
   reminders?(principal:string,signal?:AbortSignal):Promise<Reminder[]>;
   sessions?:HermesClient['sessions'];
   messages?:HermesClient['messages'];
@@ -38,15 +62,9 @@ export function sourceClient(native:NativeClient | HermesClient,profile_home?:st
     const body=path==='/v1/runs'?JSON.parse(String(init?.body)):undefined;
     const knownRun=path.startsWith('/v1/runs/')?decodeURIComponent(path.split('/')[3]!):undefined;
     if(knownRun&&(profiles.get(knownRun)??'default')!==profile)return Response.json({}, {status:404});
-    if(knownRun&&path.endsWith('/steer')){
-      if(!native.steer||!submitted.has(knownRun))return Response.json({}, {status:404});
-      const amendment=JSON.parse(String(init?.body));
-      const delivered=await native.steer(knownRun,amendment.text,amendment.amendment_id,
-        {profile,conversation_session_id:submitted.get(knownRun)!.session_id,profile_home:profileHome});
-      return Response.json({object:'hermes.run.steer',run_id:knownRun,amendment_id:amendment.amendment_id,accepted:true,...delivered});
-    }
     if(path==='/health/detailed')return Response.json({platform:'hermes-agent',readiness:{checks:{session_store:{status:'ok'},model:{status:'ok'}}}});
     if(path==='/personal-aios/reminders')return Response.json({reminders:native.reminders?await native.reminders(url.searchParams.get('principal_id')!,init?.signal??undefined):[]});
+    if(path==='/v1/paios/front-turn')return Response.json({session_id:'fixture-front-session',processed_event_id:JSON.parse(String(init?.body)).processed_event_id,replayed:false});
     if(path==='/api/sessions')return Response.json({data:native.sessions?await native.sessions(Number(url.searchParams.get('limit')),init?.signal??undefined):[]});
     if(path.startsWith('/api/sessions/')&&path.endsWith('/messages'))return Response.json({data:native.messages?
       await native.messages(decodeURIComponent(path.split('/')[3]!),Number(url.searchParams.get('limit')),init?.signal??undefined):[]});
@@ -54,7 +72,7 @@ export function sourceClient(native:NativeClient | HermesClient,profile_home?:st
     if(path.startsWith('/v1/runs/')&&path.endsWith('/events')){
       const runId=decodeURIComponent(path.split('/')[3]!);let timer:ReturnType<typeof setTimeout>|undefined,closed=false,cancelled=false;
       let observation=Promise.resolve();
-      let seq=Number(url.searchParams.get('after_seq')??0),previous='';
+      let seq=Number(url.searchParams.get('last_seq')??-1),previous='';
       const body=new ReadableStream<Uint8Array>({start(controller){
         const close=()=>{if(closed)return;closed=true;clearTimeout(timer);void observation.then(()=>{if(!cancelled)controller.close();});};
         init?.signal?.addEventListener('abort',close,{once:true});

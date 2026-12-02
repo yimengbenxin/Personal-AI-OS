@@ -1,6 +1,6 @@
 import type {DatabaseSync,SQLInputValue} from 'node:sqlite';
 import {check,digest,isIdentifier} from '../contracts.ts';
-import {inTransaction,openOwnerDatabase} from '../owner-db.ts';
+import {inTransaction,openOwnerDatabase} from '../memory/owner-db-entry.ts';
 
 export interface ContactRecord {id:string;name:string;phones:{number:string;label:string}[];relations:{label:string;name:string}[]}
 /** Only changed cards and deleted identifiers. The phone checkpoints its snapshot after the matching durable ACK. */

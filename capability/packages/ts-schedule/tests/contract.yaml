@@ -45,19 +45,48 @@
       }
     },
     {
-      "id": "amended",
+      "id": "amendment-pending",
       "tool": "paios_task_amend",
       "args": {
         "action": "amend",
-        "run_id": "task"
+        "run_id": "task",
+        "subagent_id": "child"
       },
       "raw": {
-        "delivered_to": "delegate",
+        "status": "pending",
         "amendment_id": "amend"
       },
       "expected": {
-        "state": "succeeded"
+        "state": "accepted"
       }
+    },
+    {
+      "id": "amendment-queued",
+      "tool": "paios_task_amend",
+      "args": {"action": "amend", "run_id": "task", "subagent_id": "child"},
+      "raw": {"status": "queued", "amendment_id": "amend"},
+      "expected": {"state": "accepted"}
+    },
+    {
+      "id": "amendment-processed",
+      "tool": "paios_task_amend",
+      "args": {"action": "amend", "run_id": "task", "subagent_id": "child"},
+      "raw": {"status": "processed", "amendment_id": "amend"},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "amendment-unknown",
+      "tool": "paios_task_amend",
+      "args": {"action": "amend", "run_id": "task", "subagent_id": "child"},
+      "raw": {"status": "unknown", "amendment_id": "amend"},
+      "expected": {"state": "unknown"}
+    },
+    {
+      "id": "amendment-missed",
+      "tool": "paios_task_amend",
+      "args": {"action": "amend", "run_id": "task", "subagent_id": "child"},
+      "raw": {"status": "missed", "amendment_id": "amend"},
+      "expected": {"state": "failed"}
     },
     {
       "id": "cancel-queue",

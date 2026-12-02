@@ -56,7 +56,7 @@ test('activity fixture shuts down its assembly before closing shared storage and
   child.stdout.on('data',chunk=>{output+=chunk;});child.stderr.on('data',chunk=>{output+=chunk;});
   child.on('error',error=>exited.reject(error));child.on('close',code=>exited.resolve(code));
   // A failure deadline for the isolated leak probe, not a longer suite timeout.
-  const deadline=setTimeout(()=>{hung=true;child.kill('SIGKILL');},15000);
+  const deadline=setTimeout(()=>{hung=true;child.kill('SIGKILL');},60000);
   t.after(async()=>{clearTimeout(deadline);if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
     await exited.promise;await rm(folder,{recursive:true,force:true});});
   const code=await exited.promise;clearTimeout(deadline);

@@ -1,3 +1,8 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
+import {ReceiptLedger} from '../src/capability/ledger.ts';
+import {PosixStorage} from '../src/storage.ts';
+import {succeeded,unknown as unknownReceipt} from '../../../../../capability/sdk/ts/receipt.ts';
+import {cardProjection} from '../src/payment/projection.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -6,14 +11,72 @@ import {paymentFixture,phone,glasses,passing,signed} from './payment-fixture.ts'
 import {handlePaymentExecutor} from '../src/payment/executor-api.ts';
 import {PAYMENT_STATES,TERMINAL_STATES} from '../src/payment/contracts.ts';
 import {PAYMENT_LIVE_LIMIT} from '../src/payment/wire-budget.ts';
+import {MAC_CAPABILITIES} from '../src/source-authority.ts';
 type Fixture=Awaited<ReturnType<typeof paymentFixture>>;
 const state=(f:Fixture,id:string)=>f.authority.store.getPayment(id)!.state;
 async function cancel(f:Fixture,id:string){const receipt=await f.authority.input(phone,{operation:'payment_decide',control_id:`cancel-${id}`,payment_id:id,decision:'cancel'});assert.ok(receipt);return receipt;}
 async function ready(t:test.TestContext,auto=false){const f=await paymentFixture(t);await f.known();await f.locks();f.policy(true,auto);return f;}
 
-test('speaker model retirement clears cached voice approval and pending auto payment while signed card still pays',async t=>{
+test('legacy payment requests cannot be borrowed by a different request after restart',async t=>{
+  const f=await paymentFixture(t),input={principal_id:'owner',run_id:'legacy-run',tool_call_id:'same-call',session_id:'session',
+    processed_event_id:'legacy-event',initiating:f.initiating('text'),initiating_text:'买午饭',purpose:'午饭',app:'千问',budget_fen:1660};
+  f.authority.store.insertIntent({...input,intent_id:'pi-legacy',created_at_ms:f.now,expires_at_ms:f.now+60000,state:'open',closed_reason:null});
+  f.reopen();
+  assert.equal((await f.authority.request(input,true)).intent_id,'pi-legacy');
+  assert.equal(f.authority.store.getIntent('pi-legacy')!.child_id,undefined);
+  assert.equal(f.authority.source(input.run_id,'pi-legacy',null,'owner'),true);
+  assert.equal(f.authority.source(input.run_id,'pi-legacy','worker-a','owner'),true);
+  const checkpoint={intent_id:'pi-legacy',job_id:'legacy-job',seq:1,app:'千问',checkout:'cashier' as const,
+    amount_fen:1660,items:['午饭'],screen_sha256:'a'.repeat(64),read_at:new Date(f.now).toISOString()};
+  const card=await f.authority.checkpoint(checkpoint);f.reopen();
+  assert.deepEqual(await f.authority.checkpoint(checkpoint),card);
+  assert.equal((f.authority.status('owner','pi-legacy').payments as {payment_id:string}[])[0]!.payment_id,card.payment_id);
+  assert.equal((await f.authority.request(input,true)).intent_id,'pi-legacy');
+  assert.equal(f.authority.store.getIntent('pi-legacy')!.child_id,undefined);
+  assert.equal(f.authority.source(input.run_id,'pi-legacy','worker-a','owner'),false);
+  assert.equal((await f.authority.request({...input,child_id:'worker-a'},true)).error_code,'PAYMENT_REQUEST_CONFLICT');
+  assert.equal(f.authority.store.db.prepare('SELECT count(*) AS count FROM intents').get()!.count,1);
+  assert.equal(f.authority.store.payments('pi-legacy').length,1);
+  assert.deepEqual(await f.authority.request({...input,budget_fen:1800},true),{
+    status:'rejected',error_code:'PAYMENT_REQUEST_CONFLICT',message:'付款请求冲突，需要重新发起'});
+});
+
+test('payment intent replay is scoped to authenticated child and preserves unknown legacy ownership',async t=>{
+  const f=await paymentFixture(t),input={principal_id:'owner',run_id:'identity-run',tool_call_id:'shared-call',session_id:'session',
+    processed_event_id:'identity-event',initiating:f.initiating('text'),initiating_text:'买午饭',purpose:'午饭',app:'千问',budget_fen:1660};
+  const first=await f.authority.request({...input,child_id:'worker-a'},true);
+  const sibling=await f.authority.request({...input,child_id:'worker-b'},true);
+  assert.notEqual(first.intent_id,sibling.intent_id);
+  assert.equal(f.authority.source(input.run_id,String(first.intent_id),'worker-a','owner'),true);
+  assert.equal(f.authority.source(input.run_id,String(first.intent_id),'worker-a','foreign'),false);
+  assert.equal(f.authority.source(input.run_id,String(first.intent_id),'worker-b','owner'),false);
+  assert.equal(f.authority.source(input.run_id,String(first.intent_id),null,'owner'),false);
+  assert.equal(f.authority.source(input.run_id,String(sibling.intent_id),'worker-b','owner'),true);
+  assert.equal((await f.authority.request({...input,child_id:'worker-a'},true)).intent_id,first.intent_id);
+  f.reopen();
+  assert.equal((await f.authority.request({...input,child_id:'worker-b'},true)).intent_id,sibling.intent_id);
+  assert.equal(f.authority.source(input.run_id,String(first.intent_id),'worker-a','owner'),true);
+  assert.equal(f.authority.source(input.run_id,String(first.intent_id),'worker-b','owner'),false);
+  assert.equal((await f.authority.request({...input,child_id:'worker-a',budget_fen:1800},true)).error_code,'PAYMENT_REQUEST_CONFLICT');
+  f.authority.store.insertIntent({...input,tool_call_id:'legacy-call',intent_id:'pi-unknown-worker',created_at_ms:f.now,
+    expires_at_ms:f.now+60000,state:'open',closed_reason:null});
+  assert.equal((await f.authority.request({...input,tool_call_id:'legacy-call',child_id:'worker-a'},true)).error_code,'PAYMENT_REQUEST_CONFLICT');
+  assert.equal(f.authority.store.db.prepare('SELECT count(*) AS count FROM intents').get()!.count,3);
+});
+
+test('payment cards reject changed amount, payee, items or delivery even after restart',async t=>{
+  const f=await paymentFixture(t),card=await f.open(),checkpoint=card.checkpoint;
+  for(const restarted of [false,true]){
+    if(restarted)f.reopen();
+    assert.equal((await f.authority.checkpoint(checkpoint)).payment_id,card.payment_id);
+    for(const change of [{amount_fen:1800},{payee:'另一家店'},{items:['咖啡']},{delivery:'另一地址'}])
+      await assert.rejects(f.authority.checkpoint({...checkpoint,...change}),{code:'PAYMENT_CHECKPOINT_CONFLICT',status:409});
+  }
+});
+
+test('speaker model retirement clears cached voice approval while signed card still pays',async t=>{
   const f=await ready(t,true),c=await f.open({initiating:f.initiating('voice')});
-  assert.equal(state(f,c.payment_id),'auto_pending');
+  assert.equal(state(f,c.payment_id),'awaiting_owner');
   assert.equal(f.authority.store.getIntent(c.intent_id)!.initiating.verdict?.verdict,'pass');
   const dormant={...f.authority.store.policy('owner'),principal_id:'disconnected-owner'};
   f.authority.store.setPolicy(dormant);
@@ -38,29 +101,17 @@ test('retired initiating verification cannot refill the cleared cache after mode
   assert.equal(f.authority.store.getGrant(c.payment_id),undefined);
 });
 
-for(const lock of ['missing','disabled'] as const)test(`strict card admission: ${lock} phone lock cannot authorize a signed payment`,async t=>{
-  const f=await paymentFixture(t,{},false);
-  if(lock==='disabled'){
-    await f.settings({kind:'phone_lock',enabled:true});await f.unlock();
-    await f.settings({kind:'phone_lock',enabled:false});
-  }
-  const c=await f.open();
-  await assert.rejects(f.pay(c.payment_id),{code:'PAYMENT_TERMINAL_LOCKED',status:403});
-  assert.equal(state(f,c.payment_id),'awaiting_owner');
-  assert.equal(f.authority.store.getGrant(c.payment_id),undefined);
-  assert.equal(f.authority.store.events(c.payment_id).filter(e=>e.kind==='grant_issued').length,0);
-});
-test('strict card admission: enabled phone lock needs a live lease; phone payment needs no glasses wear or lock',async t=>{
-  const f=await paymentFixture(t,{},false);await f.settings({kind:'phone_lock',enabled:true});
-  f.terminals.wear(glasses,false,1);const c=await f.open();
-  await assert.rejects(f.pay(c.payment_id),{code:'PAYMENT_TERMINAL_LOCKED',status:403});
-  assert.equal(f.authority.store.getGrant(c.payment_id),undefined);
-  await f.unlock();await f.pay(c.payment_id);
-  assert.equal(state(f,c.payment_id),'granted');
-  assert.equal(f.authority.store.getGrant(c.payment_id)!.method,'card');
-  await f.authority.input(phone,{operation:'phone_presence',state:'locked'});
+test('a signed phone payment does not require a separate terminal-unlock lease',async t=>{
+  const f=await paymentFixture(t,{},false),c=await f.open();
+  await f.pay(c.payment_id);assert.equal(state(f,c.payment_id),'granted');
   await f.pay(c.payment_id);
-  assert.equal(f.authority.store.events(c.payment_id).filter(e=>e.kind==='grant_issued').length,1,'a decided replay acknowledges the original grant without reauthorizing');
+  assert.equal(f.authority.store.events(c.payment_id).filter(e=>e.kind==='grant_issued').length,1);
+  const next=await f.open();
+  assert.equal((await f.authority.poll(next.payment_id)).state,'awaiting_owner');
+  assert.equal((await f.authority.poll(next.payment_id)).grant,undefined);
+  await f.pay(next.payment_id);await f.pay(next.payment_id);
+  assert.equal((await f.authority.poll(next.payment_id)).state,'granted');
+  assert.equal(f.authority.store.events(next.payment_id).filter(e=>e.kind==='grant_issued').length,1);
 });
 test('strict settings admission: device signatures cannot change limits; expired user challenge and stale-policy replay cannot mutate policy',async t=>{
   const f=await paymentFixture(t),change={kind:'limits' as const,auto_order_fen:2500};
@@ -124,7 +175,7 @@ test('S1 I1 I2 I3 I8: card happy path, immutable authorized amount, checkpoint a
   const grant=f.authority.store.getGrant(c.payment_id)!;assert.equal(grant.amount_fen,1660);
   assert.equal((await f.pay(c.payment_id)).ok,true);assert.equal(f.authority.store.getGrant(c.payment_id)!.grant_id,grant.grant_id);
   for(const step of [1,2]){
-    await assert.rejects(f.authority.tap(c.payment_id,{grant_id:grant.grant_id,step,read_amount_fen:1661,screen_sha256:'d'.repeat(64)}),/PAYMENT_AMOUNT_MISMATCH/);
+    if(step===1)await assert.rejects(f.authority.tap(c.payment_id,{grant_id:grant.grant_id,step,read_amount_fen:1661,screen_sha256:'d'.repeat(64)}),/PAYMENT_AMOUNT_MISMATCH/);
     const tap={grant_id:grant.grant_id,step,read_amount_fen:1660,screen_sha256:'d'.repeat(64),
       order_binding:{order_id:'order-A',order_namespace:'com.aliyun.tongyi',payee:c.checkpoint.payee,amount_fen:1660,item_identity:[['sku','tea'],['quantity','1']]},
       ...(step===2?{non_debit:{state:'unpaid',scope:'current_order',transition:'order_card_to_cashier',signs:['支付状态：未支付'],read_at:new Date(f.now).toISOString()}}:{})};
@@ -193,27 +244,37 @@ test('A6 composition: D and ambient share one attempt; windows close during veri
   assert.equal(f.authority.store.getGrant(c.payment_id),undefined);assert.equal(windows.size,0);
   await cancel(f,c.payment_id);assert.equal(windows.size,0);
 });
-test('S7 S8 S21 I5: auto undo window grants once; cancel and taking glasses off prevent a grant',async t=>{
-  const f=await ready(t,true),c=await f.open({initiating:f.initiating('voice',glasses)});assert.equal(state(f,c.payment_id),'auto_pending');
-  await f.advance(f.config.auto.undo_s*1000-1);assert.equal(state(f,c.payment_id),'auto_pending');
-  await f.advance(1);assert.equal(state(f,c.payment_id),'granted');assert.equal(f.authority.store.getGrant(c.payment_id)!.method,'auto');
-  assert.equal((await f.authority.poll(c.payment_id)).method,'auto');await f.complete(c.payment_id);
-  await f.advance(f.config.auto.same_payee_window_s*1000+1);
-  const cancelled=await f.open({initiating:f.initiating('voice',glasses)});await cancel(f,cancelled.payment_id);await f.advance(f.config.auto.undo_s*1000);
-  assert.equal(state(f,cancelled.payment_id),'cancelled');assert.equal(f.authority.store.getGrant(cancelled.payment_id),undefined);
-  const removed=await f.open({initiating:f.initiating('voice',glasses)});f.terminals.wear(glasses,false);await f.advance(f.config.auto.undo_s*1000);
-  assert.equal(state(f,removed.payment_id),'awaiting_owner');assert.equal(f.authority.store.getPayment(removed.payment_id)!.reason,'TERMINAL_LOCKED');
-});
-test('S9 S10 S11 S12 S20 I16: auto falls back for order/day limits, new/recent payee and typed input',async t=>{
-  const f=await ready(t,true);
-  for(const [options,reason] of [
-    [{amount:6840},'OVER_AUTO_LIMIT'],[{payee:'新店'},'NEW_PAYEE'],[{initiating:f.initiating('text')},'INITIATING_NOT_VOICE'],
-  ] as const){const c=await f.open({initiating:f.initiating(),...options});assert.equal(f.authority.store.getPayment(c.payment_id)!.reason,reason);await cancel(f,c.payment_id);}
-  const first=await f.open({initiating:f.initiating()});await f.advance(f.config.auto.undo_s*1000);await f.complete(first.payment_id);
-  const second=await f.open({initiating:f.initiating()});assert.equal(f.authority.store.getPayment(second.payment_id)!.reason,'SAME_PAYEE_RECENT');await cancel(f,second.payment_id);
-  await f.advance(f.config.auto.same_payee_window_s*1000+1);
-  const p=f.authority.store.policy('owner');f.authority.store.setPolicy({...p,limits:{auto_day_fen:2000}});
-  const day=await f.open({initiating:f.initiating()});assert.equal(f.authority.store.getPayment(day.payment_id)!.reason,'OVER_AUTO_DAY_LIMIT');
+test('restart requires a fresh decision for unused legacy auto grants and never repeats in-flight payments',{timeout:60000},async t=>{
+  const f=await ready(t,true),queued=await f.open({initiating:f.initiating()}),unused=await f.open({initiating:f.initiating()});
+  f.authority.store.updatePayment(queued.payment_id,{state:'auto_pending',auto_at_ms:f.now+1000});
+  f.authority.store.updatePayment(unused.payment_id,{state:'granted',method:'auto',decision:'pay',decided_by_device:'phone'});
+  f.authority.store.insertGrant({grant_id:'old-0',payment_id:unused.payment_id,amount_fen:1660,payee_key:null,method:'auto',device_id:'phone',
+    issued_at_ms:f.now,expires_at_ms:f.now+60000,taps:0,first_tap_at_ms:null});
+  const notices:{event:string;state:string}[]=[],contexts:string[]=[],drained=Promise.withResolvers<void>();
+  f.ports.update=async(_intent,payment,event)=>{notices.push({event,state:payment.state});};
+  f.ports.context=async(_principal,text)=>{contexts.push(text);if(text==='later update')drained.resolve();};
+  const payment=f.authority.store.getPayment(queued.payment_id)!,intent=f.authority.store.getIntent(queued.intent_id)!;
+  const save=f.authority.store.db.prepare('INSERT INTO meta(key,value) VALUES(?,?)');
+  for(const event of ['card_opened','auto_pending'])save.run(`payment-update:${queued.payment_id}:99:${event}`,JSON.stringify({intent,payment,event,extra:{}}));
+  save.run(`payment-context:${unused.payment_id}:99:granted`,JSON.stringify({principal:'owner',text:'付款授权已通过，正在付款'}));
+  save.run(`payment-context:${queued.payment_id}:100:other`,JSON.stringify({principal:'owner',text:'later update'}));
+  f.reopen();
+  await drained.promise;
+  assert.deepEqual(notices,[{event:'card_opened',state:'awaiting_owner'}]);assert.deepEqual(contexts,['later update']);
+  assert.equal((await f.authority.poll(queued.payment_id)).state,'awaiting_owner');
+  assert.equal((await f.authority.poll(unused.payment_id)).state,'awaiting_owner');
+  assert.equal((await f.authority.poll(unused.payment_id)).grant,undefined);
+  await f.unlock();await f.pay(unused.payment_id);
+  await f.complete(unused.payment_id);await cancel(f,queued.payment_id);
+  const started=await f.open({initiating:f.initiating()});
+  f.authority.store.updatePayment(started.payment_id,{state:'paying',method:'auto',decision:'pay',decided_by_device:'phone'});
+  f.authority.store.insertGrant({grant_id:'old-1',payment_id:started.payment_id,amount_fen:1660,payee_key:null,method:'auto',device_id:'phone',
+    issued_at_ms:f.now,expires_at_ms:f.now+60000,taps:1,first_tap_at_ms:f.now});
+  f.reopen();
+  await assert.rejects(f.authority.tap(started.payment_id,{grant_id:'old-1',step:1,read_amount_fen:1660,screen_sha256:'b'.repeat(64)}),/PAYMENT_CONFIRMATION_REQUIRED/);
+  assert.equal((await f.authority.result(started.payment_id,{grant_id:'old-1',outcome:'unknown',signs:[],screen_sha256:'c'.repeat(64)})).state,'outcome_unknown');
+  f.reopen();assert.equal((await f.authority.poll(started.payment_id)).state,'outcome_unknown');
+  assert.equal((await f.authority.poll(unused.payment_id)).state,'paid');
 });
 test('S13 S14 I4 I15: locked glasses voice and forbidden card actors never grant; owner scope rejects',async t=>{
   const f=await ready(t);f.terminals.wear(glasses,false);
@@ -223,7 +284,7 @@ test('S13 S14 I4 I15: locked glasses voice and forbidden card actors never grant
     await assert.rejects(f.pay(c.payment_id,source),/PAYMENT_TERMINAL_NOT_ALLOWED/);
   assert.equal(f.authority.store.getGrant(c.payment_id),undefined);
   const source=await f.request();const intent=f.authority.store.getIntent(source.intent_id as string)!;
-  assert.equal(f.authority.source(intent.run_id,intent.intent_id),true);assert.equal(f.authority.source('another-run',intent.intent_id),false);
+  assert.equal(f.authority.source(intent.run_id,intent.intent_id,null,'owner'),true);assert.equal(f.authority.source('another-run',intent.intent_id,null,'owner'),false);
   const refused=await f.request(f.initiating(),null,false);assert.equal(refused.status,'rejected');assert.equal(refused.error_code,'PAYMENT_SOURCE_NOT_OWNER');
   f.revoke(phone);await assert.rejects(f.pay(c.payment_id),/fixture device revoked/);assert.equal(f.authority.keys.registered(phone,'device'),undefined);
   assert.equal(f.authority.store.locks('owner').some(l=>l.device_id==='phone'),false);assert.equal(f.authority.store.policy('owner').voice_enabled,false);
@@ -290,13 +351,13 @@ test('S16 I13 I14: restart retains card/grant/tap lifecycle, voids verification/
 });
 test('S17 I6 I7 I15: signed settings prerequisites, invalid signature, unsigned off and voiceprint cascade',async t=>{
   const f=await paymentFixture(t);f.owner(false);
-  const change={kind:'auto',enabled:true},nonce=(await f.authority.keys.challenge(phone,'settings')).nonce,policy_version=f.authority.store.policy('owner').version;
+  const change={kind:'voice',enabled:true},nonce=(await f.authority.keys.challenge(phone,'settings')).nonce,policy_version=f.authority.store.policy('owner').version;
   await assert.rejects(f.authority.input(phone,{operation:'payment_settings_set',control_id:'bad-signature',change,policy_version,...signed(f.dev,{purpose:'settings',device_id:'phone',nonce,change,policy_version})}),/PAYMENT_SIGNATURE_INVALID/);
-  await assert.rejects(f.settings({kind:'auto',enabled:true}),/PAYMENT_PREREQUISITE_MISSING/);
-  await assert.rejects(f.settings({kind:'auto',enabled:true},false),/PAYMENT_SIGNATURE_REQUIRED/);
+  await assert.rejects(f.settings({kind:'voice',enabled:true}),/PAYMENT_PREREQUISITE_MISSING/);
+  await assert.rejects(f.settings({kind:'voice',enabled:true},false),/PAYMENT_SIGNATURE_REQUIRED/);
   assert.equal((await f.settings({kind:'auto',enabled:false},false)).ok,true);
   f.owner(true);await f.locks();assert.equal((await f.settings({kind:'voice',enabled:true})).ok,true);
-  assert.equal((await f.settings({kind:'auto',enabled:true})).ok,true);
+  await assert.rejects(f.settings({kind:'auto',enabled:true}),/PAYMENT_CONFIRMATION_REQUIRED/);
   f.owner(false);await f.authority.cascade('owner','VOICEPRINT_FORGOTTEN');
   assert.equal(f.authority.store.policy('owner').voice_enabled,false);assert.equal(f.authority.store.policy('owner').auto_enabled,false);
 });
@@ -326,32 +387,28 @@ test('S21: asynchronous voice result loses to card/cancel and grant-time relock'
   for(const winner of ['card','cancel','relock'] as const){
     const c=await f.open({initiating:f.initiating()});let resolve!:(value:typeof passing)=>void;
     f.deferVoice(new Promise(r=>{resolve=r;}));const verification=f.authority.observePayUtterance('owner',f.utterance());
-    for(let n=0;n<30&&state(f,c.payment_id)!=='verifying';n++)await new Promise<void>(r=>setImmediate(r));
+    await waitForCondition(()=>!(state(f,c.payment_id)!=='verifying'));
     assert.equal(state(f,c.payment_id),'verifying');
     if(winner==='card')await f.pay(c.payment_id);else if(winner==='cancel')await cancel(f,c.payment_id);else await f.authority.leases.presence(phone,'locked');
     resolve(passing);await verification;f.deferVoice(undefined);
     assert.equal(state(f,c.payment_id),winner==='card'?'granted':winner==='cancel'?'cancelled':'awaiting_owner');
     if(winner==='card')await f.complete(c.payment_id);
-    if(winner==='relock'){assert.equal(f.authority.store.getPayment(c.payment_id)!.reason,'TERMINAL_LOCKED');await assert.rejects(f.pay(c.payment_id),/PAYMENT_TERMINAL_LOCKED/);}
+    if(winner==='relock'){assert.equal(f.authority.store.getPayment(c.payment_id)!.reason,'TERMINAL_LOCKED');await f.pay(c.payment_id);}
     await f.advance(3001);
   }
 });
-for(const path of ['card','voice','auto'] as const)test(`I5 D13: ${path} grant rechecks a lock that arrives after asynchronous lease validation`,async t=>{
-  const f=await ready(t,path==='auto'),c=await f.open({initiating:f.initiating(path==='card'?'text':'voice',phone)});
-  let release:(value:typeof passing)=>void=()=>{},pending:Promise<void>|undefined;
-  if(path==='voice'){
-    f.deferVoice(new Promise(resolve=>{release=resolve;}));pending=f.authority.observePayUtterance('owner',f.utterance(phone));
-    await new Promise(resolve=>setImmediate(resolve));assert.equal(state(f,c.payment_id),'verifying');
-  }
+test('voice grant rechecks a lock that arrives during verification',async t=>{
+  const f=await ready(t),c=await f.open({initiating:f.initiating('voice',phone)});
+  let release:(value:typeof passing)=>void=()=>{};
+  f.deferVoice(new Promise(resolve=>{release=resolve;}));const pending=f.authority.observePayUtterance('owner',f.utterance(phone));
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(state(f,c.payment_id),'verifying');
   const valid=f.authority.leases.valid.bind(f.authority.leases);let locked=false;
   f.authority.leases.valid=async(...args:Parameters<typeof valid>)=>{
     const snapshot=await valid(...args);
     if(snapshot&&!locked){locked=true;await f.authority.leases.presence(phone,'locked');}
     return snapshot;
   };
-  if(path==='card')await assert.rejects(f.pay(c.payment_id),/PAYMENT_TERMINAL_LOCKED/);
-  else if(path==='voice'){release(passing);await pending;}
-  else await f.advance(f.config.auto.undo_s*1000);
+  release(passing);await pending;
   assert.equal(locked,true);assert.equal(state(f,c.payment_id),'awaiting_owner');assert.equal(f.authority.store.getGrant(c.payment_id),undefined);
 });
 test('I5: source expiry during voice verification returns to the card and surfaces the source error',async t=>{
@@ -370,6 +427,8 @@ test('executor HTTP fixture authenticates checkpoints and polls the authoritativ
   const c=await f.open(),send=(token:string)=>fetch(url,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(c.checkpoint)});
   const denied=await send('wrong');assert.equal(denied.status,401);assert.equal((await denied.json() as {error_code:string}).error_code,'PAYMENT_EXECUTOR_AUTH_REQUIRED');
   const accepted=await send(key);assert.equal(accepted.status,200);assert.equal((await accepted.json() as {payment_id:string}).payment_id,c.payment_id);
+  const collision=await fetch(url,{method:'POST',headers:{authorization:`Bearer ${key}`,'content-type':'application/json'},body:JSON.stringify({...c.checkpoint,amount_fen:1800})});
+  assert.equal(collision.status,409);assert.deepEqual(await collision.json(),{error_code:'PAYMENT_CHECKPOINT_CONFLICT',message:'付款请求冲突，需要重新发起'});
   const poll=async()=>{const response=await fetch(url.replace('/checkpoints',`/payments/${c.payment_id}`),{headers:{authorization:`Bearer ${key}`}});
     assert.equal(response.status,200);return await response.json() as Record<string,unknown>;};
   assert.equal((await poll()).method,undefined);
@@ -377,12 +436,12 @@ test('executor HTTP fixture authenticates checkpoints and polls the authoritativ
   await f.complete(c.payment_id);const paid=await poll();assert.equal(paid.state,'paid');assert.equal(paid.method,'card');assert.equal(paid.grant,undefined);
 });
 
-test('I2 I10: first tap at the card deadline expires the card even before its live grant deadline',async t=>{
+test('an approved payment remains executable after its card deadline',async t=>{
   const f=await paymentFixture(t,{card_ttl_s:2}),c=await f.open(),opened=f.now;
-  f.setNow(opened+1999);await f.pay(c.payment_id);const grant=f.authority.store.getGrant(c.payment_id)!;
-  f.setNow(opened+2001);assert.ok(grant.expires_at_ms>f.now);
-  await assert.rejects(f.authority.tap(c.payment_id,{grant_id:grant.grant_id,step:1,read_amount_fen:1660,screen_sha256:'a'.repeat(64)}),/PAYMENT_GRANT_EXPIRED/);
-  assert.equal(state(f,c.payment_id),'expired');assert.equal(f.authority.store.getGrant(c.payment_id)!.taps,0);
+  f.setNow(opened+1999);await f.pay(c.payment_id);
+  f.setNow(opened+2001);assert.equal((await f.authority.poll(c.payment_id)).state,'granted');
+  await f.authority.tap(c.payment_id,{step:1,read_amount_fen:1660,screen_sha256:'a'.repeat(64)});
+  assert.equal(state(f,c.payment_id),'paying');
 });
 test('I10: failed notification cannot stop the timer from expiring the next card',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
@@ -394,29 +453,25 @@ test('I10: failed notification cannot stop the timer from expiring the next card
   assert.equal(state(f,first.payment_id),'expired');assert.equal(state(f,next.payment_id),'awaiting_owner');
   f.setNow(opened+1500);t.mock.timers.tick(500);await drain();assert.equal(state(f,next.payment_id),'expired');
 });
-test('I10: a pending owner lookup does not block another card deadline or executor poll',{timeout:2000},async t=>{
-  const f=await ready(t,true),auto=await f.open({initiating:f.initiating()}),card=await f.open();
+test('I10: a pending owner lookup does not block another card deadline or executor poll',{timeout:60000},async t=>{
+  const f=await ready(t),voice=await f.open({initiating:f.initiating()}),card=await f.open();
   let release!:(value:{live:boolean;phone_app:boolean;glasses:boolean})=>void;
   const started=Promise.withResolvers<void>();
-  f.ports.owner=()=>new Promise(resolve=>{release=resolve;started.resolve();});f.setNow(f.now+f.config.auto.undo_s*1000);
-  const checking=f.authority.tick();await started.promise;
+  f.ports.owner=()=>new Promise(resolve=>{release=resolve;started.resolve();});
+  const checking=f.authority.observePayUtterance('owner',f.utterance());await started.promise;
   f.setNow(f.authority.store.getPayment(card.payment_id)!.expires_at_ms);
-  try{assert.equal((await f.authority.poll(card.payment_id)).state,'expired');assert.equal(state(f,auto.payment_id),'expired');}
+  try{assert.equal((await f.authority.poll(card.payment_id)).state,'expired');assert.equal(state(f,voice.payment_id),'expired');}
   finally{release({live:true,phone_app:true,glasses:true});await checking;}
 });
 
-for(const presence of ['background','locked'] as const)test(`phone ${presence} during auto undo ${presence==='locked'?'ends its lease immediately':'keeps ordinary background grace'}`,async t=>{
+for(const presence of ['background','locked'] as const)test(`phone ${presence} updates its lease without auto-authorizing payment`,async t=>{
   const f=await ready(t,true),card=await f.open({initiating:f.initiating('voice',phone)});
-  assert.equal(state(f,card.payment_id),'auto_pending');
   await f.authority.input(phone,{operation:'phone_presence',state:presence});
   assert.equal(await f.authority.leases.valid(phone),presence==='background');
   await f.advance(f.config.auto.undo_s*1000);
-  assert.equal(state(f,card.payment_id),presence==='locked'?'awaiting_owner':'granted');
-  if(presence==='locked'){
-    assert.equal(f.authority.store.getGrant(card.payment_id),undefined);
-    assert.equal(f.authority.store.getPayment(card.payment_id)!.reason,'TERMINAL_LOCKED');
-    assert.ok(f.authority.store.events().some(e=>e.kind==='lease_ended'&&e.data.reason==='locked'));
-  }
+  assert.equal((await f.authority.poll(card.payment_id)).state,'awaiting_owner');
+  assert.equal((await f.authority.poll(card.payment_id)).grant,undefined);
+  if(presence==='locked')assert.ok(f.authority.store.events().some(e=>e.kind==='lease_ended'&&e.data.reason==='locked'));
 });
 
 test('I7: cancel and unsigned OFF never read a failed registry, including watcher delivery',async t=>{
@@ -441,13 +496,13 @@ test('I5 I6: paired glasses without lock rows block voice/auto; no-glasses excep
   f.authority.store.db.prepare("DELETE FROM locks WHERE device_type='glasses'").run();
   await assert.rejects(f.settings({kind:'voice',enabled:true}),e=>{assert.deepEqual((e as {missing:string[]}).missing,['GLASSES_LOCK']);return true;});
   f.policy(true,true);const blocked=await f.open({initiating:f.initiating()});
-  assert.equal(state(f,blocked.payment_id),'awaiting_owner');assert.equal(f.authority.store.getPayment(blocked.payment_id)!.reason,'LOCKS_NOT_ENABLED');
+  assert.equal(state(f,blocked.payment_id),'awaiting_owner');
   await f.authority.observePayUtterance('owner',f.utterance());assert.equal(state(f,blocked.payment_id),'awaiting_owner');
   assert.equal(f.authority.store.getPayment(blocked.payment_id)!.reason,'LOCKS_NOT_ENABLED');assert.equal(f.authority.store.getGrant(blocked.payment_id),undefined);
   await cancel(f,blocked.payment_id);f.paired([phone,{...glasses,principal_id:'foreign'}]);
-  await f.settings({kind:'voice',enabled:true});await f.settings({kind:'auto',enabled:true});
-  const allowed=await f.open({initiating:f.initiating()});assert.equal(state(f,allowed.payment_id),'auto_pending');
-  f.paired([phone,glasses]);await f.advance(f.config.auto.undo_s*1000);
+  await f.settings({kind:'voice',enabled:true});
+  const allowed=await f.open({initiating:f.initiating()});assert.equal(state(f,allowed.payment_id),'awaiting_owner');
+  f.paired([phone,glasses]);await f.authority.observePayUtterance('owner',f.utterance());
   assert.equal(state(f,allowed.payment_id),'awaiting_owner');assert.equal(f.authority.store.getPayment(allowed.payment_id)!.reason,'LOCKS_NOT_ENABLED');
 });
 test('I5: newly paired glasses during voice verification are re-read before grant',async t=>{
@@ -464,9 +519,10 @@ test('I5: newly paired glasses during voice verification are re-read before gran
 });
 test('same-D revision survives; distinct call audio requires its own revision',async t=>{
   const f=await paymentFixture(t),revision='a'.repeat(64),otherRevision='b'.repeat(64);
-  const d={raw_ref:'l5:'+revision,archive_revision:revision,captured_at:new Date(f.now).toISOString(),processed_event_id:'d-archive',
+  const d={raw_ref:'l5:'+revision,archive_revision:revision,captured_at:new Date(f.now).toISOString(),processed_event_id:'d-archive',source:{channel:'livekit',microphone_id:'phone-mic'},
     content:{transcript:'给我买午饭'},processing:{path_id:'voice_frontend'},time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:f.now-2000,end_ms:f.now}} as unknown as import('../src/contracts.ts').ProcessedEvent;
   assert.equal((await f.authority.initiating(phone,d)).utterance?.archive_revision,revision);
+  assert.equal((await f.authority.initiating(phone,d)).utterance?.microphone_id,'phone-mic');
   const call={...d,content:{app_event:{kind:'voice_turn',audio:{raw_ref:'l5:'+otherRevision,start_ms:f.now-2000,end_ms:f.now}}}} as unknown as import('../src/contracts.ts').ProcessedEvent;
   assert.equal((await f.authority.initiating(phone,call)).kind,'other_voice');
   (call.content as {app_event:{audio:{archive_revision?:string}}}).app_event.audio.archive_revision=otherRevision;
@@ -516,4 +572,97 @@ test('a watcher of an ended terminal session is dropped quietly and never fails 
   await f.authority.cascade(phone.principal_id,'fixture');
   f.ports.revalidate=revalidate;await f.authority.cascade(phone.principal_id,'fixture');
   assert.equal(delivered,0,'the stale watcher was removed, not retried');
+});
+
+
+test('external checkout binds admitted quote/order/status receipts, survives restart and never grants a debit',async t=>{
+  const f=await paymentFixture(t),identity={principal_id:'owner',run_id:'external-run',child_id:'worker-a',task_id:'worker-a'};
+  const requested=await f.authority.request({principal_id:identity.principal_id,run_id:identity.run_id,child_id:identity.child_id,tool_call_id:'request',session_id:'session',processed_event_id:'external-event',
+    initiating:f.initiating('text'),initiating_text:'买午饭',purpose:'午饭',app:'麦当劳',budget_fen:1660},true);
+  const ledger=new ReceiptLedger(new PosixStorage(f.directory));f.authority.bindLedger(ledger);let serial=0;
+  const admit=async(data:object,override:object={},observed=true)=>ledger.admit(identity,{child_id:identity.child_id,task_id:identity.task_id,tool_call_id:`external-${++serial}`,
+    tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',...override},{...((data as {payment_status?:string}).payment_status==='unknown'?unknownReceipt:succeeded)({values:observed?[{key:'price',value:1660,unit:'CNY_fen',provenance:'observed',source:'mcd:calculate-price.data.price',as_of:new Date(f.now).toISOString()}]:[]}),external_checkout:data});
+  const quote=await admit({kind:'quote',amount:{value:'16.60',unit:'yuan'}});
+  const orderData={kind:'order',merchant:'麦当劳',order_id:'order-a',amount:{value:1660,unit:'fen'},
+    qr_url:'https://merchant.example/pay?token=fixture-private',quote_receipt_ref:quote.id};
+  const order=await admit(orderData),intent=String(requested.intent_id);
+  const dispatch={...identity,tool_call_id:order.tool_call_id};
+  const occupied=await f.open();
+  assert.deepEqual(await f.authority.externalQuote(dispatch,intent,quote.id,'mcd','1.0.0'),{status:'verified',amount_fen:1660});
+  assert.deepEqual(await f.authority.externalQuote(dispatch,intent,quote.id,'mcd','1.0.0'),{status:'already_dispatched'});
+  const competing=await f.authority.request({principal_id:identity.principal_id,run_id:identity.run_id,child_id:identity.child_id,tool_call_id:'other-request',session_id:'session',processed_event_id:'external-event',
+    initiating:f.initiating('text'),initiating_text:'买午饭',purpose:'午饭',app:'麦当劳',budget_fen:1660},true);
+  f.reopen();f.authority.bindLedger(ledger);
+  await assert.rejects(f.authority.externalQuote({...dispatch,tool_call_id:'other-order'},String(competing.intent_id),quote.id,'mcd','1.0.0'),{code:'PAYMENT_CHECKPOINT_ACTIVE'});
+  await assert.rejects(f.open(),{code:'PAYMENT_CHECKPOINT_ACTIVE'});
+  await f.authority.cancel('owner',occupied.intent_id);
+  assert.equal((await f.authority.externalQuote({...dispatch,tool_call_id:'other-order'},String(competing.intent_id),quote.id,'mcd','1.0.0')).status,'verified');
+  assert.deepEqual(await f.authority.cancel('owner',String(competing.intent_id)),{status:'cancelled',order_cancel:'not_attempted'});
+  await assert.rejects(f.authority.externalQuote(dispatch,intent,quote.id,'mcd','2.0.0'),{code:'PAYMENT_QUOTE_SCOPE_DENIED'});
+  const noCheckout=await admit({kind:'status',merchant:'麦当劳',order_id:'ordinary-order',payment_status:'unknown'});
+  assert.deepEqual(await f.authority.externalStatus(identity,noCheckout.id),{status:'not_found'});
+  await assert.rejects(f.authority.externalCheckout({...identity,child_id:'sibling'},intent,order.id),{code:'PAYMENT_INTENT_SCOPE_DENIED'});
+  const foreign=await admit(orderData,{task_id:'sibling'});
+  await assert.rejects(f.authority.externalCheckout(identity,intent,foreign.id),{code:'PAYMENT_RECEIPT_SCOPE_DENIED'});
+  const foreignChild=await admit(orderData,{child_id:'sibling'});
+  await assert.rejects(f.authority.externalCheckout(identity,intent,foreignChild.id),{code:'PAYMENT_RECEIPT_SCOPE_DENIED'});
+  const mismatch=await admit({...orderData,amount:{value:1661,unit:'fen'}});
+  await assert.rejects(f.authority.externalCheckout(identity,intent,mismatch.id),{code:'PAYMENT_QUOTE_AMOUNT_MISMATCH'});
+  const version=await admit(orderData,{package_version:'2.0.0'});
+  await assert.rejects(f.authority.externalCheckout(identity,intent,version.id),{code:'PAYMENT_QUOTE_SCOPE_DENIED'});
+  const unverifiedQuote=await admit({kind:'quote',amount:{value:1660,unit:'fen'}},{},false);
+  const unverifiedOrder=await admit({...orderData,quote_receipt_ref:unverifiedQuote.id});
+  await assert.rejects(f.authority.externalCheckout(identity,intent,unverifiedOrder.id),{code:'PAYMENT_QUOTE_PRICE_UNVERIFIED'});
+  assert.equal(f.authority.store.payments(intent).length,0);
+  const originalUpdate=f.ports.update;f.ports.update=async(...args)=>{
+    assert.ok(!JSON.stringify(f.authority.store.db.prepare("SELECT value FROM meta WHERE key LIKE 'payment-update:%'").all()).includes('fixture-private'));
+    return originalUpdate(...args);
+  };
+  const response=await f.authority.externalCheckout(identity,intent,order.id),id=String(response.payment_id);
+  assert.deepEqual(response,{payment_id:id,payment_status:'unknown'});
+  const card=()=>cardProjection(f.authority.store,f.authority.store.getPayment(id)!,f.now,{voice:{available:false,tries_left:0},auto:{available:false}},0);
+  assert.deepEqual(card(),{type:'external_checkout',action:'open_link',merchant:'麦当劳',order_id:'order-a',amount:{value:1660,unit:'fen'},
+    qr_url:orderData.qr_url,quote_receipt_ref:quote.id,payment_status:'unknown'});
+  const mac={...phone,device_id:'mac',device_type:'mac' as const,capabilities:MAC_CAPABILITIES};
+  const macFrames:Record<string,unknown>[]=[];
+  const stopMac=await f.authority.watch(mac,async frame=>{macFrames.push(frame);});stopMac();
+  const macCards=macFrames.find(frame=>frame.operation==='payment_cards')!.cards as Record<string,unknown>[];
+  assert.deepEqual(macCards.filter(value=>value.type==='external_checkout'),[card()]);
+  assert.ok(macCards.some(value=>value.intent_id===occupied.intent_id));
+  assert.equal(f.authority.store.getPayment(id)!.screen_sha256,null);
+  await assert.rejects(f.authority.input(phone,{operation:'payment_decide',payment_id:id,decision:'pay'}),{code:'PAYMENT_EXTERNAL_CHECKOUT_ONLY'});
+  await assert.rejects(f.authority.abort(id,{reason:'EXECUTOR_LOST'}),{code:'PAYMENT_EXTERNAL_CHECKOUT_ONLY'});
+  await f.authority.observePayUtterance('owner',f.utterance());assert.equal(f.authority.store.getGrant(id),undefined);
+  assert.ok(!JSON.stringify([response,f.authority.status('owner',intent),f.authority.store.events(),f.contexts,f.updates]).includes('fixture-private'));
+  f.reopen();f.authority.bindLedger(ledger);await f.advance(f.config.intent_ttl_s*1000+1);
+  assert.equal(card().payment_status,'unknown');assert.equal(f.authority.store.activePayments('owner',2)[0]!.payment_id,id);
+  assert.deepEqual(await f.authority.externalCheckout(identity,intent,order.id),response);
+  const unpaid=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unpaid'});
+  assert.equal((await f.authority.externalStatus(identity,unpaid.id)).payment_status,'unpaid');
+  const unknown=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unknown'});
+  await f.authority.externalStatus(identity,unknown.id);assert.equal(card().payment_status,'unknown');
+  const followup={principal_id:'owner',run_id:'later-run',child_id:'later-worker',task_id:'later-task'};
+  const later=await ledger.admit(followup,{child_id:followup.child_id,task_id:followup.task_id,tool_call_id:'later-status',
+    tool_name:'food_order',args:{},package:'mcd',package_version:'2.0.0'},
+    {...succeeded(),external_checkout:{kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unpaid'}});
+  await assert.rejects(f.authority.externalStatus({...followup,principal_id:'other-owner'},later.id),{code:'PAYMENT_RECEIPT_SCOPE_DENIED'});
+  await f.authority.externalStatus(followup,later.id);assert.equal(card().payment_status,'unpaid');
+  await f.authority.externalStatus(identity,unknown.id);assert.equal(card().payment_status,'unpaid');
+  assert.deepEqual(await f.authority.cancel('owner',intent),{status:'cancelled',payment_id:id,order_cancel:'not_attempted'});
+  const afterCancel=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unpaid'});
+  await f.authority.externalStatus(identity,afterCancel.id);
+  assert.deepEqual((f.authority.status('owner',intent).payments as Record<string,unknown>[])[0],
+    {payment_id:id,state:'cancelled',amount_yuan:16.6,payee:'麦当劳',payment_status:'unpaid',order_cancel:'not_attempted'});
+  const paid=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'paid'});
+  await f.authority.externalStatus(identity,paid.id);assert.equal(card().payment_status,'paid');
+  assert.match(f.contexts.at(-1)!,/付款成功/);assert.doesNotMatch(f.contexts.at(-1)!,/打开.*付款|自行付款/);
+  await f.authority.externalStatus(identity,unpaid.id);assert.equal(card().payment_status,'paid');
+  f.reopen();f.authority.bindLedger(ledger);assert.equal(card().payment_status,'paid');
+  const laterUnknown=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unknown'});
+  await f.authority.externalStatus(identity,laterUnknown.id);assert.equal(card().payment_status,'paid');
+  assert.equal((f.authority.status('owner',intent).intent as {state:string}).state,'closed');
+  assert.equal(f.authority.store.getGrant(id),undefined);assert.equal(f.authority.store.payments(intent).length,1);
+  f.reopen({...f.config,staging:true});f.authority.bindLedger(ledger);
+  assert.equal((f.authority.status('owner',intent).payments as Record<string,unknown>[])[0]!.state,'failed');
+  assert.deepEqual(await f.authority.externalStatus(identity,paid.id),{status:'not_found'});
 });

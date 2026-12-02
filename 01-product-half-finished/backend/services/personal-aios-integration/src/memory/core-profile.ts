@@ -2,7 +2,7 @@ import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {check, ContractError, digest, id, sha256} from '../contracts.ts';
-import {UnifiedIngress} from '../ingress.ts';
+import {UnifiedIngress} from '../ingress-entry.ts';
 import type {RawArchive} from '../archive.ts';
 import type {StoragePort} from '../storage.ts';
 import type {L3Service} from './l3.ts';

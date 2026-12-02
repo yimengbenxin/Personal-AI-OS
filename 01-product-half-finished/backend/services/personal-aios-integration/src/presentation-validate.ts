@@ -1,7 +1,7 @@
 import {Ajv} from 'ajv';
 import addFormats from 'ajv-formats';
-import {createPresentationValidators,type PresentationValidators} from '../../../../../capability/contracts/presentation-validate.ts';
-export {presentationSchema,presentationTools,textPlanHash,type DesktopTargetBinding} from '../../../../../capability/contracts/presentation-validate.ts';
+import {createPresentationValidators,type PresentationValidators} from '../../../../../capability/contracts/index.ts';
+export {presentationSchema,presentationTools,textPlanHash,type DesktopTargetBinding} from '../../../../../capability/contracts/index.ts';
 
 const ajv=new Ajv({strict:true});
 addFormats.default(ajv,['date-time']);

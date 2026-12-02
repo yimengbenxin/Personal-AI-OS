@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +15,6 @@ import {VoiceConfirmations} from '../src/voiceprint/confirmation.ts';
 import type {FrozenCall} from '../src/capability/consent/call.ts';
 import {succeeded} from '../../../../../capability/sdk/ts/receipt.ts';
 
-async function until(read:()=>boolean){for(let i=0;i<200;i++){if(read())return;await new Promise(r=>setTimeout(r,10));}assert.fail('record did not recover');}
 async function fixture(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'recovery-isolation-')),storage=new PosixStorage(root);
   const cleanup:(()=>Promise<void>)[]=[];
@@ -85,10 +85,10 @@ test('consent recovery keeps a failed notification, continues siblings, and neve
   }
   const list=f.storage.list.bind(f.storage);
   t.mock.method(f.storage,'list',async(ns:string)=>ns==='voice-confirmations'?keys:list(ns));
-  const service=new CapabilityConfirmations(f.storage,cards,{
-    gates:()=>({effectConsent:async()=>({status:'confirmation_required',scope:{}}),spend:async()=>({action:'block',message:'unused'}),
+  const service=new CapabilityConfirmations(f.storage,cards,{executionSlot:call=>JSON.stringify([call.admission.d.principal_id,call.admission.native_binding.profile,call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async()=>succeeded(),physicalPreview:()=>null,
+    gates:()=>({ownerOrigin:async()=>undefined,effectConsent:async()=>({status:'confirmation_required',scope:{}}),spend:async()=>({action:'block',message:'unused'}),
       selfChange:async()=>({action:'block',message:'unused'})}),
-    execute:async()=>{executions++;return succeeded();},receipt:async()=>{},
+receipt:async()=>{},
     followUp:async call=>{if(call.task_id==='first'&&failing)throw Error('fetch failed');delivered.push(call.task_id);},
     error:error=>errors.push(error)
   });
@@ -113,7 +113,7 @@ for(const stop of [false,true])test(`terminal recovery waits for readiness and s
     native_idempotency_retention_ms:60000,poll_interval_ms:50,policy_version:'readiness'});
   f.cleanup.push(()=>a.close());a.setNativeReady(false);
   a.setRunOwner(async()=>{await native.status('completed-run');});
-  a.setTerminalOwner(async()=>{finalized++;});
+  a.setTerminalOwner(async()=>{finalized++;return {delivered:Promise.resolve()};});
   const recovering=a.recover();await new Promise(r=>setTimeout(r,30));assert.equal(observed,0);assert.equal(finalized,0);
   if(stop)await a.close();else a.setNativeReady(true);
   await recovering;assert.equal(observed,stop?0:1);assert.equal(finalized,stop?0:1);

@@ -12,6 +12,7 @@ enum AssistantModelSettingsWire {
         let environment_id: String; let desired: Int; let groups: [String: ModelSettingsGroup]
         let client_models: ClientModels?
         let integrity: ModelSettingsIntegrity?
+        var call: ModelSettingsCall? = nil
     }
     struct Page: Decodable {
         let environment_id: String
@@ -20,6 +21,7 @@ enum AssistantModelSettingsWire {
         let groups: [String: ModelSettingsGroup]
         let integrity: ModelSettingsIntegrity?
         let usage: ModelSettingsUsage?
+        let call: ModelSettingsCall?
         let items: [Item]
         let next_offset: Int?
         let draft: FrozenAction?
@@ -96,7 +98,7 @@ enum AssistantModelSettingsWire {
             options: [.sortedKeys, .withoutEscapingSlashes])
     }
     static func publication(publicKey: Data, recipient: Curve25519.KeyAgreement.PrivateKey,
-                            challenge: KeyChallenge, deviceID: String, principalID: String) throws -> [String: Any] {
+                            challenge: KeyChallenge, deviceID: String, principalID: String, domain: String = "model_settings") throws -> [String: Any] {
         guard challenge.algorithm == "X25519-HKDF-SHA256-HMAC-SHA256",
               let server = Data(base64Encoded: challenge.server_public_key_b64), server.count == 32,
               let salt = Data(base64Encoded: challenge.nonce.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "=") else {
@@ -104,9 +106,9 @@ enum AssistantModelSettingsWire {
         }
         let shared = try recipient.sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: server))
         let key = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt,
-            sharedInfo: Data("paios.model_settings.publish_key.v1".utf8), outputByteCount: 32)
+            sharedInfo: Data("paios.\(domain).publish_key.v1".utf8), outputByteCount: 32)
         let digest = SHA256.hash(data: publicKey).map { String(format: "%02x", $0) }.joined()
-        let statement = try JSONSerialization.data(withJSONObject: ["purpose": "model_settings_publish_key",
+        let statement = try JSONSerialization.data(withJSONObject: ["purpose": domain + "_publish_key",
             "device_id": deviceID, "principal_id": principalID, "nonce": challenge.nonce, "key_sha256": digest], options: [.sortedKeys])
         let signature = Data(HMAC<SHA256>.authenticationCode(for: statement, using: key))
         return ["request": ["public_x963_b64": publicKey.base64EncodedString()],

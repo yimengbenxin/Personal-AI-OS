@@ -1,5 +1,5 @@
 import {promises as fs} from 'node:fs';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {check} from './contracts.ts';
 import type {StorageCounts} from './l5-layout.ts';
 
@@ -8,7 +8,7 @@ export interface FilesystemBudget {
   label:string;
   /** Paths that must share one device; statfs runs on the first. */
   paths:string[];
-  /** Regular file names under this root are counted, stopping at max_names+1. */
+  /** Directory entries on this filesystem are counted, stopping at max_names+1. */
   names_root?:string;max_names?:number;
   /** The inode floor no stage may cross, including the capture reserve on the deployment disk. */
   floor_free_inodes:number;
@@ -44,18 +44,19 @@ export function validateBudgetPolicy(value:unknown):BudgetPolicy {
   return policy;
 }
 
-/** Counts regular file names without following links; stops once `limit` is exceeded. */
+/** Counts directory entries without following links or crossing filesystems. */
 export async function countNames(root:string,limit:number){
-  const started=performance.now(),stack=[root];let counted=0;
+  const started=performance.now(),device=(await fs.stat(root)).dev,stack=[root],mounted:string[]=[];let counted=0;
   while(stack.length){const directory=stack.pop()!;let entries;
-    try{entries=await fs.opendir(directory,{bufferSize:1024});}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
+    try{if((await fs.stat(directory)).dev!==device){mounted.push(directory);continue;}entries=await fs.opendir(directory,{bufferSize:1024});}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error;}
     for await(const entry of entries){
-      if(entry.isDirectory())stack.push(join(directory,entry.name));
       // Leaving the loop closes the directory handle.
-      else if(entry.isFile()&&++counted>limit)return {counted,complete:false,elapsed_ms:performance.now()-started};
+      if(++counted>limit)return {counted,complete:false,elapsed_ms:performance.now()-started,mounted};
+      if(entry.isDirectory())stack.push(join(directory,entry.name));
     }
   }
-  return {counted,complete:true,elapsed_ms:performance.now()-started};
+  return {counted,complete:true,elapsed_ms:performance.now()-started,mounted};
 }
 
 /** Net daily growth from the write counters (created minus removed), over the newest complete window of at most 7 days. */
@@ -68,13 +69,14 @@ export function growthFromCounters(rows:{hour:string;counts:StorageCounts}[],now
   return {net_inodes_per_day:inodes*24/hours,net_names_per_day:names*24/hours,window_hours:hours,basis:'storage write counters (l5_counters)'};
 }
 
-export async function measureFilesystem(budget:FilesystemBudget,options:{growth?:Growth|null;planned_inodes?:number;planned_bytes?:number}={}):Promise<FilesystemReport>{
-  const devices=new Set<number>();for(const path of budget.paths)devices.add((await fs.stat(path)).dev);
+export async function measureFilesystem(budget:FilesystemBudget,options:{growth?:Growth|null;planned_inodes?:number;planned_bytes?:number;covered_roots?:Set<string>}={}):Promise<FilesystemReport>{
+  const devices=new Set<number>();for(const path of [...budget.paths,...(budget.names_root?[budget.names_root]:[])])devices.add((await fs.stat(path)).dev);
   check(devices.size===1,'STORAGE_BUDGET_PATHS_SPAN_DEVICES');
   const stat=await fs.statfs(budget.paths[0]!),planned={inodes:options.planned_inodes??0,bytes:options.planned_bytes??0};
   const inodes={total:stat.files,free:stat.ffree,used:stat.files-stat.ffree,used_ratio:stat.files?(stat.files-stat.ffree)/stat.files:0};
   const bytes={total:stat.blocks*stat.bsize,free:stat.bavail*stat.bsize};
-  const names=budget.names_root?{...await countNames(budget.names_root,budget.max_names??Number.MAX_SAFE_INTEGER),limit:budget.max_names??null}:null;
+  const census=budget.names_root?await countNames(budget.names_root,budget.max_names??Number.MAX_SAFE_INTEGER):null;
+  const names=census?{counted:census.counted,complete:census.complete,elapsed_ms:census.elapsed_ms,limit:budget.max_names??null}:null;
   const growth=options.growth??null,headroom=inodes.free-planned.inodes-budget.floor_free_inodes;
   const days=growth&&growth.net_inodes_per_day>0?Math.max(0,headroom)/growth.net_inodes_per_day:null;
   const red:string[]=[],yellow:string[]=[];
@@ -82,6 +84,7 @@ export async function measureFilesystem(budget:FilesystemBudget,options:{growth?
   if(inodes.free-planned.inodes<budget.red_free_inodes)red.push('FREE_INODES_BELOW_RED');
   if(days!==null&&days<=budget.red_days)red.push('INODE_FLOOR_WITHIN_RED_DAYS');
   if(budget.min_free_bytes!==undefined&&bytes.free-planned.bytes<budget.min_free_bytes)red.push('FREE_BYTES_BELOW_FLOOR');
+  if(census?.mounted.some(path=>!options.covered_roots?.has(resolve(path))))red.push('FILESYSTEM_BUDGET_MISSING');
   if(names&&names.limit!==null&&!names.complete)red.push('FILE_NAMES_OVER_BUDGET');
   if(inodes.used_ratio>=budget.yellow_used_ratio)yellow.push('INODE_USE_AT_YELLOW');
   if(days!==null&&days<=budget.yellow_days)yellow.push('INODE_FLOOR_WITHIN_YELLOW_DAYS');
@@ -91,10 +94,11 @@ export async function measureFilesystem(budget:FilesystemBudget,options:{growth?
 }
 export async function measureStorageBudget(policy:BudgetPolicy,options:{growth?:Record<string,Growth|null>;planned?:Record<string,{inodes?:number;bytes?:number}>}={}):Promise<BudgetReport>{
   validateBudgetPolicy(policy);const filesystems:FilesystemReport[]=[];
+  const covered_roots=new Set(policy.filesystems.flatMap(budget=>budget.names_root?[resolve(budget.names_root)]:[]));
   for(const [label,peak] of Object.entries(options.planned??{}))check(policy.filesystems.some(f=>f.label===label)&&
     [peak.inodes??0,peak.bytes??0].every(n=>Number.isSafeInteger(n)&&n>=0),'INVALID_STORAGE_BUDGET_PLANNED_PEAK');
   for(const budget of policy.filesystems)filesystems.push(await measureFilesystem(budget,{growth:options.growth?.[budget.label]??null,
-    planned_inodes:options.planned?.[budget.label]?.inodes??0,planned_bytes:options.planned?.[budget.label]?.bytes??0}));
+    planned_inodes:options.planned?.[budget.label]?.inodes??0,planned_bytes:options.planned?.[budget.label]?.bytes??0,covered_roots}));
   const verdict=filesystems.some(f=>f.verdict==='red')?'red':filesystems.some(f=>f.verdict==='yellow')?'yellow':'green';
   return {schema:'paios.storage-budget.v1',at:new Date().toISOString(),verdict,filesystems};
 }

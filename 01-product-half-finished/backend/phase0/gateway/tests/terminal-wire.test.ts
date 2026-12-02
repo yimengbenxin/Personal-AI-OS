@@ -1,3 +1,4 @@
+import {waitForCondition as until} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import {readFileSync} from 'node:fs';
 import {createCallAvatarWire} from '../src/call-avatar-wire.ts';
 import {utc} from '../../../services/personal-aios-integration/src/contracts.ts';
@@ -7,7 +8,7 @@ import {EventEmitter} from 'node:events';
 import {Ajv} from 'ajv';
 import addFormatsModule from 'ajv-formats';
 import {RoomEvent} from '@livekit/rtc-node';
-import {MAC_CAPABILITIES,PHONE_CAPABILITIES,GLASSES_CAPABILITIES,type RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
+import {MAC_CAPABILITIES,PHONE_CAPABILITIES,GLASSES_CAPABILITIES,WATCH_CAPABILITIES,type RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import {createTerminalWire,createTimelineWire,createTurnWorkWire,createWireExtensions,type WireBody,type WireExtension} from '../src/personal-aios-terminal-wire.ts';
 
 const schema='paios.central.text-envelope.v1',at='2026-10-14T00:00:00.000Z';
@@ -102,7 +103,6 @@ test('generic extension registry keeps validators per ingress and formats contro
 });
 
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
-async function until(done:()=>boolean){const until=Date.now()+3000;while(!done()){assert.ok(Date.now()<until,'publication did not settle');await tick();}}
 async function timelineFixture(t:test.TestContext,options:Record<string,unknown>={}){
   const {mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
   const {Timeline}=await import('../../../services/personal-aios-integration/src/timeline.ts'),{PosixStorage}=await import('../../../services/personal-aios-integration/src/storage.ts');
@@ -116,16 +116,18 @@ async function timelineFixture(t:test.TestContext,options:Record<string,unknown>
     return await new Promise<()=>void>(resolve=>{resolveStop=resolve;});
   }} as unknown as Parameters<typeof createTimelineWire>[0];
   const extension=createTimelineWire(runtime,error=>errors.push(error)),api=registry([extension]);
-  const attach=(id:string,send?:(body:WireBody)=>Promise<void>)=>{
-    const packets:WireBody[]=[],source=controls.source(id);let disconnected=0;
+  const attach=(id:string,send?:(body:WireBody)=>Promise<void>,source=controls.source(id))=>{
+    const packets:WireBody[]=[];let disconnected=0;
     const stop=extension.prepare!({device:source,room:{} as never,identity:id,current:()=>true,leave:async()=>{disconnected++;},publish:async body=>{
       const packet=api.output({...body,session_id:'s'.repeat(200)},()=>body);assert.ok(Buffer.byteLength(JSON.stringify(packet))<=12288);packets.push(packet);await send?.(body);
     }});connections.push(stop);
-    return {packets,stop,disconnected:()=>disconnected,sync:(body:Record<string,unknown>={})=>api.handle({operation:'timeline_sync',request_id:'catchup',...body},source,async()=>assert.fail('sync bypassed attachment owner'))};
+    return {packets,stop,disconnected:()=>disconnected,
+      activitySync:(after_seq:number)=>api.handle({operation:'activity_sync',request_id:'activity-catchup',after_seq},source,async()=>assert.fail('activity sync bypassed attachment owner')),
+      sync:(body:Record<string,unknown>={})=>api.handle({operation:'timeline_sync',request_id:'catchup',...body},source,async()=>assert.fail('sync bypassed attachment owner'))};
   };
   t.after(async()=>{for(const stop of connections)stop();controls.wire.close();await closeTimeline();await rm(root,{recursive:true,force:true});});
   const append=(n:number,text='short',principal='owner')=>timeline.append({principal_id:principal,item_id:`her-${n}`,kind:'yimi',via:'text',text,at_ms:Date.now()});
-  return {...controls,api,extension,timeline,closeTimeline,errors,confirmationDevices,attach,append,reads:()=>reads,
+  return {...controls,api,extension,runtime,timeline,closeTimeline,errors,confirmationDevices,attach,append,reads:()=>reads,
     confirmations:async(pending:any[])=>{assert.ok(confirmations);await confirmations(pending);},finishWatch:()=>resolveStop(()=>{stopped++;}),stopped:()=>stopped};
 }
 
@@ -141,9 +143,18 @@ test('timeline sync uses its attached owner and validated cursors; terminals wit
   await assert.rejects(f.api.handle({operation:'timeline_sync',request_id:'unattached'},f.source('phone'),async()=>{}),/TIMELINE_ATTACHMENT_REQUIRED/);
 });
 
+test('timeline wire carries each call media fact to the attached terminal',async t=>{
+  const f=await timelineFixture(t);
+  for(const media of ['voice','video'] as const)f.timeline.append({principal_id:'owner',item_id:`call-${media}`,kind:'owner',via:'call',
+    text:'hello',at_ms:Date.now(),call:{id:`call-${media}`,turn:0,role:'user',media}});
+  const phone=f.attach('phone');await phone.sync();
+  assert.deepEqual(phone.packets.flatMap(packet=>(packet.items as any[]|undefined)??[]).map(item=>item.call.media),['voice','video']);
+});
+
 test('timeline fanout isolates owners/classes; Unicode and escaped fragments fit the byte cap and reassemble',async t=>{
   const f=await timelineFixture(t),phone=f.attach('phone'),mac=f.attach('mac'),glasses=f.attach('glasses'),foreign=f.attach('foreign');
-  const text=('😀汉\u0000\n"\\').repeat(4000);f.append(1,text);
+  // The owner's words are never split into messages, so this one item exercises the wire's own byte-cap fragments.
+  const text=('😀汉\u0000\n"\\').repeat(4000);f.timeline.append({principal_id:'owner',item_id:'her-1',kind:'owner',via:'text',text,at_ms:Date.now()});
   await until(()=>mac.packets.flatMap(packet=>packet.items as any[]).at(-1)?.part===mac.packets.flatMap(packet=>packet.items as any[]).at(-1)?.parts&&mac.packets.length>1);
   assert.equal(glasses.packets.length,0);assert.equal(foreign.packets.length,0);assert.deepEqual(phone.packets,mac.packets);
   const pieces=mac.packets.flatMap(packet=>packet.items as any[]);
@@ -154,7 +165,7 @@ test('timeline fanout isolates owners/classes; Unicode and escaped fragments fit
 
 test('I12 read-only confirmations retain sixteen IDs within the byte cap and stop after an async attach race',async t=>{
   const f=await timelineFixture(t),phone=f.attach('phone'),mac=f.attach('mac'),glasses=f.attach('glasses');
-  assert.deepEqual(f.confirmationDevices,['mac']);assert.deepEqual(Object.keys(f.extension.inputs),['timeline_sync']);
+  assert.deepEqual(f.confirmationDevices,['mac']);assert.deepEqual(Object.keys(f.extension.inputs),['timeline_sync','activity_sync']);
   assert.equal(f.api.has('confirmation_deny'),false);
   const pending=Array.from({length:16},(_,n)=>({confirmation_id:n.toString(16).padStart(64,'a'),kind:n%2?'native_approval':undefined,text:'\u0000'.repeat(200),expires_in_ms:120000}));
   await f.confirmations(pending);await until(()=>mac.packets.length===1);const packet=mac.packets[0]!;
@@ -361,8 +372,9 @@ test('avatar extension authorizes phone, Mac and glasses through the existing fo
   }
 });
 
-test('configured call-avatar quote requires exact consent before intent or provider activation',async()=>{
-  const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'livekit',capabilities:PHONE_CAPABILITIES,route_version:'v1',output_modes:['text']} as RegisteredDevice;
+test('configured call-avatar quote requires exact phone or Mac consent before intent or provider activation',async()=>{
+  for(const [device_type,capabilities] of [['phone',PHONE_CAPABILITIES],['mac',MAC_CAPABILITIES]] as const){
+  const source={principal_id:'owner',device_id:device_type,device_type,channel:'livekit',capabilities,route_version:'v1',output_modes:['text']} as RegisteredDevice;
   const quote={quote_id:'call-price-v1',price_text:'供应商实际通话报价',scope_text:'仅本通电话显示数字人'};
   const events:string[]=[];
   const extension=createCallAvatarWire({formalVoice:async(_device:RegisteredDevice,_modality:string,consume:()=>Promise<void>)=>{
@@ -375,13 +387,14 @@ test('configured call-avatar quote requires exact consent before intent or provi
     await assert.rejects(api.handle({...body,...(confirmed_quote?{confirmed_quote}:{})},source,async()=>{}),/CALL_AVATAR_QUOTE_CHANGED/);
     assert.deepEqual(events,[],'unconfirmed or changed quote cannot publish intent or activate the provider');
   }
-  await assert.rejects(api.handle({...body,confirmed_quote:{...quote}},{...source,device_type:'mac',capabilities:MAC_CAPABILITIES},async()=>{}),/CALL_AVATAR_PHONE_CONFIRMATION_REQUIRED/);
-  assert.deepEqual(events,[],'a valid quote cannot authorize a Mac paid confirmation');
+  await assert.rejects(api.handle({...body,confirmed_quote:{...quote}},{...source,capabilities:['display']},async()=>{}),/CALL_AVATAR_OWNER_CONFIRMATION_REQUIRED/);
+  assert.deepEqual(events,[],'a display without an owner confirmation surface cannot authorize paid activation');
   await api.handle({...body,confirmed_quote:{...quote}},source,async()=>{});
   assert.deepEqual(events,['intent','authorized','owner-input','on']);
   events.length=0;
   await api.handle({...body,avatar:false,avatar_revision:2},source,async()=>{});
   assert.deepEqual(events,['intent','authorized','owner-input','off'],'turning an avatar off requires no paid consent');
+  }
 });
 
 test('turn work is explicit opt-in on the formal channel and retains owner isolation across reconnect',async t=>{
@@ -454,4 +467,134 @@ test('HUD activity retry stays before newer snapshots after a failed send',async
   await until(()=>glasses.packets.length===4);
   assert.deepEqual(glasses.packets.slice(1).map(body=>(body.card as {revision:number}).revision),[1,2,3]);
   assert.equal(f.errors.length,1);assert.match(String(f.errors[0]),/SDK_PUBLISH_FAILED/);
+});
+
+
+test('activity cursor opt-in preserves every replay and live revision while legacy snapshots stay unchanged',async t=>{
+  const f=await timelineFixture(t),gate=Promise.withResolvers<void>(),subscribed=Promise.withResolvers<void>();
+  const ledger=(seq:number)=>({...activitySnapshot('same-card',seq),ledger_seq:seq});
+  let deliver!:(packet:any)=>Promise<void>,stops=0;
+  f.runtime.watchActivityLedger=async(source,publish,_onError,_ready,afterSeq)=>{
+    assert.equal(source.principal_id,'owner');assert.equal(source.device_id,'phone');assert.equal(afterSeq,4);
+    deliver=publish;await publish(ledger(5) as never);await publish(ledger(6) as never);subscribed.resolve();
+    return()=>{stops++;};
+  };
+  const phone=f.attach('phone',async body=>{if(body.operation==='errand_progress')await gate.promise;});
+  const publish=(body:WireBody)=>f.api.publish(body,f.source('phone'),async()=>assert.fail('activity bypassed attachment'));
+  await publish({operation:'errand_progress',errands:[]});await until(()=>phone.packets.length===1);
+  const syncing=phone.sync({activity_after_seq:4});await subscribed.promise;
+  await publish(ledger(99)); // The legacy coalescing watcher is no longer authoritative after opt-in.
+  await deliver(ledger(7));await deliver(ledger(8));gate.resolve();await syncing;
+  await until(()=>phone.packets.filter(body=>body.operation==='activity_update').length===4);
+  const activities=phone.packets.filter(body=>body.operation==='activity_update');
+  assert.deepEqual(activities.map(body=>body.ledger_seq),[5,6,7,8]);
+  assert.deepEqual(activities.map(body=>(body.card as {revision:number}).revision),[5,6,7,8]);
+  phone.stop();assert.equal(stops,1);assert.deepEqual(f.errors,[]);
+  const mac=f.attach('mac');await f.api.publish(ledger(9),f.source('mac'),async()=>assert.fail());
+  await until(()=>mac.packets.length===1);assert.equal(Object.hasOwn(mac.packets[0]!,'ledger_seq'),false);
+});
+
+test('activity cursor replaces the subscription and detachment discards a pending subscription',async t=>{
+  const f=await timelineFixture(t),registered=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();
+  const cursors:(number|undefined)[]=[],stops:number[]=[];
+  f.runtime.watchActivityLedger=async(_source,_publish,_error,_ready,afterSeq)=>{
+    cursors.push(afterSeq);if(afterSeq===10){registered.resolve();await finish.promise;}
+    return()=>{stops.push(afterSeq!);};
+  };
+  const phone=f.attach('phone');await phone.sync({activity_after_seq:0});await phone.sync({activity_after_seq:5});
+  assert.deepEqual(stops,[0]);const pending=phone.sync({activity_after_seq:10});await registered.promise;
+  phone.stop();finish.resolve();await assert.rejects(pending,/TIMELINE_ATTACHMENT_CLOSED/);
+  await until(()=>stops.includes(10));assert.deepEqual(cursors,[0,5,10]);assert.deepEqual(stops,[0,5,10]);
+});
+
+test('activity cursor rejects invalid wire cursors before subscription',async t=>{
+  const f=await timelineFixture(t),phone=f.attach('phone');
+  for(const activity_after_seq of [-1,0.5,9007199254740992,'0'])
+    await assert.rejects(phone.sync({activity_after_seq}),/FORMAL_CONTROL_ARGUMENT_INVALID/);
+});
+
+for(const availability of ['excluded','disabled','absent'] as const)test(`display activity sync works with timeline ${availability} without granting timeline access`,async t=>{
+  const f=await timelineFixture(t,{enabled:availability!=='disabled'}),stops:string[]=[],cursors:{device:string;after:number}[]=[];
+  if(availability==='absent')f.runtime.timeline=undefined;
+  // No timeline data or watcher may be touched by an activity-only attachment.
+  for(const method of ['head','page','watch'] as const)t.mock.method(f.timeline,method,()=>assert.fail(`activity sync used timeline.${method}`));
+  const retained=[5,6];
+  f.runtime.watchActivityLedger=async(source,publish,_error,_ready,afterSeq)=>{
+    assert.equal(source.principal_id,'owner');cursors.push({device:source.device_id,after:afterSeq!});
+    for(const seq of retained)if(seq>afterSeq!)await publish({...activitySnapshot('same-card',seq),ledger_seq:seq} as never);
+    return()=>{stops.push(source.device_id);};
+  };
+  for(const device of ['glasses','watch'] as const){
+    const source={...f.source('glasses'),device_id:device,device_type:device,
+      capabilities:device==='watch'?WATCH_CAPABILITIES:GLASSES_CAPABILITIES};
+    const display=f.attach(device,undefined,source),legacy=activitySnapshot('legacy-card',1),fallback:WireBody[]=[];
+    await f.api.publish(legacy,source,async body=>{fallback.push(body);});
+    assert.deepEqual(fallback,[legacy]);assert.equal(display.packets.length,0);
+    await assert.rejects(display.sync(),/TIMELINE_DEVICE_REQUIRED/);
+    await display.activitySync(4);await until(()=>display.packets.length===2);
+    assert.deepEqual(display.packets.map(packet=>packet.ledger_seq),[5,6]);
+    await f.api.publish(legacy,source,async()=>assert.fail('legacy activity leaked after opt-in'));
+    display.stop();assert.equal(stops.filter(id=>id===device).length,1);
+    retained.push(7,8);
+    const reconnect=f.attach(device,undefined,source);await reconnect.activitySync(6);
+    await until(()=>reconnect.packets.length===2);
+    assert.deepEqual(reconnect.packets.map(packet=>packet.ledger_seq),[7,8]);
+    await reconnect.activitySync(8);assert.equal(stops.filter(id=>id===device).length,2);
+    reconnect.stop();assert.equal(stops.filter(id=>id===device).length,3);
+    assert.ok([...display.packets,...reconnect.packets].every(packet=>packet.operation==='activity_update'));
+    retained.splice(2);
+  }
+  assert.deepEqual(cursors.map(value=>value.after),[4,6,8,4,6,8]);assert.deepEqual(f.errors,[]);
+});
+
+test('activity sync refuses devices without display or chat_ui and validates its cursor before subscribing',async t=>{
+  const f=await timelineFixture(t);let subscriptions=0;
+  f.runtime.watchActivityLedger=async()=>{subscriptions++;return()=>{};};
+  const source={...f.source('glasses'),capabilities:['microphone'] as const};
+  const display=f.attach('glasses',undefined,source);
+  await assert.rejects(display.activitySync(0),/ACTIVITY_DEVICE_REQUIRED/);
+  for(const after_seq of [-1,0.5,9007199254740992,'0',undefined])
+    await assert.rejects(f.api.handle({operation:'activity_sync',request_id:'bad',after_seq},f.source('glasses'),async()=>{}),/FORMAL_CONTROL_ARGUMENT_INVALID/);
+  assert.equal(subscriptions,0);assert.deepEqual(display.packets,[]);
+});
+
+
+test('activity ledger retries a failed sequence before later sequences even when its notification repeats',async t=>{
+  const f=await timelineFixture(t),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const received:number[]=[],attempted:number[]=[];let deliver!:(packet:any)=>Promise<void>,failed=false;
+  f.runtime.watchActivityLedger=async(_source,publish)=>{deliver=publish;return()=>{};};
+  const phone=f.attach('phone',async body=>{
+    if(body.operation!=='activity_update')return;
+    attempted.push(body.ledger_seq as number);
+    if(body.ledger_seq===5&&!failed){entered.resolve();await release.promise;failed=true;throw Error('SDK_LEDGER_SEND_FAILED');}
+    received.push(body.ledger_seq as number);
+  });
+  const ledger=(seq:number)=>({...activitySnapshot('same-card',seq),ledger_seq:seq});
+  await phone.activitySync(4);await deliver(ledger(5));await entered.promise;
+  try{await deliver(ledger(6));await deliver(ledger(5));await deliver(ledger(7));}finally{release.resolve();}
+  await until(()=>received.length===3);
+  assert.deepEqual(attempted,[5,5,6,7]);assert.deepEqual(received,[5,6,7]);
+  assert.equal(f.errors.length,1);assert.match(String(f.errors[0]),/SDK_LEDGER_SEND_FAILED/);
+});
+
+test('activity cursor switch retires an already selected failed legacy frame before the numbered stream',async t=>{
+  const f=await timelineFixture(t),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const received:WireBody[]=[],attempted:WireBody[]=[];let deliver!:(packet:any)=>Promise<void>;
+  f.runtime.watchActivityLedger=async(_source,publish)=>{deliver=publish;return()=>{};};
+  const phone=f.attach('phone',async body=>{
+    if(body.operation!=='activity_update')return;
+    attempted.push(body);
+    if(body.ledger_seq===undefined){entered.resolve();await release.promise;throw Error('SDK_LEGACY_SEND_FAILED');}
+    received.push(body);
+  });
+  await f.api.publish(activitySnapshot('legacy',1),f.source('phone'),async()=>assert.fail());await entered.promise;
+  const syncing=phone.sync({activity_after_seq:4});
+  try{
+    await until(()=>!!deliver);
+    await deliver({...activitySnapshot('same-card',5),ledger_seq:5});
+    await deliver({...activitySnapshot('same-card',6),ledger_seq:6});
+  }finally{release.resolve();}
+  await syncing;await until(()=>received.length===2);
+  assert.deepEqual(attempted.map(body=>body.ledger_seq),[undefined,5,6]);
+  assert.deepEqual(received.map(body=>body.ledger_seq),[5,6]);assert.equal(f.errors.length,1);
 });

@@ -1,5 +1,5 @@
 import {canonical,check,ContractError,sha256} from './contracts.ts';
-import type {StoragePort} from './storage.ts';
+import type {StoragePort} from './memory/storage-entry.ts';
 import {QuarantineReceiptFailure} from './unknown-clock.ts';
 
 interface PendingRecord {schema:'paios.raw-ingress.v1';record:unknown;object_hash:string;bytes:number}

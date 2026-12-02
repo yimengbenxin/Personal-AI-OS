@@ -9,7 +9,12 @@ import SwiftUI
     let error: String?
     init() {
         LiveKitSDK.disableLogging()
-        do { model = try DesktopAppModel(ownerUnlockEnabled: UserDefaults.standard.bool(forKey: "desktop.voiceOwnerUnlock")); error = nil }
+        do {
+            let model = try DesktopAppModel(ownerUnlockEnabled: UserDefaults.standard.bool(forKey: "desktop.voiceOwnerUnlock"))
+            self.model = model; error = nil
+            model.loginItem.start()
+            Task { await model.permissions.refresh() }
+        }
         catch { model = nil; self.error = DesktopUserFacingError.message(error) }
     }
 }
@@ -19,13 +24,28 @@ import SwiftUI
     @StateObject private var boot = DesktopBoot()
     @AppStorage("desktop.showMenuBar") private var showMenuBar = true
     @AppStorage("desktop.onboardingComplete") private var onboardingComplete = false
+    // A peer that closes its connection must fail the write, not end the app: SIGPIPE ended it on 11-06 at 01:38 and 04:18.
+    init() { signal(SIGPIPE, SIG_IGN) }
     var body: some Scene {
         Window("依米", id: "chat") {
             root { model in
                 if (!onboardingComplete || model.pairing == nil), let pairing = model.pairingController { DesktopOnboardingView(model: model, pairing: pairing, initialStep: model.pairing == nil ? 0 : 2) }
                 else { DesktopChatView(model: model) }
             }
+            .onOpenURL { url in
+                if delegate.openWindowURL(url) { return }
+                if url.scheme == "yimi-phone", url.host == "open", let model = boot.model, let phone = model.androidHost {
+                    Task {
+                        do {
+                            if phone.hasShownLoginPhone { try await phone.showPhone() }
+                            else { try await phone.showLoginPhone() }
+                        } catch { model.error = DesktopUserFacingError.message(error) }
+                    }
+                }
+            }
+            .handlesExternalEvents(preferring: ["yimi-desktop://open/chat", "yimi-phone://"], allowing: [])
         }.defaultSize(width: 440, height: 660)
+        .handlesExternalEvents(matching: ["yimi-desktop://open/chat", "yimi-phone://"])
         .commands {
             DesktopChatTextCommands()
             CommandMenu("依米") {
@@ -78,7 +98,7 @@ private struct DesktopWindowRoot<Content: View>: View {
     @AppStorage("desktop.showMenuBar") private var showMenuBar = true
     var body: some View {
         content.onAppear {
-            delegate.bind(model); delegate.open = { openWindow(id: $0); NSApp.activate(ignoringOtherApps: true) }
+            delegate.bind(model); delegate.openWindow = { openWindow(id: $0) }
             delegate.updatePolicy(showMenuBar: showMenuBar)
         }.onChange(of: showMenuBar) { _, value in delegate.updatePolicy(showMenuBar: value) }
         .task { await model.activate() }
@@ -92,7 +112,17 @@ private struct DesktopWindowRoot<Content: View>: View {
         self.model = model
         if voice == nil { voice = DesktopVoicePanel(model: model) }
     }
-    var open: (String) -> Void = { _ in }
+    var openWindow: (String) -> Void = { _ in }
+    var activate: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
+    func open(_ id: String, activate shouldActivate: Bool = true) {
+        openWindow(id)
+        if shouldActivate { activate() }
+    }
+    func openWindowURL(_ url: URL) -> Bool {
+        guard url.scheme == "yimi-desktop", url.host == "open", url.path == "/chat" else { return false }
+        open("chat", activate: false)
+        return true
+    }
     private var observers: [NSObjectProtocol] = []
     func applicationDidFinishLaunching(_ notification: Notification) {
         KeyboardShortcuts.onKeyDown(for: .holdToTalk) { [weak self] in self?.voice?.keyDown() }
@@ -113,6 +143,7 @@ private struct DesktopWindowRoot<Content: View>: View {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationDidBecomeActive(_ notification: Notification) { Task { await model?.permissions.refresh() } }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task {
             do { try await model?.prepareForTermination() } catch { NSLog("Desktop shutdown: %@", error.localizedDescription) }
@@ -136,18 +167,19 @@ private struct DesktopWindowRoot<Content: View>: View {
             (parent ?? menu).addItem(item)
             return item
         }
-        _ = add("依米 · " + (model?.pause.paused == true ? "已暂停操作电脑" : model?.connectionLabel ?? "未连接"), action: nil)
+        let connection = model?.pause.paused == true ? "已暂停操作电脑" : model?.connectionLabel ?? "未连接"
+        _ = add(connection.isEmpty ? "依米" : "依米 · " + connection, action: nil)
         for errand in model?.errands.prefix(5) ?? [] {
             let item = add(errand.title, action: nil)
             let submenu = NSMenu(); item.submenu = submenu
-            _ = add("第 \(errand.step) 步 · \(errand.step)/\(errand.maxSteps)", action: nil, to: submenu)
+            _ = add(YimiErrandDisplay(app: errand.app, state: errand.state, step: errand.step, startedAt: errand.startedAt, now: Date()).detail, action: nil, to: submenu)
             let stop = add("停下", action: #selector(cancelErrand(_:)), to: submenu); stop.representedObject = errand.id
         }
         if let model, model.inFlight > 0 { _ = add("正在办 · \(model.inFlight) 项操作", action: nil) }
         if let model, !model.confirmations.isEmpty {
-            let item = add("等你在手机上确认（\(model.confirmations.count)）", action: nil)
+            let item = add("等你确认（\(model.confirmations.count)）", action: nil)
             let submenu = NSMenu(); item.submenu = submenu
-            for confirmation in model.confirmations.prefix(5) { _ = add(confirmation.text ?? "请在手机上查看", action: nil, to: submenu) }
+            for confirmation in model.confirmations.prefix(5) { _ = add(confirmation.text ?? "请查看确认卡", action: nil, to: submenu) }
             _ = add("全部…", action: #selector(activity), to: submenu)
         }
         menu.addItem(.separator())

@@ -1,4 +1,4 @@
-import type {PersonalAIOSRuntime} from '../runtime.ts';
+import type {PersonalAIOSRuntime} from '../runtime-entry.ts';
 export type CompanionValue=Awaited<ReturnType<PersonalAIOSRuntime['result']>>;
 export interface CompanionNotice {key:string;principal_id:string;device_id:string;session_id:string;expires_at:number;signal:AbortSignal}
 interface CompanionPorts {

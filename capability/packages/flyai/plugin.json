@@ -1,0 +1,57 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "flyai",
+  "version": "0.1.0",
+  "description": "飞猪 FlyAI 官方 CLI 只读出行检索与官方预订链接（主人自行确认付款）",
+  "license": "MIT",
+  "extensions": {
+    "ai.yimi.capability": {
+      "schema": "yimi.capability.v1",
+      "receipt_schema": 1,
+      "compat": {
+        "hermes": ">=0.22.5 <0.24",
+        "gateway_api": 1
+      },
+      "maintainer": "yimi",
+      "runtime": {
+        "server": "flyai",
+        "lazy": true,
+        "idle_timeout_seconds": 900,
+        "host": "dedicated"
+      },
+      "secrets": [],
+      "network": {
+        "egress": [
+          "a.feizhu.com"
+        ]
+      },
+      "scopes": [
+        "owner"
+      ],
+      "tools": {
+        "flyai_search": {
+          "effect": "observe",
+          "retry": "allowed"
+        }
+      },
+      "staging": {
+        "fake": {
+          "command": "python3",
+          "args": [
+            "fake/server.py"
+          ]
+        }
+      },
+      "tests": {
+        "contract": "tests/contract.yaml"
+      },
+      "provenance": {
+        "source_commit": "7a05a82fa0bda1c92e86230b07d375ed56ea90cb",
+        "workshop_run": null,
+        "adapter_modules": [
+          "server/server.py"
+        ]
+      }
+    }
+  }
+}

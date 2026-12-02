@@ -8,7 +8,7 @@ export function nativeRunStreamFixture(read:(runId:string)=>NativeRun) {
   return {
     response(url:URL,signal?:AbortSignal|null) {
       const runId=decodeURIComponent(url.pathname.split('/')[3]!);
-      let seq=Number(url.searchParams.get('after_seq')??0),close:()=>void;
+      let seq=Number(url.searchParams.get('last_seq')??-1),close:()=>void;
       const body=new ReadableStream<Uint8Array>({start(controller){
         const send=(event:'run.snapshot'|'run.updated')=>controller.enqueue(new TextEncoder().encode(
           `data: ${JSON.stringify({event,run_id:runId,timestamp:Date.now()/1000,seq:++seq,run:read(runId),activity_events:[]})}\n\n`));
@@ -24,12 +24,20 @@ export function nativeRunStreamFixture(read:(runId:string)=>NativeRun) {
   };
 }
 
-// Hang detection for asynchronous fixture conditions, not a product latency budget.
+// Hang detection for asynchronous fixture conditions (no numeric progress when done is passed, else total wait), not a product latency budget.
 export const TEST_HANG_TIMEOUT_MS=60_000;
-export async function waitForCondition(predicate:()=>boolean|Promise<boolean>):Promise<void> {
-  const deadline=performance.now()+TEST_HANG_TIMEOUT_MS;
+export function waitForCondition(predicate:()=>boolean|Promise<boolean>):Promise<void>;
+export function waitForCondition<T>(read:()=>T|Promise<T>,done:BooleanConstructor):Promise<NonNullable<T>>;
+export function waitForCondition<T>(read:()=>T|Promise<T>,done:(value:T)=>boolean):Promise<T>;
+export async function waitForCondition<T>(read:()=>T|Promise<T>,done?:(value:T)=>boolean):Promise<void|T> {
+  let deadline=performance.now()+TEST_HANG_TIMEOUT_MS,last:number|undefined;
   while(true){
-    if(await predicate())return;
+    const value=await read();
+    if(done?done(value):value)return done?value:undefined;
+    if(done&&done!==Boolean&&typeof value==='number'){
+      if(last!==undefined&&!Object.is(value,last))deadline=performance.now()+TEST_HANG_TIMEOUT_MS;
+      last=value;
+    }
     if(performance.now()>=deadline)throw new Error('TEST_CONDITION_HANG_TIMEOUT');
     await delay(5);
   }

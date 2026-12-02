@@ -40,25 +40,22 @@ actor AssistantPaymentChannel {
         var dispatch: Task<Void, Never>?
     }
     private var binding: CentralTransportBinding?
+    private var ready = false
+    private var initialPackets: [String: CentralTextPacket] = [:]
     private var sender: Sender?
     private var observer: (@Sendable (AssistantPaymentEvent) -> Void)?
     private var pending: [String: Pending] = [:]
-    private var ownerObserver: (@Sendable (AssistantPaymentEvent) -> Void)?
     private var modelSettingsObserver: (@Sendable (AssistantPaymentEvent) -> Void)?
     func setModelSettingsObserver(_ observer: @escaping @Sendable (AssistantPaymentEvent) -> Void) {
         modelSettingsObserver = observer
-        observer(binding.map(AssistantPaymentEvent.attached) ?? .detached)
-    }
-    func setOwnerObserver(_ observer: @escaping @Sendable (AssistantPaymentEvent) -> Void) {
-        ownerObserver = observer
-        observer(binding.map(AssistantPaymentEvent.attached) ?? .detached)
+        observer(ready ? binding.map(AssistantPaymentEvent.attached) ?? .detached : .detached)
     }
     private var usedIDs: Set<String> = []
     private var presenceState = "locked"
 
     func setObserver(_ observer: (@Sendable (AssistantPaymentEvent) -> Void)?) {
         self.observer = observer
-        if let binding { observer?(.attached(binding)) } else { observer?(.detached) }
+        if ready, let binding { observer?(.attached(binding)) } else { observer?(.detached) }
     }
 
     func attach(binding: CentralTransportBinding, send: @escaping Sender) async {
@@ -66,16 +63,29 @@ actor AssistantPaymentChannel {
         detach()
         self.binding = binding
         sender = send
-        observer?(.attached(binding))
-        ownerObserver?(.attached(binding))
-        modelSettingsObserver?(.attached(binding))
-        do { try await presence(presenceState) }
+        do {
+            if binding.deviceClass == "iphone" || binding.deviceClass == "mac" {
+                let version = try AssistantCentralTextWire.encode("payment_contract_version", fields: ["version": binding.deviceClass == "mac" ? 3 : 2])
+                try await send(version, binding, AssistantPaymentDispatch())
+                guard self.binding == binding else { throw AssistantPaymentChannelError.detached }
+            }
+            try await presence(presenceState)
+            guard self.binding == binding else { throw AssistantPaymentChannelError.detached }
+            ready = true
+            observer?(.attached(binding))
+            modelSettingsObserver?(.attached(binding))
+            let initial = Array(initialPackets.values)
+            initialPackets.removeAll()
+            for packet in initial { deliver(packet) }
+        }
         catch { if self.binding == binding { detach(); observer?(.failed) } }
     }
 
     func detach() {
         let wasAttached = binding != nil
         binding = nil
+        ready = false
+        initialPackets.removeAll()
         sender = nil
         usedIDs.removeAll()
         let abandoned = pending.values
@@ -85,7 +95,7 @@ actor AssistantPaymentChannel {
             request.dispatch?.cancel()
             request.continuation.resume(throwing: failure(AssistantPaymentChannelError.detached, dispatched: request.dispatchState.cancel()))
         }
-        if wasAttached { observer?(.detached); ownerObserver?(.detached); modelSettingsObserver?(.detached) }
+        if wasAttached { observer?(.detached); modelSettingsObserver?(.detached) }
     }
 
     func presence(_ state: String) async throws {
@@ -97,17 +107,17 @@ actor AssistantPaymentChannel {
     }
 
     func request(_ bytes: Data, id: String, timeout: TimeInterval) async throws -> CentralTextPacket {
-        guard let binding, let sender else { throw AssistantPaymentChannelError.notDispatched(AssistantPaymentChannelError.detached) }
+        guard ready, let binding, let sender else { throw AssistantPaymentChannelError.notDispatched(AssistantPaymentChannelError.detached) }
         guard timeout.isFinite, timeout > 0, timeout < Double(UInt64.max) / 1_000_000_000,
               let fields = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
               let operation = fields["operation"] as? String,
               (fields["request_id"] as? String ?? fields["control_id"] as? String) == id else {
             throw AssistantPaymentChannelError.notDispatched(AssistantPaymentChannelError.invalidRequest)
         }
-        let replies = ["payment_challenge_get": "payment_challenge", "payment_settings_get": "payment_settings",
+        let replies = ["payment_mac_get": "payment_mac_state", "payment_challenge_get": "payment_challenge", "payment_settings_get": "payment_settings",
                        "payment_records_get": "payment_records", "payment_record_get": "payment_record"]
         let response = operation.hasPrefix("model_settings_") ? "model_settings_receipt"
-            : operation.hasPrefix("owner_override_") ? "owner_override_status" : (replies[operation] ?? "payment_receipt")
+            : (replies[operation] ?? "payment_receipt")
         guard usedIDs.insert(id).inserted else { throw AssistantPaymentChannelError.notDispatched(AssistantPaymentChannelError.duplicateID) }
         let token = UUID()
         let dispatchState = AssistantPaymentDispatch()
@@ -138,7 +148,7 @@ actor AssistantPaymentChannel {
     /// Correlates owner controls on the same encrypted attachment. Wrong sessions never reach observers.
     func accept(_ packet: CentralTextPacket) -> Bool {
         guard let operation = try? packet.fields.value("operation", as: String.self),
-              (operation.hasPrefix("payment_") || operation == "owner_override_status" || operation.hasPrefix("model_settings_")) else { return false }
+              (operation.hasPrefix("payment_") || operation.hasPrefix("model_settings_")) else { return false }
         guard let binding, (try? packet.fields.value("session_id", as: String.self)) == binding.sessionID else { return true }
         let id = (try? packet.fields.value("request_id", as: String.self))
             ?? (try? packet.fields.value("control_id", as: String.self))
@@ -147,10 +157,14 @@ actor AssistantPaymentChannel {
             request.timeout.cancel()
             request.continuation.resume(returning: packet)
         }
-        if operation.hasPrefix("model_settings_") { modelSettingsObserver?(.output(packet)) }
-        else if operation == "owner_override_status" { ownerObserver?(.output(packet)) }
-        else { observer?(.output(packet)) }
+        if ready { deliver(packet) } else { initialPackets[operation] = packet }
         return true
+    }
+
+    private func deliver(_ packet: CentralTextPacket) {
+        guard let operation = try? packet.fields.value("operation", as: String.self) else { return }
+        if operation.hasPrefix("model_settings_") { modelSettingsObserver?(.output(packet)) }
+        else { observer?(.output(packet)) }
     }
 
     private func finish(_ id: String, token: UUID, error: Error) {

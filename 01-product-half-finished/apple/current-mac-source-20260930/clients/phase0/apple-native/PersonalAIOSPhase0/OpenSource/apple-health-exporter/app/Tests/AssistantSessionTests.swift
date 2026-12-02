@@ -96,8 +96,11 @@ final class AssistantSessionTests: XCTestCase {
         try await harness.coordinator.paymentChannel.presence("foreground")
         try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
         let payment = await harness.realtime.paymentPackets
-        XCTAssertEqual(payment.count, 1)
-        let presence = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(payment.first)) as? [String: Any])
+        XCTAssertEqual(payment.count, 2)
+        let declaration = try XCTUnwrap(JSONSerialization.jsonObject(with: payment[0]) as? [String: Any])
+        XCTAssertEqual(declaration["operation"] as? String, "payment_contract_version")
+        XCTAssertEqual(declaration["version"] as? Int, 2)
+        let presence = try XCTUnwrap(JSONSerialization.jsonObject(with: payment[1]) as? [String: Any])
         XCTAssertEqual(presence["operation"] as? String, "phone_presence")
         XCTAssertEqual(presence["state"] as? String, "foreground")
         let conversation = await harness.realtime.centralPackets
@@ -1409,7 +1412,7 @@ private struct Harness {
         watchDeliveryStatuses: [AssistantWatchControlDeliveryStatus] = [],
         healthObservers: AssistantHealthObservers? = nil,
         moveSensors: MoveSessionSensors? = nil,
-        contactsSync: AssistantContactsSync = AssistantContactsSync(),
+        contactsSync: AssistantContactsSync = AssistantContactsSync(source: ContactsFixture([])),
         ownerDataPairing: @escaping @Sendable () throws -> RealtimeDevicePairing? = { nil },
         localWakeCapture: (start: @Sendable () throws -> Void, stop: @Sendable () throws -> Void) = ({}, {}),
         realtimeEventCapacity: Int = AssistantRealtimeEventIngress.maximumQueuedEvents,
@@ -1421,7 +1424,8 @@ private struct Harness {
         localDatabase: AssistantLocalOperationDatabase? = nil,
         voiceIdentityAuth: String = "face_id",
         authenticateVoiceIdentity: @escaping @Sendable () async throws -> Void = { try await CentralVoiceBiometrics.faceID() },
-        ownerIdentity: (@Sendable () throws -> (identity: String, deviceID: String)?)? = nil
+        ownerIdentity: (@Sendable () throws -> (identity: String, deviceID: String)?)? = nil,
+        microphoneMode: @escaping @MainActor @Sendable (Bool) -> String? = { _ in nil }
     ) -> Harness {
         let details = AssistantConnectionDetails(
             serverURL: URL(string: "wss://example.livekit.cloud")!,
@@ -1463,7 +1467,8 @@ private struct Harness {
             localDatabase: localDatabase,
             voiceIdentityAuth: voiceIdentityAuth,
             authenticateVoiceIdentity: authenticateVoiceIdentity,
-            careIdentity: ownerIdentity ?? { localDatabase == nil ? nil : ("owner-pairing", "phone-voice") }
+            careIdentity: ownerIdentity ?? { localDatabase == nil ? nil : ("owner-pairing", "phone-voice") },
+            microphoneMode: microphoneMode
         )
         return Harness(
             coordinator: coordinator,
@@ -1622,6 +1627,7 @@ private struct ErrorCoordinatorHarness {
             ),
             locationService: FakeLocationProvider(),
             receipts: AppleReceiptStore(),
+            contactsSync: AssistantContactsSync(source: ContactsFixture([])),
             careIdentity: { nil }
         )
     }
@@ -2363,38 +2369,15 @@ extension AssistantSessionTests {
         try await eventually("question projection") { await harness.coordinator.centralTextSnapshot().ownerVoice.questionCard?.id == "choice" }
         let source = await harness.coordinator.centralTextSnapshot()
         let card = try XCTUnwrap(source.ownerVoice.questionCard)
-        let selection = AssistantQuestionSelection(identity: "owner-pairing", cardID: "choice", optionID: "b")
-        let text = try selection.text(for: card, now: Date())
+        let selection = AssistantQuestionSelection(cardID: "choice", optionID: "b")
+        let text = try selection.text(for: card)
         try await harness.coordinator.submitPrompt(AssistantPromptEnvelope(promptID: "answer", text: text), question: selection)
         let requests = await sent(harness).filter { $0["event_id"] as? String == "answer" }
         XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests.first?["text"] as? String, "就选第2项：乙（仅选择，不授权付款、身份或记忆写入）")
-        _ = await harness.coordinator.stop()
-    }
-
-    func testQuestionSelectionRejectsOwnerChangeDuringVoicePreparation() async throws {
-        let pairing = TestPairing(), gate = StopGate()
-        let harness = await Harness.make(canPublishData: true, ownerIdentity: { pairing.snapshot() })
-        var binding = Self.centralBinding
-        binding.voiceTransport = AssistantCentralTextWire.voiceTransport
-        await harness.bootstrap.setCentralBinding(binding)
-        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
-        await harness.realtime.emit(.centralText(try central(["operation": "gesture_card", "card_id": "choice", "question": "哪一个？",
-            "expires_at": "2099-01-01T00:00:00.000Z", "options": [["id": "a", "label": "甲", "lines": []], ["id": "b", "label": "乙", "lines": []]]])))
-        try await eventually("question projection") { await harness.coordinator.centralTextSnapshot().ownerVoice.questionCard?.id == "choice" }
-        let source = await harness.coordinator.centralTextSnapshot()
-        let card = try XCTUnwrap(source.ownerVoice.questionCard)
-        let selection = AssistantQuestionSelection(identity: "owner-pairing", cardID: "choice", optionID: "a")
-        let prompt = AssistantPromptEnvelope(promptID: "answer", text: try selection.text(for: card, now: Date()))
-        await harness.realtime.setCentralPrepareGate(gate)
-        let send = Task { try await harness.coordinator.submitPrompt(prompt, question: selection) }
-        await gate.waitUntilEntered()
-        pairing.change("new-pairing")
-        await gate.release()
-        do { try await send.value; XCTFail("selection cannot borrow a replacement owner") }
-        catch CentralTextError.contextChanged { }
-        let packets = await sent(harness)
-        XCTAssertFalse(packets.contains { $0["event_id"] as? String == "answer" })
+        XCTAssertEqual(requests.first?["operation"] as? String, "card_answer")
+        XCTAssertEqual(requests.first?["card_id"] as? String, "choice")
+        XCTAssertEqual(requests.first?["option_id"] as? String, "b")
+        XCTAssertNil(requests.first?["text"])
         _ = await harness.coordinator.stop()
     }
 
@@ -2414,9 +2397,10 @@ extension AssistantSessionTests {
                                 ringback: (any CallRingbackPlaying)? = nil, artc: (any ARTCCallClient)? = nil,
                                 formalVoice: Bool = false, callRejoinWindowS: Int? = 120,
                                 voiceIdentityAuth: String = "face_id", deviceClass: String = "iphone",
-                                authenticateVoiceIdentity: @escaping @Sendable () async throws -> Void = { try await CentralVoiceBiometrics.faceID() }) async throws -> Harness {
+                                authenticateVoiceIdentity: @escaping @Sendable () async throws -> Void = { try await CentralVoiceBiometrics.faceID() },
+                                microphoneMode: @escaping @MainActor @Sendable (Bool) -> String? = { _ in nil }) async throws -> Harness {
         let harness = await Harness.make(canPublishData: true, voiceSendWait: voiceSendWait, callDialTimeout: callDialTimeout, ringback: ringback, artc: artc, voiceIdentityAuth: voiceIdentityAuth,
-                                        authenticateVoiceIdentity: authenticateVoiceIdentity)
+                                        authenticateVoiceIdentity: authenticateVoiceIdentity, microphoneMode: microphoneMode)
         let original = Self.centralBinding
         let binding = CentralTransportBinding(sessionID: original.sessionID, deviceID: original.deviceID,
             connectionEpoch: original.connectionEpoch, expectedGatewayIdentity: original.expectedGatewayIdentity,
@@ -3357,6 +3341,27 @@ extension AssistantSessionTests {
         }
     }
 
+    func testCallPersistsTheActiveMicrophoneMode() async throws {
+        for remote in [false, true] {
+            let harness = try await centralHarness(microphoneMode: { $0 ? "standard" : "voiceIsolation" })
+            try await harness.coordinator.startCall(video: false)
+            var timeline = YimiConversationTimeline()
+            let opened = await harness.coordinator.centralTextSnapshot().call
+            timeline.accept(opened, ownerIdentity: "owner")
+            if remote {
+                let id = try XCTUnwrap(opened.id)
+                await harness.realtime.emit(.centralText(try central(["operation": "call_state", "call_id": id, "state": "closed"])))
+                try await eventually("remote close releases microphone") { await harness.realtime.mediaEvents.last == "microphone:off" }
+            } else { try await harness.coordinator.endCall() }
+            timeline.accept(await harness.coordinator.centralTextSnapshot().call, ownerIdentity: "owner")
+            let data = try JSONEncoder().encode(timeline.items)
+            let restored = try JSONDecoder().decode([YimiItem].self, from: data)
+            let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(restored)) as? [[String: Any]]
+            XCTAssertEqual(saved?.first(where: { $0["kind"] as? String == "call" })?["activeMicrophoneMode"] as? String, "voiceIsolation")
+            _ = await harness.coordinator.stop()
+        }
+    }
+
     func testCallOpeningRequiresReliableBootstrapRecoveryPolicy() async throws {
         for device in ["mac", "iphone"] {
             if device == "mac" { try AudioManager.shared.setPlatformVoiceProcessingAllowed(true) }
@@ -3397,6 +3402,28 @@ extension AssistantSessionTests {
         XCTAssertEqual(after, bootstraps + 1, "exactly one fresh bootstrap")
         XCTAssertEqual(refreshesAfter, 0); XCTAssertEqual(connectsAfter, connects + 1)
         _ = await harness.coordinator.stop()
+    }
+
+    func testMacStalledRoomStartsFreshInsteadOfRefreshingTheOldBinding() async throws {
+        for code in [LiveKitSessionAdapter.gatewayLeftCode, "reconnect_timeout", "network"] {
+            let room = FakeLiveKitRoomOperator(), adapter = LiveKitSessionAdapter(roomOperator: room)
+            let harness = await Harness.make(canPublishData: true, transport: adapter)
+            var binding = try CentralTextTestFixture().binding; binding.deviceClass = "mac"
+            await harness.bootstrap.setCentralBinding(binding)
+            try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+            let start = Date(), before = await harness.bootstrap.bootstrapCount
+            await room.emit(.reconnecting)
+            await room.emit(.disconnected(errorCode: code))
+            try await eventually("the lost room fails") {
+                await harness.coordinator.snapshot() == .failed(code: code)
+            }
+            try await harness.coordinator.ensureActive(AssistantStartIntent(userInitiated: true))
+            let after = await harness.bootstrap.bootstrapCount, refreshes = await harness.bootstrap.refreshCount
+            XCTAssertEqual(after, before + 1)
+            XCTAssertEqual(refreshes, 0)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 30)
+            _ = await harness.coordinator.stop()
+        }
     }
 
     func testDroppedFirstCallStateUsesFrozenPolicyBudgetOnlyAfterTransportLoss() async throws {
@@ -3891,16 +3918,25 @@ extension AssistantSessionTests {
         _ = await harness.coordinator.stop()
     }
 
-    func testMacFirstJoinFailureRecoversWithoutAnActiveSnapshotOrSecondStart() async throws {
+    func testMacFirstJoinFailureReleasesStartForFreshBootstrap() async throws {
         let harness = await Harness.make(canPublishData: true)
         var binding = Self.centralBinding; binding.deviceClass = "mac"
         await harness.bootstrap.setCentralBinding(binding)
         await harness.realtime.failNextConnects(1)
-        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+        let finished = expectation(description: "failed start returns")
+        let first = Task {
+            do { try await harness.coordinator.start(AssistantStartIntent(userInitiated: true)); XCTFail("failed room returned success") }
+            catch { }
+            finished.fulfill()
+        }
+        let result = await XCTWaiter.fulfillment(of: [finished], timeout: 3)
+        XCTAssertEqual(result, .completed)
+        guard result == .completed else { first.cancel(); return }
+        try await harness.coordinator.ensureActive(AssistantStartIntent(userInitiated: true))
         let state = await harness.coordinator.snapshot(), connects = await harness.realtime.connectCount
         let bootstraps = await harness.bootstrap.bootstrapCount, media = await harness.realtime.mediaEvents
         XCTAssertEqual(state, .active(encryptionActive: true))
-        XCTAssertEqual(connects, 2); XCTAssertEqual(bootstraps, 1); XCTAssertTrue(media.isEmpty)
+        XCTAssertEqual(connects, 2); XCTAssertEqual(bootstraps, 2); XCTAssertTrue(media.isEmpty)
         _ = await harness.coordinator.stop()
     }
 
@@ -5480,83 +5516,93 @@ extension AssistantSessionTests {
         XCTAssertFalse(replies.contains { $0["request_id"] as? String == "care:retired" })
     }
 
-    func testVoiceIdentityWaitsForBiometricsAndRechecksPendingPrompt() async throws {
-        for removedDuringAuthentication in [false, true] {
-            let gate = StopGate(), id = String(repeating: "c", count: 64)
-            let harness = try await centralHarness(authenticateVoiceIdentity: { await gate.markEntered(); await gate.waitForRelease() })
-            let prompt: [String: Any] = ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 60_000, "text": "帮我叫车"]
-            await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": [prompt]])))
-            try await eventually("identity prompt") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.count == 1 }
-            let confirming = Task { try await harness.coordinator.confirmVoice(id) }
-            await gate.waitUntilEntered()
-            let before = await operations(harness)
-            XCTAssertFalse(before.contains("voice_confirm"), "no request before biometric success")
-            let initialDeadline = await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.first?.deadline
-            if removedDuringAuthentication {
-                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": []])))
-                try await eventually("prompt removed") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.isEmpty }
-            } else {
-                var refreshed = prompt; refreshed["expires_in_ms"] = 59_000
-                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": [refreshed]])))
-                try await eventually("same identity prompt refreshed") {
-                    let deadline = await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.first?.deadline
-                    return deadline != nil && deadline != initialDeadline
-                }
-            }
-            await gate.release()
-            if removedDuringAuthentication {
-                do { try await confirming.value; XCTFail("a removed prompt cannot be confirmed") }
-                catch { XCTAssertEqual(error as? CentralTextError, .unavailable) }
-                let after = await operations(harness); XCTAssertFalse(after.contains("voice_confirm"))
-            } else {
-                try await eventually("authenticated request") { await self.operations(harness).contains("voice_confirm") }
-                let request = await sent(harness).last { $0["operation"] as? String == "voice_confirm" }
-                XCTAssertEqual(request?["auth"] as? String, "face_id")
-                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": []])))
-                try await eventually("snapshot removed card") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.isEmpty }
-                let unacknowledged = await harness.coordinator.centralTextSnapshot().ownerVoice
-                XCTAssertNotNil(unacknowledged.confirming[id], "snapshot removal cannot settle the awaiting coordinator")
-                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"])))
-                try await confirming.value
-            }
-            _ = await harness.coordinator.stop()
-        }
+    func testVoiceIdentityWaitsForBiometricsBeforeConfirmation() async throws {
+        let gate = StopGate(), id = String(repeating: "c", count: 64)
+        let harness = try await centralHarness(authenticateVoiceIdentity: { await gate.markEntered(); await gate.waitForRelease() })
+        let prompt: [String: Any] = ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 60_000, "text": "帮我叫车"]
+        await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": [prompt]])))
+        try await eventually("identity prompt") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.count == 1 }
+        let confirming = Task { try await harness.coordinator.confirmVoice(id) }
+        await gate.waitUntilEntered()
+        let before = await operations(harness)
+        XCTAssertFalse(before.contains("voice_confirm"), "no request before biometric success")
+        await gate.release()
+        try await eventually("authenticated request") { await self.operations(harness).contains("voice_confirm") }
+        let request = await sent(harness).last { $0["operation"] as? String == "voice_confirm" }
+        XCTAssertEqual(request?["auth"] as? String, "face_id")
+        await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"])))
+        try await confirming.value
+        _ = await harness.coordinator.stop()
     }
 
     func testMacTouchIDConfirmsOnlyAfterSuccessAndRetainsPromptOnFailureOrUnavailable() async throws {
-        for failure in [nil, "VOICE_CONFIRMATION_TOUCH_ID_FAILED", "VOICE_CONFIRMATION_TOUCH_ID_UNAVAILABLE"] as [String?] {
-            let gate = StopGate(), id = String(repeating: "d", count: 64)
-            let harness = try await centralHarness(voiceIdentityAuth: "touch_id", deviceClass: "mac", authenticateVoiceIdentity: {
-                await gate.markEntered(); await gate.waitForRelease()
-                if let failure { throw CentralVoiceprintFailure(code: failure) }
-            })
-            let prompt: [String: Any] = ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 60_000, "text": "整理这份文件"]
-            await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": [prompt]])))
-            try await eventually("Mac identity card") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.count == 1 }
-            let confirming = Task { try await harness.coordinator.confirmVoice(id) }
-            await gate.waitUntilEntered()
-            let before = await operations(harness)
-            XCTAssertFalse(before.contains("voice_confirm"), "Touch ID must complete before a request is sent")
-            await gate.release()
-            if let failure {
-                do { try await confirming.value; XCTFail("failed or unavailable Touch ID cannot confirm identity") }
-                catch { XCTAssertEqual((error as? CentralVoiceprintFailure)?.code, failure) }
-                let refused = await operations(harness)
-                XCTAssertFalse(refused.contains("voice_confirm"))
-                let retained = await harness.coordinator.centralTextSnapshot().ownerVoice
-                XCTAssertEqual(retained.confirmations.map(\.id), [id]); XCTAssertTrue(retained.confirming.isEmpty)
-            } else {
-                try await eventually("Touch ID confirmation request") { await self.operations(harness).contains("voice_confirm") }
-                let request = await sent(harness).last { $0["operation"] as? String == "voice_confirm" }
-                XCTAssertEqual(request?["confirmation_id"] as? String, id)
-                XCTAssertEqual(request?["auth"] as? String, "touch_id"); XCTAssertNil(request?["choice"])
-                let waiting = await harness.coordinator.centralTextSnapshot().ownerVoice
-                XCTAssertEqual(waiting.confirmations.map(\.id), [id]); XCTAssertNotNil(waiting.confirming[id])
-                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": []])))
-                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"])))
-                try await confirming.value
+        for nativeApproval in [false, true] {
+            for failure in [nil, "VOICE_CONFIRMATION_TOUCH_ID_FAILED", "VOICE_CONFIRMATION_TOUCH_ID_UNAVAILABLE", "cancelled"] as [String?] {
+                let gate = StopGate(), id = String(repeating: "d", count: 64)
+                let harness = try await centralHarness(voiceIdentityAuth: "touch_id", deviceClass: "mac", authenticateVoiceIdentity: {
+                    await gate.markEntered(); await gate.waitForRelease()
+                    if failure == "cancelled" { throw CancellationError() }
+                    if let failure { throw CentralVoiceprintFailure(code: failure) }
+                })
+                var prompt: [String: Any] = ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 60_000, "text": "整理这份文件"]
+                if nativeApproval { prompt["kind"] = "native_approval" }
+                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": [prompt]])))
+                try await eventually("Mac identity card") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.count == 1 }
+                let confirming = Task { try await harness.coordinator.confirmVoice(id, choice: nativeApproval ? .approve : nil) }
+                await gate.waitUntilEntered()
+                let before = await operations(harness)
+                XCTAssertFalse(before.contains("voice_confirm"), "Touch ID must complete before a request is sent")
+                await gate.release()
+                if let failure {
+                    do { try await confirming.value; XCTFail("failed or unavailable Touch ID cannot confirm identity") }
+                    catch {
+                        if failure == "cancelled" { XCTAssertTrue(error is CancellationError) }
+                        else { XCTAssertEqual((error as? CentralVoiceprintFailure)?.code, failure) }
+                    }
+                    let refused = await operations(harness)
+                    XCTAssertFalse(refused.contains("voice_confirm"))
+                    let retained = await harness.coordinator.centralTextSnapshot().ownerVoice
+                    XCTAssertEqual(retained.confirmations.map(\.id), [id]); XCTAssertTrue(retained.confirming.isEmpty)
+                } else {
+                    try await eventually("Touch ID confirmation request") { await self.operations(harness).contains("voice_confirm") }
+                    let request = await sent(harness).last { $0["operation"] as? String == "voice_confirm" }
+                    XCTAssertEqual(request?["confirmation_id"] as? String, id)
+                    XCTAssertEqual(request?["auth"] as? String, "touch_id")
+                    XCTAssertEqual(request?["choice"] as? String, nativeApproval ? "approve" : nil)
+                    let waiting = await harness.coordinator.centralTextSnapshot().ownerVoice
+                    XCTAssertEqual(waiting.confirmations.map(\.id), [id]); XCTAssertNotNil(waiting.confirming[id])
+                    await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": []])))
+                    await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"])))
+                    try await confirming.value
+                }
+                _ = await harness.coordinator.stop()
             }
-            _ = await harness.coordinator.stop()
+        }
+    }
+
+    func testSendApprovalRecoversFromTransportFailureOnPhoneAndMac() async throws {
+        for device in ["iphone", "mac"] {
+            for dispatched in [false, true] {
+                let harness = try await centralHarness(deviceClass: device)
+                let id = String(repeating: "a", count: 64)
+                let prompt: [String: Any] = ["confirmation_id": id, "event_id": "approval:" + id,
+                    "expires_in_ms": 60_000, "kind": "native_approval", "text": "发给小明：你好。要发送吗？"]
+                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmations", "confirmations": [prompt]])))
+                try await eventually("send approval shown") { await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations.count == 1 }
+                if dispatched { await harness.realtime.failNextCentralSend() }
+                else { await harness.realtime.refuseCentral("voice_confirm", times: 1) }
+                do { try await harness.coordinator.confirmVoice(id, choice: .approve); XCTFail("send failure must be reported") }
+                catch { }
+                let retry = Task { try await harness.coordinator.confirmVoice(id, choice: .approve) }
+                try await eventually("approval request sent after failure") {
+                    await self.operations(harness).filter { $0 == "voice_confirm" }.count == (dispatched ? 2 : 1)
+                }
+                await harness.realtime.emit(.centralText(try central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"])))
+                try await retry.value
+                let cards = await harness.coordinator.centralTextSnapshot().ownerVoice.confirmations
+                XCTAssertTrue(cards.isEmpty)
+                _ = await harness.coordinator.stop()
+            }
         }
     }
 

@@ -5,21 +5,25 @@ from pathlib import Path
 import shlex
 import sys
 
+def _prepare_ssh():
+    if __package__:
+        from .owner_mac import prepare_ssh
+        return prepare_ssh
+    loaded = sys.modules.get('personal_aios.owner_mac')
+    if loaded is not None:
+        return loaded.prepare_ssh
+    from owner_mac import prepare_ssh
+    return prepare_ssh
+
+
 def command(context, device_id, arguments):
-    from .owner_mac import environment
-    observed = os.environ.get('PAIOS_OWNER_MAC_CUA_OBSERVE') == '1'
-    with (environment(context, device_id, read_only=True) if observed else environment(context, device_id)) as env:
-        driver = os.environ.get('PAIOS_OWNER_MAC_CUA_DRIVER', '/Applications/CuaDriver.app/Contents/MacOS/cua-driver')
-        remote = shlex.join(['env', 'CUA_DRIVER_RS_TELEMETRY_ENABLED=0', driver, *arguments])
-        ssh = env._build_ssh_command()
-        # First options win: stdio teardown must not leave a detached SSH master.
-        return [ssh[0], '-T', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
-                *ssh[1:], remote]
+    target = _prepare_ssh()(context, device_id, read_only=True)
+    driver = os.environ.get('PAIOS_OWNER_MAC_CUA_DRIVER', '/Applications/CuaDriver.app/Contents/MacOS/cua-driver')
+    remote = shlex.join(['env', 'CUA_DRIVER_RS_TELEMETRY_ENABLED=0', driver, *arguments])
+    return [*target.command, remote]
 
 
 if __name__ == '__main__':
-    package = Path(__file__).resolve().parent
-    sys.path.insert(0, str(package.parent))
-    __package__ = package.name
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     argv = command(json.loads(sys.argv[1]), sys.argv[2], sys.argv[3:])
     os.execvp(argv[0], argv)

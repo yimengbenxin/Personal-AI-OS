@@ -17,7 +17,8 @@ export function createAppearanceWire(avatar:Pick<AvatarProfileService,'looks'|'r
     inputs:Object.fromEntries(Object.entries(contract.inputs as Record<string,{definition:object;error:string}>).map(([op,input])=>[op,{...input,definition:definition(input.definition)}])),
     outputs:Object.fromEntries(Object.entries(contract.outputs as Record<string,object>).map(([op,output])=>[op,definition(output)])),
     handle:async(op,body,source,publish)=>{
-      check(source.device_type==='mac'||source.device_type==='phone'&&hasTerminalCapability(source,'owner_unlock'),'AVATAR_APPEARANCE_OWNER_REQUIRED',403);
+      check(source.device_type==='mac'||source.device_type==='phone'&&hasTerminalCapability(source,'owner_unlock')||
+        source.device_type==='glasses'&&op==='avatar_options','AVATAR_APPEARANCE_OWNER_REQUIRED',403);
       if(op==='avatar_options'){
         const current=await avatar.readPreparation(source.principal_id);
         await publish({operation:'avatar_options_state',request_id:body.request_id,looks:avatar.looks(),photo_upload_available:quotes.photoUploadAvailable===true,

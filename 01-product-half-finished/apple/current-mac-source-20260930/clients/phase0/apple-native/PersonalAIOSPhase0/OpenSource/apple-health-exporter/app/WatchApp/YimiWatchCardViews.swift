@@ -29,14 +29,14 @@ struct YimiWatchErrandView: View {
         ScrollView {
             VStack(spacing: 8) {
                 if let item = current {
-                    ProgressRing(progress: item.max_steps > 0 ? Double(item.step) / Double(item.max_steps) : nil)
+                    ProgressRing(progress: nil)
                     Text(item.title).font(.headline)
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("第 \(item.step) 步" + elapsed(item.started_at, now: context.date))
+                        Text(WatchStateReducer.display(item, now: context.date).detail)
                             .font(.footnote).foregroundStyle(Yimi.ink2).monospacedDigit()
                     }
-                    Button(told ? "已告诉依米" : pendingID != nil ? "正在告诉依米…" : item.state == .stopping ? "正在停下…" : "停下") { confirmsStop = true }
-                        .foregroundStyle(Yimi.danger).disabled(item.state == .stopping || pendingID != nil || told)
+                    Button(told ? "已告诉依米" : pendingID != nil ? "正在告诉依米…" : WatchStateReducer.display(item, now: .now).stopping ? "正在停下…" : "停下") { confirmsStop = true }
+                        .foregroundStyle(Yimi.danger).disabled(WatchStateReducer.display(item, now: .now).stopping || pendingID != nil || told)
                 } else { Text("这件事的状态待确认") }
                 if let error = actionError ?? store.lastError { Text(error).font(.footnote).foregroundStyle(Yimi.danger) }
             }.padding(.horizontal, 10)
@@ -52,10 +52,6 @@ struct YimiWatchErrandView: View {
             actionError = watchActionFailure(receipt?.status)
             self.pendingID = nil
         }.onChange(of: store.lastError) { _, _ in pendingID = nil }
-    }
-    private func elapsed(_ timestamp: String?, now: Date) -> String {
-        guard let timestamp, let start = WatchStateReducer.date(timestamp) else { return "" }
-        return " · 已用 " + yimiClock(Int(max(0, now.timeIntervalSince(start))))
     }
 }
 

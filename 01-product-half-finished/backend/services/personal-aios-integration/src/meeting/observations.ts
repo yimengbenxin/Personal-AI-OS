@@ -1,7 +1,7 @@
-import {canonical,check,digest,type ProcessedEvent,type TimeRange} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
+import {canonical,check,ContractError,digest,type ProcessedEvent,type TimeRange} from '../contracts.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import type {ScopeGrants} from '../capability/consent/scope-decision.ts';
-import type {ScopeEndReason,ScopeSession} from '../../../../../../capability/contracts/scope-grant.ts';
+import type {ScopeEndReason,ScopeSession} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {meetingWords} from './speakers.ts';
 import {meetingRows,publishMeeting} from './plan.ts';
 
@@ -38,8 +38,9 @@ export class MeetingObservations {
     if(row.ended_at)this.active.delete(row.id);else this.active.add(row.id);}
   /** Only authenticated transport/capture owners call these methods. Client timestamps never establish freshness. */
   evidence(principal:string,device:string){this.devices.set(this.key(principal,device),{connected:true,at:this.now()});}
-  disconnected(principal:string,device:string){this.devices.set(this.key(principal,device),{connected:false,at:this.now()});
-    for(const row of this.rows.values())if(row.principal_id===principal&&[row.target_device_id,row.glasses_device_id].includes(device))this.aborts.get(row.id)?.abort();}
+  disconnected(principal:string,device:string,expire=false){this.devices.set(this.key(principal,device),{connected:false,at:this.now()});
+    for(const row of this.rows.values())if(row.principal_id===principal&&[row.target_device_id,row.glasses_device_id].includes(device)){
+      this.signal(row.id);this.aborts.get(row.id)!.abort(expire?new ContractError('MEETING_DEVICE_DISCONNECTED',409):undefined);}}
   private fresh(row:MeetingSource){return [row.target_device_id,row.glasses_device_id].every(device=>{
     const state=this.devices.get(this.key(row.principal_id,device));return state?.connected&&this.now()-state.at>=0&&this.now()-state.at<=30000;});}
   async open(input:{id:string;principal_id:string;target_id:string;target_device_id:string;glasses_device_id:string},publish?:(row:MeetingSource)=>Promise<void>) {
@@ -57,6 +58,7 @@ export class MeetingObservations {
   }
   signal(id:string){let abort=this.aborts.get(id);if(!abort){abort=new AbortController();this.aborts.set(id,abort);}return abort.signal;}
   async guard(principal:string,id:string){
+    check((this.aborts.get(id)?.signal.reason as {code?:string}|undefined)?.code!=='MEETING_DEVICE_DISCONNECTED','MEETING_SESSION_ENDED',409);
     await this.load();const row=this.rows.get(id);check(row?.principal_id===principal,'MEETING_SESSION_NOT_FOUND',404);
     const session=await this.scopes.sessions.current(principal,id);if(session?.state!=='active'||row.ended_at)this.aborts.get(id)?.abort();
     check(session?.state==='active'&&!row.ended_at,'MEETING_SESSION_ENDED',409);

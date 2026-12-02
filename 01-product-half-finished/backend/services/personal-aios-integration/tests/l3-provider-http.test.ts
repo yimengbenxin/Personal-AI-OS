@@ -12,7 +12,7 @@ import {validateCommand} from '../src/memory/contracts.ts';
 import {ContractError, sha256} from '../src/contracts.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
-import {RunAdmission} from './native-source-fixture.ts';
+import {RunAdmission,nativeSubmission} from './native-source-fixture.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {PersonalAIOSRuntime} from './native-source-fixture.ts';
 import {createPersonalAIOSServer} from '../src/server.ts';
@@ -49,12 +49,16 @@ test('real MEM/PG authority errors survive authenticated HTTP and existing Pytho
     await pool.query(await readFile(new URL('../../../migrations/0012_l3_payload_audit_split.up.sql',import.meta.url),'utf8'));
     await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
     const address=server.address(); assert.ok(address && typeof address!=='string'); const url='http://127.0.0.1:'+address.port;
+    const ready=Promise.withResolvers<string>(),now=Date.now(),clock=t.mock.method(Date,'now',()=>now);
+    const deviceContext=await runtime.authenticate('synthetic-device-key');
     const submitted=await runtime.submit({schema_version:'paios.event.v1',event_id:'fixture-event',device_id:'mac',device_type:'mac',
       captured_at:'2026-10-01T00:00:00.000Z',source:{channel:'http'},media_type:'text',mime:'text/plain;charset=utf-8',
-      representation:'uploaded_original',payload:Buffer.from('synthetic score source contract')},await runtime.authenticate('synthetic-device-key'),'fixture-session',true);
-    for(let attempt=0;!admission.find('fixture-run','fixture-session');attempt++) {
-      assert.ok(attempt<100,'fixture run binding timeout'); await new Promise(resolve=>setTimeout(resolve,5));
-    }
+      representation:'uploaded_original',payload:Buffer.from('synthetic score source contract')},deviceContext,'fixture-session',true);
+    const unsubscribe=await runtime.subscribeResult(deviceContext,'fixture-session',submitted.processed_event.processed_event_id,async()=>{},error=>ready.resolve(String(error)),{
+      on_admission:async({admission})=>{if(admission.state==='running'||['expired','failed','cancelled','reconcile_required'].includes(admission.state))ready.resolve(admission.state);}});
+    assert.equal(await ready.promise,'running');unsubscribe();clock.mock.restore();
+    const ids={session_id:'fixture-session',task_id:'fixture-task',turn_id:'fixture-turn',tool_call_id:'fixture-hook',api_request_id:'fixture-attempt'};
+    await admission.observeHook({hook:'pre_llm_call',payload:{...ids,input_sha256:sha256(nativeSubmission(native,'fixture-run').input)}});
     const d=submitted.processed_event; const evidence={event_id:d.event_id,processed_event_id:d.processed_event_id,raw_ref:d.raw_ref,
       archive_revision:d.archive_revision,time_range:d.time_range};
     function command(command_id:string):MemoryCommandInput {
@@ -66,7 +70,7 @@ test('real MEM/PG authority errors survive authenticated HTTP and existing Pytho
           criterion_priority:{value_or_interval:8,scale:[0,10],scope_ref:'test',basis_refs:[d.raw_ref]}},depends_on:[]}};
     }
     async function provider(args:unknown, call:string, tool='paios_l3_commit') {
-      const script=`import importlib.util,json,sys\np=sys.argv[1];spec=importlib.util.spec_from_file_location('isolated_contract_provider',p);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\na=m.PersonalAIOSProvider();a.base_url=sys.argv[2];a.key_file=sys.argv[3];a.initialize('fixture-session',agent_context='primary')\nprint(a.handle_tool_call(sys.argv[5],json.loads(sys.stdin.read()),session_id='fixture-session',run_id='fixture-run',tool_call_id=sys.argv[4]))`;
+      const script=`import importlib.util,json,sys;from pathlib import Path\np=sys.argv[1];sys.path.append(str(Path(p).resolve().parents[3]));spec=importlib.util.spec_from_file_location('isolated_contract_provider',p);m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)\nfrom integrations.hermes.yimi_call_context import _call\n_call.set(dict(session_id='fixture-session',task_id='fixture-task',turn_id='fixture-turn',api_request_id='fixture-attempt',tool_call_id=sys.argv[4]))\na=m.PersonalAIOSProvider();a.base_url=sys.argv[2];a.key_file=sys.argv[3];a.initialize('fixture-session',agent_context='primary')\nprint(a.handle_tool_call(sys.argv[5],json.loads(sys.stdin.read()),session_id='fixture-session',run_id='fixture-run',tool_call_id=sys.argv[4]))`;
       const providerPath=process.env.PAIOS_PROVIDER_TEST_SOURCE ?? fileURLToPath(new URL('../../../../../integrations/hermes/personal_aios/__init__.py',import.meta.url));
       return new Promise<Record<string,any>>((resolve,reject)=>{
         const child=spawn(nativePython,['-c',script,providerPath,url,keyPath,call,tool],{cwd:nativeRoot,

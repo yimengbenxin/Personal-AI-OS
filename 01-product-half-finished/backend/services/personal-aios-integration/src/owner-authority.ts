@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import type {OwnerConfirmationMode} from './host-configuration.ts';
 import {check,isIdentifier} from './contracts.ts';
 import type {ProcessedEvent,TrustedContext} from './contracts.ts';
 
@@ -49,6 +50,18 @@ export function voiceEvidence(event: Pick<ProcessedEvent, 'media_type' | 'segmen
   if (owner + uncertain > 0) return 'owner_uncertain';
   return entries.length > 0 && entries.every(e => e.voiceprint === 'assistant') ? 'assistant' : 'other';
 }
+function directedVoiceAttribution(mode:OwnerConfirmationMode,directed:boolean,speaker:string|boolean|undefined):
+  'owner_voice_auto'|null {
+  return mode==='auto'&&directed&&speaker!=='assistant'?'owner_voice_auto':null;
+}
+export interface CallVoiceAttribution {attribution:'owner_voice_auto';voiceprint:string}
+export function callVoiceAuthority(mode:OwnerConfirmationMode):
+  ((input:{directed:boolean;speaker:string|undefined})=>CallVoiceAttribution|null)|undefined {
+  if(mode==='auto')return ({directed,speaker})=>{
+    const attribution=directedVoiceAttribution(mode,directed,speaker);
+    return attribution?{attribution,voiceprint:speaker??'unknown'}:null;
+  };
+}
 export type RunScope = 'owner' | 'owner_uncertain' | 'guest';
 /** Only server-framed speech addressed to the assistant on a paired terminal is eligible for biometric confirmation. */
 export function directedVoice(event:Pick<ProcessedEvent,'origin'|'device_type'|'media_type'|'segment_basis'|'processing'>):boolean {
@@ -60,14 +73,14 @@ export function directedVoice(event:Pick<ProcessedEvent,'origin'|'device_type'|'
  *  Principal-attributed D and device-level observations keep owner scope. Directed paired speech that is not verified
  *  stays restricted until biometric confirmation; other unverified speech remains an isolated guest. */
 export function runScope(event: Pick<ProcessedEvent, 'origin' | 'device_type' | 'media_type' | 'segment_basis' | 'user_identity' | 'principal_id' | 'content' | 'speakers' |
-  'processing'>): RunScope {
-  if (principalAttribution(event) !== null) return 'owner';
-  if(directedVoice(event))return 'owner_uncertain';
+  'processing'>,mode:OwnerConfirmationMode='ask'): RunScope {
+  if (principalAttribution(event,mode) !== null) return 'owner';
+  if(directedVoice(event))return mode==='auto'&&voiceEvidence(event)==='assistant'?'guest':'owner_uncertain';
   const app=event.content.app_event as {kind?:unknown;speaker?:unknown}|undefined;
   if(app?.kind==='voice_turn')return app.speaker==='owner_uncertain'?'owner_uncertain':'guest';
   if ((event.content.app_event as {kind?:unknown}|undefined)?.kind === 'glasses_gesture') return 'guest';
   const voice = voiceEvidence(event);
-  return voice === null ? 'owner' : voice === 'other' || voice === 'assistant' ? 'guest' : 'owner_uncertain';
+  return voice === null ? 'owner' : mode==='auto'||voice === 'other' || voice === 'assistant' ? 'guest' : 'owner_uncertain';
 }
 /** The guest's isolated session key (per speaker per local day) and dominant other voice label. */
 export function guestKey(event: Pick<ProcessedEvent, 'speakers' | 'captured_at'> & {content?:ProcessedEvent['content']}): string {
@@ -78,19 +91,21 @@ export function guestKey(event: Pick<ProcessedEvent, 'speakers' | 'captured_at'>
     isIdentifier(app.speaker.slice(8))?app.speaker:others[0]?.voiceprint??'unknown';
   return `${speaker}:${day}`;
 }
-export type PrincipalAttribution = 'explicit_text' | 'owner_call_turn' | 'owner_confirmation' | 'owner_voice' | 'owner_gesture' | 'owner_override';
+export type PrincipalAttribution = 'explicit_text' | 'owner_call_turn' | 'owner_confirmation' | 'owner_voice' | 'owner_voice_auto' | 'owner_gesture';
 /** The one rule for a D attributable to its authenticated principal: an explicit typed prompt, a live-call turn the call
  *  source attested from the principal's own paired device, the paired phone's "确认是我" for an uncertain voice request,
  *  captured speech the local voiceprint registry verified as the owner's, or a server card answered in that verified wear session. Not business approval (L3 active writes
  *  still need exact user approval). */
-export function principalAttribution(event: Pick<ProcessedEvent, 'origin' | 'media_type' | 'segment_basis' | 'user_identity' | 'principal_id' | 'content' |
-  'speakers' | 'processing'>):
+type AttributionEvent=Pick<ProcessedEvent,'origin'|'device_type'|'media_type'|'segment_basis'|'user_identity'|'principal_id'|'content'|'speakers'|'processing'>;
+export function principalAttribution(event:AttributionEvent):Exclude<PrincipalAttribution,'owner_voice_auto'>|null;
+export function principalAttribution(event:AttributionEvent,mode:OwnerConfirmationMode):PrincipalAttribution|null;
+export function principalAttribution(event:AttributionEvent,mode:OwnerConfirmationMode='ask'):
   PrincipalAttribution | null {
-  const override=event.content.owner_override as {source_processed_event_id?:unknown;authority?:unknown}|undefined;
-  if(event.origin==='device_observation'&&AUDIO_MEDIA.includes(event.media_type)&&
-    override?.authority==='owner_override'&&typeof override.source_processed_event_id==='string'&&
-    (event.segment_basis==='wake_turn'&&event.content.wake_request!==undefined||
-      event.segment_basis==='speech_candidate'&&['voice_frontend','voice_frontend_local_voiceprint'].includes(event.processing.path_id)))return 'owner_override';
+  if(mode==='auto'&&event.origin==='device_observation'){
+    const voice=voiceEvidence(event),directed=directedVoice(event);
+    if(directed||voice!==null)return directedVoiceAttribution(mode,directed,voice??undefined);
+    if((event.content.app_event as {addressed_to_assistant?:boolean}|undefined)?.addressed_to_assistant===false)return null;
+  }
   if (event.user_identity !== event.principal_id) return null;
   if (event.origin === 'explicit_user_prompt' && event.media_type === 'text') return 'explicit_text';
   if (event.origin === 'device_observation' && event.media_type === 'app_event') {
@@ -98,7 +113,9 @@ export function principalAttribution(event: Pick<ProcessedEvent, 'origin' | 'med
     return app !== null && typeof app === 'object' && !Array.isArray(app) && app.kind === 'voice_confirmation' ? 'owner_confirmation' :
       (app as {kind?:unknown}|undefined)?.kind === 'glasses_gesture' ? 'owner_gesture' :
       (app as {kind?:unknown;speaker?:unknown}|undefined)?.kind === 'voice_turn' &&
-        (app as {speaker?:unknown}).speaker === 'owner' ? 'owner_call_turn' : null;
+        (app as {speaker?:unknown}).speaker === 'owner' ?
+        (mode==='auto'&&(app as {voice_attribution?:CallVoiceAttribution}).voice_attribution?.attribution==='owner_voice_auto'?
+          'owner_voice_auto':'owner_call_turn') : null;
   }
   if (event.origin === 'device_observation' && voiceEvidence(event) === 'owner') return 'owner_voice';
   return null;
@@ -111,7 +128,7 @@ export const isBuildTask=(d:ProcessedEvent):boolean=>d.source.channel==='backgro
 /** The only authority for owner requests. Continuations resolve their durable producer-owned origin. */
 export type OwnerOriginResolver=(d:ProcessedEvent)=>Promise<ProcessedEvent|undefined>;
 export async function ownerActionGrant(d: ProcessedEvent,resolve?:OwnerOriginResolver,
-  request?:{payment_source:Pick<TrustedContext,'principal_id'|'device_id'|'device_type'>&{chat_ui:boolean}}):Promise<('desktop'|'terminal'|'file')[]> {
+  request?:{payment_source:Pick<TrustedContext,'principal_id'|'device_id'|'device_type'>&{chat_ui:boolean}},mode:OwnerConfirmationMode='ask'):Promise<('desktop'|'terminal'|'file')[]> {
   const seen=new Set<string>();
   for(;;){
     if(seen.has(d.processed_event_id))return [];
@@ -129,7 +146,7 @@ export async function ownerActionGrant(d: ProcessedEvent,resolve?:OwnerOriginRes
     const source=request?.payment_source;
     if(source?.device_type==='phone'&&source.chat_ui&&source.device_id===d.device_id&&source.principal_id===d.principal_id&&
       d.processing.path_id==='voice_frontend')return ['desktop','terminal','file'];
-    const attribution=principalAttribution(d);
+    const attribution=principalAttribution(d,mode);
     return attribution!==null&&attribution!=='owner_gesture'?['desktop','terminal','file']:[];
   }
 }
@@ -149,8 +166,8 @@ const scopeNotes:Record<NativeScope,string>={
   owner_uncertain:'【声纹未确认】本轮没有通过声音确认主人身份。可能是其他人的声音，也可能没有可用的识别结果。可以继续聊天、回答常识问题、联网搜索。涉及主人隐私（记忆、消息、位置、健康、日志）或任何操作（下单、打车、发消息、手机执行）的工具本轮已停用：只有本轮原生输入顶层 voice_confirmation 含 confirmation_id 且 expires_at_ms 尚未过期，才说明本轮没能确认声音，请对方在配对手机上点“确认是我”并完成 Face ID，确认后原请求会以主人身份重新处理。若本轮明确提供 Mac Touch ID 确认入口，也可按该入口完成 Touch ID。该事实缺失、为 null 或已过期时，明确说明本轮没能确认声音，请主人从配对手机打字发送请求；手机文字请求按主人身份处理。不能从 D、历史轮次或声纹身份推定有确认卡。',
   care:'【关心决策】只使用本次关心事件附带的上下文、健康查询、回复声明、普通提问卡或中性通话邀请卡。不能读取主人历史、记忆、日志、视觉记忆或人物资料。用一句话关心主人，或保持安静。提问卡与通话邀请卡只展示选项，不授予执行权限。发现可办的事只能提及，等主人明确提出后由正常主人轮次执行。'
 };
-export function nativeExecutionBinding(d:ProcessedEvent,session:string,admission:string,skill:string,grants:string[]):NativeRunBinding {
-  const scope:NativeScope=isBuildTask(d)?'build':d.media_type==='app_event'&&(d.content.app_event as {kind?:unknown}|undefined)?.kind==='proactive_care'?'care':runScope(d);
+export function nativeExecutionBinding(d:ProcessedEvent,session:string,admission:string,skill:string,grants:string[],mode:OwnerConfirmationMode='ask'):NativeRunBinding {
+  const scope:NativeScope=isBuildTask(d)?'build':d.media_type==='app_event'&&(d.content.app_event as {kind?:unknown}|undefined)?.kind==='proactive_care'?'care':runScope(d,mode);
   const isolation=scope==='guest'?createHash('sha256').update(`${session}\0${guestKey(d)}`).digest('hex').slice(0,40):admission;
   const app=d.content.app_event as {kind?:unknown;prompt?:unknown;skills?:unknown}|undefined;
   const selfcheck=d.source.channel==='background_scheduled'&&app?.kind==='task_failure';

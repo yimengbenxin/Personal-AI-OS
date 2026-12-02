@@ -7,6 +7,17 @@ import type {QwenVoiceConfiguration} from '../src/voice/qwen-resources.mjs';
 const voiceConfiguration: QwenVoiceConfiguration = {usable: true, provider: 'dashscope', model: 'qwen3.8-omni-flash-realtime',
   region: 'cn-beijing', endpoint: 'wss://synthetic.invalid', apiKey: 'existing-provider-key', voice: 'Tina', instructions: ''};
 const configuration={...voiceConfiguration,...parseEmbeddingConfiguration({model:'alternate-vl-embedding',endpoint:'https://alternate-embedding.invalid/vl-api'})};
+test('auxiliary request preserves the execution identity and refuses a missing model response',async()=>{
+  const messages=[{role:'user' as const,content:'叫车回家'}],context={run_id:'run',session_id:'session'};
+  let body:unknown={text:'{"verdict":"requests_ride","quote":"叫车"}'};
+  const client=new HermesClient('http://127.0.0.1:8642','a'.repeat(24),1000,4096,undefined,async(url,options)=>{
+    assert.equal(String(url),'http://127.0.0.1:8642/v1/paios/auxiliary');
+    assert.deepEqual(JSON.parse(String(options!.body)),{messages,_model_context:context});
+    return new Response(JSON.stringify(body));
+  });
+  assert.equal(await client.auxiliary(messages,context),'{"verdict":"requests_ride","quote":"叫车"}');
+  body={};await assert.rejects(client.auxiliary(messages,context),/HERMES_AUXILIARY_INVALID/);
+});
 test('call intent transport sends only current utterance and rejects invalid public contracts',async()=>{
   const text='这一段由我来讲，你先安静一下',abort=new AbortController();
   let result:unknown={stop:true,guests:'unchanged',directed:true,hangup:false},status=200;
@@ -32,18 +43,19 @@ test('call intent transport sends only current utterance and rejects invalid pub
     async(_url,options)=>{abort.abort();options!.signal!.throwIfAborted();return new Response();});
   await assert.rejects(cancellable.classifyCall(text,abort.signal),{name:'AbortError'});
 });
-test('call intent has a three second deadline and preserves a shorter configured timeout',async()=>{
+test('call intent has a three second deadline and preserves a shorter configured timeout',async t=>{
+  const deadlines:number[]=[];
+  t.mock.method(AbortSignal,'timeout',(ms:number)=>{deadlines.push(ms);return AbortSignal.abort(new DOMException('expired','TimeoutError'));});
   const http:typeof fetch=async(_url,options)=>new Promise((_resolve,reject)=>{
     const signal=options!.signal!;
-    const guard=setTimeout(()=>reject(new Error('CALL_INTENT_DEADLINE_MISSING')),4000);
-    signal.addEventListener('abort',()=>{clearTimeout(guard);reject(signal.reason);},{once:true});
+    if(signal.aborted)reject(signal.reason);
+    else signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
   });
   for(const timeout of [240000,25]){
-    const client=new HermesClient('http://127.0.0.1:8642','a'.repeat(24),timeout,4096,undefined,http),start=performance.now();
+    const client=new HermesClient('http://127.0.0.1:8642','a'.repeat(24),timeout,4096,undefined,http);
     await assert.rejects(client.classifyCall('先停一下'),{name:'TimeoutError'});
-    const elapsed=performance.now()-start;
-    assert.ok(elapsed<(timeout===25?1000:3900),`classification deadline elapsed ${elapsed}ms`);
   }
+  assert.deepEqual(deadlines,[3000,25]);
 });
 test('DashScope image and query share credentials and vector space; provider errors and dimension drift surface', async () => {
   for(const missing of [undefined,{}, {model:'specified'}, {endpoint:configuration.endpoint}])
@@ -102,24 +114,18 @@ test('caption declares a schema while owner questions retain the bounded free-te
 import {mkdtemp,readFile,readdir,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {parseCallTurnConfiguration,callThinkingSoundFits} from '../src/voice/turn-model.mjs';
+import {parseCallTurnConfiguration} from '../src/voice/turn-model.mjs';
 import {readTurnCorpus,readTurnAudio} from '../tools/turn-eval.ts';
-test('call turn configuration pins assets; the enabled thinking audio fits only the call model and voice it was rendered for',()=>{
-  const pin={path:'/not-loaded/turn.onnx',sha256:'a'.repeat(64)},model='call-model',voice='call-voice';
-  const config={enabled:true,model:pin,thinking_sound:{...pin,model,voice}};
+test('call turn configuration pins the model and rejects removed sound settings',()=>{
+  const pin={path:'/not-loaded/turn.onnx',sha256:'a'.repeat(64)};
+  const config={enabled:true,model:pin,thinking_reply_ms:1200};
   assert.deepEqual(parseCallTurnConfiguration(config),config);
-  assert.equal(callThinkingSoundFits(config,model,voice),true);
-  for(const selected of [[model,'other-voice'],['other-model',voice]])
-    assert.equal(callThinkingSoundFits(config,selected[0]!,selected[1]!),false);
   const rollback={...config,enabled:false};
   assert.deepEqual(parseCallTurnConfiguration(rollback),rollback);
-  assert.equal(callThinkingSoundFits(rollback,model,voice),false);
-  assert.deepEqual(parseCallTurnConfiguration({...config,thinking_reply_ms:2000}),{...config,thinking_reply_ms:2000});
   for(const invalid of [{...config,unknown:true},{...config,enabled:'true'},{...config,collect:true},{...config,collect:false},
-    {...config,threshold:1},{...config,max_wait_ms:99},{...config,thinking_reply_ms:2001},{...config,thinking_pause_ms:900},
+    {...config,threshold:1},{...config,max_wait_ms:99},{...config,thinking_reply_ms:99},{...config,backchannel:{}},
     {...config,model:{...pin,path:'relative.onnx'}},{...config,model:{...pin,sha256:'invalid'}},
-    {...config,thinking_sound:{...config.thinking_sound,sha256:'invalid'}},
-    {...config,thinking_sound:{...config.thinking_sound,extra:true}}])
+    {...config,thinking_sound:{...pin,model:'call',voice:'voice'}}])
     assert.throws(()=>parseCallTurnConfiguration(invalid),/CALL_TURN_CONFIGURATION_INVALID/);
 });
 test('offline corpus retains existing labels and legacy originals after collection removal',async t=>{

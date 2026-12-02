@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -20,7 +21,7 @@ async function fixture(t:test.TestContext,ttl_ms=120000) {
     poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'synthetic-trust'});
   const device=(principal_id:string,device_id:string,device_type:'phone'|'glasses'|'mac')=>({principal_id,device_id,device_type,
     consent_ref:'fixture',channel:'fixture',route_version:'fixture',output_modes:['text'],token_sha256:sha256(device_id),
-    ...(device_type==='glasses'?{capabilities:GLASSES_CAPABILITIES}:device_type==='mac'?{capabilities:['microphone','owner_unlock','chat_ui'] as const}:{})});
+    ...(device_type==='glasses'?{capabilities:GLASSES_CAPABILITIES}:device_type==='mac'?{capabilities:['microphone','chat_ui'] as const}:{})});
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,100000),admission,native,output:new OutputAuthority(storage),
     voiceprint:registry,voice_confirmation:{ttl_ms},skill:'fixture',max_read_bytes:100000,
     devices:[device('owner','phone','phone'),device('owner','glasses','glasses'),device('owner','mac','mac'),device('foreign','foreign-phone','phone')]});
@@ -68,14 +69,12 @@ test('manual denial, expiry and cross-device target checks never open a window',
 test('a live call confirmation settles its pending turn once; denial and timeout remain observation only',async t=>{
   const f=await fixture(t,2000),abort=new AbortController();
   const pending=f.runtime.confirmCallSpeech(f.phone,'call-session',{call_id:'call-1',turn:0,user:'synthetic words'},abort.signal);
-  let rows=await f.runtime.voiceConfirmations(f.phone);
-  while(!rows.length){await new Promise(resolve=>setTimeout(resolve,1));rows=await f.runtime.voiceConfirmations(f.phone);}
+  let rows=await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length>0);
   await f.runtime.confirmVoice(f.phone,{confirmation_id:rows[0]!.confirmation_id,auth:'face_id'});
   assert.equal(await pending,true);assert.equal(f.registry.trustWindowActive(f.phone),true);assert.equal(f.runs(),0);
-  f.registry.clearTrustWindows();
+  f.registry.closeTrustCall(f.phone,'call-1');assert.equal(f.registry.trustWindowActive(f.phone),false);
   const denied=f.runtime.confirmCallSpeech(f.phone,'call-session',{call_id:'call-1',turn:1,user:'denied'},abort.signal);
-  rows=await f.runtime.voiceConfirmations(f.phone);
-  while(!rows.length){await new Promise(resolve=>setTimeout(resolve,1));rows=await f.runtime.voiceConfirmations(f.phone);}
+  rows=await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length>0);
   await f.runtime.confirmVoice(f.phone,{confirmation_id:rows[0]!.confirmation_id,choice:'deny'});
   assert.equal(await denied,false);assert.equal(f.registry.trustWindowActive(f.phone),false);
   const timeout=f.runtime.confirmCallSpeech(f.phone,'call-session',{call_id:'call-1',turn:2,user:'timeout'},abort.signal);
@@ -84,8 +83,12 @@ test('a live call confirmation settles its pending turn once; denial and timeout
   assert.equal(f.registry.trustWindowActive(f.phone),false);
 });
 
-test('Mac confirmation requires Touch ID and scopes training to that Mac',async t=>{
+test('paired Mac without owner_unlock confirms identity with Touch ID and scopes training to that Mac',async t=>{
   const f=await fixture(t),record=await f.runtime.openVoiceTrustWindow(f.mac,'mac-session','mac','touch');
+  const devices=await f.runtime.voiceTrustDevices(f.mac);
+  assert.ok(devices.voice_devices.some(device=>device.device_id==='mac'));
+  assert.equal((await f.runtime.voiceConfirmations(f.mac))[0]!.confirmation_id,record.confirmation_id);
+  await assert.rejects(f.runtime.confirmVoice(f.mac,{confirmation_id:record.confirmation_id}),/APP_UPDATE_REQUIRED/);
   await assert.rejects(f.runtime.confirmVoice(f.mac,{confirmation_id:record.confirmation_id,auth:'face_id'}),/BIOMETRIC_INVALID/);
   await f.runtime.confirmVoice(f.mac,{confirmation_id:record.confirmation_id,auth:'touch_id'});
   assert.equal(f.registry.trustWindowActive(f.mac),true);assert.equal(f.registry.trustWindowActive(f.phone),false);
@@ -104,6 +107,15 @@ test('manual biometric holds an already silent explicit call until hangup using 
   assert.equal(f.registry.trustWindowActive(f.phone),true,'no speech or identify was needed to hold the live call');
   f.registry.closeTrustCall(f.phone,'silent-call');
   assert.equal(f.registry.trustWindowActive(f.phone),false);
+});
+
+test('a manual one-minute window survives an early call hangup',async t=>{
+  const now=Date.now();t.mock.timers.enable({apis:['Date'],now});
+  const f=await fixture(t),record=await f.runtime.openVoiceTrustWindow(f.phone,'manual','phone','call');
+  await f.runtime.confirmVoice(f.phone,{confirmation_id:record.confirmation_id,auth:'face_id'},()=> 'call');
+  t.mock.timers.setTime(now+1000);f.registry.closeTrustCall(f.phone,'call');
+  assert.equal(f.registry.trustWindowActive(f.phone),true);
+  t.mock.timers.setTime(now+60000);assert.equal(f.registry.trustWindowActive(f.phone),false);
 });
 
 test('manual biometric cannot hold a call from another source device',async t=>{
@@ -138,14 +150,11 @@ test('live call replacements withdraw old cards from the device snapshot before 
   const decisions:Promise<boolean>[]=[],ids:string[]=[];
   for(let turn=1;turn<=3;turn++){
     decisions.push(f.runtime.confirmCallSpeech(f.phone,'conversation',{call_id:'replace-call',turn,user:`uncertain-${turn}`},abort.signal));
-    let rows=await f.runtime.voiceConfirmations(f.phone);
-    while(rows.length!==1||rows[0]!.confirmation_id===ids.at(-1)){
-      await new Promise(resolve=>setTimeout(resolve,1));rows=await f.runtime.voiceConfirmations(f.phone);
-    }
+    const rows=await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===1&&rows[0]!.confirmation_id!==ids.at(-1));
     ids.push(rows[0]!.confirmation_id);
     if(turn>1)assert.equal(await decisions[turn-2],false);
   }
-  while(views.at(-1)?.[0]!==ids[2])await new Promise(resolve=>setTimeout(resolve,1));
+  await waitForCondition(()=>views.at(-1)?.[0]===ids[2]);
   assert.ok(views.every(rows=>rows.length<=1));assert.deepEqual(views.at(-1),[ids[2]]);
   await assert.rejects(f.runtime.confirmVoice(f.phone,{confirmation_id:ids[0]!,auth:'face_id'}),/EXPIRED/);
   assert.equal(f.registry.trustWindowActive(f.phone),false);

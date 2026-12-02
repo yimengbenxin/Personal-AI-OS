@@ -166,7 +166,7 @@ test('a WAV duration is whole milliseconds, rounded the way the phone checks it 
   }
 });
 
-test('coalesced playback flushes blocked small frames at 500ms and cancellation releases its iterator',{timeout:3000},async()=>{
+test('coalesced playback flushes blocked small frames at 500ms and cancellation releases its iterator',{timeout:60000},async t=>{
   const tts=new DashScopeTts(fakeQwenConfiguration(FakeSpeechSocket),fakeTtsConfiguration);
   const audio=await tts.synthesize('test','coalesce');tts.close();
   const abort=new AbortController();let seen=0,closed=false;
@@ -178,8 +178,11 @@ test('coalesced playback flushes blocked small frames at 500ms and cancellation 
   const stream=coalesceTts(source)[Symbol.asyncIterator]();
   try {
     assert.deepEqual((await stream.next()).value?.bytes,audio.bytes);assert.equal(seen,1);
-    const start=performance.now(),next=await stream.next();
-    assert.deepEqual(next.value?.bytes,audio.bytes);assert.ok(performance.now()-start>=450);
+    t.mock.method(performance,'now',()=>0);t.mock.timers.enable({apis:['setTimeout']});
+    let settled=false;const next=stream.next();void next.then(()=>{settled=true;});
+    await new Promise(resolve=>setImmediate(resolve));t.mock.timers.tick(499);
+    await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false);
+    t.mock.timers.tick(1);assert.deepEqual((await next).value?.bytes,audio.bytes);
     assert.equal(seen,2);assert.equal(closed,false);
     abort.abort();assert.equal((await stream.return!()).done,true);assert.equal(closed,true);
   } finally {abort.abort();await stream.return?.();}

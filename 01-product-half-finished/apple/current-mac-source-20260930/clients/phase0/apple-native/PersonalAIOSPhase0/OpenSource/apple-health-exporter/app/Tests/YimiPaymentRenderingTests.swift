@@ -51,14 +51,32 @@ final class YimiPaymentRenderingTests: XCTestCase {
         XCTAssertNotEqual(stateImages["auto_pending"], stateImages["awaiting_owner"], "The undo window needs a distinct presentation")
     }
 
+    func testExternalCheckoutStatusesPreventAccidentalRepayment() async throws {
+        var checkout: [String: Any] = ["type": "external_checkout", "action": "open_link", "merchant": "示例商户",
+            "order_id": "order-1", "amount": ["value": 1660, "unit": "fen"], "payment_url": "https://example.test/pay",
+            "quote_receipt_ref": "quote-1", "payment_status": "unpaid"]
+        for (status, label) in [("unpaid", "未付款"), ("unknown", "付款状态不明"), ("paid", "已付款")] {
+            checkout["payment_status"] = status
+            let card = try JSONDecoder().decode(CentralExternalCheckout.self, from: JSONSerialization.data(withJSONObject: checkout))
+            let shot = try await render(YimiExternalCheckoutCard(card: card), name: "checkout-" + status)
+            XCTAssertTrue(shot.contains(label), "\(status): \(shot.text)")
+            XCTAssertEqual(shot.contains("打开链接付款"), status != "paid", "\(status): \(shot.text)")
+            XCTAssertEqual(shot.contains("先确认是否已付"), status == "unknown", "\(status): \(shot.text)")
+        }
+    }
+
     func testApprovalsSettingsAndRecordScreensRenderPublishedFixtures() async throws {
         let fixture = try Fixture()
-        try fixture.deliverFirst("payment_approvals")
+        var pending = try fixture.first("payment_approvals")
+        var pendingApprovals = try XCTUnwrap(pending["approvals"] as? [[String: Any]])
+        pendingApprovals[0]["expires_in_ms"] = 0; pending["approvals"] = pendingApprovals
+        try fixture.deliver(pending)
         let approval = try XCTUnwrap(fixture.model.approvals.first)
         let unlock = try await render(YimiPaymentApprovalCard(payment: fixture.model, approval: approval), name: "approval-unlock")
         XCTAssertTrue(unlock.contains("眼镜要解锁依米"))
         XCTAssertTrue(unlock.contains("不是我"))
         XCTAssertTrue(unlock.contains("允许解锁"))
+        XCTAssertFalse(unlock.contains("已过确认时间"))
         var enrolmentExample = try fixture.first("payment_approvals")
         var approvals = try XCTUnwrap(enrolmentExample["approvals"] as? [[String: Any]])
         approvals[0]["kind"] = "voiceprint_enrol"
@@ -111,12 +129,18 @@ final class YimiPaymentRenderingTests: XCTestCase {
 
     func testHomeSummaryCallBarAndAppLockSurfacesRender() async throws {
         let fixture = try Fixture()
-        try fixture.deliverFirst("payment_cards")
+        var example = try fixture.first("payment_cards")
+        var cards = try XCTUnwrap(example["cards"] as? [[String: Any]])
+        cards[0]["expires_in_ms"] = 0
+        example["cards"] = cards
+        try fixture.deliver(example)
         let card = try XCTUnwrap(fixture.model.cards.first)
+        let details = try await render(YimiPaymentCard(payment: fixture.model, card: card), name: "payment-pending")
+        XCTAssertTrue(details.contains("付款¥16.6"))
         let summary = try await render(YimiPaymentSummaryRow(payment: fixture.model, onOpen: {}), name: "home-summary")
         XCTAssertTrue(summary.contains("16.6"))
         let call = try await render(YimiPaymentCallBar(payment: fixture.model, card: card, onOpen: {}), name: "call-bar")
-        XCTAssertTrue(call.contains("16.6")); XCTAssertTrue(call.contains("取消"))
+        XCTAssertTrue(call.contains("16.6")); XCTAssertTrue(call.contains("取消")); XCTAssertTrue(call.contains("付款¥16.6"))
         let settings = try await render(NavigationStack { YimiPaymentLockSettingsView(payment: fixture.model) }, name: "lock-settings", screen: true)
         XCTAssertTrue(settings.contains("进入依米需要验证"))
         fixture.model.appLock.configure(CentralPaymentPhone(enabled: true, relock_s: 60, relock_choices_s: [0, 60], unlocked: false))
@@ -172,7 +196,7 @@ final class YimiPaymentRenderingTests: XCTestCase {
         let fixture = try Fixture()
         try fixture.deliverFirst("payment_cards")
         let card = try XCTUnwrap(fixture.model.cards.first)
-        // The fake transport refuses mutations. That leaves a submitted, unconfirmed decision.
+        // The fake transport accepts the decision. That leaves a submitted decision until a snapshot moves the card.
         await fixture.model.decide(card, decision: "cancel")
         XCTAssertTrue(fixture.model.submitted.contains(card.payment_id))
         let pending = try await render(YimiPaymentCard(payment: fixture.model, card: card), name: "submitted-card-cancel-still-available")
@@ -262,7 +286,12 @@ final class YimiPaymentRenderingTests: XCTestCase {
                 let request = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
                 let operation = try XCTUnwrap(request["operation"] as? String)
                 let replies = ["payment_settings_get": "payment_settings", "payment_records_get": "payment_records", "payment_record_get": "payment_record"]
-                guard let reply = replies[operation] else { throw CentralTextError.unavailable }
+                guard let reply = replies[operation] else {
+                    // The server accepts a decision and the snapshot has not moved the card yet.
+                    guard operation == "payment_decide" || operation == "payment_approval_decide" else { throw CentralTextError.unavailable }
+                    return try self.packet(["schema_version": "paios.central.text-envelope.v1", "operation": "payment_receipt",
+                                            "session_id": "session-1", "control_id": id, "ok": true])
+                }
                 var response = try self.first(reply)
                 response["request_id"] = id
                 if reply == "payment_settings" { response["keys"] = ["device": true, "user": true] }

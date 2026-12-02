@@ -1,15 +1,15 @@
 import {createCipheriv,createHash} from 'node:crypto';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
-import {RawArchive} from '../src/archive.ts';
-import {PosixStorage} from '../src/storage.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
 import {MediaProcessor} from '../src/media/processing.ts';
 import {MediaService} from '../src/media/service.ts';
 import {AmbientJournal} from '../src/ambient/journal.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {VoiceprintPaymentVerifier} from '../src/voiceprint/payment-verify.ts';
 import {EVENT_SCHEMA,digest,sha256,type ArchivedEvent,type RawEvent,type TrustedContext} from '../src/contracts.ts';
-import type {TrackChunk} from '../src/stream-archive.ts';
+import type {TrackChunk} from '../src/memory/stream-entry.ts';
 import type {VadStreamFactory} from '../src/media/silero-stream.ts';
 import {PersonalAIOSRuntime,RunAdmission,type NativeClient,type NativeRun} from '../tests/native-source-fixture.ts';
 

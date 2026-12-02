@@ -106,10 +106,9 @@ final class YimiFlowUITests: XCTestCase {
     }
 }
 
-/// Live acceptance on a paired client against its server: no loopback and no fixtures.
-/// Runs only with TEST_RUNNER_YIMI_LIVE_UI=1. It never pays, books, or messages anyone but 依米.
-final class YimiLiveUITests: XCTestCase {
-    private var app: XCUIApplication!
+/// What the live acceptance classes share: one launch against the paired server, failure evidence, and screen readers.
+class YimiLiveCase: XCTestCase {
+    var app: XCUIApplication!
 
     override func setUpWithError() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["YIMI_LIVE_UI"] == "1", "live acceptance only")
@@ -130,21 +129,81 @@ final class YimiLiveUITests: XCTestCase {
         }
     }
 
-    private func shot(_ name: String) {
+    func shot(_ name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
     }
 
-    private func button(_ label: String) -> XCUIElement { app.buttons[label].firstMatch }
+    func button(_ label: String) -> XCUIElement { app.buttons[label].firstMatch }
 
     /// A person sends with the 发送 arrow: Return in the multi-line composer inserts a line break, it does not send.
-    private func send() {
+    func send() {
         XCTAssertTrue(button("发送").waitForExistence(timeout: 5), "send button appears for the draft")
         button("发送").tap()
     }
 
+    func assertHomeWithoutCover(_ step: String) {
+        XCTAssertTrue(button("对话").waitForExistence(timeout: 30), "\(step): home is reachable")
+        sleep(3)
+        XCTAssertFalse(app.staticTexts["解锁，见到依米"].exists, "\(step): no lock cover over home")
+        shot(step)
+    }
+
+    /// Elements on screen whose identifier starts with `prefix`, read from one snapshot so a moving list cannot tear it.
+    private func onScreen(_ prefix: String, type: XCUIElement.ElementType? = nil) -> [XCUIElementSnapshot] {
+        func walk(_ node: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
+            (node.identifier.hasPrefix(prefix) && (type == nil || node.elementType == type) ? [node] : []) + node.children.flatMap(walk)
+        }
+        return (try? app.snapshot()).map(walk) ?? []
+    }
+
+    /// One part of her reply: `key` is the message id (stable while partial turns final).
+    struct ReplyPart { let key: String, text: String, final: Bool }
+
+    func replyParts() -> [ReplyPart] {
+        onScreen("yimi.message.her#", type: .staticText).map { node in
+            let fields = node.identifier.split(separator: "#", omittingEmptySubsequences: false)
+            return ReplyPart(key: String(fields[2]), text: node.label, final: fields.last == "final")
+        }
+    }
+
+    /// Waits until parts that were not on screen in `known` include a final one (and `marker`), lets the person read
+    /// them for a few seconds, then returns every new part.
+    func awaitReply(known: Set<String>, marker: String? = nil, timeout: TimeInterval = 120) -> [ReplyPart] {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let fresh = replyParts().filter { !known.contains($0.key) }
+            if fresh.contains(where: \.final), marker.map({ marker in fresh.contains { $0.text.contains(marker) } }) ?? true {
+                sleep(3)
+                return replyParts().filter { !known.contains($0.key) }
+            }
+            sleep(1)
+        }
+        XCTFail("依米 did not finish a reply\(marker.map { " containing " + $0 } ?? "") within \(Int(timeout)) s")
+        return []
+    }
+
+    /// Call sections in the chat history: identifier to accessibility label (「通话中，…」 while it is live).
+    func callHeaders() -> [String: String] {
+        Dictionary(onScreen("yimi.call.header.").map { ($0.identifier, $0.label) }, uniquingKeysWith: { $1 })
+    }
+
+    /// Dials from the conversation's toolbar. That call cover carries no yimi.call.connection id; its 静音 control is
+    /// disabled while 正在接通 and enabled once the call is live.
+    func dialFromChatAndWaitForLive() {
+        app.navigationBars.buttons["语音通话"].tap()
+        let mute = app.buttons["yimi.call.mute"].firstMatch
+        XCTAssertTrue(mute.waitForExistence(timeout: 15), "the call cover opens over the conversation")
+        let live = expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: mute)
+        XCTAssertEqual(XCTWaiter().wait(for: [live], timeout: 60), .completed, "the call is live: its mute control is enabled")
+    }
+}
+
+/// Live acceptance on a paired client against its server: no loopback and no fixtures.
+/// Runs only with TEST_RUNNER_YIMI_LIVE_UI=1. It never pays, books, or messages anyone but 依米.
+final class YimiLiveUITests: YimiLiveCase {
     private func dialAndWaitForLive() -> String {
         button("语音通话").tap()
         let connection = app.descendants(matching: .any).matching(
@@ -172,29 +231,20 @@ final class YimiLiveUITests: XCTestCase {
     func test13OneDialShowsExactlyOneCall() {
         assertHomeWithoutCover("13-home")
         button("对话").tap()
-        let records = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "yimi.call.record."))
-        let previous = Set(records.allElementsBoundByIndex.map(\.identifier))
-        let id = dialAndWaitForLive()
+        XCTAssertTrue(app.navigationBars.staticTexts["依米"].waitForExistence(timeout: 5), "conversation opens")
+        let previous = Set(callHeaders().keys)
+        dialFromChatAndWaitForLive()
         button("收起通话").tap()
-        let matching = app.buttons.matching(identifier: "yimi.call.record.call-" + id)
-        let record = matching.firstMatch
-        XCTAssertTrue(record.waitForExistence(timeout: 10), "the call has one history record")
-        XCTAssertEqual(matching.count, 1)
-        XCTAssertEqual(record.value as? String, "通话中")
-        let added = Set(records.allElementsBoundByIndex.map(\.identifier)).subtracting(previous)
-        XCTAssertEqual(added, [record.identifier], "one dial creates exactly one call record")
+        let added = expectation(for: NSPredicate { _, _ in !Set(self.callHeaders().keys).subtracting(previous).isEmpty },
+                                evaluatedWith: app)
+        XCTAssertEqual(XCTWaiter().wait(for: [added], timeout: 10), .completed, "the call has a history record")
+        let records = callHeaders().filter { !previous.contains($0.key) }
+        XCTAssertEqual(records.count, 1, "one dial creates exactly one call record")
+        XCTAssertTrue(records.values.first?.hasPrefix("通话中") == true, "the record says the call is live")
         shot("13-one-live-record")
         button("回到语音通话").tap()
-        let same = app.descendants(matching: .any)["yimi.call.connection." + id].firstMatch
-        XCTAssertTrue(same.waitForExistence(timeout: 5), "restoring keeps the same call identity")
+        XCTAssertTrue(app.buttons["yimi.call.mute"].firstMatch.waitForExistence(timeout: 5), "restoring returns to the same live call")
         button("挂断").tap()
-    }
-
-    private func assertHomeWithoutCover(_ step: String) {
-        XCTAssertTrue(button("对话").waitForExistence(timeout: 30), "\(step): home is reachable")
-        sleep(3)
-        XCTAssertFalse(app.staticTexts["解锁，见到依米"].exists, "\(step): no lock cover over home")
-        shot(step)
     }
 
     func test1LaunchShowsHome() {
@@ -489,6 +539,130 @@ final class YimiLiveUITests: XCTestCase {
     }
 }
 
+/// The acceptance run: one launch and one session, in the order the owner uses the app, at a human pace.
+/// Run with TEST_RUNNER_YIMI_LIVE_UI=1 (-only-testing:HealthKitExporterUITests/YimiJourneyUITests). Nobody speaks on the
+/// call, and nothing is paid or sent to anyone but 依米.
+final class YimiJourneyUITests: YimiLiveCase {
+    private var input: XCUIElement { app.descendants(matching: .any)["yimi.input"].firstMatch }
+
+    /// Opens the keyboard if the composer is in hold-to-talk mode, as a person would.
+    private func keyboardInput() -> XCUIElement {
+        if button("切换到键盘").waitForExistence(timeout: 5) { button("切换到键盘").tap() }
+        XCTAssertTrue(input.waitForExistence(timeout: 5), "chat input exists")
+        return input
+    }
+
+    /// Types a question like a person: look at the field, type, check it, send; the message lands in the history.
+    private func ask(_ text: String, marker: String) {
+        keyboardInput().tap()
+        sleep(1)
+        input.typeText(text)
+        sleep(2)
+        send()
+        let mine = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'yimi.message.me#' AND label CONTAINS %@", marker)).firstMatch
+        XCTAssertTrue(mine.waitForExistence(timeout: 10), "the question appears in the history")
+    }
+
+    func testOwnerEverydayUse() {
+        // 1. Open the app.
+        assertHomeWithoutCover("01-home")
+
+        // 2. A first question by keyboard; read the answer.
+        sleep(2)
+        button("对话").tap()
+        XCTAssertTrue(app.navigationBars.staticTexts["依米"].waitForExistence(timeout: 5), "conversation opens")
+        sleep(2)
+        let token = "暗号-" + UUID().uuidString.prefix(6)
+        var known = Set(replyParts().map(\.key))
+        ask("周末想出去走走，帮我推荐一个适合散步的地方，回复里带上这个暗号：" + token, marker: token)
+        shot("02-first-question-sent")
+        let first = awaitReply(known: known, marker: token)
+        XCTAssertFalse(first.isEmpty)
+        shot("02-first-reply-read")
+
+        // 3. A follow-up that needs her last answer.
+        known.formUnion(replyParts().map(\.key))
+        let askedAgain = "后来的问题-" + UUID().uuidString.prefix(6)
+        ask("你刚才说的暗号是什么？再说一遍。还有，那个地方走一圈大概要多久？（\(askedAgain)）", marker: askedAgain)
+        let followUp = awaitReply(known: known, marker: token)
+        XCTAssertFalse(followUp.isEmpty, "她接得上上一轮：回复里有上一轮的暗号")
+        shot("03-follow-up-replied")
+
+        // 4. A long answer; leave for another app while she writes, come back.
+        known.formUnion(replyParts().map(\.key))
+        let longMarker = "长回复-" + UUID().uuidString.prefix(6)
+        ask("请分三段介绍一下杭州西湖，每段大约一百五十字，第一句先说出这个暗号：" + longMarker, marker: longMarker)
+        shot("04-long-question-sent")
+        sleep(2)
+        app.backgroundForYimiTest()
+        sleep(15)
+        app.activate()
+        if !app.navigationBars.staticTexts["依米"].waitForExistence(timeout: 10) {
+            button("对话").tap() // a person reopens the conversation if the app came back on home
+        }
+        shot("04-back-from-other-app")
+        XCTAssertFalse(button("这条请求未确认 · 选择怎么处理").exists, "no decision locks typing")
+        let field = keyboardInput()
+        XCTAssertTrue(field.isHittable, "the input is usable at once")
+        field.tap()
+        field.typeText("好")
+        XCTAssertEqual(field.value as? String, "好", "typing works right after coming back")
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
+        let long = awaitReply(known: known, marker: longMarker)
+        XCTAssertGreaterThan(long.map(\.text).joined().count, 150, "the long answer is complete")
+        XCTAssertEqual(long.last?.final, true, "the answer ends with its final part")
+        let texts = long.map(\.text)
+        XCTAssertEqual(Set(texts).count, texts.count, "no part of the answer appears twice")
+        for (i, a) in texts.enumerated() {
+            for (j, b) in texts.enumerated() where i != j { XCTAssertFalse(a.contains(b), "a part repeated inside another part") }
+        }
+        shot("04-long-reply-complete")
+        sleep(3)
+
+        // 5. A voice call from the conversation: listen in silence for 20 s, hang up, one record.
+        let before = Set(callHeaders().keys)
+        dialFromChatAndWaitForLive()
+        shot("05-call-live")
+        for second in stride(from: 5, through: 20, by: 5) {
+            sleep(5)
+            XCTAssertTrue(app.buttons["yimi.call.mute"].firstMatch.isEnabled, "still live after \(second) s")
+        }
+        shot("05-call-after-20s")
+        button("挂断").tap()
+        XCTAssertFalse(button("挂断").waitForExistence(timeout: 5), "the call cover closes")
+        XCTAssertTrue(app.navigationBars.staticTexts["依米"].waitForExistence(timeout: 5), "back on the conversation")
+        let recorded = expectation(for: NSPredicate { _, _ in
+            self.callHeaders().contains { !before.contains($0.key) && !$0.value.hasPrefix("通话中") }
+        }, evaluatedWith: app)
+        XCTAssertEqual(XCTWaiter().wait(for: [recorded], timeout: 20), .completed, "the call is recorded as ended")
+        sleep(3) // a duplicate record would arrive after the end event
+        XCTAssertEqual(callHeaders().keys.filter { !before.contains($0) }.count, 1, "the call appears once in the history")
+        shot("05-call-recorded")
+
+        // 6. Scroll up a little and back; the newest reply and the input are in reach.
+        let history = app.descendants(matching: .any)["yimi.chat.history"].firstMatch
+        XCTAssertTrue(history.waitForExistence(timeout: 5))
+        let newest = try? XCTUnwrap(replyParts().last?.key)
+        func drag(from: CGFloat, to: CGFloat) {
+            history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from)).press(
+                forDuration: 0.1, thenDragTo: history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to)),
+                withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        drag(from: 0.35, to: 0.75)
+        sleep(2)
+        shot("06-scrolled-up")
+        drag(from: 0.75, to: 0.25)
+        sleep(1)
+        history.swipeUp(velocity: .slow)
+        shot("06-back-at-latest")
+        if let newest {
+            let latest = app.staticTexts.matching(NSPredicate(format: "identifier CONTAINS %@", "#" + newest + "#")).firstMatch
+            XCTAssertTrue(latest.isHittable, "the newest reply is in view again")
+        }
+        XCTAssertTrue(keyboardInput().isHittable, "the input is usable")
+    }
+}
+
 /// Synthetic packets enter the same canonical decoder and timeline used by chat.
 final class YimiActivityUITests: XCTestCase {
     private func shot(_ app: XCUIApplication, name: String) {
@@ -547,7 +721,7 @@ final class YimiActivityUITests: XCTestCase {
         app.launchArguments = ["-ui-testing"]
         app.launchEnvironment["YIMI_ACTIVITY_FIXTURES"] = String(decoding: packets, as: UTF8.self)
         app.launch()
-        let card = app.descendants(matching: .any)["yimi.activity.card"].firstMatch
+        let card = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "yimi.activity.card#")).firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 15))
         let items = try XCTUnwrap((running["card"] as? [String: Any])?["items"] as? [[String: Any]])
         for (index, item) in items.enumerated() {
@@ -565,7 +739,7 @@ final class YimiActivityUITests: XCTestCase {
         let input = app.descendants(matching: .any)["yimi.input"].firstMatch
         input.tap(); input.typeText("完成夹具")
         app.buttons["发送"].firstMatch.tap()
-        let collapsed = app.buttons["yimi.activity.collapsed"].firstMatch
+        let collapsed = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "yimi.activity.collapsed#")).firstMatch
         XCTAssertTrue(collapsed.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["云手机已打开。"].exists)
         XCTAssertFalse(card.exists)
@@ -680,7 +854,7 @@ final class YimiChatRegressionUITests: XCTestCase {
         let old = app.staticTexts["10-18 随身回复"].firstMatch
         let middle = app.staticTexts["历史 1：这是一条完整保留的历史消息，用于验证聊天窗口。"].firstMatch
         let newest = app.staticTexts["最近一条历史"].firstMatch
-        let card = app.descendants(matching: .any)["yimi.activity.card"].firstMatch
+        let card = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "yimi.activity.card#")).firstMatch
         XCTAssertTrue(newest.waitForExistence(timeout: 5))
         XCTAssertTrue(newest.isHittable, "the newest message stays at the visible end of history")
         // With three rows, the orphan and both neighbouring messages fit without scrolling.

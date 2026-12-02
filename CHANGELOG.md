@@ -1,3 +1,17 @@
+# Personal-AI-OS 0.1.7
+
+这一版里，打断依米说话后，已经取消的语音不会接着播。语音线路重连会保留这通电话。实时通话使用 Qwen 语音模型，长回答按顺序分段朗读。通话和语音付款的声纹按所用麦克风判断，没核实的声音只能进入受限通话。
+
+后台任务结束后，依米可以把结果送回聊天。活动卡会按收到的结果更新，送达状态还不明确时会保留提示。定时任务的修改也会区分已排队、已处理和错过执行。手表上的静默任务结束后会正常收尾。
+
+iPhone 和 Mac 上的确认卡会跟随服务端状态。支持 Touch ID 的配对 Mac 可以确认受支持的操作。微信发送会核对收件人，按原文发送的请求会保留原文。骑行和叫车请求在手机确认前会显示等待状态。符合条件的手机任务可以参考已核实成功的操作路径，使用时会核对应用版本和当前页面。
+
+依米可以用高德查地点、路线和天气，用飞猪查出行选项，并把官方预订链接交给你。会议中可以在 iPhone 上确认要用的 Keynote 文件。依米读取指定文稿，按确认过的修改生成审阅副本，原文稿会保留。
+
+模型设置可以按服务商选择配置好的模型和实时语音。升级前请保留时间线备份，并一起更新服务端、iPhone、Mac 和手表。时间线仍使用 v3 格式。
+
+Personal AI OS 0.1.7 makes interruptions stop playback cleanly: queued speech from a cancelled answer is dropped, a voice-line reconnect keeps the call, and long answers are read in order. Realtime calls use Qwen's voice model. Call and voice-payment identity is judged per microphone, and unverified speech stays in a restricted call. Background tasks can report their results back to the chat after the first reply ends, activity cards follow the received outcome, and scheduled-task changes show whether they were queued, processed or missed. Confirmation cards on iPhone and Mac follow the server state, and a paired Mac with Touch ID can confirm supported actions. WeChat sends check the recipient and keep verbatim text. Amap answers place, route and weather questions; FlyAI finds travel options and hands over official booking links. In meetings you can pick the Keynote file on the iPhone, and approved text edits produce a review copy while the original stays untouched. Before upgrading, keep a timeline backup and update the server, iPhone, Mac and Watch together; the timeline format stays at v3.
+
 # Personal-AI-OS 0.1.6
 
 让每个人都有自己的依米：一个私人助理，住在自己掌控的服务器上，用自己选的模型，在手机、手表、眼镜和 Mac 之间跟着使用者走。这一版把通话记录放回了聊天，手表绑定改为跟着 iPhone 配对走，手机和 Mac 上能改的模型设置也更多了；任务结果、失败回报和归档存储也一并做了整理。升级时需要协调 iPhone、Mac 和手表客户端一起更新，并保留升级前的备份。

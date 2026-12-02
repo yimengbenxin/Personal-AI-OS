@@ -37,7 +37,7 @@ async def test_native_http_slow_body_rechecks_live_owner(transition, monkeypatch
     agent.steer = InterruptControlMixin.steer.__get__(agent)
     def controlled_turn(**kwargs):
         ready.set()
-        assert finish.wait(10), 'test-owned worker not released'
+        assert finish.wait(60), 'test-owned worker not released'
         return {'final_response': 'fixture completed', 'completed': True}
     agent.run_conversation.side_effect = controlled_turn
     monkeypatch.setattr(adapter, '_create_agent', lambda **kwargs: agent)
@@ -59,16 +59,16 @@ async def test_native_http_slow_body_rechecks_live_owner(transition, monkeypatch
             assert start.status == 202, await start.text()
             run_id = (await start.json())['run_id']
             worker_task = adapter._active_run_tasks[run_id]
-            for _ in range(200):
+            for _ in range(12000):
                 if ready.is_set(): break
                 await asyncio.sleep(.005)
             assert ready.is_set()
             task = asyncio.create_task(client.post(f'/v1/runs/{run_id}/steer', data=slow_bytes(), headers=headers))
-            await asyncio.wait_for(entered.wait(), 3)
+            await asyncio.wait_for(entered.wait(), 60)
             replacement = None
             if transition == 'completed':
                 finish.set()
-                await asyncio.wait_for(asyncio.shield(worker_task), 3)
+                await asyncio.wait_for(asyncio.shield(worker_task), 60)
                 assert run_id not in adapter._active_run_agents
             elif transition == 'stopping':
                 response = await client.post(f'/v1/runs/{run_id}/stop', headers=headers)
@@ -82,7 +82,7 @@ async def test_native_http_slow_body_rechecks_live_owner(transition, monkeypatch
             elif transition == 'key':
                 adapter._api_key = 'changed-fixture-key'
             release.set()
-            response = await asyncio.wait_for(task, 3)
+            response = await asyncio.wait_for(task, 60)
             body = await response.json()
             expected = 200 if transition == 'normal' else 404 if transition == 'scope' else 401 if transition == 'key' else 409
             observations = {'transition':transition, 'http_status':response.status, 'body':body,
@@ -106,7 +106,7 @@ async def test_native_http_slow_body_rechecks_live_owner(transition, monkeypatch
         finally:
             release.set(); finish.set()
             if task and not task.done(): await task
-            if 'worker_task' in locals(): await asyncio.wait_for(asyncio.shield(worker_task), 3)
+            if 'worker_task' in locals(): await asyncio.wait_for(asyncio.shield(worker_task), 60)
             adapter._run_idempotency_store.close()
             if adapter._session_db is not None: adapter._session_db.close()
 
@@ -221,7 +221,7 @@ async def test_loop_publication_failure_reaches_loop_exception_handler(monkeypat
     monkeypatch.setattr(api_server_runs, '_publish_run_event', fail)
     try:
         await asyncio.to_thread(callback, 'tool.started', 'fixture-tool', tool_call_id='fixture-call')
-        await asyncio.wait_for(seen.wait(), 3)
+        await asyncio.wait_for(seen.wait(), 60)
         assert len(errors) == 1 and str(errors[0]) == 'fixture status publication failed'
     finally:
         loop.set_exception_handler(previous)

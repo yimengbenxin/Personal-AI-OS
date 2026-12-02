@@ -34,14 +34,15 @@ if args.bootstrap:
         key = args.secrets_dir / role_file(role)
         if not os.environ.get(f'PAIOS_{role}_API_KEY', '').strip() and not (key.is_file() and key.read_text().strip()):
             parser.error(f'PAIOS_{role}_API_KEY is required (or provide a nonempty {key.name})')
-def directory(path):
+def directory(path, uid=None, gid=-1):
     if not path.exists():
         path.mkdir(parents=True, mode=0o700)
-        if args.uid is not None:
-            os.chown(path, args.uid, path.stat().st_gid)
-directory(args.secrets_dir)
+        if uid is not None:
+            os.chown(path, uid, gid)
+directory(args.secrets_dir, args.uid)
 owner = args.secrets_dir.stat()
 owner_uid = args.uid if args.uid is not None else owner.st_uid
+directory(Path(f'{args.secrets_dir}-capability'), owner_uid, owner.st_gid)
 def credential(name):
     value = (args.secrets_dir / name).read_text().strip()
     if not re.fullmatch(r'[A-Za-z0-9_+./=:-]+', value):
@@ -66,7 +67,7 @@ def missing(name, content):
     os.chmod(path, 0o600)
 # Host-local credentials have one authority. Existing files retain their bytes.
 for name in ('postgres.password', 'proxy-attestation', 'livekit-api-key', 'livekit-api-secret',
-             'hermes-api.key', 'hermes-internal.key', 'frp-token', 'e2ee-root-key', 'model-settings-service.key'):
+             'hermes-api.key', 'hermes-internal.key', 'e2ee-root-key', 'model-settings-service.key') + (() if args.staging else ('frp-token',)):
     missing(name, secrets.token_urlsafe(32))
 master = args.secrets_dir / 'model-settings-master.key'
 if not master.exists():
@@ -89,7 +90,7 @@ if args.bootstrap:
             missing(role_file(role), value + '\n' if value else '')
 if args.tls_dir:
     tls = args.tls_dir
-    directory(tls)
+    directory(tls, args.uid)
     cert, key = tls / 'fullchain.pem', tls / 'privkey.pem'
     if cert.exists() != key.exists():
         parser.error('--tls-dir must contain both fullchain.pem and privkey.pem, or neither')
@@ -140,13 +141,13 @@ if turn_enabled == 'false':
 protected('livekit.yaml', json.dumps(config, indent=2) + '\n')
 # Empty optional files satisfy Compose binds without enabling a provider.
 # An empty bark-device leaves the offline push unprovisioned, as on the Mac.
-optional = ['tavily.key'] + ([] if args.staging else ['agentbay.key', 'agentbay.adbkey', 'agentbay.adbkey.pub', 'bark-device', 'vidu.key'])
-optional += ['deepseek.key', 'siliconflow.key', 'opencode.key', 'dashscope.key', 'amap.key', 'bark-key',
+optional = ['tavily.key'] + ([] if args.staging else ['agentbay.key', 'agentbay.adbkey', 'agentbay.adbkey.pub', 'bark-device', 'bark-key', 'vidu.key'])
+optional += ['deepseek.key', 'siliconflow.key', 'opencode.key', 'dashscope.key', 'amap.key',
              'cold-webdav.password', 'owner-mac-relay.json']
 for name in optional:
     missing(name, '')
 if args.bootstrap:
-    directory(args.secrets_dir / 'owner-mac')
+    directory(args.secrets_dir / 'owner-mac', args.uid)
 if not args.staging and os.environ.get('PAIOS_PHONE_PROVIDER', 'agentbay') == 'agentbay' and (args.secrets_dir / 'agentbay.key').read_text().strip():
     for name in ('agentbay.adbkey', 'agentbay.adbkey.pub'):
         if not (args.secrets_dir / name).read_text().strip():

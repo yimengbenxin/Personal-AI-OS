@@ -32,15 +32,14 @@ def test_delivery_failure_selfcheck_reads_the_recorded_cause_not_log_channel(pro
         context=content + '\nSource failure observation:\n' + json.dumps(app, ensure_ascii=False))
     assert app['error_code'] in child and app['stage'] in child and app['reason'] in child
     assert app['evidence_ref']['job_id'] in child
-    assert 'request_context_complete 不为 true' in child
-    assert '禁止任何复跑' in child
-    assert 'execution、delivery、task_retry_allowed' in child
+    assert '遵守主人明确的取消或不复跑要求' in child
+    assert '不重复产生效果' in child
+    assert 'capability_receipt（原任务结果）和 delivery' in child
     assert '只报告记录支持的事实' in child
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
     assert '只报告记录支持的事实' in main
     assert '活动自检接收其结果，不开启独立主人汇报' in main
-    assert '进入本轮的 errand_result 都须用 text/voice 汇报' in main
-    assert 'ERRAND_REPORT_REQUIRED' in main
+    assert '这件事的结果主人还没听过就用 text/voice 汇报一次' in main
 
 
 
@@ -58,7 +57,6 @@ def test_recovery_tools_are_registered_native_contracts(profile):
 def test_selfcheck_product_lesson_is_candidate_and_repair_rejects_child(profile, monkeypatch):
     from tools.skills_tool import skill_view
     from integrations.hermes.personal_aios import workshop
-    from hermes_cli import config
     result = json.loads(read_skill('personal_aios:failure-selfcheck'))
     assert result['success'], result
     original = result['content']
@@ -78,7 +76,7 @@ def test_selfcheck_product_lesson_is_candidate_and_repair_rejects_child(profile,
     monkeypatch.setattr(yimi_gateway, 'current_call', lambda call=None: dict(ids))
     provider = SimpleNamespace(_gateway_request=lambda path, body, **kwargs:
         calls.append((path, body)) or dict(current))
-    monkeypatch.setattr(config, 'load_config', lambda: {'personal_aios': {'builder_url': 'https://builder.invalid'}})
+    monkeypatch.setenv('PAIOS_BUILDER_URL', 'https://builder.invalid')
     monkeypatch.setattr(workshop, 'builder_request', lambda path, body, service, **kwargs:
         builds.append((path, body)) or {'status': 'queued'})
     workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, handler:

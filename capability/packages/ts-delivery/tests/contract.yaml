@@ -79,6 +79,42 @@
       "expected": {
         "state": "succeeded"
       }
+    },
+    {
+      "id": "registry_result",
+      "tool": "paios_capability_registry",
+      "args": {
+        "action": "publish",
+        "candidate_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "raw": {
+        "status": "succeeded",
+        "data": {
+          "success": true,
+          "changed": true,
+          "version": {
+            "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      },
+      "expected": {
+        "state": "succeeded"
+      }
+    },
+    {
+      "id": "registry_refused",
+      "tool": "paios_capability_registry",
+      "args": {
+        "action": "find",
+        "query": "sample"
+      },
+      "raw": {
+        "status": "rejected",
+        "error_code": "CAPABILITY_SCOPE_DENIED"
+      },
+      "expected": {
+        "state": "failed"
+      }
     }
   ]
 }

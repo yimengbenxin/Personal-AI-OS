@@ -24,7 +24,7 @@ def no_unmapped_history(stores):
     # a populated complete-cold mapping is not available in the shipped product.
     roots, planned, _, _, _ = rows(stores.settings, hashes=False)
     for row in planned:
-        if row['action'] in ('clear', 'voiceprint', 'override', 'payment'):
+        if row['action'] in ('clear', 'voiceprint', 'payment'):
             walk.remove(Path(roots[row['root']]) / row['path'], keep_root=row['path'] == '.')
 
 

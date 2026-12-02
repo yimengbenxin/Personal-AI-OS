@@ -3,27 +3,52 @@ import asyncio
 import importlib.util
 import json
 import os
+import select
+import signal
 import socket
 import subprocess
 import sys
 from pathlib import Path
-import signal
 
 import pytest
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('recovers', [False, True])
+@pytest.mark.parametrize('recovers', [False, True, pytest.param(
+    'timeout', marks=pytest.mark.skipif(sys.platform != 'linux', reason='Linux namespace cleanup'))])
 async def test_real_failed_mcp_does_not_publish_running(tmp_path, monkeypatch, recovers):
     # MCP cache is process-global; keep the real transport failure out of the suite process.
     if os.environ.get('PAIOS_MCP_READINESS_CHILD') != '1':
         environment = {**os.environ, 'PAIOS_MCP_READINESS_CHILD': '1'}
-        result = subprocess.run([sys.executable, '-m', 'pytest',
-                                 str(Path(__file__).resolve()) + '::test_real_failed_mcp_does_not_publish_running[' + str(recovers) + ']',
-                                 '-q', '-s', '--tb=short'], env=environment,
-                                capture_output=True, text=True, timeout=90)
-        assert result.returncode == 0, result.stdout + result.stderr
+        command = [sys.executable, '-m', 'pytest',
+                   str(Path(__file__).resolve()) + '::test_real_failed_mcp_does_not_publish_running[' + str(recovers) + ']',
+                   '-q', '-s', '--tb=short']
+        if sys.platform == 'linux':
+            command = ['unshare', '--user', '--map-root-user', '--mount', '--pid', '--fork',
+                       '--kill-child', '--mount-proc', *command]
+        process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, start_new_session=True)
+        try:
+            if recovers == 'timeout':
+                assert select.select([process.stdout], [], [], 60)[0]
+                assert process.stdout.readline().strip() == 'namespace fixture ready'
+            try:
+                stdout, stderr = process.communicate(timeout=1 if recovers == 'timeout' else 90)
+            except subprocess.TimeoutExpired:
+                if recovers != 'timeout':
+                    raise
+            else:
+                assert recovers != 'timeout'
+                assert process.returncode == 0, stdout + stderr
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=10)
         return
+    if recovers == 'timeout':
+        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
+        print('namespace fixture ready', flush=True)
+        await asyncio.sleep(120)
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_SAFE_MODE', 'false')
     fixture = 'r2_actual_failed_stdio'
@@ -33,7 +58,8 @@ async def test_real_failed_mcp_does_not_publish_running(tmp_path, monkeypatch, r
     server_config = ({'url': f'http://127.0.0.1:{port}/mcp', 'timeout': 2, 'connect_timeout': 0.2, 'lazy': False}
                      if recovers else {'command': '/usr/bin/false', 'args': [], 'timeout': 2, 'lazy': False})
     server_config['tools'] = {'resources': False, 'prompts': False}
-    (tmp_path / 'config.yaml').write_text(json.dumps({'mcp_servers': {fixture: server_config}}))
+    (tmp_path / 'config.yaml').write_text(json.dumps({'memory': {'provider': 'personal_aios/memory'},
+                                                     'mcp_servers': {fixture: server_config}}))
     from gateway import config, status, run
     # Restore this process-global owner after the real runner lifecycle completes.
     monkeypatch.setattr(run, '_gateway_runner_ref', run._gateway_runner_ref)
@@ -51,6 +77,8 @@ async def test_real_failed_mcp_does_not_publish_running(tmp_path, monkeypatch, r
     # Only peripheral API/provider/scheduler plumbing is replaced. Discovery, stdio
     # process, config load, MCP failure cache and runtime status are all original.
     monkeypatch.setattr(plugins, 'discover_plugins', lambda: None)
+    monkeypatch.setattr(plugins.PluginManager, 'list_plugins', lambda self: [
+        {'name': 'personal_aios', 'enabled': True, 'error': None}])
     monkeypatch.setattr(memory, 'load_memory_provider', lambda name: object())
     monkeypatch.setattr(hermes_logging, 'setup_logging', lambda **kwargs: None)
     repo = Path(__file__).parents[2]
@@ -126,9 +154,12 @@ async def test_real_failed_mcp_does_not_publish_running(tmp_path, monkeypatch, r
                         facts['fixture_server_failure'] = (tmp_path / 'fixture-server.log').read_text()
                         break
                     if mcp_readiness() == 'ok':
-                        facts['recovered_mcp'] = [{key: row.get(key) for key in ('name', 'status', 'connected', 'tools')}
-                                                  for row in mcp_tool_discovery.get_mcp_status()]
-                        break
+                        rows = [{key: row.get(key) for key in ('name', 'status', 'connected', 'tools')}
+                                for row in mcp_tool_discovery.get_mcp_status()]
+                        if any(row['name'] == fixture and row['status'] == 'connected' and row['connected'] and row['tools'] == 1
+                               for row in rows):
+                            facts['recovered_mcp'] = rows
+                            break
                     await asyncio.sleep(1)
                 facts['ready_mcp_state'] = mcp_readiness()
                 callback(*args)

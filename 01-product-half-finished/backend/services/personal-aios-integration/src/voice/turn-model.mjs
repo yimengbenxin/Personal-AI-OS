@@ -3,30 +3,19 @@ import {isAbsolute} from 'node:path';
 import {Worker,isMainThread,parentPort,workerData} from 'node:worker_threads';
 import {verifyModelFile} from '../voiceprint/engine.ts';
 
-export const THINKING_MAX_BYTES=96000; // at most 2 s of 24 kHz mono PCM16
-
 export function parseCallTurnConfiguration(value) {
   const c=value;
   const pinned=f=>f&&typeof f.path==='string'&&isAbsolute(f.path)&&/^[a-f0-9]{64}$/u.test(f.sha256);
-  check(c&&typeof c==='object'&&!Array.isArray(c)&&Object.keys(c).every(k=>['enabled','model','thinking_sound','threshold',
-    'max_wait_ms','thinking_reply_ms'].includes(k))&&typeof c.enabled==='boolean'&&pinned(c.model)&&
-    Object.keys(c.model).sort().join(',')==='path,sha256'&&pinned(c.thinking_sound)&&
-    Object.keys(c.thinking_sound).sort().join(',')==='model,path,sha256,voice'&&
+  check(c&&typeof c==='object'&&!Array.isArray(c)&&Object.keys(c).every(k=>['enabled','model','threshold',
+    'max_wait_ms','thinking_reply_ms','interrupt_min_speech_ms'].includes(k))&&typeof c.enabled==='boolean'&&pinned(c.model)&&
+    Object.keys(c.model).sort().join(',')==='path,sha256'&&
     (c.threshold===undefined||Number.isFinite(c.threshold)&&c.threshold>0&&c.threshold<1)&&
+    (c.interrupt_min_speech_ms===undefined||Number.isSafeInteger(c.interrupt_min_speech_ms)&&c.interrupt_min_speech_ms>=200&&c.interrupt_min_speech_ms<=2000)&&
     ['max_wait_ms','thinking_reply_ms'].every(k=>c[k]===undefined||
       Number.isSafeInteger(c[k])&&Number(c[k])>=100&&Number(c[k])<=2000),
     'CALL_TURN_CONFIGURATION_INVALID');
   return c;
 }
-
-/**
- * The one owner of the sound binding: the thinking sound is rendered for one call model and voice, so a call on any
- * other choice runs without it. Changing the call voice is never refused for this; switching back restores the sound.
- */
-export function callThinkingSoundFits(config,model,voice) {
-  return config?.enabled===true&&config.thinking_sound.model===model&&config.thinking_sound.voice===voice;
-}
-export const CALL_THINKING_SOUND_OFF_TEXT='新的通话声音还没有思考提示音，通话里暂时不放；换回原来的声音会恢复。';
 
 /** Fixed Whisper frontend: Slaney 80-mel, periodic Hann, centered reflect STFT.
  * Matches the Apache-2.0 Hugging Face Whisper frontend; Smart Turn is BSD-2-Clause.

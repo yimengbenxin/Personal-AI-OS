@@ -137,6 +137,10 @@ class CheckpointConfig:
     cancel_steps: int = 15
     cancel_timeout_s: float = 180
 
+    @property
+    def phase_budget_s(self):
+        return self.card_ttl_s * (1 + self.max_recards) + self.phase_extra_s
+
     @classmethod
     def from_env(cls):
         defaults = cls()
@@ -331,7 +335,7 @@ class PaymentCheckpoint:
 
     async def run(self, intent_id, job_id, app):
         try:
-            budget = self.config.card_ttl_s * (1 + self.config.max_recards) + self.config.phase_extra_s
+            budget = self.config.phase_budget_s
             self.phase_end = time.monotonic() + budget
             async with asyncio.timeout(budget):
                 return await self._run(intent_id, job_id, app)
@@ -497,7 +501,7 @@ class PaymentCheckpoint:
                     result = await self._result("paid", signs=signs)
                     if result.get("state") != "paid":
                         return await self._unknown()
-                    label = {"card": "点卡片", "voice": "声纹", "auto": "免密"}.get(method)
+                    label = {"card": "点卡片", "voice": "声纹", "auto": "免密", "auto_switch": "后台自动批准"}.get(method)
                     amount = f"{binding.amount_fen / 100:.2f}".rstrip("0").rstrip(".")
                     return self._answer(True, f"【已付款】¥{amount} {binding.payee or ''}"
                                         + (f"；{label}" if label else ""))

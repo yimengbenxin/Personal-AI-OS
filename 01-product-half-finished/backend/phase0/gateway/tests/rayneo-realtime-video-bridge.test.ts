@@ -1,3 +1,4 @@
+import {waitForCondition as waitUntil} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -92,13 +93,6 @@ function cameraPublication(track: RemoteTrack): RemoteTrackPublication {
   } as unknown as RemoteTrackPublication;
 }
 
-async function waitUntil(predicate: () => boolean): Promise<void> {
-  for (let index = 0; index < 100; index += 1) {
-    if (predicate()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  assert.fail('bounded video bridge wait expired');
-}
 
 test('video bridge publishes official camera source, observes only bound camera frames, and stops cleanly', async () => {
   const room = new FakeRoom();

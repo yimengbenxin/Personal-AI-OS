@@ -11,8 +11,8 @@ import {readBody} from '../../http-body.ts';
 import type {PersonalAIOSRuntime, ToolCall} from '../../runtime.ts';
 import type {ToolSchema} from '../../tool-contracts.ts';
 import {to_mcp_result} from '../../../../../../../capability/sdk/ts/receipt.ts';
-import {withMedia} from '../../../../../../../capability/sdk/ts/mcp-media.ts';
-import {failure, type ResultAdapter, type ResultInput, type ToolPolicy} from '../../../../../../../capability/packages/ts-host/result.ts';
+import {withMedia} from '../../../../../../../capability/sdk/ts/receipt.ts';
+import {failure, result as makeResult, type ResultAdapter, type ResultInput, type ToolPolicy} from '../../../../../../../capability/packages/ts-host/result.ts';
 
 /** Supplied by the enabled-package authority; the host does not keep another registry or decide policy. */
 export interface TSHostTool extends ToolPolicy {package: string; server: string; name: string;principal_id?:string}
@@ -24,14 +24,17 @@ export async function prepareTSCall(policy:{package:string;name:string},args:Rec
   return module.prepareCall?.(policy.name,args)??{args,business:args};
 }
 const context = {type: 'object', properties: {run_id: {type: 'string', minLength: 1},
-  session_id: {type: 'string', minLength: 1}, tool_call_id: {type: 'string', minLength: 1}},
+  session_id: {type: 'string', minLength: 1}, tool_call_id: {type: 'string', minLength: 1},
+  principal_id:{type:'string'},profile:{type:'string'},child_id:{type:['string','null']},task_id:{type:['string','null']},
+  tool_name:{type:['string','null']},lineage:{type:'array',items:{type:'string'}},source_lineage:{type:'array',items:{type:'object'}},
+  hook_call:{type:'object'},native_call:{type:'object'}},
   required: ['run_id', 'session_id', 'tool_call_id'], additionalProperties: false};
 
 /** HTTP MCP framing only; runtime.tool owns admission and all business effects. */
 export function createTSMcpHost(runtime: Runtime, catalog: CapabilityToolCatalog, maximum: number) {
   const active = new Set<Server>();
   const adapters = new Map<string, Promise<{mapResult: ResultAdapter}>>();
-  const ajv = new AjvModule.default({strict: false, validateFormats: false});
+  const ajv = new AjvModule.default({strict: false, validateFormats: false, allErrors: true});
   function selected() {
     return [...catalog().values()].filter(tool => tool.server === 'platform_ts'&&!tool.principal_id);
   }
@@ -69,7 +72,21 @@ export function createTSMcpHost(runtime: Runtime, catalog: CapabilityToolCatalog
     const input: ResultInput = {name, args: prepared.args, policy, result: null, now: new Date().toISOString()};
     try {
       check(ajv.compile(context)(_context), 'TOOL_CONTEXT_REQUIRED', 403);
-      check(ajv.compile(schema.parameters)(business), 'CAPABILITY_TOOL_ARGUMENT_INVALID');
+      const validate=ajv.compile(schema.parameters);
+      if(!validate(business)){
+        const branches=(schema.parameters.oneOf??[]) as {required?:string[]}[];
+        const scores=branches.map(branch=>(branch.required??[]).filter(key=>Object.hasOwn(business,key)).length);
+        const best=Math.max(0,...scores), selected=best>0&&scores.filter(score=>score===best).length===1?scores.indexOf(best):-1;
+        const relevant=validate.errors!.filter(error=>{
+          const branch=/^#\/oneOf\/(\d+)\//u.exec(error.schemaPath);
+          return (selected<0||!branch||Number(branch[1])===selected)&&error.keyword!=='oneOf';
+        });
+        const errors=(relevant.length?relevant:validate.errors!).map(error=>({path:[...error.instancePath.split('/').slice(1),
+          ...(error.keyword==='required'?[error.params.missingProperty]:error.keyword==='additionalProperties'?[error.params.additionalProperty]:[])]
+          .join('.')||'$',reason:error.message??error.keyword}));
+        input.result={status:'rejected',error_code:'CAPABILITY_TOOL_ARGUMENT_INVALID',field_errors:errors};
+        return to_mcp_result(makeResult(input,'failed',{reason:'CAPABILITY_TOOL_ARGUMENT_INVALID',next:{retry:'allowed'}}),JSON.stringify(input.result));
+      }
       if (!adapters.has(policy.package)) adapters.set(policy.package, import(new URL(
         `../../../../../../../capability/packages/${policy.package}/server/index.ts`, import.meta.url).href));
       const adapter = await adapters.get(policy.package)!;
@@ -87,8 +104,10 @@ export function createTSMcpHost(runtime: Runtime, catalog: CapabilityToolCatalog
   async function handle(request: IncomingMessage, response: ServerResponse) {
     check(request.method === 'POST', 'METHOD_NOT_ALLOWED', 405);
     check(selected().length > 0, 'CAPABILITY_PACKAGE_DISABLED', 404);
-    const body = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(await readBody(request, maximum)));
+    const wire=await readBody(request,Math.max(maximum,4<<20));
+    const body = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(wire));
     check(!Array.isArray(body), 'MCP_BATCH_UNSUPPORTED');
+    check(wire.length<=maximum||body.method==='tools/call'&&body.params?.name==='paios_capability_registry','REQUEST_TOO_LARGE',413);
     const server = new Server({name: 'yimi-platform-ts', version: '1.0.0'}, {capabilities: {tools: {}}});
     const transport = new WebStandardStreamableHTTPServerTransport({enableJsonResponse: true});
     server.setRequestHandler(ListToolsRequestSchema, async () => ({tools: schemas().map(wireSchema)}));

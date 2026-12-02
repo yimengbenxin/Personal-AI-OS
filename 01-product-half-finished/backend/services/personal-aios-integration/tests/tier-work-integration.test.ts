@@ -9,25 +9,87 @@ import {PosixStorage} from '../src/storage.ts';
 import {sha256} from '../src/contracts.ts';
 import {TEST_HANG_TIMEOUT_MS} from './native-run-stream-fixture.ts';
 
+test('batched records keep tier intent durable without a row per projection',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'tier-source-batch-'));
+  let db!:DatabaseSync,layout!:L5Layout;
+  const open=()=>{db=new DatabaseSync(join(root,'session-records.sqlite'));db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+    layout=new L5Layout(root,{database:async()=>db});};
+  const close=async()=>{await layout.close();db.close();};open();
+  t.after(async()=>{await close();await rm(root,{recursive:true,force:true});});
+  const first=Buffer.from('establish record storage');await layout.put('manifests',[{key:sha256(first),bytes:first}]);await layout.durable();
+  const changes=db.prepare('SELECT total_changes() AS n');
+  const records=Array.from({length:3},(_,n)=>{const bytes=Buffer.from(`batch record ${n}`);return {key:sha256(bytes),bytes};});
+  const before=Number(changes.get()!.n);await layout.put('manifests',records);await layout.durable();
+  assert.ok(Number(changes.get()!.n)-before<=records.length*2+1,'one batch must add at most one intent row');
+  const original=Buffer.from('repeated original'),originalKey=sha256(original);
+  await layout.appendObjects([{key:originalKey,bytes:original}]);await layout.durable();
+  const beforeTouches=Number(changes.get()!.n);
+  for(let n=0;n<5;n++)await layout.appendObjects([{key:originalKey,bytes:original}]);
+  await layout.durable();assert.equal(Number(changes.get()!.n)-beforeTouches,5,'touching an unprojected original writes only its source row');
+  const objectPage=await layout.tierWorkPage('objects','records',1,Date.now()+1000);
+  await layout.commitTierWorkPage(objectPage,objectPage.entries.map(item=>({item,readyAt:Date.now()+100000})));
+  const beforeQueuedTouches=Number(changes.get()!.n);
+  for(let n=0;n<5;n++)await layout.appendObjects([{key:originalKey,bytes:original}]);
+  await layout.durable();assert.equal(Number(changes.get()!.n)-beforeQueuedTouches,6,'repeated touches share one pending projection');
+  await close();open();
+  const whole=await layout.tierWorkPage('manifests','records',3,Date.now()+1000);
+  const partial=await layout.tierWorkPage('manifests','records',1,Date.now()+1000);
+  assert.deepEqual(partial.entries,whole.entries.slice(0,1));
+  await layout.commitTierWorkPage(partial,partial.entries.map(item=>({item,readyAt:null})));
+  await close();open();
+  const seen=new Set<string>(partial.entries.map(item=>item.key));
+  for(let run=0;run<5;run++){
+    const page=await layout.tierWorkPage('manifests','records',1,Date.now()+1000);
+    for(const item of page.entries){assert.equal(seen.has(item.key),false);seen.add(item.key);}
+    await layout.commitTierWorkPage(page,page.entries.map(item=>({item,readyAt:null})));
+    await close();open();
+  }
+  assert.deepEqual(seen,new Set([sha256(first),...records.map(record=>record.key)]));
+});
+
+test('an original touched before projection retains its latest age across restart',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'tier-source-touch-')),now=Date.now();
+  t.mock.timers.enable({apis:['Date'],now});
+  let storage=new PosixStorage(root,{layout:'records',min_free_bytes:1,min_free_inodes:1});
+  t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
+  const bytes=Buffer.from('touched before tier projection'),key=sha256(bytes),alias='f'.repeat(64);
+  await storage.publish('objects',key,bytes);await storage.publishAliased('objects',key,alias,bytes);
+  const initial=await storage.tierWorkPage('objects','records',1,now);
+  await storage.commitTierWorkPage(initial,initial.entries.map(item=>({item,readyAt:now+100000})));
+  t.mock.timers.setTime(now+1000);await storage.publish('objects',key,bytes);
+  t.mock.timers.setTime(now+2000);await storage.publish('objects',key,bytes);
+  await storage.close();storage=new PosixStorage(root,{layout:'records',min_free_bytes:1,min_free_inodes:1});
+  assert.deepEqual((await storage.tierWorkPage('objects','records',1,now+1500)).entries,[]);
+  const seen=new Set<string>();for(let tick=0;tick<2;tick++){
+    const page=await storage.tierWorkPage('objects','records',1,now+2000);
+    for(const item of page.entries)seen.add(item.key);
+    await storage.commitTierWorkPage(page,page.entries.map(item=>({item,readyAt:null})));
+  }
+  assert.deepEqual(seen,new Set([key,alias]));
+});
+
 for(const mode of ['files','records'] as const)test(`storage ${mode} work resumes with CAS outcomes and durable scope frontier`,async t=>{
   const root=await mkdtemp(join(tmpdir(),'tier-work-storage-'));
   let storage=new PosixStorage(root,{layout:mode,min_free_bytes:1,min_free_inodes:1});
   t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
   const bytes=Buffer.from('initial'),key=sha256(bytes);await storage.publish('manifests',key,bytes);
+  await storage.close();storage=new PosixStorage(root,{layout:mode,min_free_bytes:1,min_free_inodes:1});
   const page=await storage.tierWorkPage('manifests',mode,1,Date.now()+1000);assert.equal(page.entries.length,1);
   await storage.close();storage=new PosixStorage(root,{layout:mode,min_free_bytes:1,min_free_inodes:1});
   assert.deepEqual((await storage.tierWorkPage('manifests',mode,1,Date.now()+1000)).entries,page.entries);
   await storage.replace('manifests',key,Buffer.from('changed'));
+  await storage.close();storage=new PosixStorage(root,{layout:mode,min_free_bytes:1,min_free_inodes:1});
   const next=TIER_SCOPES[3]!;await storage.commitTierWorkPage(page,[{item:page.entries[0]!,readyAt:null}],next);
   const newer=await storage.tierWorkPage('manifests',mode,1,Date.now()+1000);assert.equal(newer.entries.length,1);
   assert.ok(newer.entries[0]!.version>page.entries[0]!.version);
-  await storage.commitTierWorkPage(newer,[{item:newer.entries[0]!,readyAt:Date.now()+100000}]);
+  const readyAt=Date.now()+100000;
+  await storage.commitTierWorkPage(newer,[{item:newer.entries[0]!,readyAt}]);
   await storage.close();storage=new PosixStorage(root,{layout:mode,min_free_bytes:1,min_free_inodes:1});
   assert.equal(await storage.tierWalkStart(),3);
-  assert.deepEqual((await storage.tierWorkPage('manifests',mode,2,Date.now()+1000)).entries,[]);
-  const due=await storage.tierWorkPage('manifests',mode,2,Date.now()+200000);assert.equal(due.entries.length,1);
+  assert.deepEqual((await storage.tierWorkPage('manifests',mode,2,readyAt-1)).entries,[]);
+  const due=await storage.tierWorkPage('manifests',mode,2,readyAt);assert.equal(due.entries.length,1);
   await storage.commitTierWorkPage(due,[{item:due.entries[0]!,readyAt:null}]);
-  assert.deepEqual((await storage.tierWorkPage('manifests',mode,2,Date.now()+200000)).entries,[]);
+  assert.deepEqual((await storage.tierWorkPage('manifests',mode,2,readyAt)).entries,[]);
 });
 test('bare L5 installs final triggers when final source appears later on the shared connection',async t=>{
   const root=await mkdtemp(join(tmpdir(),'tier-work-l5-')),db=new DatabaseSync(join(root,'session-records.sqlite'));

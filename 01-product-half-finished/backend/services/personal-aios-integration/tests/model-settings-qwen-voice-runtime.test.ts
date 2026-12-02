@@ -3,6 +3,7 @@ import test from 'node:test';
 import {mkdtempSync, mkdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createHash} from 'node:crypto';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import {loadModelSettingsImport} from '../src/model-settings-import.ts';
 import {provisionCentralResources, type CentralProvisionConfiguration} from '../src/main.ts';
@@ -13,19 +14,19 @@ import type {QwenVoiceConfiguration, QwenTtsSocket} from '../src/voice/qwen-reso
 const actor={principal_id:'owner',device_id:'voice-runtime-fixture'};
 const protocol=(version:number)=>[
   {id:'voice.frontend',provider_ref:`front-v${version}`,model_id:'qwen3.8-omni-flash-realtime',
-    parameters:{voice:version===1?'Tina':'Kiki',extra_body:{dialect:'nested-audio',transcription_model:`front-asr-v${version}`}}},
+    parameters:{voice:version===1?'Tina':'Kiki'}},
   {id:'call.qwen',provider_ref:`call-v${version}`,model_id:'qwen3.8-omni-flash-realtime',
-    parameters:{voice:version===1?'longanlingxin':'Cherry',extra_body:{dialect:'flat-smart-turn',transcription_model:`call-asr-v${version}`}}},
+    parameters:{voice:version===1?'longanlingxin':'Cherry'}},
   {id:'reply.tts',provider_ref:`tts-v${version}`,model_id:'qwen-audio-3.0-tts-plus',
     parameters:{voice:version===1?'longanlingxin':'Cherry',extra_body:{sample_rate:22050}}},
 ].map(role=>({...role,profile:'owner',ordered_fallbacks:[],activation_boundary:'brain_idle'}));
 const providers=[1,2].flatMap(version=>[
   {id:`front-v${version}`,display_name:`front ${version}`,wire_protocol:'dashscope_realtime',
     base_url:`wss://front-v${version}.synthetic.invalid/api-ws/v1/realtime`,credential_ref:`front-key-v${version}`,region:'cn-beijing',
-    catalog_capability:'unavailable',usage_capability:'unknown'},
+    catalog_capability:'unavailable',usage_capability:'unknown',models:[{id:'qwen3.8-omni-flash-realtime',purpose:'realtime_voice',dialect:'nested-audio',transcription_model:`front-asr-v${version}`}]},
   {id:`call-v${version}`,display_name:`call ${version}`,wire_protocol:'dashscope_realtime',
     base_url:`wss://call-v${version}.synthetic.invalid/api-ws/v1/realtime`,credential_ref:`call-key-v${version}`,region:'cn-beijing',
-    catalog_capability:'unavailable',usage_capability:'unknown'},
+    catalog_capability:'unavailable',usage_capability:'unknown',models:[{id:'qwen3.8-omni-flash-realtime',purpose:'realtime_voice',dialect:'flat-smart-turn',transcription_model:`call-asr-v${version}`}]},
   {id:`tts-v${version}`,display_name:`tts ${version}`,wire_protocol:'dashscope_tts',
     base_url:`wss://tts-v${version}.synthetic.invalid/api-ws/v1/inference`,credential_ref:`tts-key-v${version}`,region:'cn-beijing',
     catalog_capability:'unavailable',usage_capability:'unknown'},
@@ -64,6 +65,9 @@ class CaptureTtsSocket implements QwenTtsSocket {
 test('provisioning ignores legacy voice routes; authority-owned Qwen routes follow only the effective revision',async t=>{
   CaptureTtsSocket.opened.length=0;
   const root=mkdtempSync(join(tmpdir(),'qwen-authority-runtime-'));
+  const asset=(name:string,bytes:Buffer)=>{const path=join(root,name);writeFileSync(path,bytes);
+    return {path,sha256:createHash('sha256').update(bytes).digest('hex')};};
+  const model=asset('turn-model',Buffer.from([1,0,2,0]));
   const storage=join(root,'storage'),master=join(root,'master.key'),service=join(root,'service.key'),hermes=join(root,'hermes.key'),internal=join(root,'internal.key');
   mkdirSync(storage,{recursive:true});
   for(const path of [master,service,hermes,internal])writeFileSync(path,path===master?Buffer.alloc(32,71):`synthetic-${path}-credential-value`,{mode:0o600});
@@ -89,7 +93,8 @@ test('provisioning ignores legacy voice routes; authority-owned Qwen routes foll
     voice_frontend:{provider:'dashscope',model:'legacy-front-A',voice:'legacy-front-voice-A',region:'cn-beijing',
       endpoint:'wss://legacy-front-A.invalid/api-ws/v1/realtime',key_file:join(root,'missing-legacy-front-A.key'),
       instructions:'synthetic instructions from existing policy',dialect:'nested-audio',transcription_model:'legacy-asr-A',
-      call:{model:'legacy-call-A',voice:'legacy-call-voice-A',dialect:'nested-audio',transcription_model:'legacy-call-asr-A'}}};
+      call:{model:'legacy-call-A',voice:'legacy-call-voice-A',dialect:'nested-audio',transcription_model:'legacy-call-asr-A',
+        turn_manager:{enabled:true,model}}}};
   let provision:Awaited<ReturnType<typeof provisionCentralResources>>|undefined;
   let ownedTts:DashScopeTts|undefined;
   try{
@@ -102,6 +107,8 @@ test('provisioning ignores legacy voice routes; authority-owned Qwen routes foll
     assert.equal(provision.resources.tts!.voice,'longanlingxin');
     assert.equal(provision.resources.tts!.sampleRate,22050);
     assert.equal(provision.resources.voice?.configured,true);
+    const turns=(provision.resources.voice as import('../src/voice/qwen-resources.mjs').QwenVoiceResources).frontTurns!;
+    assert.ok(turns);
 
     const front=dashScopeVoiceConfiguration(owner,'voice.frontend',{instructions:'synthetic approved policy'});
     const call=dashScopeVoiceConfiguration(owner,'call.qwen',{instructions:'synthetic approved policy'});
@@ -163,6 +170,8 @@ test('provisioning ignores legacy voice routes; authority-owned Qwen routes foll
     assert.equal(secondSocket.headers.Authorization,`Bearer ${keyFor({id:'tts-v2',credential_ref:'tts-key-v2'})}`);
     assert.deepEqual(secondSocket.sent[0]!.payload,{task_group:'audio',task:'tts',function:'SpeechSynthesizer',
       model:'qwen-audio-3.0-tts-plus',parameters:{text_type:'PlainText',voice:'Cherry',format:'pcm',sample_rate:22050},input:{}});
+    await provision.release();provision=undefined;writeFileSync(model.path,Buffer.from([9,0]));
+    await assert.rejects(provisionCentralResources(config),/SPEECH_MODEL_PIN_MISMATCH/);
   }finally{
     ownedTts?.close();
     await provision?.release();

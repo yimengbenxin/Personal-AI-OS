@@ -14,6 +14,7 @@ class CloudLifecycle(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         fixtures.CloudExecutor.setUp(self)
         self.provider.status = mock.Mock(return_value={'stage': 'idle', 'elapsed_s': 0})
+        self.provider.control_link = mock.Mock(return_value=None)
         self.provider.APP_PACKAGES = tuple(self.s.APPS[app] for app in ('千问', '淘宝', '支付宝', '米家'))
         self.provider.sync_data = mock.Mock()
         self.provider.progress = mock.Mock()
@@ -93,8 +94,13 @@ class CloudLifecycle(unittest.IsolatedAsyncioTestCase):
         finish.set()
         self.assertTrue((await self.finish(started))['success'])
         self.provider.lease.assert_awaited_once_with('login')
-        self.provider.status.return_value = {'stage': 'ready', 'view_url': 'https://fresh'}
-        self.assertEqual((await self.s.phone_control_link(principal_id='owner'))['view_url'], 'https://fresh')
+        self.provider.status.return_value = {'stage': 'ready', 'view_url': 'https://stale.example'}
+        self.provider.control_link.return_value = 'https://fresh.example'
+        self.assertEqual((await self.s.phone_control_link(principal_id='owner'))['view_url'], 'https://fresh.example')
+        self.provider.control_link.assert_called_once_with()
+        self.provider.control_link.side_effect = RuntimeError('link service unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'link service unavailable'):
+            await self.s.phone_control_link(principal_id='owner')
         with self.lock.open() as contender:
             self.assert_locked(contender)
         refused = await self.s.phone_task('读取首页', principal_id='owner', effect={
@@ -185,7 +191,7 @@ class CloudLifecycle(unittest.IsolatedAsyncioTestCase):
         started = await self.s.phone_restore_apps(['淘宝'], principal_id='owner')
         self.assertTrue(await asyncio.to_thread(entered.wait, 1))
         task = self.s._jobs[started['job_id']]['task']
-        await asyncio.wait_for(self.s.phone_cancel(started['job_id']), 1)
+        await asyncio.wait_for(self.s.phone_cancel(job_id=started['job_id'], principal_id='owner', owner_stop=True), 1)
         await asyncio.sleep(0)
         self.assertFalse(task.done())
         self.assertTrue(self.s._one_phone.locked())
@@ -197,6 +203,24 @@ class CloudLifecycle(unittest.IsolatedAsyncioTestCase):
         done = json.loads((Path(self.dir.name) / f"{started['job_id']}.done.json").read_text())
         self.assertEqual(done['terminal_reason'], 'cancelled_by_user')
         self.assertTrue((await self.finish(await self.s.phone_close(principal_id='owner')))['success'])
+
+    async def test_mac_offline_does_not_block_an_independent_cloud_errand(self):
+        resident = fixtures.server
+        with mock.patch.object(resident, 'PHONE_PROVIDER', 'mac-resident'), \
+             mock.patch.object(resident, 'PHONE_SERIAL', '127.0.0.1:5555'), \
+             mock.patch.object(resident, 'SPOOL', None), \
+             mock.patch.object(resident, '_online', return_value=False):
+            offline = await resident.phone_status(principal_id='owner')
+        self.assertEqual((offline['provider'], offline['status']), ('mac-resident', 'unavailable'))
+        with mock.patch.object(self.s, '_errand_task', new_callable=mock.AsyncMock,
+                               return_value={'success': True, 'answer': 'cloud work complete'}) as work:
+            started = await self.s.phone_task('独立云端读取', principal_id='owner', app='千问',
+                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+            self.assertEqual(started['status'], 'started')
+            done = await self.finish(started)
+        self.assertTrue(done['success'])
+        self.assertEqual(done['backend']['provider'], 'agentbay')
+        work.assert_awaited_once()
 
     async def test_cloud_wechat_restore_and_save_are_rejected_before_dispatch(self):
         await self.open()

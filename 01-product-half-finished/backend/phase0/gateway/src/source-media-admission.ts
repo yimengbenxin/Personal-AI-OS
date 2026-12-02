@@ -1,8 +1,8 @@
-import type {UnknownClockRaw,QuarantineAdmission} from '../../../services/personal-aios-integration/src/unknown-clock.ts';
+import type {UnknownClockRaw,QuarantineAdmission} from '../../../services/personal-aios-integration/src/archive-admission-entry.ts';
 import { canonical, check, type RawEvent, type TrustedContext } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { mappedRange, type ClockMap } from '../../../services/personal-aios-integration/src/media/align.ts';
 import type { MediaServiceConfig } from '../../../services/personal-aios-integration/src/media/service.ts';
-import type { TrackChunk } from '../../../services/personal-aios-integration/src/stream-archive.ts';
+import type { TrackChunk } from '../../../services/personal-aios-integration/src/memory/stream-entry.ts';
 import type { SourceMediaCaptureBinding, SourceMediaPermissionPort } from './source-media-permission.ts';
 
 /** Borrowed transport-authenticated source owner; no RawEvent identity is an authority input. */

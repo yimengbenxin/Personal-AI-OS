@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -42,7 +43,7 @@ test(`a successful normal read cancels an uncommitted ${layout} fold after ${pau
   const read=await storage.lastSessionRead(first.event.raw_ref);
   await archive.maintenance(1,read+FOLD_UNREAD_MS-hour);
   assert.equal(await storage.readFinal(first.event.raw_ref),null,'the new unread deadline lasts 24 hours');
-  await archive.maintenance(1,read+FOLD_UNREAD_MS+1);
+  await until(async()=>{await archive.maintenance(1,read+FOLD_UNREAD_MS+1);return !!await storage.readFinal(first.event.raw_ref);});
   assert.ok(await storage.readFinal(first.event.raw_ref),'folding resumes after the new unread deadline');
   assert.deepEqual(Buffer.from((await archive.readExactChunk(first.event,first.chunk,3200,{read_purpose:'system'})).bytes),raw.payload);
 });

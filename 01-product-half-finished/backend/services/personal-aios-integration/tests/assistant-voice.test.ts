@@ -86,6 +86,16 @@ test('a keyed stream ends an utterance when the next one starts; the TTS port re
   assert.match(String((f.errors[0] as Error).message),/TTS_INVALID_WAV/);
 });
 
+test('settling waits for the call voice profile before confirmed samples are learned',async t=>{
+  const f=await setup(t),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const observe=f.registry.observeAssistant.bind(f.registry);
+  t.mock.method(f.registry,'observeAssistant',async (input:Parameters<typeof observe>[0])=>{entered.resolve();await release.promise;return observe(input);});
+  t.after(()=>{release.resolve();});
+  const speech=f.learner.utterance('realtime_call',16000);speech.push(tone(16000,2,300));speech.end();await entered.promise;
+  let finished=false;const settled=f.learner.settled().then(()=>{finished=true;});await Promise.resolve();assert.equal(finished,false);
+  release.resolve();await settled;assert.deepEqual((await f.registry.assistantVoices()).map(v=>v.voice),['realtime_call']);
+});
+
 test('an engine of another speaker model is refused, reported, and teaches nothing',async t=>{
   const f=await setup(t,{model:{...MODEL,sha256:'d'.repeat(64)}});
   const speech=f.learner.utterance('system_tts',16000);speech.push(tone(16000,3,300));speech.end();await f.settle();

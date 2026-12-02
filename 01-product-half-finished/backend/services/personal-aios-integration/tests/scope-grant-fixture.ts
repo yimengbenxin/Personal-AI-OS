@@ -20,7 +20,7 @@ export async function scopeFixture(t:TestContext,kinds=['document.text.update'])
     media_type:'text',user_identity:'owner',content:{text:'演示改稿'},processing:{path_id:'text'},source:{channel:'chat'},speakers:[]},
     record:{run_id:context.run_id,session_id:context.session_id,state:'running'}} as unknown as AdmissionEntry;
   const effectPorts={admission:{find:()=>bound},storage,ownerOrigin:async()=>undefined,paymentSource:()=>({ride_allowed:false})};
-  const gates:ConsentPorts={scopes:authority,effectConsent:(...args)=>effectConsent(effectPorts,...args),
+  const gates:ConsentPorts={ownerOrigin:effectPorts.ownerOrigin,scopes:authority,effectConsent:(...args)=>effectConsent(effectPorts,...args),
     spend:async()=>({action:'block',message:'LIVE_CASHIER_REQUIRED'}),selfChange:async()=>({action:'block',message:'EXACT_RELEASE_REQUIRED'})};
   const call:ConsentCall={context,effect:'owner_data',target:input.target_id,task_type:kinds[0]!,operation_kind:kinds[0]!,
     owner_requested:true,scope_allowed:true,consent_required:true,

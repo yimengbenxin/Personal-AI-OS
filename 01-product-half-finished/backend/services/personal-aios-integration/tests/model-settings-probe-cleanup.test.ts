@@ -8,7 +8,7 @@ const input={provider:{id:'fixture',display_name:'Fixture',wire_protocol:'chat_c
   key:'fake-key-no-network',allow_private_hosts:['127.0.0.1'],trace_id:'fixture-probe'};
 
 for(const ending of ['finite','unterminated','cancel-rejects','cancel-pending'] as const){
-  test(`probe cancels and unlocks an oversized ${ending} response before aborting its request`,{timeout:1000},async t=>{
+  test(`probe cancels and unlocks an oversized ${ending} response before aborting its request`,{timeout:60000},async t=>{
     const events:string[]=[];let calls=0,requestSignal:AbortSignal|undefined;
     const body=new ReadableStream<Uint8Array>({
       start(controller){

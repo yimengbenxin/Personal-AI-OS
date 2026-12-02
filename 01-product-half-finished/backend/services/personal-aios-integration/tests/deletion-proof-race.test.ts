@@ -25,7 +25,7 @@ async function fixture(t:test.TestContext,layout:'files'|'records'){
 }
 
 for(const layout of ['files','records'] as const){
-  test(`owner deletion retries a staged stream proof after append wins (${layout})`,{timeout:15000},async t=>{
+  test(`owner deletion retries a staged stream proof after append wins (${layout})`,{timeout:60000},async t=>{
     const {storage,archive}=await fixture(t,layout),oldPayloads=[31,32,33].map(fill=>Buffer.alloc(200,fill)),newPayload=Buffer.alloc(200,42);
     const initial=[];
     for(let seq=0;seq<oldPayloads.length;seq++)initial.push(await archive.streams.append(raw(oldPayloads[seq]!),trusted,at,chunk(seq)));

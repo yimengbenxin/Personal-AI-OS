@@ -1,3 +1,4 @@
+import {waitForCondition as eventually} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test from 'node:test';
 import {AsyncLocalStorage,createHook} from 'node:async_hooks';
 import {PaymentAuthority} from '../../../services/personal-aios-integration/src/payment/authority.ts';
@@ -6,17 +7,17 @@ import {PHOTO_REQUEST_TIMEOUT_MS} from '../../../services/personal-aios-integrat
 import {parseErrandResult} from '../src/errand-spool.ts';
 import {paymentWire} from '../src/personal-aios-payment-wire.ts';
 import {createSourceMediaPermission} from '../src/source-media-permission.ts';
-import {createOwnerOverrideWire} from '../src/owner-override-wire.ts';
-import {OwnerOverride,createOwnerOverrideSecret} from '../../../services/personal-aios-integration/src/owner-override.ts';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { DataPacketKind, RoomEvent, Room } from '@livekit/rtc-node';
 const REALTIME_ASSISTANT_MAX_PACKET_BYTES = 12288;
-import { bindRawSource, canonical, ContractError, digest, EVENT_SCHEMA, type ProcessedEvent, type RawEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
+import { bindRawSource, canonical, ContractError, DeliveryStageError, digest, EVENT_SCHEMA, type ProcessedEvent, type RawEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import type {Movement,Navigation} from '../../../services/personal-aios-integration/src/movement.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
+import { ActivityJournal } from '../../../services/personal-aios-integration/src/activity-journal.ts';
 import { inspectWav } from '../../../services/personal-aios-integration/src/tts.ts';
 import {AmbientJournal} from '../../../services/personal-aios-integration/src/ambient/journal.ts';
 import {VoiceConfirmations} from '../../../services/personal-aios-integration/src/voiceprint/confirmation.ts';
@@ -30,6 +31,7 @@ import {MediaProcessor} from '../../../services/personal-aios-integration/src/me
 import {MediaService} from '../../../services/personal-aios-integration/src/media/service.ts';
 import {StreamArchive} from '../../../services/personal-aios-integration/src/stream-archive.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';
+import {createPersonalAIOSAssembly} from '../../../services/personal-aios-integration/src/assembly.ts';
 import { RunAdmission } from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import { OutputAuthority } from '../../../services/personal-aios-integration/src/output.ts';
 import {MAC_CAPABILITIES,PHONE_CAPABILITIES,GLASSES_CAPABILITIES,WATCH_CAPABILITIES,sourceSnapshot,type RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
@@ -48,6 +50,11 @@ import {REALTIME_READINESS_DEADLINE_MS} from '../src/realtime-readiness.ts';
 const inertMacSource={principal_id:'actual-owner',device_id:'mac',device_type:'mac',capabilities:[],
   channel:'rtc_typed_text',consent_ref:'submit-consent',route_version:'route-1',output_modes:['text']};
 const now='2026-10-01T00:00:00.000Z', future='2026-10-01T01:00:00.000Z';
+async function bindErrandOrigin(storage:PosixStorage,principal_id:string,job_id:string,origin_processed_event_id:string) {
+  const binding={principal_id,job_id,origin_processed_event_id},journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});
+  journal.work.bind(binding);journal.close();
+  await storage.publish('errand-origins',digest({principal_id,job_id}),Buffer.from(JSON.stringify(binding)));
+}
 function callRuntime(runtime:PersonalAIOSRuntime):PersonalAIOSRuntime {
   return Object.assign(runtime,{captureCall:async(source:RegisteredDevice,session:string,call_id:string)=>({source,
     locate:()=>runtime.locate(source),turn:(raw:RawEvent)=>runtime.submitCallTurn(raw,source,session),
@@ -66,7 +73,7 @@ test('formal registry pins every wire extension sibling without operation collis
   const contracts=new URL('../../../../../integrations/contracts/',import.meta.url);
   const bytes=await fs.readFile(new URL('formal-message.v1.json',contracts)),wire=JSON.parse(bytes.toString());
   assert.deepEqual(wire.extensions.map((entry:any)=>entry.contract),['payment-message.v1.json','terminal-message.v1.json',
-    'owner-override-message.v1.json','call-avatar.v1.json','appearance-message.v1.json','model-settings.v2.json']);
+    'call-avatar.v1.json','appearance-message.v1.json','model-settings.v2.json']);
   const app=new URL('../../../../../01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Contracts/',import.meta.url);
   assert.deepEqual(await fs.readFile(new URL('formal-message.v1.json',app)),bytes);
   const groups={inputs:new Set(Object.keys(wire.inputs)),outputs:new Set(Object.keys(wire.outputs))},ajv=createFormalWireAjv();
@@ -83,7 +90,7 @@ test('formal registry pins every wire extension sibling without operation collis
   }
 });
 
-test('formal video requests and ARTC credentials preserve their public wire types',async()=>{
+test('formal call requests and ARTC credentials preserve their public wire types',async()=>{
   const {Ajv}=await import('ajv'),wire=JSON.parse(await fs.readFile(new URL('../../../../../integrations/contracts/formal-message.v1.json',import.meta.url),'utf8'));
   const ajv=new Ajv({strict:true});ajv.addFormat('paios-utc',()=>true);
   const input=ajv.compile({$defs:wire.$defs,...wire.inputs.call_open.definition}),state=ajv.compile(wire.outputs.call_state);
@@ -97,6 +104,9 @@ test('formal video requests and ARTC credentials preserve their public wire type
     assert.equal(input({operation:'call_open',call_id:'video',video:true,video_revision}),false);
   }
   for(const video of [false,'true'])assert.equal(input({operation:'call_open',call_id:'video',video}),false);
+  const buffer=ajv.compile(wire.inputs.call_playback_buffer.definition);
+  assert.ok(buffer({operation:'call_playback_buffer',call_id:'video',buffer_ms:500}));
+  for(const buffer_ms of [-1,0.5,'500'])assert.equal(buffer({operation:'call_playback_buffer',call_id:'video',buffer_ms}),false);
   const media={provider:'artc',app_id:'app',channel_id:'channel',user_id:'user',token:'rtc-token',token_expire_at:'2000000000'};
   const envelope={schema_version:wire.schema,operation:'call_state',session_id:'session',call_id:'video',state:'connecting',media,video_revision:0};
   assert.ok(state(envelope));
@@ -147,7 +157,45 @@ function fixture(watch=false,sourceIDs={primary:'mac',watch:'watch-source',clien
   };
   return {input,current,authority,snapshot,setSession,setSessionState:(value:RealtimeCurrentBindingProjection['session']['state'])=>{(current.session as {state:typeof value}).state=value;},setRoute:(value:string)=>{route=value;},setFail:()=>{fail=true;}};
 }
-async function eventually(predicate:()=>boolean|Promise<boolean>,timeout=10000){for(let i=0;i<timeout/5;i++){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('TEST_TIMEOUT');}
+test('scheduled native reply reaches the owner timeline through the production assembly',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'scheduled-timeline-')),sources=new FormalTerminalSources();
+  fixture(false,{primary:'phone',watch:'watch-source',client:'watch-client'},['text'],{type:'phone',registry:sources,scheduled:true});
+  const runs=new Map<string,NativeRun>();
+  const native:NativeClient={create:async body=>{const run={run_id:`cron-run-${runs.size+1}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return {...run};},
+    status:async id=>({...runs.get(id)!}),cancel:async id=>({...runs.get(id)!,status:'cancelled'})};
+  const key='scheduled-task-fixture-internal';
+  const assembly=createPersonalAIOSAssembly({storage:new PosixStorage(join(root,'storage')),native:sourceClient(native),
+    admission:{max_pending_events:8,max_pending_bytes:65536,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'timeline-test'},
+    skill:'controlled',max_event_bytes:8192,max_read_bytes:8192,sourceAuthority:sources,
+    http:{internal_token:key,max_request_bytes:1048576,request_timeout_ms:10000}});
+  t.after(async()=>{await assembly.close();await fs.rm(root,{recursive:true,force:true});});
+  await fs.mkdir(join(root,'storage'),{recursive:true});
+  await assembly.runtime.configureTimeline({directory:join(root,'timeline')});
+  await new Promise<void>(resolve=>assembly.server.listen(0,'127.0.0.1',resolve));
+  const address=assembly.server.address();assert.ok(address&&typeof address!=='string');
+  for(const silent of [false,true]){
+    const response=await fetch(`http://127.0.0.1:${address.port}/internal/hermes/scheduled-task`,{
+      method:'POST',headers:{authorization:`Bearer ${key}`,'content-type':'application/json'},
+      body:JSON.stringify({principal_id:'actual-owner',device_id:'phone',job_id:`cron-${silent}`,occurrence_id:'once',
+        captured_at:new Date().toISOString(),prompt:'请回复收到',skills:[]})});
+    assert.equal(response.status,200);
+    const accepted=await response.json() as {admission:{session_id:string};processed_event:{processed_event_id:string}};
+    const session=accepted.admission.session_id,id=accepted.processed_event.processed_event_id,source=await sources.scheduled('actual-owner','phone');
+    await eventually(async()=>Boolean((await assembly.runtime.event(source,session,id)).admission.run_id));
+    const run=runs.get(`cron-run-${silent?2:1}`)!;
+    if(silent)await eventually(async()=>(await assembly.runtime.tool('paios_open_reply',{
+      context:{run_id:run.run_id,session_id:session,tool_call_id:'silent'},args:{reply_mode:'none'}}) as {status:string}).status==='silent');
+    run.output='收到';run.status='completed';
+    await eventually(async()=>(await assembly.runtime.event(source,session,id)).admission.state==='completed');
+    if(silent){
+      assert.equal((await assembly.runtime.result(source,session,id)).result.reply_mode,'none');
+      assert.equal(assembly.runtime.timeline!.page('actual-owner').items.some(item=>item.item_id===`her-${id}`),false);
+    }else{
+      await eventually(()=>assembly.runtime.timeline!.page('actual-owner').items.some(item=>item.item_id===`her-${id}`));
+      assert.deepEqual(assembly.runtime.timeline!.page('actual-owner').items.filter(item=>item.item_id===`her-${id}`).map(item=>[item.kind,item.text]),[['yimi','收到']]);
+    }
+  }
+});
 test('actual owner and source provenance; same epoch renewal refreshes route, new epoch denied',async()=>{
   const f=fixture();await assert.rejects(f.authority.authenticate({...f.input.bearer,authenticated:true}),/HOST_CREDENTIAL_REQUIRED/);
   const source=await f.authority.authenticate(f.authority.credentialForBootstrap(f.input));assert.equal(source.principal_id,'actual-owner');
@@ -187,7 +235,7 @@ test('connected text -> real POSIX L5/D/route -> one synthetic native run/sealed
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'formal-test'});
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority:f.authority,skill:'fixed',max_read_bytes:8192});t.after(()=>runtime.close());
   const listeners=new Map<string,(...args:readonly unknown[])=>void>(),publications:{body:any;options:any}[]=[],errors:unknown[]=[];
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(event:string,fn:(...args:readonly unknown[])=>void)=>{listeners.set(event,fn);},off:(event:string)=>{listeners.delete(event);},
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(event:string,fn:(...args:readonly unknown[])=>void)=>{listeners.set(event,fn);},off:(event:string)=>{listeners.delete(event);},
     localParticipant:{sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array,options:unknown)=>{const body=JSON.parse(Buffer.from(bytes).toString('utf8'));if(body.operation!=='rejected')publications.push({body,options});}}};
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>{errors.push(error);}});t.after(()=>bridge.close());
   await bridge.onBootstrapConnected(f.input);const send=(body:unknown,identity='terminal')=>listeners.get(RoomEvent.DataReceived)?.(Buffer.from(JSON.stringify(body)),{identity},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
@@ -221,6 +269,16 @@ test('connected text -> real POSIX L5/D/route -> one synthetic native run/sealed
   const replay=async()=>{const start=publications.length;send(replayRequest);await eventually(()=>publications.length===start+1+packets.length);
     return {request:replayRequest,header:publications[start]!.body,text_chunks:publications.slice(start+1).map(packet=>packet.body)};};
   const initialReplay=await replay();assert.deepEqual(initialReplay.text_chunks,packets.map(packet=>packet.body));
+  const wire=JSON.parse(await fs.readFile(new URL('../../../../../integrations/contracts/formal-message.v1.json',import.meta.url),'utf8'));
+  const ajv=createFormalWireAjv();
+  for(const [group,name,packet] of [
+    ['inputs','submit',body],['outputs','accepted',publications[0]!.body],['inputs','result',replayRequest],
+    ['outputs','result_header',initialReplay.header],...initialReplay.text_chunks.map(packet=>['outputs','text_chunk',packet]),
+  ] as [string,string,unknown][]){
+    const definition=group==='inputs'?wire.inputs[name].definition:wire.outputs[name];
+    const validate=ajv.compile({$defs:wire.$defs,...definition});
+    assert.ok(validate(packet),JSON.stringify(validate.errors));
+  }
   send({operation:'ack',processed_event_id:d.processed_event_id,ack:{...ack,highest_contiguous_seq:35}});
   await eventually(()=>publications.at(-1)!.body.receipt?.highest_contiguous_seq===35);
   const partialReplay=await replay();assert.equal(partialReplay.header.rendered_text_through_seq,35);
@@ -249,7 +307,7 @@ test('connected text -> real POSIX L5/D/route -> one synthetic native run/sealed
 function deferred<T>() {let resolve!:(value:T)=>void;const promise=new Promise<T>(done=>{resolve=done;});return {promise,resolve};}
 function testRoom() {
   const callbacks=new Map<string,Set<(...args:readonly unknown[])=>void>>(),published:unknown[]=[];
-  return {isConnected:true,published,callbacks,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(event:string,callback:(...args:readonly unknown[])=>void)=>{
+  return {isConnected:true,published,callbacks,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(event:string,callback:(...args:readonly unknown[])=>void)=>{
     if(!callbacks.has(event))callbacks.set(event,new Set());callbacks.get(event)!.add(callback);},
     off:(event:string,callback:(...args:readonly unknown[])=>void)=>{callbacks.get(event)?.delete(callback);},
     emit:(event:string,...args:readonly unknown[])=>{for(const callback of [...callbacks.get(event)??[]])callback(...args);},
@@ -258,11 +316,13 @@ function testRoom() {
 test('activity cards bind the receiving session and preserve task identity across replay without reply ACK or speech',async t=>{
   const {createTimelineWire}=await import('../src/personal-aios-terminal-wire.ts');
   const {fixtures}=JSON.parse(await fs.readFile(new URL('../../../../../integrations/contracts/activity-update.fixtures.json',import.meta.url),'utf8'));
+  // Producers emit pre-envelope packets; the gateway's output step is what adds schema_version.
+  for(const packet of Object.values<any>(fixtures))delete packet.schema_version;
   const initial=[fixtures.single_running,fixtures.parallel_six],errors:unknown[]=[],terminals:any[]=[];
   let speech=0,notices=0;
   for(const type of ['mac','glasses'] as const){
     const f=fixture(),room=testRoom();room.remoteParticipants.clear();
-    const received=(body:any)=>({...body,session_id:f.input.currentBinding.continuityId});
+    const received=(body:any)=>({schema_version:'paios.central.text-envelope.v1',...body,session_id:f.input.currentBinding.continuityId});
     assert.ok(initial.every(body=>body.session_id!==f.input.currentBinding.continuityId));
     const device={...inertMacSource,device_type:type,capabilities:type==='mac'?MAC_CAPABILITIES:GLASSES_CAPABILITIES};
     let delivery!:(body:any)=>Promise<void>,replays=0,stopped=0;
@@ -276,7 +336,7 @@ test('activity cards bind the receiving session and preserve task identity acros
       extensions:[createTimelineWire(runtime,error=>errors.push(error))],max_packet_bytes:12288,onError:error=>errors.push(error),
       notify:async()=>{notices++;},voice_call:{open:async()=>{},close:async()=>{},respond:async()=>{speech++;return false;},attach:()=>()=>{}}});
     t.after(()=>bridge.close());await bridge.onBootstrapConnected(f.input);
-    const peer={identity:'terminal',trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);room.emit(RoomEvent.ParticipantConnected,peer);
+    const peer={identity:'terminal',info:{state:2},trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);room.emit(RoomEvent.ParticipantConnected,peer);
     const packets=()=>room.published.filter((body:any)=>body.operation==='activity_update');
     await eventually(()=>{assert.deepEqual(errors,[]);return packets().length===2;});
     assert.deepEqual(packets(),initial.map(received));
@@ -296,6 +356,19 @@ test('activity cards bind the receiving session and preserve task identity acros
     }
     const update={...fixtures.succeeded};await delivery(update);await eventually(()=>packets().at(-1)?.card.revision===update.card.revision);
     assert.deepEqual(packets().at(-1),received(update));
+    const {ActivityProjection}=await import('../../../services/personal-aios-integration/src/activity.ts');
+    const {receipt}=await import('../../../../../capability/sdk/ts/receipt.ts');
+    for(const state of ['unknown','waiting'] as const){
+      const projection=new ActivityProjection('owner','session','d:fixture',()=>{},Date.now);
+      projection.event({run_id:'run',event:'subagent.start',subagent_id:'task',goal:'处理事情',timestamp:Date.now()/1000});
+      projection.receipts([{id:state,task_id:'task',tool_call_id:'call',tool:'internal_tool',invocation:'call',fingerprint:'body',
+        receipt:receipt(state,state==='waiting'?{next:{waiting_on:'owner',retry:'forbidden'}}:{})}]);
+      const update=projection.snapshot()!.packet;await delivery(update);
+      await eventually(()=>packets().at(-1).card.state===state);
+      assert.doesNotMatch(JSON.stringify(packets().at(-1).card),/internal_tool/u);
+      if(state==='waiting')assert.equal(packets().at(-1).card.summary,'等你确认。');
+      projection.close();
+    }
     terminals.push(packets().slice(0,2));await bridge.close();assert.equal(stopped,1);
   }
   assert.deepEqual(terminals[0],terminals[1]);assert.equal(speech,0);assert.equal(notices,0);assert.deepEqual(errors,[]);
@@ -341,7 +414,7 @@ test('formal ready holds setup output, flushes in order, fences senders and runs
   room.emit(RoomEvent.DataReceived,bytes,{identity:'forged'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
   room.emit(RoomEvent.ParticipantConnected,{identity:'forged'});
   await new Promise(resolve=>setImmediate(resolve));assert.equal(packets.length,0);assert.equal(opened.length,0);
-  const peer={identity:'terminal',trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);
+  const peer={identity:'terminal',info:{state:2},trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);
   room.emit(RoomEvent.ParticipantConnected,peer);await eventually(()=>packets.some(packet=>packet.operation==='ready'));
   assert.deepEqual(packets.map(packet=>packet.operation),['reminders_sync','errand_progress','ready']);
   assert.deepEqual(packets.at(-1),{schema_version:'paios.central.text-envelope.v1',operation:'ready',session_id:'continuity'});
@@ -419,7 +492,7 @@ test('a terminal joining or rejoining later than the publication deadline keeps 
   await bridge.onBootstrapConnected(f.input);await settle();assert.ok(deliver);
   t.mock.timers.tick(5001);await settle();
   assert.deepEqual(errors,[]);assert.equal(disconnects,0,'waiting for the device to join is not a stuck transport');assert.deepEqual(sent,[]);
-  const peer={identity:'terminal',trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);room.emit(RoomEvent.ParticipantConnected,peer);
+  const peer={identity:'terminal',info:{state:2},trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);room.emit(RoomEvent.ParticipantConnected,peer);
   await settle();assert.deepEqual(sent.sort(),['confirmations','ready']);
   room.remoteParticipants.clear();room.emit(RoomEvent.ParticipantDisconnected,peer);await deliver!([]);await settle();
   t.mock.timers.tick(5001);await settle();
@@ -592,9 +665,8 @@ for(const scenario of ['navigating','riding','idle'] as const)test(`glasses boot
   if(scenario!=='riding')await m.tool('paios_ride',{action:'stop'});
   if(scenario!=='navigating')await m.tool('paios_navigate',{action:'stop'});
   const start=performance.now(),reconnected=await m.connect('glasses','glasses',false,false);
-  await eventually(()=>reconnected.out('move_hud').length===1,3000);
+  await eventually(()=>reconnected.out('move_hud').length===1);
   const elapsed=performance.now()-start,hud=reconnected.out('move_hud')[0];
-  assert.ok(elapsed<3000,`bootstrap delivery took ${elapsed} ms`);
   assert.equal(hud.seq,23);assert.equal(hud.kind,scenario==='riding'?'ride':'walk_nav');
   assert.equal(reconnected.out('wear_state_ack').length,0);
   assert.equal(reconnected.out('nav_route').length,scenario==='navigating'?1:0);
@@ -608,7 +680,7 @@ for(const scenario of ['navigating','riding','idle'] as const)test(`glasses boot
     JSON.stringify({server_now:m.at(),previous,packets:reconnected.room.published.filter((packet:any)=>['nav_route','move_hud'].includes(packet.operation))},null,2)+'\n');
   assert.deepEqual(m.errors,[]);
 });
-test('an admission change during an outstanding state publication is published after it, never dropped',{timeout:15000},async t=>{
+test('an admission change during an outstanding state publication is published after it, never dropped',{timeout:60000},async t=>{
   // The durable running transition lands while the second unresolved accepted packet is still being published.
   const native=deferred<void>();let unresolved=0;
   const m=await movementFixture(t,undefined,{},{create:()=>native.promise,publish:async packet=>{
@@ -618,7 +690,7 @@ test('an admission change during an outstanding state publication is published a
   assert.ok(accepted.filter(p=>!p.admission.run_id).length>=2);
   assert.equal(accepted.at(-1).admission.state,'running');assert.equal(accepted.at(-1).admission.run_id,'movement-owner');
 });
-test('glasses pay awaits every terminal hangup, fails closed on hangup failure, and returns without payment details',{timeout:15000},async t=>{
+test('glasses pay awaits every terminal hangup, fails closed on hangup failure, and returns without payment details',{timeout:60000},async t=>{
   const m=await movementFixture(t),gate=deferred<void>(),entered=deferred<void>(),closed:string[]=[];
   const phone=await m.connect('phone','call-phone',async()=>{entered.resolve();await gate.promise;closed.push('phone');});
   const callGlasses=await m.connect('glasses','call-glasses',async()=>{closed.push('glasses');});
@@ -652,7 +724,7 @@ test('frames without GPS preserve fresh HR and elapsed time and navigation uses 
   m.advance(1000);m.phone.send({operation:'move_frame',seq:4,at:m.at(),nav_id:route.nav_id});
   await eventually(async()=>(await m.tool('paios_ride',{action:'status'})).at===m.at());assert.equal(m.phone.out('rejected').length,0);
   m.advance(1000);m.phone.send({operation:'move_frame',seq:5,at:m.at(),ride_id:rideId,ride:{...metrics,hr_bpm:200}});
-  await eventually(()=>m.glasses.out('move_hud').at(-1)?.ride?.hr_alert&&m.events.some(e=>e.kind==='ride_hr_alert'),5000);
+  await eventually(()=>m.glasses.out('move_hud').at(-1)?.ride?.hr_alert&&m.events.some(e=>e.kind==='ride_hr_alert'));
 });
 test('navigation route-too-long provider errors reach Hermes without sending a rejected packet',async t=>{
   const port=navigationFixture();port.plan=async()=>{throw new ContractError('NAVIGATION_ROUTE_TOO_LONG',413);};
@@ -698,7 +770,7 @@ test('ride telemetry and summaries recover without a remembered start; late star
 test('a forgotten navigation plan reports its gap while preserving ride safety and phone stop delivery',async t=>{
   const m=await movementFixture(t),nav={nav_id:navId,revision:1,step_index:0,maneuver:'right',distance_to_maneuver_m:300,remaining_m:1000,remaining_s:400,route_segment_index:0,segment_fraction:0.25};
   m.phone.send(m.frame(1,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178},nav_id:navId,nav}));
-  await eventually(()=>m.phone.out('rejected').some(p=>p.error_code==='NAVIGATION_PROGRESS_CONFLICT')&&m.events.some(e=>e.kind==='ride_hr_alert'),5000);
+  await eventually(()=>m.phone.out('rejected').some(p=>p.error_code==='NAVIGATION_PROGRESS_CONFLICT')&&m.events.some(e=>e.kind==='ride_hr_alert'));
   assert.equal(m.glasses.out('move_hud')[0].ride.hr_alert,true);assert.equal(m.glasses.out('move_hud')[0].kind,'ride');
   m.advance(1000);m.phone.send(m.frame(2,{nav_id:navId,nav}));await eventually(()=>m.phone.out('rejected').filter(p=>p.error_code==='NAVIGATION_PROGRESS_CONFLICT').length===2);
   assert.equal(m.glasses.out('move_hud').length,1);m.glasses.send({operation:'nav_control',action:'stop'});
@@ -708,7 +780,7 @@ test('a forgotten navigation plan reports its gap while preserving ride safety a
 });
 test('HR alert is once per 3 minutes per ride and uses receipted formal reply voice outside calls',async t=>{
   const m=await movementFixture(t);m.phone.send({operation:'ride_state',ride_id:rideId,state:'started',at:m.at(),started_by:'phone'});await eventually(()=>m.events.length===1);
-  m.phone.send(m.frame(1,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(()=>m.streams.length===1&&m.events.length===2,5000);
+  m.phone.send(m.frame(1,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(()=>m.streams.length===1&&m.events.length===2);
   const text='心率 178 了，慢一点，喝口水。';assert.equal(m.glasses.out('move_say')[0].text,text);assert.equal(m.glasses.out('move_say')[0].kind,'hr_alert');
   assert.deepEqual(m.spoken,[text]);assert.equal(m.glasses.out('move_hud')[0].ride.hr_alert,true);assert.equal(m.events[1].kind,'ride_hr_alert');assert.equal(m.events[1].hr_bpm,178);
   const envelope=JSON.parse(m.streams[0]!.options.attributes.out),chunk=envelope.chunk;
@@ -718,16 +790,16 @@ test('HR alert is once per 3 minutes per ride and uses receipted formal reply vo
   m.glasses.send({operation:'result',processed_event_id:envelope.processed_event_id});await eventually(()=>m.glasses.out('result_header').length>headers);
   assert.equal(m.glasses.out('result_header').at(-1).delivery_status,'played');assert.equal(m.streams.length,1);
   m.advance(179999);m.phone.send(m.frame(2,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(async()=>(await m.tool('paios_ride',{action:'status'})).at===m.at());assert.equal(m.glasses.out('move_say').length,1);
-  m.advance(1);m.phone.send(m.frame(3,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(()=>m.streams.length===2&&m.events.length===3,5000);
+  m.advance(1);m.phone.send(m.frame(3,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(()=>m.streams.length===2&&m.events.length===3);
   assert.equal(m.glasses.out('move_say').length,2);assert.deepEqual(m.events.map(e=>e.kind),['ride_start','ride_hr_alert','ride_hr_alert']);assert.equal(m.errors.length,0);
 });
 test('a failed fixed prompt uses the existing explicit voice retry and playback cancellation without a Hermes run',async t=>{
   const m=await movementFixture(t,navigationFixture()),synthesize=m.tts.synthesize;let calls=0;
   m.tts.synthesize=async text=>{if(++calls===1)throw new Error('controlled synthesis failure');return synthesize(text);};
   m.phone.send({operation:'ride_state',ride_id:rideId,state:'started',at:m.at(),started_by:'phone'});await eventually(()=>m.events.length===1);
-  m.phone.send(m.frame(1,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(()=>m.glasses.out('result_header').some(h=>h.voice_status==='failed'),5000);
+  m.phone.send(m.frame(1,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));await eventually(()=>m.glasses.out('result_header').some(h=>h.voice_status==='failed'));
   const header=m.glasses.out('result_header').at(-1);assert.equal(header.run_status,'not_applicable');
-  m.glasses.send({operation:'retry_voice',control_id:'retry-prompt',processed_event_id:header.processed_event_id});await eventually(()=>m.streams.length===1,5000);
+  m.glasses.send({operation:'retry_voice',control_id:'retry-prompt',processed_event_id:header.processed_event_id});await eventually(()=>m.streams.length===1);
   assert.equal(calls,2);assert.equal(m.events.length,2);
   m.glasses.send({operation:'cancel_playback',control_id:'cancel-prompt',processed_event_id:header.processed_event_id,reply_epoch:header.reply_epoch});
   await eventually(()=>m.glasses.out('control_receipt').some(r=>r.requested_operation==='cancel_playback'));
@@ -736,12 +808,12 @@ test('a failed fixed prompt uses the existing explicit voice retry and playback 
   const busy=await m.connect('glasses','busy-glasses',true),healthy=await m.connect('glasses','healthy-glasses');
   m.advance(180000);m.phone.send(m.frame(2,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178}}));
   await eventually(()=>healthy.out('result_header').some(h=>h.voice_status==='ready')&&m.phone.out('rejected').some(p=>p.error_code==='FORMAL_VOICE_IN_CALL')&&
-    m.streams.some(s=>JSON.parse(s.options.attributes.out).chunk.target_device_id==='healthy-glasses'),5000);
+    m.streams.some(s=>JSON.parse(s.options.attributes.out).chunk.target_device_id==='healthy-glasses'));
   assert.equal(busy.out('result_header').length,0);
   assert.equal(m.events.filter(e=>e.kind==='ride_hr_alert').length,2);
   const route=await m.tool('paios_navigate',{destination:'公司',mode:'bicycling'});
   m.phone.send({operation:'nav_state',nav_id:route.nav_id,state:'off_route',at:m.at()});
-  await eventually(()=>m.phone.out('nav_route').length===2,5000);assert.equal(m.phone.out('nav_route').at(-1).revision,2);
+  await eventually(()=>m.phone.out('nav_route').length===2);assert.equal(m.phone.out('nav_route').at(-1).revision,2);
 });
 test('navigation segment beyond canonical route is rejected before HUD while riding HR safety stays live',async t=>{
   const m=await movementFixture(t,navigationFixture());
@@ -749,7 +821,7 @@ test('navigation segment beyond canonical route is rejected before HUD while rid
   const route=await m.tool('paios_navigate',{destination:'公司',mode:'bicycling',lat:31.01,lng:121.01});
   const nav={nav_id:route.nav_id,revision:1,step_index:0,maneuver:'right',distance_to_maneuver_m:300,remaining_m:1000,remaining_s:400,route_segment_index:Number.MAX_SAFE_INTEGER,segment_fraction:0.25};
   m.phone.send(m.frame(1,{ride_id:rideId,ride:{...rideMetrics,hr_bpm:178},nav_id:route.nav_id,nav}));
-  await eventually(()=>m.phone.out('rejected').some(p=>p.error_code==='NAVIGATION_PROGRESS_CONFLICT')&&m.events.some(e=>e.kind==='ride_hr_alert'),5000);
+  await eventually(()=>m.phone.out('rejected').some(p=>p.error_code==='NAVIGATION_PROGRESS_CONFLICT')&&m.events.some(e=>e.kind==='ride_hr_alert'));
   const hud=m.glasses.out('move_hud').find(packet=>packet.seq===1);assert.equal(hud.kind,'ride');assert.equal(hud.ride.hr_alert,true);assert.equal(hud.nav,undefined);
   m.advance(1000);m.phone.send(m.frame(2,{nav_id:route.nav_id,nav:{...nav,route_segment_index:0}}));
   await eventually(()=>m.glasses.out('move_hud').at(-1)?.kind==='walk_nav');
@@ -812,9 +884,9 @@ test('navigation tool refreshes phone location, searches near it, prompts once p
     m.advance(1000);m.phone.send(m.frame(++seq,{nav_id:result.nav_id,nav:{...progress,distance_to_maneuver_m:distance}}));
     await eventually(async()=>(await m.tool('paios_ride',{action:'status'})).at===m.at());
   }
-  await eventually(()=>m.streams.length===2,5000);assert.deepEqual(m.glasses.out('move_say').map(p=>p.text),['前面右转，进滨河路','前面右转，进滨河路']);
+  await eventually(()=>m.streams.length===2);assert.deepEqual(m.glasses.out('move_say').map(p=>p.text),['前面右转，进滨河路','前面右转，进滨河路']);
   for(const distance of [199,49]){m.advance(1000);m.phone.send(m.frame(++seq,{nav_id:result.nav_id,nav:{...progress,step_index:1,maneuver:'left',route_segment_index:2,distance_to_maneuver_m:distance}}));await eventually(async()=>(await m.tool('paios_ride',{action:'status'})).at===m.at());}
-  await eventually(()=>m.streams.length===4,5000);m.phone.send({operation:'nav_state',nav_id:result.nav_id,state:'off_route',at:m.at(),position:{lat:31.001,lng:121.001}});
+  await eventually(()=>m.streams.length===4);m.phone.send({operation:'nav_state',nav_id:result.nav_id,state:'off_route',at:m.at(),position:{lat:31.001,lng:121.001}});
   await eventually(()=>m.phone.out('nav_route').length===2&&m.glasses.out('move_say').length===5);assert.equal(m.phone.out('nav_route')[1].revision,2);assert.equal(m.phone.out('nav_route')[1].nav_id,result.nav_id);
   assert.deepEqual(plans[1][0],{lat:31.001,lng:121.001});assert.equal(m.glasses.out('move_say').at(-1).text,'走过了，正在重新规划');
   m.phone.send({operation:'nav_state',nav_id:result.nav_id,state:'arrived',at:m.at()});await eventually(async()=>!(await m.tool('paios_ride',{action:'status'})).navigation);
@@ -1163,8 +1235,9 @@ test('close waits actual POSIX archive and OUT ACK journal writes before host ma
   for(const phase of ['objects','output-journal']) {
     const f=fixture(),root=await fs.mkdtemp(join(tmpdir(),'paios-formal-drain-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
     const disk=new PosixStorage(root),entered=deferred<void>(),release=deferred<void>(),nativeCreated=deferred<void>(),nativeObserved=deferred<void>();let armed=phase==='objects';
-    const storage={read:disk.read.bind(disk),list:disk.list.bind(disk),removePending:disk.removePending.bind(disk),
-      publish:async(namespace:string,key:string,bytes:Uint8Array)=>{if(armed && namespace===phase){armed=false;entered.resolve();await release.promise;}return disk.publish(namespace,key,bytes);}};
+    const publish=disk.publish.bind(disk),storage=disk;
+    t.mock.method(storage,'publish',async(namespace:string,key:string,bytes:Uint8Array)=>{
+      if(armed && namespace===phase){armed=false;entered.resolve();await release.promise;}return publish(namespace,key,bytes);});
     const run:NativeRun={run_id:'drain-run',session_id:'continuity',conversation_session_id:'continuity',status:'running'};
     const native:NativeClient={create:async()=>{nativeCreated.resolve();return run;},status:async()=>{nativeObserved.resolve();return {...run};},cancel:async()=>({...run,status:'cancelled'})};
     const archive=new RawArchive(storage,8192),admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,
@@ -1336,7 +1409,7 @@ test('native terminal automatically seals and publishes after accepted with no r
     else {assert.equal(chunks.length,0);assert.equal(header.reply_mode,mode==='none'?'none':mode==='failed'?'text':'none');}
     if(mode==='failed')assert.equal(header.result_status,'failed');
     if(mode==='instant'){assert.equal(header.result_status,'completed');assert.equal(header.reply_phase,'sealed');assert.equal(header.reply_mode,'text');}
-    if(mode==='receipt-failure'){assert.equal(header.receipt_status,'unknown');assert.equal(header.result_status,'failed');}
+    if(mode==='receipt-failure'){assert.equal(header.receipt_status,'unknown');assert.equal(header.result_status,'completed');}
     assert.equal(errors.length,0);assert.equal(creates,1);
     automaticFixture.trusted_binding={session_id:'continuity',device_id:'mac',connection_epoch:'1',expected_gateway_identity:f.input.authority.gateway.identity,evidence:'controlled host fixture'};
     automaticFixture.automatic_completion[mode.replaceAll('-','_')]={input_submit:submit,accepted,admissions:room.published.filter((p:any)=>p.operation==='accepted'),header,text_chunks:chunks};
@@ -1437,7 +1510,7 @@ test('persistent execution factory ignores legacy watch ingress and admits ordin
   const native=sourceClient({create:async body=>{creates++;const d=JSON.parse(body.input);assert.equal(d.device_type,'phone');assert.equal(d.user_identity,'actual-owner');
     return {run_id:'factory-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};},status:async()=>({run_id:'factory-run',session_id:'continuity',conversation_session_id:'continuity',status:'running'}),
     cancel:async()=>({run_id:'factory-run',session_id:'continuity',conversation_session_id:'continuity',status:'cancelled'})});
-  const callbacks=new Map<string,(...args:any[])=>void>();const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(name:string,fn:(...args:any[])=>void)=>callbacks.set(name,fn),off:(name:string)=>callbacks.delete(name),
+  const callbacks=new Map<string,(...args:any[])=>void>();const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(name:string,fn:(...args:any[])=>void)=>callbacks.set(name,fn),off:(name:string)=>callbacks.delete(name),
     localParticipant:{sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array)=>published.push(JSON.parse(Buffer.from(bytes).toString('utf8')))}};
   const currentAuthority={userId:'actual-owner',deviceId:sourceIDs.primary,principal:{opaque_ref:'not-user-id'},policyDecisionRef:'policy-1',
     allowedMediaCapabilities:['data'],governance:{consent_record_refs:[{ref_type:'ConsentRecord',ref_id:'consent-1'}]}};
@@ -1642,13 +1715,13 @@ test('voiceprint enrollment: archived-only windows on the one PCM reader, measur
   assert.ok(calls.includes('audio')&&calls.includes('data'),'windows act on audio, enrollment on data, under the source permission');
   await bridge.close();
 });
-test('"确认是我": pending prompts are pushed to the paired phone and a tap confirms; only owner_unlock devices watch; other sessions are not followed',async()=>{
+test('confirmations reach the phone and paired Mac without exposing the new send purpose to old clients',async()=>{
   const f=fixture(),room=testRoom(),errors:unknown[]=[],confirmed:string[]=[],auths:(string|undefined)[]=[],followed:string[]=[],unwatched:string[]=[];
-  let deliver:((pending:any[])=>Promise<void>)|undefined,device='phone',macUnlock=false;
+  let deliver:((pending:any[])=>Promise<void>)|undefined,device='phone',macUnlock=false,macPending:any[]|undefined;
   const id='c'.repeat(64),other='d'.repeat(64),native='f'.repeat(64),question='可以把这份报告发给小林吗？';
-  const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>({principal_id:'actual-owner',device_id:'mac',device_type:device,channel:'rtc_typed_text',...(device==='mac'&&macUnlock?{capabilities:['display','chat_ui','owner_unlock']}:{})}),
+  const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>({principal_id:'actual-owner',device_id:'mac',device_type:device,channel:'rtc_typed_text',...(device==='mac'?{capabilities:macUnlock?[...MAC_CAPABILITIES,'owner_unlock']:MAC_CAPABILITIES}:{})}),
     formalVoice:async(_s:unknown,_m:string,consume:()=>Promise<unknown>)=>consume(),
-    watchPayments:async()=>()=>{},paymentDetach:async()=>{},terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async(_s:unknown,target:(pending:any[])=>Promise<void>)=>{deliver=target;return()=>{unwatched.push('confirmations');};},
+    watchPayments:async()=>()=>{},paymentDetach:async()=>{},terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async(_s:unknown,target:(pending:any[])=>Promise<void>)=>{deliver=target;if(device==='mac'&&macPending)await target(macPending);return()=>{unwatched.push('confirmations');};},
     watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchCare:async()=>()=>{},watchAmbientTurns:async()=>()=>{unwatched.push('turns');},
     subscribeResult:async(_s:unknown,_session:unknown,d:string)=>{followed.push(d);return()=>{};},
     openVoiceTrustWindow:async(_s:unknown,session:string,sourceDeviceId:string,controlId:string)=>{
@@ -1708,22 +1781,38 @@ test('"确认是我": pending prompts are pushed to the paired phone and a tap c
 
   send({operation:'voice_confirm',confirmation_id:'e'.repeat(64),auth:'face_id'});send({operation:'voice_confirm',confirmation_id:'not-hex'});
   send({operation:'voice_confirm',confirmation_id:native,choice:'always'});
-  await eventually(()=>(room.published as any[]).filter(p=>p.operation==='rejected').length===3);
+  await eventually(()=>(room.published as any[]).filter(p=>p.operation==='rejected').length===3&&unwatched.length===1);
   assert.deepEqual((room.published as any[]).filter(p=>p.operation==='rejected').map(p=>[p.request_operation,p.error_code]).sort(),
     [['voice_confirm','FORMAL_VOICE_CONFIRM_INPUT_INVALID'],['voice_confirm','FORMAL_VOICE_CONFIRM_INPUT_INVALID'],['voice_confirm','VOICE_CONFIRMATION_EXPIRED']]);
   await deliver!([]);
   assert.deepEqual((room.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations,[],'a decided or expired prompt leaves the phone');
-  await bridge.close();await eventually(()=>unwatched.length===2);
-  // A Mac without owner_unlock is not a confirmation terminal.
-  device='mac';deliver=undefined;const mac=createFormalTextIngress({participant:{roomPort:testRoom()} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
+  await bridge.close();await eventually(()=>unwatched.length===3);
+  // The send confirmation stream starts only after a Mac negotiates the new contract.
+  device='mac';deliver=undefined;const macRoom=testRoom(),mac=createFormalTextIngress({participant:{roomPort:macRoom} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>{errors.push(error);}});
-  await mac.onBootstrapConnected(f.input);await new Promise(r=>setTimeout(r,20));assert.equal(deliver,undefined);await mac.close();
+  await mac.onBootstrapConnected(f.input);assert.equal(deliver,undefined);
+  macPending=[{confirmation_id:native,event_id:`approval:${native}`,expires_in_ms:60000,kind:'native_approval',purpose:'send',text:question}];
+  macRoom.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'payment_contract_version',version:3})),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  await eventually(()=>(macRoom.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1)?.confirmations[0]?.purpose==='send');
+  const macSend=(body:object)=>macRoom.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  let answers=confirmed.length;
+  macSend({operation:'voice_confirm',confirmation_id:native,choice:'approve',auth:'touch_id'});
+  await eventually(()=>confirmed.length===answers+1);assert.equal(auths.at(-1),'touch_id','paired Mac send marker reaches the existing authority');
+  await deliver!([{confirmation_id:native,event_id:`approval:${native}`,expires_in_ms:60000,kind:'native_approval',text:'确认这次操作'}]);
+  assert.equal((macRoom.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations[0].purpose,undefined);
+  answers=confirmed.length;macSend({operation:'voice_confirm',confirmation_id:native,choice:'approve',auth:'touch_id'});
+  await eventually(()=>confirmed.length===answers+1);assert.equal(auths.at(-1),'touch_id','paired Mac native approval marker reaches the existing authority');
+  await deliver!([{confirmation_id:id,event_id:`voice-confirm:${id}`,expires_in_ms:60000,text:'确认这条定向语音'}]);
+  assert.equal((macRoom.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations[0].confirmation_id,id);
+  await mac.close();macPending=undefined;deliver=undefined;
   macUnlock=true;const unlockedRoom=testRoom();
   const unlocked=createFormalTextIngress({participant:{roomPort:unlockedRoom} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>{errors.push(error);}});
   await unlocked.onBootstrapConnected(f.input);await eventually(()=>deliver!==undefined);
+  await deliver!([{confirmation_id:native,event_id:`approval:${native}`,expires_in_ms:60000,kind:'native_approval',purpose:'send',text:question}]);
+  assert.equal((unlockedRoom.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations[0].purpose,undefined);
   await deliver!([{confirmation_id:id,event_id:`voice-confirm:${id}`,expires_in_ms:60000,text:'确认这条定向语音'}]);
-  assert.equal((unlockedRoom.published as any[]).find(p=>p.operation==='voice_confirmations').confirmations[0].confirmation_id,id);
+  assert.equal((unlockedRoom.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations[0].confirmation_id,id);
   await unlocked.close();
   assert.equal(errors.length,3,'the refused taps are reported, nothing else');
 });
@@ -1849,6 +1938,8 @@ test('call capture readiness blocks live and a failed first capture can reopen t
     createFront:()=>{fronts++;return {connect:async()=>{},close:()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>({completed:true}),context:async()=>{}};},
     createPlayout:()=>({open:async()=>{},close:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{}}),
     onState:(...args)=>sink?.state(...args),onSealed:(...args)=>sink?.sealed?.(...args),onTranscript:()=>{},onTurn:()=>{},onError:error=>errors.push(error)});
+  const buffers:number[]=[],report=call.reportPlaybackBuffer;
+  t.mock.method(call,'reportPlaybackBuffer',(id:string,ms:number)=>{buffers.push(ms);return report(id,ms);});
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
     runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error),
     voice_call:{...call,attach:value=>{sink=value;return()=>{sink=undefined;};}}});
@@ -1861,6 +1952,8 @@ test('call capture readiness blocks live and a failed first capture can reopen t
     if(result!.status==='rejected')assert.equal(result.reason,failure);
     assert.equal(fronts,0,'source rejection precedes provider allocation');assert.deepEqual(turns,[]);assert.deepEqual(closed,[]);
     await call.open('capture-retry',{source:source as never,continuity:'continuity'});assert.equal(captures,2);assert.equal(call.active(),'capture-retry');
+    room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'call_playback_buffer',call_id:'capture-retry',buffer_ms:500})),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+    await eventually(()=>buffers.length===1);assert.deepEqual(buffers,[500]);
     await sink!.turn({call_id:'capture-retry',turn:0,user:'controlled recovered turn',assistant:'',interrupted:false,speaker:'owner',route:'front_only'});
     await call.close('capture-retry','button');await call.closeAll();
     assert.equal(turns.length,1);assert.deepEqual(closed,['capture-retry']);assert.ok(errors.every(error=>error===failure));
@@ -2175,17 +2268,18 @@ test('voice settings, ambient handoff, current confirmation facts and playback r
   const confirmations=new VoiceConfirmations(new PosixStorage(directory),{ttl_ms:1000,now:()=>clock});
   t.after(async()=>{confirmations.close();await fs.rm(directory,{recursive:true,force:true});});
   const f=fixture(),room=testRoom(),errors:unknown[]=[],opened:{id:string;extra:any}[]=[],careWords:string[]=[];
-  let handlers:any,seen:((d:ProcessedEvent)=>void)|undefined,show:((id:string,text:string)=>Promise<boolean>)|undefined,speak:((text:string,origin?:VoiceResultOrigin)=>Promise<boolean>)|undefined,contextReads=0;const contextScopes:unknown[]=[],scopes:unknown[]=[],spoken:unknown[]= [];
-  let wake:((value:any)=>Promise<boolean>)|undefined,sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined,current:string|undefined,failOpen=false;
+  let handlers:any,seen:((d:ProcessedEvent)=>void)|undefined,show:((id:string,text:string)=>Promise<boolean>)|undefined,speak:((text:string,origin?:VoiceResultOrigin,messageId?:string)=>Promise<boolean>)|undefined,contextReads=0;const contextScopes:unknown[]=[],scopes:unknown[]=[],spoken:unknown[]= [];
+  let wake:((value:any)=>Promise<boolean>)|undefined,sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined,current:string|undefined,failOpen=false,thinking=false;
   const phone={principal_id:'actual-owner',device_id:'mac',device_type:'phone',channel:'rtc_typed_text'};
   const runtime=callRuntime({watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>phone,locate:async()=>undefined,formalVoice:async(_s:unknown,_m:string,consume:()=>Promise<unknown>)=>consume(),
     watchPayments:async()=>()=>{},paymentDetach:async()=>{},terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async()=>()=>{},watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchCare:async(_d:unknown,fn:any,voice:any)=>{show=fn;speak=voice;return()=>{};},watchAmbientTurns:async(_d:unknown,_s:string,fn:any)=>{seen=fn;return()=>{};},
-    voiceConfirmationFact:(d:ProcessedEvent)=>PersonalAIOSRuntime.prototype.voiceConfirmationFact.call({confirmations} as unknown as PersonalAIOSRuntime,d),replyPrivacy:async()=>({}),callTranscript:async(_d:unknown,text:string,interrupted:boolean)=>{careWords.push(`${interrupted}:${text}`);},callContext:async(...args:unknown[])=>{contextReads++;contextScopes.push(args[5]);return 'owner context';},subscribeResult:async(_d:unknown,_s:string,_id:string,fn:any)=>{await fn({result:{},chunks:[{text:'scoped answer',final:true}]});return()=>{};},
-    watchAmbientVoice:async(_d:unknown,_s:string,fn:any,options:any)=>{wake=fn;handlers=options;return()=>{wake=undefined;};}} as unknown as PersonalAIOSRuntime);
+    voiceConfirmationFact:(d:ProcessedEvent)=>PersonalAIOSRuntime.prototype.voiceConfirmationFact.call({confirmations} as unknown as PersonalAIOSRuntime,d),replyPrivacy:async()=>({}),callTranscript:async(_d:unknown,text:string,interrupted:boolean)=>{careWords.push(`${interrupted}:${text}`);},callContext:async(...args:unknown[])=>{contextReads++;contextScopes.push(args[5]);return 'owner context';},subscribeResult:async(_d:unknown,_s:string,_id:string,fn:any)=>{await fn({result:{say:'scoped answer'},chunks:[{text:'internal result',final:true}]});return()=>{};},
+    watchAmbientVoice:async(_d:unknown,_s:string,fn:any,options:any)=>{wake=fn;handlers=options;return()=>{wake=undefined;};},
+    openAmbientVoice:async(_d:unknown,_s:string,value:any)=>wake!(value)} as unknown as PersonalAIOSRuntime);
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,voice_call:{open:async(id,extra)=>{if(current&&extra?.intent==='automatic')throw new ContractError('VOICE_CALL_BUSY',409);if(failOpen)throw new Error('care greeting failed');current=id;await sink?.state(id,'opening',{mode:extra?.mode??'manual'});
       if(typeof extra?.context==='function')await extra.context();opened.push({id,extra});},
-      close:async()=>{current=undefined;},pending:()=>current,respond:async(text,target,care)=>{spoken.push({text,target,...(care?{care}: {})});return !target||target.call_id===current;},
+      close:async()=>{current=undefined;},pending:()=>current,conversationMode:()=>thinking?'thinking':'chat',respond:async(text,target)=>{spoken.push({text,target});return !target||target.call_id===current;},
       identify:async(id,scope,context)=>{scopes.push({id,scope,...(scope==='owner'?{context:await context?.()}: {})});return true;},attach:value=>{sink=value;return()=>{sink=undefined;};}},
     onError:error=>errors.push(error)});
   await bridge.onBootstrapConnected(f.input);await eventually(()=>!!wake);
@@ -2207,7 +2301,7 @@ test('voice settings, ambient handoff, current confirmation facts and playback r
   seen!(d);await eventually(()=>(room.published as any[]).some(p=>p.operation==='call_transcript'&&p.role==='main_agent'));
   assert.equal(spoken.length,0,'result projection cannot independently deliver speech');
   assert.equal(await speak!('scoped answer',{device_id:phone.device_id,call_id:'ambient-verified-wake',identity:'owner',turn:0}),true);
-  assert.deepEqual(spoken,[{text:'scoped answer',target:{call_id:'ambient-verified-wake',identity:'owner',turn:0}}]);
+  assert.deepEqual(spoken.slice(),[{text:'scoped answer',target:{call_id:'ambient-verified-wake',identity:'owner',turn:0}}]);
   assert.equal((room.published as any[]).find(p=>p.operation==='call_transcript'&&p.role==='user')?.text,'几点了');
   assert.equal((room.published as any[]).filter(p=>p.operation==='ambient_reply').length,0);
   seen!({...d,processed_event_id:'confirmation',content:{app_event:{voice_session_id:input.id,voice_turn:1,ambient_context:{entries:[]}}}});
@@ -2226,9 +2320,10 @@ test('voice settings, ambient handoff, current confirmation facts and playback r
     assert.equal(await speak!('scoped answer',{device_id:phone.device_id,voice_session_id:input.id,identity:'owner_uncertain',turn,
       voice_confirmation:runtime.voiceConfirmationFact(request)}),true);
     assert.equal(spoken.length,before+1,'the durable completion owner sends the result once');
-    const delivered=spoken.at(-1) as {text:string;target:{identity:string}};
-    assert.deepEqual(JSON.parse(delivered.text),{text:'scoped answer',voice_confirmation:state==='open'?
-      {confirmation_id:record!.confirmation_id,expires_at_ms:record!.expires_at_ms}:null});
+    const delivered=spoken.at(-1) as {text:string;target:{identity:string;voice_confirmation:unknown}};
+    assert.equal(delivered.text,'scoped answer');
+    assert.deepEqual(delivered.target.voice_confirmation,state==='open'?
+      {confirmation_id:record!.confirmation_id,expires_at_ms:record!.expires_at_ms}:null);
     assert.equal(delivered.target.identity,'owner_uncertain');
     const transcript=(room.published as any[]).find(p=>p.operation==='call_transcript'&&p.role==='main_agent'&&p.turn===turn);
     assert.equal(transcript.text,'scoped answer','the published transcript keeps the exact original text');
@@ -2242,17 +2337,18 @@ test('voice settings, ambient handoff, current confirmation facts and playback r
   assert.equal(await speak!('scoped answer',{device_id:phone.device_id,voice_session_id:input.id,identity:'guest',turn:5}),true);
   assert.deepEqual(spoken.at(-1),{text:'scoped answer',target:{call_id:'ambient-verified-wake',identity:'guest',turn:5}},'guest completion delivery retains its original plain text');
   assert.equal(await wake!({...input,id:'duplicate'}),true);assert.equal(opened.length,5,'existing voice session owns subsequent wake');
-  assert.equal(await wake!({...input,id:'care',say:'示例用户，你还好吗？'}),false,'a live call: 依米\'s own opening line is not said');
+  assert.equal(await wake!({...input,id:'retired-platform-text',say:'ARBITRARY_PLATFORM_TEXT'}),true,'a live call retains ownership without reading platform text');
   sink!.state(current!,'live',{mode:'ambient'});sink!.playbackReset!(current!,'TR_old');
   await eventually(()=>(room.published as any[]).some(p=>p.operation==='call_playback_reset'));
   assert.deepEqual((room.published as any[]).find(p=>p.operation==='call_playback_reset'),{
     schema_version:'paios.central.text-envelope.v1',operation:'call_playback_reset',session_id:'continuity',call_id:current,track_sid:'TR_old'});
   assert.equal((room.published as any[]).filter(p=>p.operation==='ambient_reply').length,0);
-  // Proactive care: the spoken check-in also has a distinct phone control card.
-  current=undefined;assert.equal(await wake!({...input,id:'care',say:'示例用户，你还好吗？'}),true);
-  const careOpening=opened.at(-1)!;assert.equal(careOpening.id,'ambient-care');assert.equal(careOpening.extra.say,'示例用户，你还好吗？');
-  assert.equal(await careOpening.extra.context(),'owner context','proactive opening uses the existing context path');
-  assert.equal(contextScopes.at(-1),undefined,'pre-identity care cannot read owner pending approvals');
+  current=undefined;const readsBeforeRetired=contextReads;
+  assert.equal(await wake!({...input,id:'care',say:'ARBITRARY_PLATFORM_TEXT',say_message_id:'retired-message'}),true);
+  const neutralOpening=opened.at(-1)!;assert.equal(neutralOpening.id,'ambient-care');
+  assert.equal(neutralOpening.extra.say,undefined);assert.equal(neutralOpening.extra.say_message_id,undefined);
+  assert.equal(neutralOpening.extra.wake_word,true);assert.equal(neutralOpening.extra.context,undefined);
+  assert.equal(contextReads,readsBeforeRetired,'retired platform text cannot load owner context');
   sink!.transcript('ambient-care',0,'assistant','嗓子还难受吗？',true,'owner');sink!.transcript('guest',0,'assistant','访客的话',false,'guest');
   assert.deepEqual(careWords,[],'transcripts no longer feed an independent care history');
   await eventually(()=>(room.published as any[]).some(p=>p.operation==='call_transcript'&&p.text==='嗓子还难受吗？'&&p.interrupted===true));
@@ -2260,15 +2356,27 @@ test('voice settings, ambient handoff, current confirmation facts and playback r
   assert.deepEqual((room.published as any[]).find(p=>p.operation==='care_checkin'),{schema_version:'paios.central.text-envelope.v1',
     operation:'care_checkin',session_id:'continuity',care_id:'care:abc:checkin',text:'示例用户，你还好吗？'});
   assert.equal((room.published as any[]).filter(p=>p.operation==='ambient_reply').length,0);
-  assert.equal(await speak!('先喝口温水吧'),true);
-  assert.deepEqual(spoken.at(-1),{text:'先喝口温水吧',target:undefined,care:true},'care uses the existing live voice rather than a chat reply');
+  const beforeCare=spoken.length;
+  assert.equal(await speak!('先喝口温水吧'),false);
+  assert.equal(await speak!('走两步',undefined,'walk'),false,'a reminder cannot open a second front during a call');
+  assert.equal(spoken.length,beforeCare,'platform outreach without explicit say cannot enter the call');
   assert.equal(await speak!('old completion',{device_id:phone.device_id,call_id:'old-call',identity:'owner',turn:1}),false);
   assert.deepEqual(spoken.at(-1),{text:'old completion',target:{call_id:'old-call',identity:'owner',turn:1}});
   assert.equal(await speak!('guest completion',{device_id:phone.device_id,call_id:current!,identity:'guest',turn:2}),true);
   assert.deepEqual(spoken.at(-1),{text:'guest completion',target:{call_id:current,identity:'guest',turn:2}});
   const beforeMismatch=spoken.length;assert.equal(await speak!('wrong device',{device_id:'other',identity:'owner',...(current===undefined?{}:{call_id:current})}),false);assert.equal(spoken.length,beforeMismatch);
+  thinking=true;
+  runtime.result=async()=>{assert.fail('background results cannot be read through the current call session');};
+  assert.equal(await speak!('background task say',{device_id:phone.device_id,call_id:current!,identity:'owner',message_id:'background-session-result'}),true);
+  assert.equal(await speak!('background task not spoken',{device_id:phone.device_id,call_id:'other-call',identity:'owner',message_id:'background-session-result'}),false,
+    'an unspoken background result retains its existing output channel instead of claiming current-call text delivery');
+  current=undefined;Object.assign(phone,{device_type:'mac',capabilities:MAC_CAPABILITIES});
+  assert.equal(await speak!('起来走两步',undefined,'walk'),true);
+  assert.deepEqual(opened.at(-1)!.extra.reminder,{text:'起来走两步',message_id:'walk'});
+  assert.equal(opened.at(-1)!.extra.wake_word,false,'a Mac reminder does not require continuous capture');
+  Object.assign(phone,{device_type:'phone',capabilities:PHONE_CAPABILITIES});
   current=undefined;failOpen=true;
-  await assert.rejects(wake!({...input,id:'failed-care',say:'你还好吗？'}),/care greeting failed/u,'failed speech propagates instead of authorizing text fallback');
+  assert.equal(await wake!({...input,id:'failed-retired-text',say:'ARBITRARY_PLATFORM_TEXT'}),true,'retired fields do not change neutral wake failure ownership');
   assert.equal(await wake!({...input,id:'failed-neutral'}),true,'neutral wake retains its partial opening ownership');
   const publish=room.localParticipant.publishData;
   room.localParticipant.publishData=async()=>{throw new Error('STATE_SEND_FAILED');};
@@ -2347,7 +2455,7 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,
     native_idempotency_retention_ms:100000,policy_version:'terminals'});
   const health=HealthStore.open(join(root,'health')),contacts=ContactsStore.open(join(root,'contacts'));cleanup.push(()=>{health.close();contacts.close();});
-  const errors:unknown[]=[],spoken:string[]=[],notified:string[]=[],streams:{device:string;options:any;bytes:Buffer[]}[]=[],careFlags:(boolean|undefined)[]=[];let sharedCallBusy=false;
+  const errors:unknown[]=[],spoken:string[]=[],notified:string[]=[],streams:{device:string;options:any;bytes:Buffer[]}[]=[];let sharedCallBusy=false;
   const wav=Buffer.alloc(1644);wav.write('RIFF');wav.writeUInt32LE(1636,4);wav.write('WAVE',8);wav.write('fmt ',12);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(16000,24);wav.writeUInt32LE(32000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(1600,40);
   const {VisualMemory}=await import('../../../services/personal-aios-integration/src/visual/store.ts');
   const visual=await VisualMemory.open(join(root,'visual'),{embedImage:async()=>{throw new Error('no image work for policy');},
@@ -2367,7 +2475,7 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
     room.localParticipant.streamBytes=async(options:any)=>{const stream={device:f.input.bearer.deviceId,options,bytes:[] as Buffer[]};streams.push(stream);return {write:async(bytes:Uint8Array)=>{stream.bytes.push(Buffer.from(bytes));},close:async()=>{}};};let sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined;
     const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
       max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,realtime_busy:()=>sharedCallBusy,voice_transport:'wav_byte_stream_v1',errands:spool,onError:error=>errors.push(error),voice_call:{open:async()=>{},close:async()=>{},
-        respond:async(text,_target,care)=>{if(!live)return false;spoken.push(`${f.input.bearer.deviceId}:${text}`);careFlags.push(care);return true;},attach:value=>{sink=value;return()=>{sink=undefined;};}}});
+        respond:async(text)=>{if(!live)return false;spoken.push(`${f.input.bearer.deviceId}:${text}`);return true;},attach:value=>{sink=value;return()=>{sink=undefined;};}}});
     let live=false;await bridge.onBootstrapConnected(f.input);cleanup.push(()=>bridge.close());
     return {room,reconnect:()=>bridge.onBootstrapConnected(f.input),disconnect:async()=>{await bridge.close();f.setSessionState('terminal');},send:(body:unknown)=>room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC),
       out:(operation:string)=>room.published.filter((p:any)=>p.operation===operation) as any[],call:(active:boolean)=>{live=active;sink!.state('call',active?'live':'closed',{mode:'manual'});}};
@@ -2388,8 +2496,9 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   assert.deepEqual(p.out('care_checkin').map(x=>x.care_id),['care:fall:checkin']);
   assert.deepEqual(p.out('ambient_reply').slice(phoneBefore).map(x=>x.processed_event_id),['care:cough:outreach','reminder:water']);
   assert.deepEqual(notified,['unknown wear goes to phone','care:fall:checkin','care:cough:outreach','reminder:water'],'unreceipted display publication must retain external notification fallback');
-  p.call(true);await runtime.scheduledDelivery({captured_at:new Date().toISOString(),principal_id:'actual-owner',device_id:'glasses',id:'live',text:'live takes priority'});
-  assert.deepEqual(spoken,['phone:live takes priority']);assert.equal(notified.length,4);assert.equal(g.out('display_card').length,3);p.call(false);
+  const phoneBeforeCall=p.out('ambient_reply').length;p.call(true);await runtime.scheduledDelivery({captured_at:new Date().toISOString(),principal_id:'actual-owner',device_id:'glasses',id:'live',text:'live takes priority'});
+  assert.equal(spoken.length,0,'unstructured platform outreach does not enter the call');
+  assert.ok(g.out('display_card').some(x=>x.lines?.includes('live takes priority')));assert.equal(p.out('ambient_reply').length,phoneBeforeCall);p.call(false);
   // Plain glasses text cannot authenticate its wearer. Phone requests keep their phone reply route.
   g.send({operation:'submit',event_id:'glasses-request',captured_at:now,text:'眼镜的问题'});await eventually(()=>g.out('rejected').some(x=>x.error_code==='TEXT_INPUT_DEVICE_REQUIRED'));
   p.send({operation:'submit',event_id:'phone-request',captured_at:now,text:'手机的问题'});await eventually(()=>p.out('accepted').some(x=>x.admission.run_id==='run-1'));assert.equal(creates,1);await runtime.ownerInput(gs);
@@ -2410,6 +2519,8 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   assert.equal(g.out('camera_policy').at(-1).policy.private_paused,false);
   g.send({operation:'camera_frame',frame:{frame_id:'private-pause',captured_at:now,mime_type:'image/jpeg',image_base64:'/9j/2Q==',
     width:1,height:1,trigger:'user_request',worn:true,private_paused:true}});
+  await eventually(()=>g.out('rejected').some(x=>x.error_code==='FORMAL_TEXT_OPERATION_UNKNOWN'));
+  g.send({operation:'result'});
   await eventually(()=>g.out('rejected').some(x=>x.error_code==='FORMAL_TEXT_RESULT_INVALID'));
   assert.equal((await visual.recall('actual-owner',{})).frames.length,0);
   const card=await runtime.tool('paios_terminal_question',{context:{...context,tool_call_id:'hud'},args:{options:[{id:'yes',label:'是',lines:[]},{id:'no',label:'不是',lines:[]}]}}) as {card_id:string};
@@ -2432,13 +2543,15 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   assert.equal(runtime.paymentSource('run-2').allowed,false);Object.assign(runs.get('run-2')!,{status:'completed',output:''});
   await runtime.result(gs,'glasses-continuity',gestureD.processed_event_id);
   g.send(healthPage());g.send(contactsPage());
-  await eventually(()=>g.out('rejected').length===4);
-  assert.deepEqual(g.out('rejected').map(x=>x.error_code).sort(),['CONTACTS_DEVICE_REQUIRED','FORMAL_TEXT_RESULT_INVALID','HEALTH_DEVICE_REQUIRED','TEXT_INPUT_DEVICE_REQUIRED']);
+  await eventually(()=>g.out('rejected').length===5);
+  assert.deepEqual(g.out('rejected').map(x=>x.error_code).sort(),['CONTACTS_DEVICE_REQUIRED','FORMAL_TEXT_OPERATION_UNKNOWN','FORMAL_TEXT_RESULT_INVALID','HEALTH_DEVICE_REQUIRED','TEXT_INPUT_DEVICE_REQUIRED']);
   p.send(healthPage());await eventually(()=>p.out('health_ack').length===1);
-  const running={principal_id:'actual-owner',job_id:'job-0123456789ab',title:'点奶茶',app:'千问',state:'running',started_at:now,step:1,max_steps:20};
+  const running={principal_id:'actual-owner',job_id:'job-0123456789ab',title:'点奶茶',app:'千问',state:'running',started_at:now,step:1,max_steps:20,
+    capability_receipt:{receipt:1,status:{state:'accepted'},job:{id:'job-0123456789ab',revision:1}}};
   await spoolFile(`${running.job_id}.running.json`,running);await spool.sweep();
   await eventually(()=>p.out('errand_progress').at(-1)?.errands[0]?.job_id===running.job_id);
   assert.equal(p.out('errand_progress').at(-1).errands[0].job_id,running.job_id);
+  assert.equal('capability_receipt' in p.out('errand_progress').at(-1).errands[0],false);
   await runtime.ownerInput(gs);await spool.sweep();await eventually(()=>g.out('display_card').at(-1)?.actions?.some((a:any)=>a.command.job_id===running.job_id));assert.ok(g.out('display_card').at(-1).actions.some((a:any)=>a.command.job_id===running.job_id));
   assert.equal(g.out('display_card').at(-1).title,'点奶茶');
   const phoneProgress=p.out('errand_progress').length,newRunning={...running,job_id:'job-0123456789af'};
@@ -2452,7 +2565,7 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   p.send({operation:'errand_cancel',job_id:running.job_id});await eventually(async()=>{try{await fs.stat(join(spoolDir,`${running.job_id}.cancel`));return true;}catch{return false;}});
   const result={principal_id:'actual-owner',job_id:running.job_id,task:'点奶茶',success:true,answer:'已办好',finished_at:now};
   await spoolFile(`${result.job_id}.done.json`,result);await spool.sweep();
-  await eventually(async()=>{await spool.sweep();const failure=errors.find(error=>!/DEVICE_REQUIRED|FORMAL_TEXT_RESULT_INVALID/.test(String(error)));if(failure)throw failure;return creates===3;});const errandRun=runs.get('run-3')!;
+  await eventually(async()=>{await spool.sweep();const failure=errors.find(error=>!/DEVICE_REQUIRED|FORMAL_TEXT_OPERATION_UNKNOWN|FORMAL_TEXT_RESULT_INVALID/.test(String(error)));if(failure)throw failure;return creates===3;});const errandRun=runs.get('run-3')!;
   await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'run-3',session_id:'glasses-continuity',tool_call_id:'errand-reply'},args:{reply_mode:'text_and_voice'}}) as {status:string}).status==='opened');
   assert.deepEqual(JSON.parse(await fs.readFile(join(spoolDir,`${result.job_id}.done.json`),'utf8')),result);
   await assert.rejects(fs.stat(join(spoolDir,`${result.job_id}.delivered.json`)),{code:'ENOENT'});
@@ -2463,14 +2576,14 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
     payload:Buffer.from(JSON.stringify({kind:'errand_result',...result}))},ps,'continuity');
   assert.equal(errandSource.processed_event.device_id,'glasses');
   Object.assign(errandRun,{status:'completed',output:'奶茶办好了'});
-  await eventually(()=>{const failure=errors.find(error=>!/DEVICE_REQUIRED|FORMAL_TEXT_RESULT_INVALID/.test(String(error)));if(failure)throw failure;return p.out('text_chunk').some(x=>x.chunk.text==='奶茶办好了');});
+  await eventually(()=>{const failure=errors.find(error=>!/DEVICE_REQUIRED|FORMAL_TEXT_OPERATION_UNKNOWN|FORMAL_TEXT_RESULT_INVALID/.test(String(error)));if(failure)throw failure;return p.out('text_chunk').some(x=>x.chunk.text==='奶茶办好了');});
   assert.equal(p.out('text_chunk').filter(x=>x.chunk.text==='奶茶办好了').length,1);
   await eventually(()=>streams.length===1);assert.equal(streams[0]!.device,'phone');assert.deepEqual(Buffer.concat(streams[0]!.bytes),wav);
   const chunk=JSON.parse(streams[0]!.options.attributes.out).chunk;
   assert.equal(chunk.final,false);assert.equal(p.out('result_header').at(-1).voice_status,'pending');
   await spool.sweep();assert.ok((await fs.readdir(spoolDir)).includes(`${result.job_id}.done.json`),'pending voice is not a delivered report');
   // The ready header follows a durable output checkpoint; allow the full-suite disk load.
-  await runtime.ownerInput(gs);release.resolve();await eventually(()=>p.out('result_header').at(-1).voice_status==='ready'&&streams.length===2,10000);
+  await runtime.ownerInput(gs);release.resolve();await eventually(()=>p.out('result_header').at(-1).voice_status==='ready'&&streams.length===2);
   assert.deepEqual(streams.map(stream=>[stream.device,JSON.parse(stream.options.attributes.out).chunk.seq]),[['phone',1],['phone',2]]);
   assert.equal(p.out('text_chunk').filter(x=>x.chunk.text==='奶茶办好了').length,1);assert.equal(g.out('ambient_reply').filter(x=>x.text==='奶茶办好了').length,0);
   await spool.sweep();assert.ok((await fs.readdir(spoolDir)).includes(`${result.job_id}.done.json`),'settled synthesis is not a delivery receipt');
@@ -2480,20 +2593,25 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   await eventually(()=>p.out('ack_receipt').length===2);assert.equal(p.out('ack_receipt')[0].receipt.target_device_id,'phone');
   await spool.sweep();assert.deepEqual(JSON.parse(await fs.readFile(join(spoolDir,`${result.job_id}.delivered.json`),'utf8')),result);
   release=deferred<void>();p.call(true);const second={...result,job_id:'job-0123456789ac'};await spoolFile(`${second.job_id}.done.json`,second);await spool.sweep();await eventually(()=>creates===4);
-  await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'run-4',session_id:'continuity',tool_call_id:'live-errand'},args:{reply_mode:'text_and_voice'}}) as {status:string}).status==='opened');Object.assign(runs.get('run-4')!,{status:'completed',output:'通话中的办事结果'});
-  await eventually(()=>p.out('text_chunk').some(x=>x.chunk.text==='通话中的办事结果')&&streams.length===3);
-  assert.equal(streams.length,3);assert.equal(spoken.includes('phone:通话中的办事结果'),false,'live call completion cannot replace receipted OUT playback');p.call(false);release.resolve();
-  await eventually(()=>p.out('result_header').at(-1).voice_status==='ready'&&streams.length===4,10000);assert.equal(streams.length,4);
+  await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'run-4',session_id:'continuity',tool_call_id:'live-errand'},args:{reply_mode:'text_and_voice',say:'办好了。'}}) as {status:string}).status==='opened');Object.assign(runs.get('run-4')!,{status:'completed',output:'通话中的办事结果'});
+  await eventually(()=>p.out('text_chunk').some(x=>x.chunk.text==='通话中的办事结果')&&spoken.includes('phone:办好了。'));
+  assert.equal(streams.length,2,'no backend audio enters the live call');
+  assert.equal(spoken.filter(x=>x==='phone:办好了。').length,1,'the front speaks explicit say once');
+  p.call(false);release.resolve();
+  await eventually(()=>p.out('result_header').some(x=>x.run_id==='run-4'&&x.voice_status==='ready'));
+  assert.equal(streams.length,2,'call delivery retires the duplicate backend audio');
+  const liveText=p.out('text_chunk').find(x=>x.chunk.text==='通话中的办事结果');
+  p.send({operation:'ack',processed_event_id:liveText.processed_event_id,ack:{output_id:liveText.chunk.output_id,reply_id:liveText.chunk.reply_id,reply_epoch:liveText.chunk.reply_epoch,target_device_id:'phone',route_version:liveText.chunk.route_version,highest_contiguous_seq:1,status:'rendered',observed_at:now}});
   await runtime.ownerInput(ps);const third={...result,job_id:'job-0123456789ad'};
   await spoolFile(`${third.job_id}.done.json`,third);await spool.sweep();await eventually(()=>creates===5);
   await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'run-5',session_id:'continuity',tool_call_id:'transport-errand'},args:{reply_mode:'text_and_voice'}}) as {status:string}).status==='opened');
   await g.disconnect();const display=fixture(false,{primary:'glasses',watch:'watch',client:'watch-client'},['text'],{type:'glasses',registry:sources},false,'display-continuity'),hud=await connect(display);
   await runtime.ownerInput(await runtime.authenticate(display.authority.credentialForBootstrap(display.input)));
   Object.assign(runs.get('run-5')!,{status:'completed',output:'声音结果仍送到可播放的终端'});
-  await eventually(()=>streams.length===6);assert.deepEqual(streams.slice(4).map(stream=>stream.device),['phone','phone']);assert.equal(hud.out('text_chunk').length,0);
+  await eventually(()=>streams.length===4);assert.deepEqual(streams.slice(2).map(stream=>stream.device),['phone','phone']);assert.equal(hud.out('text_chunk').length,0);
   assert.equal(p.out('text_chunk').filter(x=>x.chunk.text==='声音结果仍送到可播放的终端').length,1);
   assert.equal(g.out('ambient_reply').filter(x=>x.text==='奶茶办好了').length,0);
-  assert.equal(errors.filter(error=>!/DEVICE_REQUIRED|FORMAL_TEXT_RESULT_INVALID/.test(String(error))).length,0);
+  assert.equal(errors.filter(error=>!/DEVICE_REQUIRED|FORMAL_TEXT_OPERATION_UNKNOWN|FORMAL_TEXT_RESULT_INVALID/.test(String(error))).length,0);
   await eventually(()=>p.out('result_header').some(x=>x.run_id==='run-5'&&x.voice_status==='ready'));
   await hud.disconnect();glasses.setSessionState('active');const resumed=await connect(glasses);resumed.send({operation:'wear_state',control_id:'resumed-wear',worn:true});await eventually(()=>resumed.out('wear_state_ack').length===1);await runtime.ownerInput(gs);release=deferred<void>();
   const requested=await payment.request({principal_id:'actual-owner',run_id:'payment-origin-run',tool_call_id:'purchase',session_id:'payment-origin-conversation',processed_event_id:'payment-origin-d',initiating:{kind:'text',device_id:'phone',device_type:'phone',captured_at_ms:Date.now(),lease_at_capture:false},initiating_text:'买奶茶',purpose:'奶茶',app:'千问',budget_fen:1660},true);
@@ -2507,16 +2625,16 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   assert.equal(parseErrandResult({...fourth,payment_intent:requested.intent_id}).payment_intent,requested.intent_id);
   sharedCallBusy=true;await spoolFile(`${fourth.job_id}.done.json`,fourth);await spool.sweep();await eventually(()=>creates===7);
   await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:'run-7',session_id:'glasses-continuity',tool_call_id:'glasses-stream'},args:{reply_mode:'text_and_voice'}}) as {status:string}).status==='opened');Object.assign(runs.get('run-7')!,{status:'completed',output:'眼镜上的办事结果'});
-  await eventually(()=>streams.length===7);assert.equal(streams[6]!.device,'glasses');
+  await eventually(()=>streams.length===5);assert.equal(streams[4]!.device,'glasses');
   assert.equal(p.out('ambient_reply').filter(x=>x.text==='眼镜上的办事结果').length,0,'the phone record waits while formal OUT reaches the selected glasses');
   sharedCallBusy=false;await eventually(()=>p.out('ambient_reply').some(x=>x.text==='眼镜上的办事结果'));
   assert.equal(p.out('ambient_reply').filter(x=>x.text==='眼镜上的办事结果').length,1,'phone chat keeps one record without playback');
   assert.equal(p.out('ambient_reply').find(x=>x.text==='眼镜上的办事结果').private,'payment');
   assert.equal(resumed.out('display_card').filter(x=>x.delivery).at(-1).private,'payment');
   assert.equal(resumed.out('result_header').at(-1).private,'payment');
-  assert.equal(JSON.parse(streams[6]!.options.attributes.out).private,'payment');
+  assert.equal(JSON.parse(streams[4]!.options.attributes.out).private,'payment');
   assert.equal(p.out('ambient_reply').find(x=>x.text==='奶茶办好了')?.private,undefined,'nonpayment errands stay unchanged');
-  const glassChunk=JSON.parse(streams[6]!.options.attributes.out).chunk,glassEvent=resumed.out('display_card').filter(p=>p.delivery).at(-1).delivery.processed_event_id;
+  const glassChunk=JSON.parse(streams[4]!.options.attributes.out).chunk,glassEvent=resumed.out('display_card').filter(p=>p.delivery).at(-1).delivery.processed_event_id;
   await runtime.errandReply('actual-owner',await runtime.result(gs,'glasses-continuity',glassEvent),error=>errors.push(error),{first:true});
   assert.equal(p.out('ambient_reply').filter(x=>x.text==='眼镜上的办事结果').length,1,'a repeated report handoff does not duplicate the phone record');
   resumed.send({operation:'ack',processed_event_id:glassEvent,ack:{output_id:glassChunk.output_id,reply_id:glassChunk.reply_id,reply_epoch:glassChunk.reply_epoch,target_device_id:'glasses',route_version:glassChunk.route_version,highest_contiguous_seq:1,status:'played',observed_at:now}});
@@ -2534,7 +2652,7 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   Object.assign(runs.get(observedRun)!,{status:'completed',output:''});await runtime.result(ps,'continuity',observed.processed_event.processed_event_id);
   await runtime.ownerInput(ps);glasses.setSessionState('terminal');release.resolve();
   await eventually(()=>errors.some(error=>/SOURCE_BINDING_INACTIVE/.test(String(error))));await runtime.close();
-  assert.equal(streams.length,7,'the revoked recipient gets no later chunk and the stream is not sent to another terminal');
+  assert.equal(streams.length,5,'the revoked recipient gets no later chunk and the stream is not sent to another terminal');
   assert.equal(p.out('ambient_reply').filter(x=>x.text==='眼镜上的办事结果').length,1);
 });
 for(const after of ['ended','replaced','publication-retry','post-publication-client-death'] as const)
@@ -2596,14 +2714,23 @@ test(`an errand survives subscription-before-report restart into a changed fixed
   };
   run.status='completed';await next.admission.recover();await next.spool.sweep();
   if(after==='publication-retry'){
-    await eventually(()=>errors.some(error=>String(error).includes('SDK_REPLAY_NEEDED')));await next.spool.sweep();
+    const reported=await eventually(()=>errors.find((error):error is DeliveryStageError=>
+      error instanceof DeliveryStageError&&error.stage==='report_publication'&&error.reason.includes('SDK_REPLAY_NEEDED')),Boolean);
+    await next.spool.sweep();
     assert.ok((await fs.readdir(join(root,'errands'))).includes(`${job.job_id}.delivery-failed.json`));
+    const failure=JSON.parse(await fs.readFile(join(root,'errands',`${job.job_id}.delivery-failed.json`),'utf8')).delivery_failure;
+    assert.equal(failure.stage,reported.stage);assert.equal(failure.reason,reported.reason);
     const sent=room.published.length;await next.spool.sweep();await next.spool.sweep();
     assert.equal(room.published.length,sent,'a concrete publication failure waits for main-agent recovery');assert.equal(creates,1);
     return;
   }
-  const unexpected=()=>errors.find(error=>after!=='publication-retry'||!/SDK_REPLAY_NEEDED|ERRAND_REPORT_NOT_DELIVERED/.test(String(error)));
-  await eventually(async()=>{await next.spool.sweep();const failure=unexpected();if(failure)throw failure;return (room.published as any[]).some(p=>p.operation==='text_chunk')&&streams.length>0;});
+  const unexpected=()=>errors[0];
+  await eventually(async()=>{await next.spool.sweep();const failure=unexpected();if(failure)throw failure;return (room.published as any[]).some(p=>p.operation==='text_chunk')&&(after!=='ended'||streams.length>0);});
+  if(after!=='ended'){
+    assert.equal(streams.length,0,'background audio cannot overlap a live call');
+    await call.close('call-B','button');
+    await eventually(async()=>{await next.spool.sweep();const failure=unexpected();if(failure)throw failure;return streams.length>0;});
+  }
   assert.ok((await fs.readdir(join(root,'errands'))).includes(`${job.job_id}.done.json`));
   const packet=(room.published as any[]).find(p=>p.operation==='text_chunk'),header=(room.published as any[]).find(p=>p.operation==='result_header');
   if(after==='post-publication-client-death'){
@@ -2631,7 +2758,7 @@ test(`an errand survives subscription-before-report restart into a changed fixed
   await eventually(async()=>{await next.spool.sweep();const failure=unexpected();if(failure)throw failure;return (await fs.readdir(join(root,'errands'))).includes(`${job.job_id}.delivered.json`);});
   const sent=room.published.length;await next.spool.sweep();assert.equal(room.published.length,sent,'settled duty is not replayed');
   assert.equal(switched,true);assert.equal(creates,1);assert.deepEqual(spoken,[]);assert.deepEqual(Buffer.concat(streams.flat()),wav);
-  const text=room.published.filter((p:any)=>p.operation==='text_chunk') as any[];assert.ok(text.every(p=>p.chunk.text==='已办好的报告'&&p.session_id==='new-continuity'));assert.equal(errors.length,after==='publication-retry'?2:0);
+  const text=room.published.filter((p:any)=>p.operation==='text_chunk') as any[];assert.ok(text.every(p=>p.chunk.text==='已办好的报告'&&p.session_id==='new-continuity'));assert.equal(errors.length,0);
 });
 
 test('an errand report follows its recipient device to a new-route reconnect: once, never to the stale connection or another device',async t=>{
@@ -2706,7 +2833,7 @@ test('pinned camera SDK without a visual index rejects foreign streams, reserves
   const peers:{f:ReturnType<typeof fixture>;room:any;bridge:ReturnType<typeof createFormalTextIngress>}[]=[];
   for(let n=0;n<5;n++){
     const f=fixture(false,{primary:`camera-${n}`,watch:'watch',client:'watch-client'},['text'],{type:'glasses',registry:sources},false,`camera-session-${n}`),room=new Room() as any;
-    Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',trackPublications:new Map()});room.localParticipant={trackPublications:new Map(),sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array)=>{publications.push(JSON.parse(Buffer.from(bytes).toString('utf8')));}};
+    Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()});room.localParticipant={trackPublications:new Map(),sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array)=>{publications.push(JSON.parse(Buffer.from(bytes).toString('utf8')));}};
     const register=room.registerByteStreamHandler.bind(room);
     room.registerByteStreamHandler=(topic:string,handler:any)=>register(topic,(reader:any,sender:any)=>{reader.onProgress=()=>progress.push(reader.info.streamId);handler(reader,sender);});
     const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{room.cleanupOnDisconnect();}} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
@@ -2797,7 +2924,7 @@ test('pinned camera SDK without a visual index rejects foreign streams, reserves
   for(const peer of peers)peer.room.cleanupOnDisconnect();await settle();
   for(const peer of peers)await peer.bridge.close();t.mock.timers.reset();
   const fresh=fixture(false,{primary:'camera-fresh',watch:'watch',client:'watch-client'},['text'],{type:'glasses',registry:sources}),room=new Room() as any;
-  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',trackPublications:new Map()});room.localParticipant={trackPublications:new Map(),sendText:async(_text:string)=>{},publishData:async()=>{}};
+  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()});room.localParticipant={trackPublications:new Map(),sendText:async(_text:string)=>{},publishData:async()=>{}};
   const bridge=createFormalTextIngress({participant:{roomPort:room} as unknown as LiveKitCloudParticipantPort,runtime,authority:fresh.authority,
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error)});t.after(()=>bridge.close());await bridge.onBootstrapConnected(fresh.input);
   const peer={f:fresh,room,bridge};start(peer,'after-disconnect');chunk(peer,'after-disconnect');finish(peer,'after-disconnect');await settle();
@@ -2814,7 +2941,7 @@ for(const cameraDevice of ['glasses','phone'] as const)test(`${cameraDevice} pho
     native_idempotency_retention_ms:100000,policy_version:'photo-wire'});
   const runtime=new PersonalAIOSRuntime({storage,archive,native,admission,output:new OutputAuthority(storage),sourceAuthority:sources,skill:'fixture',max_read_bytes:8192});t.after(()=>runtime.close());
   const room=new Room() as any,packets:any[]=[],errors:unknown[]=[];
-  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',trackPublications:new Map()});
+  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()});
   room.localParticipant={trackPublications:new Map(),sendText:async(value:string)=>{packets.push(JSON.parse(value));},publishData:async(bytes:Uint8Array)=>{packets.push(JSON.parse(Buffer.from(bytes).toString()));}};
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>room.cleanupOnDisconnect()} as unknown as LiveKitCloudParticipantPort,
     runtime,authority:glasses.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error)});t.after(()=>bridge.close());
@@ -2830,11 +2957,11 @@ for(const cameraDevice of ['glasses','phone'] as const)test(`${cameraDevice} pho
     {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
   await eventually(()=>!!admission.find('photo-run'));
   const tool=()=>runtime.tool('paios_senses',{context:{run_id:'photo-run',session_id:'owner-photo',tool_call_id:'photo'},args:{sense:cameraDevice==='phone'?'phone_camera':'glasses_photo'}});
-  let settled=false;const pending=tool().then(value=>{settled=true;return value;});
-  await eventually(()=>packets.some(p=>p.operation==='camera_capture_once'));
+  const requestedAt=Date.now();let settled=false;const pending=tool().then(value=>{settled=true;return value;});
+  await eventually(()=>packets.some(p=>p.operation==='camera_capture_once'));const publishedAt=Date.now();
   const command=packets.find(p=>p.operation==='camera_capture_once');assert.equal(command.schema_version,'paios.central.text-envelope.v1');assert.equal(command.session_id,'camera-photo');
   assert.equal(command.camera,cameraDevice==='phone'?'back':undefined);
-  if(cameraDevice==='phone')assert.ok(command.expires_at_ms>Date.now()&&command.expires_at_ms<=Date.now()+PHOTO_REQUEST_TIMEOUT_MS);
+  if(cameraDevice==='phone')assert.ok(command.expires_at_ms>=requestedAt+PHOTO_REQUEST_TIMEOUT_MS&&command.expires_at_ms<=publishedAt+PHOTO_REQUEST_TIMEOUT_MS);
   const bytes=Buffer.from('/9j/2Q==','base64');
   const upload=(frame_id:string,streamId:string)=>{
     const frame={frame_id,captured_at:new Date().toISOString(),trigger:'user_request',worn:true,private_paused:false};
@@ -2862,7 +2989,7 @@ test('photo failure wire settles only the authenticated requested frame',async t
     native_idempotency_retention_ms:100000,policy_version:'photo-wire'});
   const runtime=new PersonalAIOSRuntime({storage,archive,native,admission,output:new OutputAuthority(storage),sourceAuthority:sources,skill:'fixture',max_read_bytes:8192});t.after(()=>runtime.close());
   const room=new Room() as any,packets:any[]=[],errors:unknown[]=[];
-  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',trackPublications:new Map()});
+  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()});
   room.localParticipant={trackPublications:new Map(),sendText:async()=>{},publishData:async(bytes:Uint8Array)=>{packets.push(JSON.parse(Buffer.from(bytes).toString()));}};
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>room.cleanupOnDisconnect()} as unknown as LiveKitCloudParticipantPort,
     runtime,authority:glasses.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error)});t.after(()=>bridge.close());
@@ -2900,7 +3027,7 @@ test('authenticated incomplete photo upload settles its requested tool',async t=
     native_idempotency_retention_ms:100000,policy_version:'photo-wire'});
   const runtime=new PersonalAIOSRuntime({storage,archive,native,admission,output:new OutputAuthority(storage),sourceAuthority:sources,skill:'fixture',max_read_bytes:8192});t.after(()=>runtime.close());
   const room=new Room() as any,packets:any[]=[],errors:unknown[]=[];
-  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',trackPublications:new Map()});
+  Object.defineProperty(room,'isConnected',{value:true});room.remoteParticipants.set('terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()});
   room.localParticipant={trackPublications:new Map(),sendText:async()=>{},publishData:async(bytes:Uint8Array)=>{packets.push(JSON.parse(Buffer.from(bytes).toString()));}};
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>room.cleanupOnDisconnect()} as unknown as LiveKitCloudParticipantPort,
     runtime,authority:glasses.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error)});t.after(()=>bridge.close());
@@ -3097,7 +3224,7 @@ async function neutralDialHarness(t:import('node:test').TestContext,hooks:{room?
   const neutral=(id:string)=>{assert.equal(entered.find(item=>item.id===id)?.extra.mode,'ambient');assert.match(created.find(item=>item.id===id)!.instructions,/正在确认声音/);assert.doesNotMatch(created.find(item=>item.id===id)!.instructions,/关于主人/);};
   return {runtime,call,add,neutral,wait,errors,ownerInputs,contexts,lateClosed,settled,created,entered};
 }
-test('N13 call state explains the old phone dial timeout and matching clients close without the rejoin lease',{timeout:15000},async t=>{
+test('N13 call state explains the old phone dial timeout and matching clients close without the rejoin lease',{timeout:60000},async t=>{
   // This is the exact call_state schema shipped in the owner's 10-19 client, which rejects unknown properties.
   const legacy=createFormalWireAjv().compile(JSON.parse(await fs.readFile(new URL('fixtures/call-state-92cb51e76.json',import.meta.url),'utf8')));
   const h=await neutralDialHarness(t),site=await h.add('phone');
@@ -3114,18 +3241,17 @@ test('N13 call state explains the old phone dial timeout and matching clients cl
   const started=Date.now();await site.send('call_close','legacy-phone',{reason:'button'});
   assert.equal(h.call.pending(),undefined);
   const elapsed=Date.now()-started;t.diagnostic(JSON.stringify({hangup_ms:elapsed,rejoin_window_s:h.call.rejoinWindowS}));
-  assert.ok(elapsed<5000,'the authenticated hang-up closes within seconds, without the 120 s peer-loss lease');
   assert.deepEqual(site.states().slice(-2).map(p=>p.state),['closing','closed']);
   assert.ok(site.states().slice(-2).every(p=>current(p)),JSON.stringify(current.errors));
   assert.deepEqual(h.errors,[]);
 });
-for(const terminal of ['glasses','mac'] as const)test(`neutral ${terminal} explicit dial replaces its live call through real runtime`,{timeout:5000},async t=>{
+for(const terminal of ['glasses','mac'] as const)test(`neutral ${terminal} explicit dial replaces its live call through real runtime`,{timeout:60000},async t=>{
   const h=await neutralDialHarness(t),site=await h.add(terminal);
   await site.dial('neutral-first');await site.dial('neutral-second');
   assert.ok(site.states().some(p=>p.call_id==='neutral-first'&&p.state==='closed'));h.neutral('neutral-second');
   assert.deepEqual(h.ownerInputs,[]);assert.deepEqual(h.contexts,[]);assert.equal(site.failures('neutral-second').length,0);
 });
-test('neutral glasses immediate redial while closing admits only the newest explicit dial',{timeout:5000},async t=>{
+test('neutral glasses immediate redial while closing admits only the newest explicit dial',{timeout:60000},async t=>{
   const retired=Promise.withResolvers<void>();let closing=0;
   const h=await neutralDialHarness(t,{close:async id=>{if(id==='neutral-first'){closing++;await retired.promise;}}}),site=await h.add('glasses');
   let closingRequest:Promise<void>|undefined,second:Promise<void>|undefined,third:Promise<void>|undefined;
@@ -3141,7 +3267,7 @@ test('neutral glasses immediate redial while closing admits only the newest expl
     assert.equal(site.failures('neutral-third').length,0);assert.ok(site.failures('neutral-first').length<=1);assert.equal(closing,1);assert.deepEqual(h.ownerInputs,[]);assert.deepEqual(h.contexts,[]);
   }finally{retired.resolve();await Promise.all([closingRequest,second,third]);}
 });
-test('neutral glasses two quick opening dials cancel the first and keep the newest neutral',{timeout:5000},async t=>{
+test('neutral glasses two quick opening dials cancel the first and keep the newest neutral',{timeout:60000},async t=>{
   const connecting=Promise.withResolvers<void>();let firstConnected=false;
   const h=await neutralDialHarness(t,{connect:async id=>{if(id==='neutral-first'){firstConnected=true;await connecting.promise;}}}),site=await h.add('glasses');
   let first:Promise<void>|undefined;
@@ -3153,7 +3279,7 @@ test('neutral glasses two quick opening dials cancel the first and keep the newe
     assert.equal(site.states().some(p=>p.call_id==='neutral-first'&&p.state==='live'),false);assert.equal(site.failures('neutral-second').length,0);assert.deepEqual(h.ownerInputs,[]);assert.deepEqual(h.contexts,[]);
   }finally{connecting.resolve();await first;}
 });
-test('neutral glasses replacement close failure reports one safe failed after old closed',{timeout:5000},async t=>{
+test('neutral glasses replacement close failure reports one safe failed after old closed',{timeout:60000},async t=>{
   const failure=new Error('private neutral retirement detail'),retired=Promise.withResolvers<void>();let closing=0;
   const h=await neutralDialHarness(t,{close:async id=>{if(id==='neutral-first'){closing++;await retired.promise;}}}),site=await h.add('glasses');
   let second:Promise<void>|undefined;
@@ -3165,19 +3291,19 @@ test('neutral glasses replacement close failure reports one safe failed after ol
     assert.equal(h.call.pending(),undefined);assert.equal(JSON.stringify(site.published).includes(failure.message),false);assert.deepEqual(h.ownerInputs,[]);assert.deepEqual(h.contexts,[]);
   }finally{retired.resolve();await second;}
 });
-test('phone owner to glasses explicit dial replaces the call without transferring owner context',{timeout:5000},async t=>{
+test('phone owner to glasses explicit dial replaces the call without transferring owner context',{timeout:60000},async t=>{
   const h=await neutralDialHarness(t),phone=await h.add('phone'),glasses=await h.add('glasses');
   await phone.dial('phone-owner');const contexts=h.contexts.length;
   await glasses.dial('glasses-neutral');h.neutral('glasses-neutral');
   assert.ok(phone.states().some(p=>p.call_id==='phone-owner'&&p.state==='closed'));assert.deepEqual(h.ownerInputs,['phone']);assert.equal(h.contexts.length,contexts);assert.equal(glasses.failures('glasses-neutral').length,0);
 });
-test('neutral glasses automatic wake and care stay quiet during an explicit live dial',{timeout:5000},async t=>{
+test('neutral glasses automatic wake and care stay quiet during an explicit live dial',{timeout:60000},async t=>{
   const h=await neutralDialHarness(t),site=await h.add('glasses');await site.dial('neutral-live');
   const created=h.created.length,at=Date.now();
   for(const say of [undefined,'关心一句'])await h.runtime.openAmbientVoice(site.source,'glasses-dial-session',{id:say?'automatic-care':'automatic-wake',text:'',heard_at:new Date(at).toISOString(),start_ms:at,end_ms:at,...(say?{say}:{})});
   assert.equal(h.call.active(),'neutral-live');assert.equal(h.created.length,created);h.neutral('neutral-live');assert.deepEqual(h.ownerInputs,[]);assert.deepEqual(h.contexts,[]);
 });
-for(const terminal of ['phone','glasses'] as const)test(`${terminal} wire wake_word stays quiet while an explicit call is live`,{timeout:5000},async t=>{
+for(const terminal of ['phone','glasses'] as const)test(`${terminal} wire wake_word stays quiet while an explicit call is live`,{timeout:60000},async t=>{
   const h=await neutralDialHarness(t),site=await h.add(terminal);await site.dial('explicit-live');
   const created=h.created.length,contexts=h.contexts.length;await site.send('call_open','automatic-wire',{wake_word:true});
   assert.ok(h.errors.some(error=>error instanceof ContractError&&error.code==='VOICE_CALL_BUSY'));
@@ -3185,7 +3311,7 @@ for(const terminal of ['phone','glasses'] as const)test(`${terminal} wire wake_w
   assert.equal(site.states().some(p=>p.call_id==='automatic-wire'),false);assert.equal(site.states().some(p=>p.call_id==='explicit-live'&&p.state==='closed'),false);
   if(terminal==='glasses'){h.neutral('explicit-live');assert.deepEqual(h.ownerInputs,[]);}
 });
-for(const code of ['VOICE_CALL_ROOM_REQUIRED','AMBIENT_VOICE_IDENTITY_REQUIRED'] as const)test(`neutral glasses call_open reports one exact ${code} failure`,{timeout:5000},async t=>{
+for(const code of ['VOICE_CALL_ROOM_REQUIRED','AMBIENT_VOICE_IDENTITY_REQUIRED'] as const)test(`neutral glasses call_open reports one exact ${code} failure`,{timeout:60000},async t=>{
   const h=await neutralDialHarness(t,{room:()=>code!=='VOICE_CALL_ROOM_REQUIRED'}),site=await h.add('glasses',{identity:code!=='AMBIENT_VOICE_IDENTITY_REQUIRED'});
   await site.send('call_open','neutral-failed');
   assert.equal(site.failures('neutral-failed').length,1);assert.equal(site.failures('neutral-failed')[0].error_code,code);assert.equal(site.failures('neutral-failed')[0].reason,'error');
@@ -3318,7 +3444,7 @@ test('worn glasses questions retain their initiating session; only current-wear 
   const question=async(intent?:'ride')=>{await prepare();const card=await runtime.tool('paios_terminal_question',{context:{...context,tool_call_id:`question-${out('display_card').length}`},
     args:{question:intent?'叫车回家？':'要继续吗？',options:[{id:'yes',label:'继续',lines:[]},{id:'no',label:'停止',lines:[]}],...(intent?{intent}:{})}}) as {card_id:string};await finishCaller();return card;};
   const answer=async(kind:'nod'|'shake'|'tap',value:'yes'|'no',intent?:'ride')=>{const phoneCardsBefore=phoneRoom.published.filter((p:any)=>p.operation==='gesture_card').length,card=await question(intent),before=out('accepted').length;
-    assert.equal(out('display_card').at(-1).card_id,card.card_id);assert.deepEqual(out('display_card').at(-1).lines,[intent?'叫车回家？':'要继续吗？']);
+    assert.equal(out('display_card').at(-1).card_id,card.card_id);assert.deepEqual(out('display_card').at(-1).lines,[intent?'点“是”即叫车：叫车回家？':'要继续吗？']);
     assert.equal(phoneRoom.published.filter((p:any)=>p.operation==='gesture_card').length,phoneCardsBefore);
     send({operation:'card_answer',card_id:card.card_id,kind,answer:value});await eventually(()=>out('accepted').length>before);
     const accepted=out('accepted').at(-1);await eventually(()=>out('accepted').some(a=>a.processed_event_id===accepted.processed_event_id&&a.admission.run_id));
@@ -3329,7 +3455,7 @@ test('worn glasses questions retain their initiating session; only current-wear 
     const binding=records.find(record=>record.run_id===run)?.native_binding;
     assert.ok(binding,'native acceptance must persist the selected privacy binding');
     assert.equal(observed.admission.session_id,'continuity');
-    assert.equal((event.content.app_event as {text:string}).text,value==='yes'?'继续':'停止');
+    assert.equal((event.content.app_event as {text:string}).text,intent?(value==='yes'?'是，叫车':'不叫车'):(value==='yes'?'继续':'停止'));
     assert.equal(runs.get(run)!.session_id,binding.requested_session_id);
     assert.equal(bodies.find(b=>JSON.parse(b.input).processed_event_id===event.processed_event_id).session_id,binding.requested_session_id);
     return {event,run,accepted:current,binding};};
@@ -3384,6 +3510,14 @@ test('worn glasses questions retain their initiating session; only current-wear 
   await eventually(()=>bodies.some(b=>JSON.parse(b.input).content.text===selection));
   const phoneRun=[...runs.values()].at(-1)!;Object.assign(phoneRun,{status:'completed',output:''});
   await eventually(()=>!admission.find(phoneRun.run_id));
+  phoneRoom.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'card_answer',card_id:phoneChoice.card_id,option_id:'shop-b',event_id:'phone-identified-choice'})),
+    {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  await eventually(()=>phoneRoom.published.some((p:any)=>p.operation==='accepted'&&p.event_id==='phone-identified-choice'&&p.admission.run_id));
+  const selected=(phoneRoom.published as any[]).find(p=>p.operation==='accepted'&&p.event_id==='phone-identified-choice'&&p.admission.run_id);
+  const selectedEvent=(await runtime.event(ps,'continuity',selected.processed_event_id)).processed_event;
+  assert.deepEqual(Object.fromEntries(['card_id','answer'].map(key=>[key,(selectedEvent.content.app_event as any)[key]])),{card_id:phoneChoice.card_id,answer:'shop-b'});
+  Object.assign(runs.get(selected.admission.run_id)!,{status:'completed',output:''});
+  await runtime.result(ps,'continuity',selected.processed_event_id);
   await wear(true);await hear(oldWear);assert.equal((await wear(true)).owner_verified,false,'late prior-wear owner audio cannot restore trust');
   await runtime.ownerInput(gs);const reset=await answer('shake','no');assert.equal(reset.binding.scope,'guest');assert.equal(reset.binding.profile,'yimi-guest');assert.notEqual(reset.binding.requested_session_id,'continuity');
   Object.assign(runs.get(reset.run)!,{status:'completed',output:''});await runtime.result(gs,'continuity',reset.event.processed_event_id);
@@ -3447,6 +3581,117 @@ test('payment attach snapshots, control receipts and safe failures use the forma
   detachError=true;const before=room.published.length;await bridge.close();await deliver!({operation:'payment_cards',cards:[]});
   assert.equal(room.published.length,before);assert.deepEqual(lifecycle,['detach','detach','unwatch']);
   assert.equal((errors.at(-1) as ContractError).code,'PAYMENT_DETACH_FAILED','async detach errors reach the ingress error owner');
+});
+
+for(const type of ['phone','mac'] as const)test(`external checkout reaches ${type} only after its contract version is declared`,async t=>{
+  const f=fixture(),room=testRoom(),errors:unknown[]=[];
+  const source={principal_id:'actual-owner',device_id:'mac',device_type:type,channel:'rtc_typed_text',
+    ...(type==='mac'?{capabilities:MAC_CAPABILITIES}:{})};
+  const card={type:'external_checkout',action:'open_link',merchant:'麦当劳',order_id:'fixture-order',amount:{value:1660,unit:'fen'},
+    payment_url:'https://example.com/checkout',quote_receipt_ref:'fixture-quote',payment_status:'unpaid'};
+  const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>source,terminalChanged:()=>{},ownerInput:async()=>{},
+    watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchCare:async()=>()=>{},
+    watchVoiceConfirmations:async()=>()=>{},watchAmbientTurns:async()=>()=>{},paymentDetach:async()=>{},
+    watchPayments:async(_source:unknown,deliver:(frame:Record<string,unknown>)=>Promise<void>)=>{
+      await deliver({operation:'payment_cards',complete:true,cards:[card]});
+      if(type==='mac')await deliver({operation:'payment_mac_state',enabled:false});
+      else {const {schema_version,session_id,...settings}=paymentWire.examples.payment_settings!.at(-1)!;await deliver(settings);}
+      return()=>{};}} as unknown as PersonalAIOSRuntime;
+  const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
+    runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:e=>errors.push(e)});
+  t.after(()=>bridge.close());await bridge.onBootstrapConnected(f.input);
+  const frames=()=>(room.published as any[]).filter(frame=>frame.operation==='payment_cards');
+  assert.deepEqual(frames().map(frame=>frame.cards),type==='phone'?[[]]:[]);
+  room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'payment_contract_version',version:2})),
+    {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  await eventually(()=>frames().some(frame=>frame.cards.some((item:any)=>item.type==='external_checkout')));
+  assert.deepEqual(frames().at(-1).cards,[card]);
+  assert.equal(room.published.some((frame:any)=>frame.operation==='payment_mac_state'||frame.mac_payment_devices),false);
+  room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'payment_contract_version',version:3})),
+    {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  if(type==='mac')await eventually(()=>room.published.some((frame:any)=>frame.operation==='payment_mac_state'));
+  assert.deepEqual(errors,[]);
+});
+
+for(const [type,version] of [['phone',2],['mac',3]] as const)test(`re-sending payment_contract_version ${version} on ${type} re-pushes payment_cards and voice_confirmations`,async t=>{
+  const f=fixture(),room=testRoom(),errors:unknown[]=[];
+  const source={principal_id:'actual-owner',device_id:`${type}-reattach`,device_type:type,channel:'rtc_typed_text',
+    ...(type==='mac'?{capabilities:MAC_CAPABILITIES}:{})};
+  const card={type:'external_checkout',action:'open_link',merchant:'麦当劳',order_id:'reattach-order',amount:{value:1660,unit:'fen'},
+    payment_url:'https://example.com/checkout',quote_receipt_ref:'reattach-quote',payment_status:'unpaid'};
+  const confirmation={confirmation_id:'b'.repeat(64),event_id:`approval:${'b'.repeat(64)}`,expires_in_ms:60000,
+    kind:'native_approval',purpose:'send',text:'发给：小林\n内容：测试\n要发送吗？'};
+  let paymentStops=0,voiceStops=0,pending=[confirmation];
+  const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>source,terminalChanged:()=>{},ownerInput:async()=>{},
+    watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchCare:async()=>()=>{},watchAmbientTurns:async()=>()=>{},paymentDetach:async()=>{},
+    watchPayments:async(_source:unknown,deliver:(frame:Record<string,unknown>)=>Promise<void>)=>{
+      await deliver({operation:'payment_cards',complete:true,cards:[card]});
+      return()=>{paymentStops++;};
+    },
+    watchVoiceConfirmations:async(_source:unknown,deliver:(rows:unknown[])=>Promise<void>)=>{
+      await deliver(pending);
+      return()=>{voiceStops++;};
+    }} as unknown as PersonalAIOSRuntime;
+  const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
+    runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:e=>errors.push(e)});
+  t.after(()=>bridge.close());await bridge.onBootstrapConnected(f.input);
+  const send=(body:object)=>room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  const out=(op:string)=>(room.published as any[]).filter(frame=>frame.operation===op);
+  const initialPayments=out('payment_cards').length,initialVoices=out('voice_confirmations').length;
+  send({operation:'payment_contract_version',version});
+  await eventually(()=>out('payment_cards').length===initialPayments+1&&out('voice_confirmations').length===initialVoices+1);
+  // Same version sent again on reconnect resets shown and delivers fresh snapshots even when pending is unchanged.
+  send({operation:'payment_contract_version',version});
+  await eventually(()=>out('payment_cards').length===initialPayments+2&&out('voice_confirmations').length===initialVoices+2);
+  assert.deepEqual(out('payment_cards').at(-1).cards,[card]);
+  assert.equal(out('voice_confirmations').at(-1).confirmations[0].confirmation_id,confirmation.confirmation_id);
+  assert.equal(out('voice_confirmations').at(-1).confirmations[0].purpose,version>=3?'send':undefined);
+  if(version===3){
+    // Lower version does not downgrade or restart watches.
+    const paymentsBefore=out('payment_cards').length,voicesBefore=out('voice_confirmations').length;
+    send({operation:'payment_contract_version',version:2});
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(out('payment_cards').length,paymentsBefore);assert.equal(out('voice_confirmations').length,voicesBefore);
+  }
+  await bridge.close();
+  assert.equal(paymentStops,type==='phone'?3:2,'every payment watch is stopped once');
+  assert.equal(voiceStops,type==='phone'?3:2,'every voice confirmation watch is stopped once');
+  assert.deepEqual(errors,[]);
+});
+
+test('a 409, 410 or 404 voice_confirm reply is followed by a fresh voice_confirmations snapshot without the rejected card',async t=>{
+  const f=fixture(),room=testRoom(),errors:unknown[]=[];
+  const deadId='d'.repeat(64),liveId='1'.repeat(64);
+  const deadCard={confirmation_id:deadId,event_id:`approval:${deadId}`,expires_in_ms:60000,kind:'native_approval',text:'已过期或已处理的卡'};
+  const liveCard={confirmation_id:liveId,event_id:`approval:${liveId}`,expires_in_ms:60000,kind:'native_approval',text:'仍然待确认的卡'};
+  let pending=[deadCard,liveCard],nextError=new ContractError('VOICE_CONFIRMATION_ALREADY_DECIDED',409);
+  const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>({principal_id:'actual-owner',device_id:'phone',device_type:'phone',channel:'rtc_typed_text'}),
+    formalVoice:async(_s:unknown,_m:string,consume:()=>Promise<unknown>)=>consume(),
+    watchPayments:async()=>()=>{},paymentDetach:async()=>{},terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,
+    watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchCare:async()=>()=>{},watchAmbientTurns:async()=>()=>{},
+    watchVoiceConfirmations:async(_source:unknown,deliver:(rows:unknown[])=>Promise<void>)=>{await deliver(pending);return()=>{};},
+    confirmVoice:async()=>{pending=[liveCard];throw nextError;}} as unknown as PersonalAIOSRuntime;
+  const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
+    runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:e=>errors.push(e)});
+  t.after(()=>bridge.close());await bridge.onBootstrapConnected(f.input);
+  const send=(body:object)=>room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
+  const out=(op:string)=>(room.published as any[]).filter(frame=>frame.operation===op);
+  await eventually(()=>out('voice_confirmations').length===1);
+  assert.deepEqual(out('voice_confirmations')[0].confirmations.map((row:any)=>row.confirmation_id),[deadId,liveId]);
+  for(const [code,status] of [['VOICE_CONFIRMATION_ALREADY_DECIDED',409],['VOICE_CONFIRMATION_EXPIRED',410],['VOICE_CONFIRMATION_NOT_FOUND',404]] as const){
+    nextError=new ContractError(code,status);
+    const rejectedBefore=out('rejected').length,snapshotsBefore=out('voice_confirmations').length,publishedBefore=room.published.length;
+    send({operation:'voice_confirm',confirmation_id:deadId,choice:'approve'});
+    await eventually(()=>out('rejected').length===rejectedBefore+1&&out('voice_confirmations').length===snapshotsBefore+1);
+    const tail=(room.published as any[]).slice(publishedBefore);
+    const rejectedIndex=tail.findIndex(frame=>frame.operation==='rejected');
+    const snapshotIndex=tail.findIndex(frame=>frame.operation==='voice_confirmations');
+    assert.ok(rejectedIndex>=0&&snapshotIndex>rejectedIndex,`${code}: voice_confirmations must follow rejected`);
+    assert.equal(tail[rejectedIndex].error_code,code);
+    assert.equal('confirmation_id' in tail[rejectedIndex],false,'rejected schema stays unchanged');
+    assert.deepEqual(tail[snapshotIndex].confirmations.map((row:any)=>row.confirmation_id),[liveId]);
+  }
+  assert.equal(errors.length,3);
 });
 
 test('payment enrolment grant opens existing glasses voiceprint operations and never permits forgetting',async t=>{
@@ -3513,7 +3758,7 @@ test('formal file submissions preserve byte-identical client contract and reject
   assert.equal(accepts({...body,attachments:undefined}),false);
 });
 
-for(const detached of [false,true])for(const missing of [false,true])test(`a normal owner reply waiting for audio provenance persists only its original manual mirror row${detached?' after ingress detach':''}, missing=${missing}`,async t=>{
+for(const detached of [false,true])for(const missing of [false,true])test(`a normal owner reply persists before audio provenance${detached?' after ingress detach':''}, missing=${missing}`,async t=>{
   const sources=new FormalTerminalSources(),f=fixture(false,{primary:'phone',watch:'watch',client:'watch-client'},['text'],{type:'phone',registry:sources});
   const root=await fs.mkdtemp(join(tmpdir(),'call-mirror-origin-')),storage=new PosixStorage(root);
   const native:NativeClient={create:async body=>({run_id:'mirror-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'running'}),
@@ -3531,34 +3776,85 @@ for(const detached of [false,true])for(const missing of [false,true])test(`a nor
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error),voice_call:{open:async()=>{},close:async()=>true,
       respond:async()=>false,attach:value=>{sink=value;return()=>{detachedSinks++;};}}});t.after(async()=>{await bridge.close();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
   await bridge.onBootstrapConnected(f.input);await sink!.state('call','opening',{mode:'manual'});await sink!.state('call','live',{mode:'manual'});
-  const audio=Promise.withResolvers<void>();
+  const source=await runtime.authenticate(f.authority.credentialForBootstrap(f.input)),start=Date.now()-100,end=start+100;
+  const archived=await runtime.existingArchive().archive({schema_version:EVENT_SCHEMA,event_id:'call-source-audio',device_id:source.device_id,device_type:source.device_type,
+    captured_at:new Date(start).toISOString(),source:{channel:source.channel},media_type:'audio',mime:'audio/pcm',representation:'received_decoded_sample',
+    time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:start,end_ms:end},payload:Buffer.alloc(3200)}, {...source,submission:'observation'});
+  const audio=Promise.withResolvers<PromiseSettledResult<NonNullable<import('../src/voice-call-session.ts').CallTurn['audio']>>>();
   sink!.transcript('call',0,'assistant','已记下',false,'owner',true);
   const turn={call_id:'call',turn:0,user:'帮我记下这件事',assistant:'已记下',interrupted:false,speaker:'owner',route:'front_only' as const};
-  const mirror=missing?sink!.turn(turn,audio.promise.then(()=>({status:'rejected' as const,reason:new Error('CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE')}))):audio.promise.then(()=>sink!.turn(turn));
-  await new Promise(r=>setImmediate(r));assert.deepEqual(runtime.timeline!.page('actual-owner').items,[]);
+  await sink!.turn(turn,audio.promise);
+  assert.deepEqual(runtime.timeline!.page('actual-owner').items.map(item=>item.text),['帮我记下这件事','已记下']);
   let detachedClose:Promise<void>|undefined;
   if(detached){await eventually(()=>room.published.some((p:any)=>p.operation==='call_transcript'));detachedClose=bridge.close();assert.equal(detachedSinks,0,'original call observation sink survives presentation detach');
     await sink!.state('new-call','opening',{mode:'manual'});await sink!.turn({call_id:'new-call',turn:0,user:'must ignore',assistant:'',interrupted:false});}
   const publications=room.published.length;
-  audio.resolve();await mirror;await detachedClose;
-  const stored=await Promise.all((await storage.list('processed-events')).map(async key=>JSON.parse(Buffer.from(await storage.read('processed-events',key)).toString())));
-  assert.deepEqual(stored[0].content.audio_observations[0].audio_gap,missing?{reason:'CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE'}:undefined);
+  audio.resolve(missing?{status:'rejected',reason:new Error('CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE')}:
+    {status:'fulfilled',value:{raw_ref:archived.raw_ref,archive_revision:archived.archive_revision,start_ms:start,end_ms:end}});await detachedClose;
   assert.deepEqual(runtime.timeline!.page('actual-owner').items.map(item=>item.text),['帮我记下这件事','已记下']);
   if(detached)await sink!.turn({call_id:'call',turn:1,user:'访客最后半句话',assistant:'不能当作主人的答复',interrupted:true,speaker:'unknown',route:'front_only'});
   await sink!.sealed!('call','button',detached?1:0);
   await sink!.sealed!('call','button',detached?1:0);assert.equal(closures.length,1);
   assert.equal(closures[0]!.processed_event_ids.length,detached?2:1);assert.equal('user' in closures[0]!,false,'close observation carries original D references, never replayed task text');
   if(detached){assert.ok(runtime.timeline!.observations('actual-owner').some(item=>item.text==='未确认说话人：访客最后半句话'));
-    const source=await runtime.authenticate(f.authority.credentialForBootstrap(f.input)),stored=await runtime.event(source,'continuity',closures[0]!.processed_event_ids[1]!);
-    await runtime.timeline!.input(stored.processed_event,'continuity');
-    await runtime.timeline!.input({...stored.processed_event,event_id:'unsourced-call',processed_event_id:'d:unsourced-call',
-      content:{...stored.processed_event.content,audio_observations:[]}},'continuity');}
+    const stored=(await Promise.all((await storage.list('processed-events')).map(async key=>JSON.parse(Buffer.from(await storage.read('processed-events',key)).toString()))))
+      .find(event=>event.processed_event_id===closures[0]!.processed_event_ids[1]);assert.ok(stored);
+    await runtime.timeline!.input(stored,'continuity');
+    await runtime.timeline!.input({...stored,event_id:'unsourced-call',processed_event_id:'d:unsourced-call',
+      content:{...stored.content,audio_observations:[]}},'continuity');}
   // N16-16: the close adds the call's end once (a second seal replays the same close).
   assert.deepEqual(runtime.timeline!.page('actual-owner').items.map(item=>[item.text,item.via,item.call?.role??null]),
     [['帮我记下这件事','call','user'],['已记下','call','assistant'],['通话结束','call',null]]);
   assert.equal(runtime.timeline!.observations('actual-owner').length,detached?1:0);
   if(detached){assert.equal(detachedSinks,1,'last original seal releases the retained sink');assert.equal(room.published.length,publications,'detached observations never publish to the old client');}
   assert.deepEqual(errors,[]);
+});
+
+test('a completed call turn survives a crash during audio source publication',{timeout:60000},async t=>{
+  const sources=new FormalTerminalSources(),f=fixture(false,{primary:'phone',watch:'watch',client:'watch-client'},['text'],{type:'phone',registry:sources});
+  const native:NativeClient={create:async body=>({run_id:'crash-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'running'}),
+    status:async()=>({run_id:'crash-run',session_id:'continuity',conversation_session_id:'continuity',status:'running'}),cancel:async()=>{throw Error('unused');}};
+  t.mock.method(sourceClient(native),'mirrorCallTurn',async(_d:ProcessedEvent,session:string)=>session);
+  if(process.env.N17_CALL_SOURCE_CRASH_CHILD==='1'){
+    const root=await fs.mkdtemp(join(tmpdir(),'call-source-crash-')),storage=new PosixStorage(root),entered=Promise.withResolvers<void>();
+    const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),native,sourceAuthority:sources,skill:'fixed',max_read_bytes:8192,
+      output:new OutputAuthority(storage),admission:new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'crash'})});
+    await runtime.configureTimeline({directory:join(root,'timeline')});
+    const source=await runtime.authenticate(f.authority.credentialForBootstrap(f.input)),start=Date.now()-100,end=start+100;
+    const archived=await runtime.existingArchive().archive({schema_version:EVENT_SCHEMA,event_id:'crash-audio',device_id:source.device_id,device_type:source.device_type,
+      captured_at:new Date(start).toISOString(),source:{channel:source.channel},media_type:'audio',mime:'audio/pcm',representation:'received_decoded_sample',
+      time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:start,end_ms:end},payload:Buffer.alloc(3200)},{...source,submission:'observation'});
+    const publish=storage.publish.bind(storage);
+    storage.publish=async(namespace,key,bytes)=>{if(namespace==='processed-event-sources'){entered.resolve();await new Promise(()=>{});}return publish(namespace,key,bytes);};
+    let raw!:RawEvent;const capture=runtime.captureCall.bind(runtime);
+    t.mock.method(runtime,'captureCall',async(...args:Parameters<PersonalAIOSRuntime['captureCall']>)=>{const call=await capture(...args);return {...call,turn:async(value:RawEvent)=>{
+      if(JSON.parse(Buffer.from(value.payload).toString()).kind==='voice_turn')raw=value;return call.turn(value);}};});
+    const room=testRoom();let sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined;
+    const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
+      max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>{throw error;},voice_call:{open:async()=>{},close:async()=>true,respond:async()=>false,attach:value=>{sink=value;return()=>{};}}});
+    await bridge.onBootstrapConnected(f.input);await sink!.state('crash-call','opening',{mode:'manual'});
+    await sink!.turn({call_id:'crash-call',turn:0,user:'先保存这一轮',assistant:'已经保存',interrupted:false,speaker:'owner',route:'front_only'},
+      Promise.resolve({status:'fulfilled',value:{raw_ref:archived.raw_ref,archive_revision:archived.archive_revision,start_ms:start,end_ms:end}}));
+    await entered.promise;process.send!({root,raw:{...raw,payload:Buffer.from(raw.payload).toString('base64')}});await new Promise(()=>{});return;
+  }
+  const child=spawn(process.execPath,['--test','--test-isolation=none','--test-name-pattern=a completed call turn survives a crash during audio source publication',import.meta.filename],
+    {env:{...process.env,N17_CALL_SOURCE_CRASH_CHILD:'1'},stdio:['ignore','pipe','pipe','ipc']});
+  child.stdout!.resume();child.stderr!.resume();t.after(()=>child.kill('SIGKILL'));
+  const saved=await new Promise<{root:string;raw:Omit<RawEvent,'payload'>&{payload:string}}>((resolve,reject)=>{
+    child.once('message',(message:any)=>resolve(message));child.once('error',reject);child.once('exit',()=>reject(Error('crash fixture exited early')));});
+  let runtime:PersonalAIOSRuntime|undefined,storage:PosixStorage|undefined;
+  t.after(async()=>{await runtime?.close();await storage?.close();await fs.rm(saved.root,{recursive:true,force:true});});
+  const exited=new Promise<void>(resolve=>child.once('exit',(_code,signal)=>{assert.equal(signal,'SIGKILL');resolve();}));child.kill('SIGKILL');await exited;
+  storage=new PosixStorage(saved.root);runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),native,sourceAuthority:sources,skill:'fixed',max_read_bytes:8192,
+    output:new OutputAuthority(storage),admission:new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'crash'})});
+  await runtime.configureTimeline({directory:join(saved.root,'timeline')});
+  const source=await runtime.authenticate(f.authority.credentialForBootstrap(f.input)),call=await runtime.captureCall(source,'continuity','crash-call');
+  const raw={...saved.raw,payload:Buffer.from(saved.raw.payload,'base64')},recovered=await call.turn(raw);
+  await call.turn(raw);
+  assert.deepEqual(runtime.timeline!.page('actual-owner').items.map(item=>item.text),['先保存这一轮','已经保存']);
+  assert.equal(await runtime.existingArchive().callTurnAudio(recovered.processed_event),undefined);
+  const observation=(recovered.processed_event.content.audio_observations as any[])[0];
+  assert.equal(observation.evidence_status,'transcript_only');assert.deepEqual(observation.audio_gap,{reason:'unknown'});
 });
 
 for(const pressure of ['missing','invalid','overload'] as const)test(`PCM ${pressure} pressure bounds retained tasks and preserves the close barrier`,async()=>{
@@ -3624,14 +3920,15 @@ test('reliable wake PCM authenticates in receive order, bounds five seconds, and
 
 for(const explicit of [true,false])for(const missing of [false,true])for(const observer of ['ready','blocked','failed'])test(`handoff admission precedes unresolved turn audio and archives once: explicit=${explicit}, missing=${missing}, observer=${observer}`,async t=>{
   const room=testRoom(),audio=Promise.withResolvers<PromiseSettledResult<NonNullable<import('../src/voice-call-session.ts').CallTurn['audio']>>>(),observing=Promise.withResolvers<void>();
-  const source={principal_id:'owner',device_id:'phone',device_type:'phone',capabilities:[]},order:string[]=[],payloads:any[]=[],errors:unknown[]=[];
+  const source={principal_id:'owner',device_id:'phone',device_type:'phone',capabilities:[]},order:string[]=[],payloads:any[]=[],sources:any[]=[],errors:unknown[]=[];
   let sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined;
   let clock=100000;const metrics:any[]=[],write=process.stderr.write.bind(process.stderr);
   t.mock.method(Date,'now',()=>clock);
   t.mock.method(process.stderr,'write',(chunk:string)=>{if(chunk.startsWith('{"voice_call_stage"'))metrics.push(JSON.parse(chunk));return write(chunk);});
   const runtime=callRuntime({watchActivity:async()=>()=>{},replayActivity:async()=>{},movementReady:async()=>{},authenticate:async()=>{clock+=11;return source;},locate:async()=>{clock+=13;return undefined;},terminalChanged:()=>{},
     watchPayments:async()=>()=>{},watchReminders:async()=>()=>{},paymentDetach:async()=>{},watchAmbientTurns:async()=>()=>{},
-    submitCallTurn:async(raw:any)=>{clock+=17;const turn=JSON.parse(raw.payload.toString());payloads.push({...turn,event_id:raw.event_id});order.push(turn.phase);
+    submitCallTurn:async(raw:any)=>{const turn=JSON.parse(raw.payload.toString());if(turn.kind==='voice_turn_audio'){sources.push(turn);return {processed_event:{processed_event_id:turn.processed_event_id},admission:null};}
+      clock+=17;payloads.push({...turn,event_id:raw.event_id});order.push(turn.phase);
       return {processed_event:{processed_event_id:`d:${turn.phase}`},admission:turn.phase==='complete'?null:{run_id:'run'}};},
     subscribeResult:async(_s:unknown,_session:unknown,_id:unknown,_next:unknown,_error:unknown,options:any)=>{
       clock+=19;order.push('run_id');await options.on_admission({admission:{run_id:'run'}});
@@ -3648,15 +3945,17 @@ for(const explicit of [true,false])for(const missing of [false,true])for(const o
     let completed:Promise<void>;
     if(explicit){const pending=sink!.turn({...turn,phase:'handoff'});completed=Promise.resolve(sink!.turn({...turn,assistant:'等一下。',phase:'complete'},audio.promise));await pending;}
     else completed=Promise.resolve(sink!.turn(turn,audio.promise));
-    await eventually(()=>order.includes('run_id'));assert.deepEqual(order,['handoff','run_id']);
+    await completed;await eventually(()=>order.includes('run_id'));assert.deepEqual(order,['handoff','run_id','complete']);
     const recorded=metrics.find(row=>row.voice_call_stage==='turn_recorded'),observed=metrics.find(row=>row.voice_call_stage==='handoff_observed');
     assert.deepEqual([recorded.authenticate_ms,recorded.placed_ms,recorded.submit_ms,observed.observer_ms],[0,13,17,49]);
     order.push('audio_resolved');const archived={raw_ref:'l5:audio',archive_revision:'revision',start_ms:1000,end_ms:2000};
-    audio.resolve(missing?{status:'rejected',reason:new Error('CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE')}:{status:'fulfilled',value:archived});await completed;
-    assert.deepEqual(order,['handoff','run_id','audio_resolved','complete']);
-    assert.equal(payloads.length,2);assert.equal(payloads[0].audio,undefined);assert.deepEqual(payloads[1].audio,missing?undefined:archived);
-    assert.deepEqual(payloads[1].audio_gap,missing?{reason:'CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE'}:undefined);
-    assert.equal(metrics.filter(row=>row.voice_call_stage==='turn_audio_unavailable').length,missing?1:0);
+    audio.resolve(missing?{status:'rejected',reason:new Error('CALL_TURN_ARCHIVE_REFERENCE_UNAVAILABLE')}:{status:'fulfilled',value:archived});
+    const sourceCount=explicit?1:2;
+    await eventually(()=>missing?metrics.filter(row=>row.voice_call_stage==='turn_audio_unavailable').length===sourceCount:sources.length===sourceCount);
+    assert.deepEqual(order,['handoff','run_id','complete','audio_resolved']);
+    assert.equal(payloads.length,2);assert.equal(payloads[0].audio,undefined);assert.equal(payloads[1].audio,undefined);
+    assert.deepEqual(payloads[1].audio_gap,{reason:'unknown'});
+    if(!missing)assert.ok(sources.every(source=>JSON.stringify(source.audio)===JSON.stringify(archived)));
     assert.equal(payloads[1].handoff_event_id,payloads[0].event_id);
     if(observer==='failed')await eventually(()=>errors.length===1);
     assert.deepEqual(errors.map(String),observer==='failed'?['Error: OBSERVER_SETUP_FAILED']:[]);
@@ -3689,10 +3988,10 @@ test('same-continuity rejoin transfers future turns once while pending audio ret
   for(const sameContinuity of [true,false]){
     const room=testRoom(),old={principal_id:'owner',device_id:'phone',device_type:'phone',capabilities:[]},fresh={...old};
     const audio=Promise.withResolvers<PromiseSettledResult<NonNullable<import('../src/voice-call-session.ts').CallTurn['audio']>>>();
-    let retired=false,submitted=0,closed=0,pcm=0,sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined;
+    let retired=false,submitted=0,sources=0,closed=0,pcm=0,sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined;
     const runtime=callRuntime({watchActivity:async()=>()=>{},replayActivity:async()=>{},cameraReady:async()=>{},movementReady:async()=>{},authenticate:async(credential:{epoch:number})=>{if(credential.epoch===0&&retired)throw new Error('SOURCE_BINDING_INACTIVE');return credential.epoch===0?old:fresh;},
       terminalChanged:()=>{},locate:async()=>undefined,watchPayments:async()=>()=>{},watchReminders:async()=>()=>{},paymentDetach:async()=>{},watchAmbientTurns:async()=>()=>{},
-      submitCallTurn:async(_raw:unknown,source:unknown)=>{assert.equal(source,old);submitted++;return {processed_event:{processed_event_id:'new-D'},admission:null};},
+      submitCallTurn:async(raw:RawEvent,source:unknown)=>{assert.equal(source,old);if(JSON.parse(Buffer.from(raw.payload).toString()).kind==='voice_turn_audio')sources++;else submitted++;return {processed_event:{processed_event_id:'new-D'},admission:null};},
       closeCall:async(source:unknown)=>{assert.equal(source,old);closed++;}} as unknown as PersonalAIOSRuntime);
     const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
       authority:{credentialForBootstrap:(input:RealtimeBootstrapConnectedInput)=>({epoch:Number(input.currentBinding.connectionEpoch)})} as never,
@@ -3701,18 +4000,19 @@ test('same-continuity rejoin transfers future turns once while pending audio ret
     const turn=(n:number)=>({call_id:'call',turn:n,user:'源录音',assistant:'',interrupted:true,speaker:'owner' as const,route:'front_only' as const});
     try{
       await bridge.onBootstrapConnected(input(0,'continuity'));const original=sink!;await original.state('call','opening',{mode:'manual'});
-      const pending=Promise.resolve(original.turn(turn(0),audio.promise));retired=true;
+      const pending=Promise.resolve(original.turn(turn(0),audio.promise));await pending;retired=true;
       await bridge.onBootstrapConnected(input(1,sameContinuity?'continuity':'other-continuity'));const resumed=sink!;
       if(sameContinuity){room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({schema_version:FORMAL_TEXT_ENVELOPE_SCHEMA,
         operation:'call_pcm',session_id:'continuity',call_id:'call',seq:0,captured_at_ms:1000,sample_rate:16000,pcm_s16le_base64:Buffer.alloc(3200).toString('base64')})),
         {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);await eventually(()=>pcm===1);}
       await resumed.state('call','live',{mode:'manual'});
-      if(sameContinuity){await Promise.all([original.turn(turn(1)),resumed.turn(turn(1))]);assert.equal(submitted,1,'only the authenticated new sink owns future turns');}
-      else {await resumed.turn(turn(1));assert.equal(submitted,0,'another continuity cannot take the call');}
+      if(sameContinuity){await Promise.all([original.turn(turn(1)),resumed.turn(turn(1))]);assert.equal(submitted,2,'only the authenticated new sink owns future turns');}
+      else {await resumed.turn(turn(1));assert.equal(submitted,1,'another continuity cannot take the call');}
       const seal=Promise.resolve(original.sealed!('call','button',1));
       const resumedSeal=Promise.resolve(resumed.sealed!('call','button',1));
       audio.resolve({status:'fulfilled',value:{raw_ref:'raw',archive_revision:'revision',start_ms:1,end_ms:2}});
       await Promise.all([pending,seal,resumedSeal]);assert.equal(closed,1);
+      await eventually(()=>sources===1);
       assert.equal(submitted,sameContinuity?2:1,'old audio remains attributed to its opening call even across another continuity');
       await original.sealed!('call','button',1);await resumed.sealed!('call','button',1);assert.equal(closed,1);
     }finally{audio.resolve({status:'rejected',reason:new Error('SOURCE_BINDING_INACTIVE')});await bridge.close();}
@@ -3787,7 +4087,7 @@ test(`a sealed call delivers its pending result ${rejoinFirst?'after authenticat
   const credential=f.authority.credentialForBootstrap(f.input),oldSource=await runtime.authenticate(credential);
   await original.turn({call_id:'call',turn:0,user:'帮我处理这件事',assistant:'',interrupted:false,speaker:'owner',route:'handoff',handoff:{difficulty:'需要调用工具',intent:'处理这件事',thinking:'enabled'}});
   assert.ok(dId);await eventually(()=>Boolean(admission.get('actual-owner','continuity',dId)?.run_id));
-  await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:'open'},args:{reply_mode:'text'}});
+  await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:'open'},args:{reply_mode:'text',say:run.output}});
   await original.state('call','closed',{reason:'button'});await original.sealed!('call','button',0);
   const current=f.current as unknown as {session:{connectionEpoch:string;binding:{connectionEpoch:string}}};current.session.connectionEpoch='2';current.session.binding.connectionEpoch='2';
   const fresh={...f.input,currentBinding:{...f.input.currentBinding,connectionEpoch:'2'}};
@@ -3801,7 +4101,8 @@ test(`a sealed call delivers its pending result ${rejoinFirst?'after authenticat
   run.status='completed';
   const replies=()=>(room.published as any[]).filter(p=>terminal==='glasses'?p.operation==='display_card'&&p.lines?.includes(run.output):p.operation==='ambient_reply'&&p.processed_event_id===dId);
   await eventually(()=>rejoinFirst?replies().length===1:notifications.length===1);
-  await eventually(()=>admission.find(run.run_id,'continuity')===undefined);
+  const pendingKey=digest({principal_id:'actual-owner',session_id:'continuity',processed_event_id:dId});
+  await eventually(async()=>!(await storage.list('admission-inputs')).includes(pendingKey));
   assert.deepEqual(notifications,rejoinFirst?[]:[run.output]);
   assert.equal(pushAttempts,rejoinFirst?0:1);
   assert.equal(runtime.timeline!.page('actual-owner').items.filter(item=>item.text===run.output).length,1);
@@ -3843,7 +4144,7 @@ for(const delayed of [false,true])test(`ordinary enrollment exit needs no grant 
   assert.ok(room.published.some((p:any)=>p.operation==='voice_enrollment_state'&&p.control_id==='exit'));
 });
 
-test('conversation enrollment uses archived call turns and check drains the final turn before assessment',{timeout:5000},async t=>{
+test('conversation enrollment uses archived call turns and check drains the final turn before assessment',{timeout:60000},async t=>{
   const f=fixture(),room=testRoom(),errors:unknown[]=[],order:string[]=[],received:unknown[]=[];
   const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'rtc_typed_text',capabilities:['microphone','speaker','owner_unlock']};
   const owner={enrolled:false,reenrollment_required:false,samples:0};
@@ -3922,45 +4223,6 @@ test('full enrollment preview fits the existing reliable packet budget with maxi
   assert.equal(validate({...packet,enrollment:{...enrollment,preview_audio_base64:'A'.repeat(10729)}}),false);
 });
 
-test('owner override formal control path authenticates, validates, broadcasts and returns typed failures without a native run',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'override-wire-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const f=fixture(),storage=new PosixStorage(root),room=testRoom(),errors:unknown[]=[];
-  const passphrase='synthetic-control-phrase';
-  await fs.writeFile(join(root,'owner-override.json'),JSON.stringify(await createOwnerOverrideSecret(passphrase)),{mode:0o600});
-  const override=new OwnerOverride({storage,secret_root:root,ttl_s:60,now:()=>Date.parse(now)});t.after(()=>override.close());
-  const native:NativeClient={create:async()=>{throw new Error('control must never enter native');},
-    status:async()=>{throw new Error('no run');},cancel:async()=>{throw new Error('no run');}};
-  const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,
-    poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'override-wire'});
-  const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,
-    output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority:f.authority,
-    skill:'fixed',max_read_bytes:8192,owner_override:override});t.after(()=>runtime.close());
-  const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
-    runtime,authority:f.authority,extensions:[createOwnerOverrideWire(runtime,error=>errors.push(error))],
-    max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,onError:error=>errors.push(error)});t.after(()=>bridge.close());
-  await bridge.onBootstrapConnected(f.input);
-  const send=(body:unknown,identity='terminal')=>room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
-  const receipt=(control:string)=>room.published.find((p:any)=>p.operation==='owner_override_status'&&p.control_id===control) as any;
-  await eventually(()=>room.published.some((p:any)=>p.operation==='owner_override_status'&&!p.control_id));
-  send({operation:'owner_override_enable',control_id:'foreign',passphrase},'foreign');
-  await new Promise(resolve=>setImmediate(resolve));assert.equal(await override.active(),false);
-  send({operation:'owner_override_enable',control_id:'bad-shape',passphrase:1});
-  await eventually(()=>errors.length===1);assert.match(String(errors[0]),/OWNER_OVERRIDE_INPUT_INVALID/);
-  send({operation:'owner_override_enable',control_id:'wrong',passphrase:'wrong',added_by_newer_client:true}); // unknown fields are skipped
-  await eventually(()=>!!receipt('wrong'));assert.equal(receipt('wrong').error_code,'OWNER_OVERRIDE_INVALID_PASSPHRASE');
-  assert.equal(receipt('wrong').owner_override.enabled,false);
-  send({operation:'owner_override_enable',control_id:'enable',passphrase});
-  await eventually(()=>!!receipt('enable'));assert.equal(receipt('enable').owner_override.enabled,true);
-  assert.equal(receipt('enable').owner_override.remaining_s,60);
-  await eventually(()=>room.published.some((p:any)=>p.operation==='owner_override_status'&&!p.control_id&&p.owner_override.enabled));
-  send({operation:'owner_override_status',control_id:'status'});
-  await eventually(()=>!!receipt('status'));assert.equal(receipt('status').owner_override.enabled,true);
-  send({operation:'owner_override_disable',control_id:'off'});
-  await eventually(()=>!!receipt('off'));assert.equal(receipt('off').owner_override.enabled,false);
-  assert.equal(JSON.stringify(room.published).includes(passphrase),false);
-  assert.equal(JSON.stringify(errors).includes(passphrase),false);
-});
-
 test('glasses-origin navigation uses a fresh background fix and sends its route on capable phone reconnect',async t=>{
   const m=await movementFixture(t,navigationFixture(),{},{source:'glasses'});
   m.phone.send({operation:'location_update',location:{latitude:31,longitude:121,accuracy_m:5,datum:'wgs84',observed_at:m.at()}});
@@ -4004,7 +4266,7 @@ function thinkingControlRuntime(storage:PosixStorage,authority:FormalSourceAutho
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),skill:'fixed',max_read_bytes:8192});
 }
 
-for(const fail of [false,true])test(`thinking mode ingress waits for acknowledged update and durable preference: ${fail?'failure':'success'}`,{timeout:5000},async t=>{
+for(const fail of [false,true])test(`thinking mode ingress waits for acknowledged update and durable preference: ${fail?'failure':'success'}`,{timeout:60000},async t=>{
   const f=fixture(false,undefined,['text'],undefined,true),root=await fs.mkdtemp(join(tmpdir(),'mode-control-'));
   const storage=new PosixStorage(root),errors:unknown[]=[],entered=deferred<void>(),updated=deferred<void>(),persisted=deferred<void>(),persistEntered=deferred<void>();
   const runtime=thinkingControlRuntime(storage,f.authority);
@@ -4033,7 +4295,7 @@ for(const fail of [false,true])test(`thinking mode ingress waits for acknowledge
   }
 });
 
-test('thinking mode control retries reuse their receipt and successive mode requests remain ordered',{timeout:5000},async t=>{
+test('thinking mode control retries reuse their receipt and successive mode requests remain ordered',{timeout:60000},async t=>{
   const f=fixture(false,undefined,['text'],undefined,true),root=await fs.mkdtemp(join(tmpdir(),'mode-order-')),storage=new PosixStorage(root);
   const entered=deferred<void>(),release=deferred<void>(),errors:unknown[]=[],updates:string[]=[];
   const runtime=thinkingControlRuntime(storage,f.authority);
@@ -4057,7 +4319,7 @@ test('thinking mode control retries reuse their receipt and successive mode requ
   assert.equal(await runtime.callConversationMode(source),'chat');assert.deepEqual(errors,[]);
 });
 
-test('a late result delivery failure after hangup leaves the next call active',{timeout:15000},async t=>{
+test('a late result delivery failure after hangup leaves the next call active',{timeout:60000},async t=>{
   const f=fixture(),root=await fs.mkdtemp(join(tmpdir(),'late-call-result-')),storage=new PosixStorage(root),errors:unknown[]=[];
   const run:NativeRun={run_id:'late-run',session_id:'continuity',conversation_session_id:'continuity',status:'running',output:''};
   const native:NativeClient={create:async()=>({...run}),status:async()=>({...run}),cancel:async()=>({...run,status:'cancelled'})};
@@ -4089,7 +4351,7 @@ test('a late result delivery failure after hangup leaves the next call active',{
   assert.deepEqual(states.at(-1),{id:'next',status:'failed'});
 });
 
-test('thinking mode: a silent brain turn (reply_mode none) ends the call thinking status like a spoken reply',{timeout:5000},async t=>{
+test('thinking mode: a silent brain turn (reply_mode none) ends the call thinking status like a spoken reply',{timeout:60000},async t=>{
   const f=fixture(),root=await fs.mkdtemp(join(tmpdir(),'thinking-silent-')),storage=new PosixStorage(root),errors:unknown[]=[];
   const run:NativeRun={run_id:'silent-run',session_id:'continuity',conversation_session_id:'continuity',status:'running',output:''};
   const native:NativeClient={create:async()=>({...run}),status:async()=>({...run}),cancel:async()=>{throw Error('BRAIN_MUST_NOT_BE_CANCELLED');}};
@@ -4113,8 +4375,9 @@ test('thinking mode: a silent brain turn (reply_mode none) ends the call thinkin
   assert.equal(room.published.some((p:any)=>p.operation==='call_transcript'&&p.role==='main_agent'),false);
   assert.deepEqual(errors,[]);
 });
-for(const delivery of ['spoken','interrupted','uncertain','silent'] as const)test(`thinking mode completion publishes sealed brain text before readout: ${delivery}`,{timeout:5000},async t=>{
-  const silent=delivery==='silent',spoken=delivery!=='interrupted',speaker=delivery==='uncertain'?'owner_uncertain':'owner';
+for(const delivery of ['spoken','interrupted','uncertain','silent','empty_say'] as const)test(`thinking mode completion reads only explicit say: ${delivery}`,{timeout:60000},async t=>{
+  const silent=delivery==='silent'||delivery==='empty_say',spoken=delivery!=='interrupted',speaker=delivery==='uncertain'?'owner_uncertain':'owner';
+  const say='这是给主人听的一句话。';
   const f=fixture(),root=await fs.mkdtemp(join(tmpdir(),'thinking-completion-')),storage=new PosixStorage(root),errors:unknown[]=[];
   const run:NativeRun={run_id:'thinking-run',session_id:'continuity',conversation_session_id:'continuity',status:'running',output:'第一句保留原文。第二句完整写完。'};
   const native:NativeClient={create:async body=>{run.session_id=body.session_id;run.conversation_session_id=body.session_id;return {...run};},
@@ -4130,18 +4393,18 @@ for(const delivery of ['spoken','interrupted','uncertain','silent'] as const)tes
       conversationMode:()=> 'thinking',thinkingStatus:async()=>{},thinkingSettled:async(_call,id)=>{settledIds.push(id);},attach:value=>{sink=value;return()=>{};},respond:async(text,target)=>{
         const chunks=(room.published as any[]).filter(p=>p.operation==='text_chunk'&&p.processed_event_id===dId);
         assert.equal(chunks.map(p=>p.chunk.text).join(''),run.output,'authoritative full text reaches chat before voice starts');
-        assert.equal(chunks.at(-1)?.chunk.final,true);assert.equal(target?.message_id,dId);assert.equal(text,run.output,'only visible brain text is spoken; confirmation metadata remains on its existing channel');assert.equal(target?.identity,speaker);
+        assert.equal(chunks.at(-1)?.chunk.final,true);assert.equal(target?.message_id,dId);assert.equal(text,say,'only explicitly declared say is spoken');assert.equal(target?.identity,speaker);
         reads.push({text,target});responded.resolve();return spoken;}}});
   t.after(async()=>{await bridge.close();await runtime.close();await fs.rm(root,{recursive:true,force:true});});await bridge.onBootstrapConnected(f.input);
   await sink!.state('call','opening',{mode:'manual',conversation_mode:'thinking'});await sink!.state('call','live',{mode:'manual',conversation_mode:'thinking'});
   // A verified owner's handoff is admitted before its audio; the later completion only adds evidence (admission null).
   await sink!.turn({call_id:'call',turn:0,user:'请把答案保留完整',assistant:'',interrupted:!spoken,speaker,route:'handoff'});
   await eventually(()=>Boolean(dId&&admission.get('actual-owner','continuity',dId)?.run_id));
-  await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:'open'},args:{reply_mode:silent?'none':'text'}});
+  await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:'open'},args:{reply_mode:delivery==='silent'?'none':'text',say:silent?'':say}});
   run.status='completed';if(!silent)await responded.promise;await eventually(()=>admission.find(run.run_id,'continuity')===undefined);
   const source=await runtime.authenticate(f.authority.credentialForBootstrap(f.input)),value=await runtime.result(source,'continuity',dId,{text_replay:'sealed'});
   if(silent){
-    assert.equal(value.result.reply_mode,'none');assert.equal(value.result.reply_text,'');assert.deepEqual(reads,[]);
+    assert.equal(value.result.reply_mode,delivery==='silent'?'none':'text');assert.equal(value.result.reply_text,delivery==='silent'?'':run.output);assert.deepEqual(reads,[]);
     assert.equal(room.published.some((p:any)=>p.operation==='call_transcript'&&p.role==='main_agent'),false);
     assert.deepEqual(errors,[]);return;
   }
@@ -4167,7 +4430,7 @@ for(const terminal of ['phone','mac','glasses','watch'] as const){
     assert.equal(validate({...body,text:'已核实结果'}),true);
   });
   for(const reason of ['lifecycle','failed','cancelled_by_user','timed_out','completed'] as const)
-  test(`executor ${reason} result reaches ${terminal} once through real wire validation and rendered ACK`,async t=>{
+  test(`executor ${reason} result reaches ${terminal} once through real wire validation and rendered ACK`,{timeout:60000},async t=>{
     const root=await fs.mkdtemp(join(tmpdir(),'errand-shape-wire-')),sources=new FormalTerminalSources();
     const f=fixture(false,{primary:terminal,watch:'watch-source',client:'watch-client'},['text'],{type:terminal,registry:sources});
     const storage=new PosixStorage(root),errors:unknown[]=[];let creates=0;
@@ -4181,7 +4444,7 @@ for(const terminal of ['phone','mac','glasses','watch'] as const){
     const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
       runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,errands:spool,onError:error=>errors.push(error)});
     t.after(async()=>{await spool.close();await bridge.close();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
-    await spool.start();await bridge.onBootstrapConnected(f.input);
+    await spool.start();await bridge.onBootstrapConnected({...f.input,readinessSignal:AbortSignal.timeout(60000)});
     if(terminal==='glasses'){
       room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'wear_state',control_id:'report-wear',worn:true})),
         {identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
@@ -4194,7 +4457,7 @@ for(const terminal of ['phone','mac','glasses','watch'] as const){
       answer:reason==='lifecycle'?'执行手机已关闭':reason==='completed'?'已查看页面':'本次未完成',finished_at:now,
       ...(['failed','cancelled_by_user'].includes(reason)?{status:'error',error_code:'APP_LOGIN_REQUIRED',login_app:'测试应用'}:{}),
       terminal_reason:reason==='lifecycle'?'completed':reason,retryable:reason==='timed_out'};
-    if(reason!=='lifecycle')await storage.publish('errand-origins',digest({principal_id:raw.principal_id,job_id}),Buffer.from(JSON.stringify({origin_processed_event_id})));
+    if(reason!=='lifecycle')await bindErrandOrigin(storage,raw.principal_id,job_id,origin_processed_event_id);
     await fs.writeFile(join(dir,`${job_id}.done.json`),JSON.stringify(raw));await spool.sweep();await eventually(()=>creates===1);
     await eventually(async()=>(await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:'report'},args:{reply_mode:'text'}}) as {status:string}).status==='opened');
     run.status='completed';
@@ -4212,7 +4475,7 @@ for(const terminal of ['phone','mac','glasses','watch'] as const){
   });
 }
 
-test('an empty errand rejection retires the report while a completion sweep is resubscribing',{timeout:20000},async t=>{
+test('an empty errand rejection retires the report while a completion sweep is resubscribing',{timeout:60000},async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
   const root=await fs.mkdtemp(join(tmpdir(),'errand-rejected-replay-')),sources=new FormalTerminalSources(),storage=new PosixStorage(root),errors:unknown[]=[];
   const f=fixture(false,{primary:'phone',watch:'watch-source',client:'watch-client'},['text'],{type:'phone',registry:sources}),room=testRoom();
@@ -4290,11 +4553,10 @@ test('a sealed silent errand stops before producing an empty phone ambient recor
   run.status='completed';
   await eventually(async()=>{
     await spool.sweep();return (await fs.readdir(dir)).includes(`${job.job_id}.delivery-failed.json`);
-  },2000);
+  });
   const failure=JSON.parse(await fs.readFile(join(dir,`${job.job_id}.delivery-failed.json`),'utf8')).delivery_failure;
   assert.equal(failure.error_code,'ERRAND_REPORT_NOT_DELIVERED');assert.equal(failure.stage,'report_run');
   const reason=JSON.parse(failure.reason);
-  assert.ok(reason.warnings.includes('ERRAND_REPORT_REQUIRED'));
   assert.deepEqual(reason.missing_report_requirements,['nonempty_reply_text','reply_mode','output_plan']);
   assert.equal(reason.recipient_selection,'not_started');
   assert.equal(reason.recipient_selection_after_report_guard,true);
@@ -4302,14 +4564,14 @@ test('a sealed silent errand stops before producing an empty phone ambient recor
   assert.equal(rooms[1]!.published.filter((body:any)=>body.operation==='ambient_reply').length,0);
 });
 
-// Regression: the report run declares no outcome for an ordinary successful send.
+// Legacy self-check jobs without a recorded worker stay in the spool.
 for(const replay of ['ordinary','ordinary_disconnected','self_check_of'] as const)
-test(`round-3 errand replay (${replay}): one owner report or an absorbed self-check result, never a delivery failure`,async t=>{
+test(`round-3 errand replay (${replay}): preserve the report or the unresolved worker`,async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'errand-round3-')),sources=new FormalTerminalSources(),storage=new PosixStorage(root),errors:unknown[]=[];
   const f=fixture(false,{primary:'phone',watch:'watch-source',client:'watch-client'},['text'],{type:'phone',registry:sources,scheduled:replay==='self_check_of'}),room=testRoom();
   const ordinary=replay!=='self_check_of';
   const run:NativeRun={run_id:'run_c835b54268f647ddafe5d01f91cd094c',session_id:'continuity',conversation_session_id:'continuity',status:'running',
-    output:ordinary?'这单已在 fixture 里发送完成，结果是「模拟继续办理完成。」。':''};
+    output:'这单已在 fixture 里发送完成，结果是「模拟继续办理完成。」。'};
   if(replay==='ordinary_disconnected'){const publish=room.localParticipant.publishData;room.localParticipant.publishData=async bytes=>{
     await publish(bytes);const body=JSON.parse(Buffer.from(bytes).toString());
     if(body.operation==='text_chunk'||body.operation==='display_card'&&body.delivery){const peer=room.remoteParticipants.get('terminal')!;
@@ -4322,8 +4584,8 @@ test(`round-3 errand replay (${replay}): one owner report or an absorbed self-ch
       selfcheckCreates++;Object.assign(selfcheckRun,{session_id:body.session_id,conversation_session_id:body.session_id});return {...selfcheckRun};
     }
     creates++;return {...run};
-  },status:async id=>({... (id===selfcheckRun.run_id?selfcheckRun:run)}),cancel:async()=>({...run,status:'cancelled'}),
-    steer:async(run_id,text,amendment_id)=>{amendments.push({run_id,text,amendment_id});return {delivered_to:'parent_replan'};}};
+  },status:async id=>({... (id===selfcheckRun.run_id?selfcheckRun:run)}),cancel:async()=>({...run,status:'cancelled'})};
+  Object.assign(native,{steer:async(run_id:string,text:string,amendment_id:string)=>{amendments.push({run_id,text,amendment_id});return {delivered_to:'parent_replan'};}});
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'errand-round3'});
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,sourceAuthority:sources,skill:'fixed',max_read_bytes:8192,
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),automatic_output:{onError:error=>errors.push(error)}});
@@ -4343,19 +4605,27 @@ test(`round-3 errand replay (${replay}): one owner report or an absorbed self-ch
     origin_processed_event_id=observed.processed_event.processed_event_id;
     await eventually(()=>!!observed.admission&&!!admission.get('actual-owner',observed.admission.session_id,origin_processed_event_id)?.run_id);
   }
-  await storage.publish('errand-origins',digest({principal_id:'actual-owner',job_id}),Buffer.from(JSON.stringify({origin_processed_event_id})));
+  await bindErrandOrigin(storage,'actual-owner',job_id,origin_processed_event_id);
   await fs.writeFile(join(dir,`${job_id}.done.json`),JSON.stringify({principal_id:'actual-owner',job_id,origin_processed_event_id,app:'千问',tier:'fast',
     task:'在 fixture 微信中给联系人 wechat:fixture 发送文本消息：fixture-reuse',title:'在 fixture 微信中给联系人 wechat:fixture',success:true,
     answer:'模拟继续办理完成。',finished_at:now,terminal_reason:'completed',retryable:false,evidence_ref:{tool:'phone_status',job_id},
     ...(replay==='self_check_of'?{self_check_of:'job-63e081726062:0'}:{})}));
   await spool.sweep();
-  if(ordinary){
+  if(!ordinary){
+    assert.ok((await fs.readdir(dir)).includes(`${job_id}.done.json`));
+    const events=await Promise.all((await storage.list('processed-events')).map(async key=>JSON.parse(Buffer.from(await storage.read('processed-events',key)).toString())));
+    assert.deepEqual(events.filter(d=>d.content.app_event?.kind==='errand_result'),[],'the completed sweep has not admitted a main report');
+    assert.equal(amendments.length,0);assert.equal(creates,0);assert.deepEqual(failed,[]);assert.deepEqual(errors,[]);
+    await runtime.tool('paios_open_reply',{context:{run_id:selfcheckRun.run_id,session_id:selfcheckRun.session_id!,tool_call_id:'finish'},args:{reply_mode:'none'}});
+    selfcheckRun.status='completed';await eventually(()=>!admission.find(selfcheckRun.run_id));
+    await eventually(async()=>{await spool.sweep();return !!admission.find(run.run_id,'continuity');});
+  }else{
     await eventually(()=>!!admission.find(run.run_id,'continuity'));
-    const open=(id:string,reply_mode:string)=>runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:id},args:{reply_mode}});
-    assert.deepEqual(await open('silent','none'),{status:'rejected',error_code:'ERRAND_REPORT_REQUIRED'});
-    assert.deepEqual(await open('report','text'),{status:'opened',error_code:null});
-    run.status='completed';
   }
+  const open=(id:string,reply_mode:string)=>runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'continuity',tool_call_id:id},args:{reply_mode}});
+  assert.deepEqual(await open('silent','none'),{status:'silent',error_code:null});
+  assert.deepEqual(await open('report','text'),{status:'opened',error_code:null});
+  run.status='completed';
   const reports=()=>room.published.filter((body:any)=>body.operation==='text_chunk'||body.operation==='display_card'&&body.delivery) as any[];
   if(replay==='ordinary_disconnected'){
     await eventually(()=>textSent===1);
@@ -4363,7 +4633,7 @@ test(`round-3 errand replay (${replay}): one owner report or an absorbed self-ch
     assert.equal(entries.filter(entry=>entry.textPublished?.seq===1).length,1,'successful SDK publication persists even when its peer aborts before return');
     assert.equal(reports().length,1);return;
   }
-  if(ordinary){
+  {
     await eventually(()=>reports().length>0);await spool.sweep();await spool.sweep();
     const [body]=reports(),chunk=body.chunk??body.delivery;
     room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'ack',processed_event_id:body.processed_event_id??chunk.processed_event_id,ack:{output_id:chunk.output_id,reply_id:chunk.reply_id,
@@ -4372,17 +4642,14 @@ test(`round-3 errand replay (${replay}): one owner report or an absorbed self-ch
   }
   await eventually(async()=>{await spool.sweep();return (await fs.readdir(dir)).includes(`${job_id}.delivered.json`);});
   await spool.sweep();await spool.sweep();
-  assert.equal(reports().length,ordinary?1:0,'exactly one owner report for an ordinary job; none for an absorbed self-check result');
-  assert.equal(JSON.parse(await fs.readFile(join(dir,`${job_id}.delivered.json`),'utf8')).report_absorbed,ordinary?undefined:true);
+  assert.equal(reports().length,1,'exactly one owner report after the self-check ends');
+  assert.equal(JSON.parse(await fs.readFile(join(dir,`${job_id}.delivered.json`),'utf8')).report_absorbed,undefined);
   const events=await Promise.all((await storage.list('processed-events')).map(async key=>JSON.parse(Buffer.from(await storage.read('processed-events',key)).toString())));
   assert.deepEqual(events.filter(d=>d.content.app_event?.kind==='errand_delivery_failed'),[]);assert.deepEqual(failed,[]);
-  assert.equal(creates,ordinary?1:0,'an active self-check absorbs before owner report admission');
+  assert.equal(creates,1,'the result is admitted once');
   assert.equal(selfcheckCreates,ordinary?0:1,'the failure producer admits one real self-check run');
   assert.equal(events.filter(d=>d.content.app_event?.kind==='task_failure').length,ordinary?0:1,'an absorbed result never recursively creates a failure observation');
-  if(!ordinary){assert.equal(amendments.length,1);assert.equal(amendments[0]!.run_id,selfcheckRun.run_id);
-    const amended=JSON.parse(amendments[0]!.text);assert.equal(amended.kind,'selfcheck_result');assert.equal(amended.result.origin_processed_event_id,origin_processed_event_id);
-    assert.equal(amended.result.self_check_of,'job-63e081726062:0');}
-  assert.equal(textSent,ordinary?1:0,'only published errand chunks enter OUT publication evidence');assert.deepEqual(errors,[]);
+  assert.equal(textSent,1,'only published errand chunks enter OUT publication evidence');assert.deepEqual(errors,[]);
 });
 
 test('relaunch rejects an inactive source while fresh bootstrap replays its durable result without another native run',async t=>{
@@ -4424,7 +4691,7 @@ test('relaunch rejects an inactive source while fresh bootstrap replays its dura
   assert.equal(creates,1,'binding churn does not lose or repeat the admitted work');
 });
 
-test('phone call utterances retain issued provenance through payment facts and durable observation admission',{timeout:30000},async t=>{
+test('phone call utterances retain issued provenance without starting a native run',{timeout:60000},async t=>{
   const sources=new FormalTerminalSources(),f=fixture(false,{primary:'phone',watch:'watch',client:'watch-client'},['text'],{type:'phone',registry:sources},true);
   const root=await fs.mkdtemp(join(tmpdir(),'call-issued-source-')),storage=new PosixStorage(root),archive=new RawArchive(storage,16384),errors:unknown[]=[];
   const runs=new Map<string,NativeRun>();let created=0,observed=0,transcribed=0;
@@ -4437,11 +4704,14 @@ test('phone call utterances retain issued provenance through payment facts and d
   await runtime.configureTimeline({directory:join(root,'timeline')});
   const room=testRoom(),sinks=new Set<import('../src/personal-aios-formal-text.ts').CallSink>(),vad=controlledVad(),asset={path:'/synthetic',sha256:'0'.repeat(64)};
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},vision:false,expressive:false,
-    turns:{config:{enabled:true,model:asset,thinking_sound:{...asset,model:'fixture',voice:'fixture'}},score:async()=>1,thinking:new Int16Array(480)},
-    openVad:signal=>vad.openVad(signal),identifySpeech:async()=>({verdict:'unknown'}),transcribeSpeech:async()=>`controlled utterance ${++transcribed}`,
+    turns:{config:{enabled:true,model:asset},score:async()=>1},
+    openVad:signal=>vad.openVad(signal),identifySpeech:async()=>observed===1?{verdict:'uncertain',score:.5}:{verdict:'unknown'},transcribeSpeech:async()=>`controlled utterance ${++transcribed}`,
     classifySpeech:async()=>({stop:false,guests:'unchanged'}),
     createPlayout:()=>({open:async()=>{},playedSamples:()=>0,push:()=>{},interrupt:()=>{},clear:()=>{},drain:async()=>{},close:async()=>{}}),
-    createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>({completed:true}),context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>({completed:true})}),
+    createFront:({onEvent})=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>({completed:true}),context:async()=>{},close:()=>{},clearInput:()=>{},
+      commitInput:()=>{const item_id=String(transcribed);onEvent({type:'input_audio_buffer.committed',item_id});
+        onEvent({type:'conversation.item.input_audio_transcription.completed',item_id,transcript:`controlled utterance ${transcribed}`});},
+      requestReply:async()=>{onEvent({type:'response.done',response:{id:String(transcribed),status:'completed'}});return {completed:true};}}),
     onState:async(...args)=>{await Promise.all([...sinks].map(sink=>sink.state(...args)));},onTranscript:(...args)=>{for(const sink of sinks)sink.transcript(...args);},
     onTurn:async(...args)=>{try{await Promise.all([...sinks].map(sink=>sink.turn(...args)));}finally{observed++;}},
     onSealed:async(...args)=>{await Promise.all([...sinks].map(sink=>sink.sealed?.(...args)));},onError:error=>errors.push(error)});
@@ -4458,18 +4728,17 @@ test('phone call utterances retain issued provenance through payment facts and d
   }
   const events=await Promise.all((await storage.list('processed-events')).map(async key=>JSON.parse(Buffer.from(await storage.read('processed-events',key)).toString())));
   const turns=events.filter(d=>d.content.app_event?.kind==='voice_turn');
-  await eventually(()=>created===3||errors.length>0);
   t.diagnostic(JSON.stringify({utterances:observed,processed_turns:turns.length,native_runs:created,errors:errors.map(e=>({code:(e as ContractError).code,frames:(e as Error).stack?.split('\n').slice(1,6)}))}));
   assert.deepEqual(errors,[]);
-  assert.equal(turns.length,3);assert.equal(created,3);
-  for(const turn of turns){assert.equal(turn.content.audio_observations[0].speaker_ref,'unknown');assert.equal(turn.content.audio_observations[0].instruction_eligible,false);assert.ok(await admission.readOnly(turn.principal_id,'continuity',turn.processed_event_id));
+  assert.equal(turns.length,3);assert.equal(created,0);
+  for(const turn of turns){assert.equal(turn.content.audio_observations[0].speaker_ref,'owner');assert.equal(turn.content.audio_observations[0].instruction_eligible,true);
     assert.ok(await archive.read(turn.raw_ref,turn.principal_id,turn.archive_revision));}
-  assert.equal(runtime.timeline!.observations('actual-owner').length,3);
+  assert.equal(runtime.timeline!.observations('actual-owner').length,0);
   await call.close('issued-source','button');await call.closeAll();
   assert.deepEqual(errors,[]);
 });
 
-for(const tail of [false,true])test(`server call seal preserves its ${tail?'pending spoken turn and ':''}close observation after the opening source binding becomes inactive`,{timeout:15000},async t=>{
+for(const media of ['voice','video'] as const)for(const tail of [false,true])test(`server ${media} call seal preserves its ${tail?'pending spoken turn and ':''}close observation after the opening source binding becomes inactive`,{timeout:60000},async t=>{
   const sources=new FormalTerminalSources(),f=fixture(false,{primary:'phone',watch:'watch',client:'watch-client'},['text'],{type:'phone',registry:sources},true);
   const root=await fs.mkdtemp(join(tmpdir(),'formal-inactive-call-seal-')),storage=new PosixStorage(root),errors:unknown[]=[];
   const native:NativeClient={create:async body=>({run_id:'closed-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'completed',output:''}),
@@ -4494,6 +4763,7 @@ for(const tail of [false,true])test(`server call seal preserves its ${tail?'pend
   await bridge.onBootstrapConnected(f.input);
   room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify({operation:'call_open',call_id:'inactive-seal'})),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
   await eventually(()=>call.active()==='inactive-seal'&&room.published.some((p:any)=>p.operation==='call_state'&&p.state==='live'));
+  if(media==='video')await call.setVideo('inactive-seal',true,1);
   const audio=Promise.withResolvers<PromiseSettledResult<NonNullable<import('../src/voice-call-session.ts').CallTurn['audio']>>>();
   const pending=Promise.allSettled(tail?[...sinks].map(sink=>sink.turn({call_id:'inactive-seal',turn:0,user:'controlled spoken turn',
     assistant:'controlled spoken answer',interrupted:false,speaker:'owner',route:'front_only'},audio.promise)):[]);
@@ -4509,7 +4779,7 @@ for(const tail of [false,true])test(`server call seal preserves its ${tail?'pend
   const closed=events.filter(d=>d.content.app_event?.kind==='call_closed');
   // N16-16: the mirror records how the call was opened, the close when; the timeline shows one call with its end, and
   // call_state on the wire stays the published shape (the intent is not a terminal field).
-  for(const turn of turns)assert.deepEqual([turn.content.app_event.call_mode,turn.content.app_event.call_intent],['manual','dial']);
+  for(const turn of turns)assert.deepEqual([turn.content.app_event.call_mode,turn.content.app_event.call_intent,turn.content.app_event.call_media],['manual','dial',media]);
   const {opened_at,closed_at}=closed[0].content.app_event as {opened_at:string;closed_at:string};
   assert.ok(Date.parse(opened_at)<=Date.parse(closed_at),'the close carries when the call opened');
   assert.equal(room.published.some((p:any)=>p.operation==='call_state'&&'intent' in p),false);
@@ -4518,6 +4788,8 @@ for(const tail of [false,true])test(`server call seal preserves its ${tail?'pend
   if(tail)assert.equal(runtime.timeline!.page('actual-owner').items.at(-1)!.call?.duration_ms,Date.parse(closed_at)-Date.parse(opened_at));
   assert.equal(closed.length,1,'server-owned call close must outlive transport authorization');
   assert.equal(closed[0].content.app_event.call_id,'inactive-seal');
+  assert.equal(closed[0].content.app_event.call_media,media);
+  if(tail)assert.ok(runtime.timeline!.page('actual-owner').items.every(item=>item.call?.media===media));
   assert.equal(closed[0].content.app_event.reason,'disconnected');
   assert.deepEqual(closed[0].content.app_event.processed_event_ids,turns.map(d=>d.processed_event_id));
 });

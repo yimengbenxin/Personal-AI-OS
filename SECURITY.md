@@ -12,9 +12,8 @@ If **Report a vulnerability** is unavailable, the repository administrator must 
 
 Maintainers acknowledge and assess reports as capacity allows. They coordinate a fix and disclosure with the reporter through the private advisory, then publish a security advisory and affected/fixed versions when appropriate. There is no guaranteed response time or bounty program in 0.0.1. Test only systems and accounts you are authorized to use; use an isolated local environment for reproduction.
 
-## Optional identity recovery and deployment privileges
+## Deployment privileges
 
-The optional `owner-override` mode lets a paired user claim their identity when voiceprint recognition fails. A deployer first provisions the passphrase secret with `01-product-half-finished/backend/services/personal-aios-integration/tools/provision-owner-override.ts` and mounts it through `deploy/cloud/compose.owner-override.yaml`. Enabling the mode requires the passphrase and an authenticated paired device. It expires after 24 hours by default. While active, payments require the phone confirmation card; voice and small automatic payments are unavailable. See `src/owner-override.ts` and `src/payment/authority.ts` in the Integration package for the enforced contract.
 
 The production and staging release watchdogs in `deploy/cloud/compose.yaml` mount `/var/run/docker.sock` so they can manage release containers. Access to this socket gives control of the host Docker daemon and is equivalent to root access on that host. Run the stack on a host you administer, and treat watchdog code and its mounted configuration as privileged deployment inputs.
 
@@ -28,7 +27,6 @@ Personal-AI-OS 让每个人都能部署自己的个人助理依米，同时让�
 
 如果没有私密报告按钮，只公开提出“请启用 private vulnerability reporting”，不要描述漏洞。管理员启用后再私密提交。泄漏的秘密应向签发服务撤销或轮换，不要在报告里粘贴。维护者会在私密 advisory 中协作处理和协调披露。0.0.1 不承诺固定响应时限，也没有漏洞赏金计划。
 
-可选的 `owner-override` 身份恢复模式用于声纹识别失败的情况。部署者先生成口令秘密，再通过 `deploy/cloud/compose.owner-override.yaml` 挂载。使用者必须从已认证的配对设备输入口令，模式默认在 24 小时后到期。开启期间只能用手机确认卡付款，语音付款和小额自动付款均不可用。
 
 生产与预发的 release watchdog 挂载 Docker socket，用于管理发布容器。该权限等同于控制宿主机的 Docker daemon，也等同于宿主机 root 权限。应在自己管理的主机上运行，并将 watchdog 代码和挂载配置视为特权部署输入。
 

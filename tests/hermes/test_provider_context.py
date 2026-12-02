@@ -24,6 +24,33 @@ NATIVE_CALL_IDS = {
 }
 
 
+@pytest.mark.asyncio
+async def test_auxiliary_rpc_requires_auth_and_uses_configured_cheap_role(monkeypatch):
+    import ast
+    from contextlib import nullcontext
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from agent import auxiliary_client
+    source = (Path(__file__).parents[2] / 'integrations/hermes/personal_aios/run_api.py').read_text()
+    route = next(n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.AsyncFunctionDef) and n.name == 'auxiliary')
+    namespace = {'web': web, 'auxiliary_execution': lambda server, body, role: nullcontext()}
+    exec(compile(ast.Module(body=[route], type_ignores=[]), '<auxiliary route>', 'exec'), namespace)
+    messages = [{'role': 'user', 'content': '叫车回家'}]
+    async def model(**kwargs):
+        assert kwargs == {'task': 'call_intent', 'messages': messages, 'timeout': 20}
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"verdict":"requests_ride","quote":"叫车"}'))])
+    monkeypatch.setattr(auxiliary_client, 'async_call_llm', model)
+    server = SimpleNamespace(_check_auth=lambda request: None if request.headers.get('Authorization') == 'test' else web.Response(status=401))
+    app = web.Application()
+    async def handler(request):
+        return await namespace['auxiliary'](server, request)
+    app.router.add_post('/v1/paios/auxiliary', handler)
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post('/v1/paios/auxiliary', json={'messages': messages})).status == 401
+        response = await client.post('/v1/paios/auxiliary', headers={'Authorization': 'test'}, json={'messages': messages})
+        assert await response.json() == {'text': '{"verdict":"requests_ride","quote":"叫车"}'}
+
+
 from hermes_cli.plugins import PluginContext, PluginManifest
 
 
@@ -46,12 +73,7 @@ def native_runtime(monkeypatch):
     from hermes_cli import plugins
     from hermes_cli.middleware import apply_llm_request_middleware, run_tool_execution_middleware
 
-    root = Path(__file__).parents[2]
-    source = root / 'integrations/hermes/yimi_gateway/__init__.py'
-    spec = importlib.util.spec_from_file_location('yimi_gateway', source)
-    gateway_module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, 'yimi_gateway', gateway_module)
-    spec.loader.exec_module(gateway_module)
+    from integrations.hermes import yimi_gateway as gateway_module
 
     manager = plugins.PluginManager()
     manager._discovered = True
@@ -222,7 +244,8 @@ def test_model_tool_catalog_uses_platform_returned_view(native_runtime, schemas)
         def source(operation, body):
             calls.append((operation, copy.deepcopy(body)))
             assert operation == 'model'
-            return {'tools': source_tools, 'report': {'refs': [], 'deferred_count': 0, 'model_view': ''}}
+            return {'tools': source_tools, 'report': {'refs': [], 'deferred_count': 0, 'model_view': ''},
+                    'append': None}
 
         native_runtime.gateway.rpc = source
         request = {'model': 'fixture-model', 'messages': [{'role': 'user', 'content': 'hello'}], 'tools': schemas}
@@ -384,6 +407,31 @@ def test_provider_posts_only_trusted_context(seam, native_runtime):
     assert seam.calls == [{'context': {'session_id': 'session-host', 'run_id': 'trusted-admission-run',
                                       'tool_call_id': 'call-host'}, 'args': args}]
     # This fixture proves native identity transport; platform authorization owns the mapping.
+
+
+def test_delegated_memory_tool_keeps_child_session_identity(seam, monkeypatch):
+    from agent.delegation_context import delegated_child_context
+    from gateway.session_context import (bind_api_run_conversation, clear_session_vars,
+        reset_api_run_conversation, set_session_vars)
+
+    captured = []
+    monkeypatch.setattr(seam.provider, 'handle_tool_call',
+        lambda name, args, **host: captured.append(host) or '{}')
+    manager = MemoryManager()
+    manager.add_provider(seam.provider)
+    child = SimpleNamespace(session_id='child-session', _memory_manager=manager)
+    executor = resolve_invoke_tool_executor(child, 'paios_open_reply')
+    tokens = set_session_vars(platform='api_server', session_key='parent-run', session_id='parent-session')
+    binding = bind_api_run_conversation('parent-run', 'parent-session')
+    try:
+        with delegated_child_context('child-session'):
+            executor(child, {}, InlineToolContext(effective_task_id='child-session', tool_call_id='child-call'))
+        assert captured[0]['session_id'] == 'child-session'
+        assert captured[0]['run_id'] == 'parent-run'
+        assert captured[0]['tool_call_id'] == 'child-call'
+    finally:
+        reset_api_run_conversation(binding)
+        clear_session_vars(tokens)
 
 
 @pytest.mark.parametrize('name', ['paios_model_settings_read', 'paios_model_settings_draft'])
@@ -647,243 +695,13 @@ def phone_source_execution(seam, monkeypatch, native_runtime):
     return execute
 
 
-@pytest.mark.parametrize('name', ['phone_status', 'mcp__phone__phone_status', 'phone_control_link', 'mcp__phone__phone_control_link'])
-def test_phone_status_uses_the_platform_returned_context(seam, monkeypatch, phone_source_execution, name):
-    request = Mock(return_value={'principal_id': 'trusted-owner'})
-    monkeypatch.setattr(seam.provider, '_request', request)
-    seam.platform.tool_context_response['context'] = {
-        'run_id': 'platform-run', 'session_id': 'logical-child', 'tool_call_id': 'platform-status-call'}
-    native_ids = {**NATIVE_CALL_IDS, 'session_id': 'native-session', 'tool_call_id': 'native-status-call'}
-    result = phone_source_execution(name, {'principal_id': 'foreign-owner'}, **native_ids)
-    assert result == {'principal_id': 'trusted-owner'}
-    request.assert_called_once_with('/internal/hermes/schedule-context', {'context': {
-        'run_id': 'platform-run', 'session_id': 'logical-child', 'tool_call_id': 'platform-status-call'}})
-    assert seam.platform_calls == [('tool-context', native_ids, 'default')]
-
-
-@pytest.mark.parametrize('error', [HTTPError('http://127.0.0.1:9', 403, 'forbidden', {}, BytesIO(b'{}')),
-                                 URLError('offline'), RuntimeError('resolver failed')])
-def test_phone_status_source_failure_cannot_fall_through(seam, monkeypatch, phone_source_execution, error):
-    request = Mock(side_effect=error)
-    monkeypatch.setattr(seam.provider, '_request', request)
+@pytest.mark.parametrize('name', ['phone_task', 'mcp__phone__phone_task', 'phone_status'])
+def test_legacy_phone_direct_calls_require_the_package(seam, monkeypatch, phone_source_execution, name):
+    monkeypatch.setattr(seam.provider, 'capability_enabled', lambda package: False)
     dispatch = Mock(return_value='executed')
-    result = phone_source_execution('mcp__phone__phone_status', {'principal_id': 'foreign-owner'}, dispatch,
-        session_id='native-child', tool_call_id='native-status-call')
-    assert result != 'executed'
-    assert json.loads(result)['error']
+    result = json.loads(phone_source_execution(name, {'goal': 'send a message'}, dispatch))
+    assert 'phone 能力包' in result['error']
     dispatch.assert_not_called()
-    request.assert_called_once()
-    request.assert_called_once_with('/internal/hermes/schedule-context', {'context': {
-        'run_id': 'trusted-admission-run', 'session_id': 'session-host', 'tool_call_id': 'call-host'}})
-
-
-@pytest.mark.parametrize('mcp', [False, True])
-@pytest.mark.parametrize('authority', [
-    pytest.param({'task_context': {'principal_id': 'trusted-owner', 'job_id': 'server-job',
-        'origin_processed_event_id': 'server-origin'}, 'payment_source': {'allowed': True, 'ride_allowed': True},
-        'ordinary_allowed': True, 'payment_allowed': True, 'ride_allowed': True}, id='owner-authorized'),
-    pytest.param({'task_context': {'principal_id': 'trusted-owner', 'job_id': 'server-job',
-        'origin_processed_event_id': 'server-origin'}, 'payment_source': {'allowed': False, 'ride_allowed': True},
-        'ordinary_allowed': True, 'payment_allowed': False, 'ride_allowed': True}, id='ride-authorized'),
-    pytest.param({'task_context': {'principal_id': 'trusted-owner', 'job_id': 'server-job',
-        'origin_processed_event_id': 'server-origin'}, 'payment_source': {'allowed': False, 'ride_allowed': False},
-        'ordinary_allowed': True, 'payment_allowed': False, 'ride_allowed': False}, id='payment-and-ride-denied'),
-    pytest.param({'task_context': {}, 'payment_source': {'allowed': False, 'ride_allowed': False},
-        'ordinary_allowed': False, 'payment_allowed': False, 'ride_allowed': False}, id='no-owner-context'),
-    pytest.param({'task_context_error': True, 'task_context': {},
-        'ordinary_allowed': False, 'payment_allowed': False, 'ride_allowed': False}, id='source-unavailable'),
-    pytest.param({'tool_context_error': True, 'task_context': {},
-        'ordinary_allowed': False, 'payment_allowed': False, 'ride_allowed': False}, id='call-not-admitted'),
-])
-@pytest.mark.parametrize('operation', ['payment', 'ride'])
-def test_registered_phone_execution_uses_platform_context_and_source_facts(
-        seam, monkeypatch, phone_source_execution, mcp, authority, operation):
-    from tools.mcp_tool_schema import mcp_prefixed_tool_name
-    requests = []
-    def payment_response(path, body):
-        requests.append((path, body))
-        if authority.get('task_context_error'):
-            raise HTTPError('http://127.0.0.1:9', 503, 'source unavailable', {}, BytesIO(b''))
-        if path.endswith('phone-task-context'):
-            return copy.deepcopy(authority['task_context'])
-        return copy.deepcopy(authority['payment_source'])
-    monkeypatch.setattr(seam.provider, '_request', payment_response)
-    name = mcp_prefixed_tool_name('phone', 'phone_task') if mcp else 'phone_task'
-    seam.platform.tool_context_response['context'] = {
-        'run_id': 'platform-run', 'session_id': 'logical-session', 'tool_call_id': 'platform-call'}
-    if authority.get('tool_context_error'):
-        seam.platform.tool_context_error = HTTPError('http://127.0.0.1:9', 403, 'not admitted', {},
-            BytesIO(b'{"error_code":"NATIVE_CALL_NOT_ADMITTED"}'))
-    args = {'goal': 'owner task', 'effect': {'kind': 'external', 'task_type': operation, 'requested': True},
-        'run_id': 'model-forged', 'job_id': 'model-job', 'origin_processed_event_id': 'model-origin', **(
-            {'payment_intent': 'pi-trusted-intent'} if operation == 'payment' else {'ride_ok': True})}
-    dispatched = Mock(side_effect=lambda final_args: final_args)
-    verdict = phone_source_execution(name, args, dispatched)
-    if authority.get('ordinary_allowed') and authority.get(f'{operation}_allowed'):
-        assert verdict == {**args, 'principal_id': 'trusted-owner', 'job_id': 'server-job',
-            'origin_processed_event_id': 'server-origin'}
-        dispatched.assert_called_once()
-    else:
-        assert json.loads(verdict)['error']
-        dispatched.assert_not_called()
-    owner_request = ('/internal/hermes/phone-task-context', {'context': {
-        'run_id': 'platform-run', 'session_id': 'logical-session', 'tool_call_id': 'platform-call'}})
-    if authority.get('tool_context_error'):
-        assert requests == []
-    elif authority.get('task_context_error'):
-        assert requests == [owner_request]
-    else:
-        source_request = ('/internal/hermes/payment-source', {'run_id': 'platform-run', **(
-            {'intent_id': 'pi-trusted-intent'} if operation == 'payment' else {})})
-        assert requests == [owner_request, source_request]
-    expected_public_ids = {**NATIVE_CALL_IDS}
-    assert seam.platform_calls == [('tool-context', expected_public_ids, 'default')]
-    # Ordinary phone work binds ownership without requiring payment permission.
-    requests.clear()
-    if not authority.get('tool_context_error'):
-        ordinary_args = {'goal': 'compare delivery options',
-            'effect': {'kind': 'read', 'task_type': 'compare_delivery', 'requested': True},
-            'principal_id': 'forged'}
-        ordinary_dispatched = Mock(side_effect=lambda final_args: final_args)
-        ordinary = phone_source_execution(name, ordinary_args, ordinary_dispatched)
-        if authority.get('ordinary_allowed') and not authority.get('task_context_error'):
-            assert ordinary == {**ordinary_args, 'principal_id': 'trusted-owner', 'job_id': 'server-job',
-                'origin_processed_event_id': 'server-origin'}
-            ordinary_dispatched.assert_called_once()
-        else:
-            assert json.loads(ordinary)['error']
-            ordinary_dispatched.assert_not_called()
-        assert requests == [owner_request]
-
-
-def test_I1_legacy_payment_limit_is_blocked_before_executor_dispatch(
-        seam, monkeypatch, tmp_path, phone_source_execution, native_runtime):
-    token = set_hermes_home_override(tmp_path)
-    try:
-        import model_tools
-        executor = Mock(return_value=json.dumps({'status': 'started'}))
-        authority = Mock(return_value={"principal_id": "trusted-owner", "job_id": "server-job", "origin_processed_event_id": "server-origin"})
-        monkeypatch.setattr(model_tools.registry, 'dispatch', executor)
-        monkeypatch.setattr(seam.provider, '_request', authority)
-        seam.platform.tool_context_response['context'] = {
-            'run_id': 'platform-run', 'session_id': 'logical-session', 'tool_call_id': 'platform-call'}
-        def invoke(name, args):
-            return native_runtime.execute(name, args, lambda final_args: model_tools.handle_function_call(
-                name, final_args, **NATIVE_CALL_IDS,
-                skip_tool_request_middleware=True, skip_tool_execution_middleware=True))
-        for name in ('phone_task', 'mcp__phone__phone_task'):
-            # Positive control: this spy is the dispatch boundary, not an unrelated mock.
-            assert json.loads(invoke(name, {'goal': 'compare delivery options',
-                'effect': {'kind': 'read', 'task_type': 'compare_delivery', 'requested': True}})) == {'status': 'started'}
-            executor.assert_called_once()
-            executor.reset_mock()
-            authority.assert_called_once()
-            authority.reset_mock()
-            for legacy in (None, 0, 30):
-                result = invoke(name, {'goal': 'owner task', 'pay_limit_yuan': legacy,
-                    'payment_intent': 'pi-trusted-intent'})
-                assert json.loads(result)['error'] == 'pay_limit_yuan 已取消：先调用 paios_payment(action=request)，再传 payment_intent'
-                executor.assert_not_called()
-        authority.assert_not_called()
-        authority.side_effect = RuntimeError('private exception detail')
-        result = invoke('phone_task', {'goal': 'owner task',
-            'effect': {'kind': 'external', 'task_type': 'purchase_errand', 'requested': True}})
-        assert json.loads(result)['error'] == 'PHONE_SOURCE_CHECK_FAILED: RuntimeError'
-        assert 'private exception detail' not in result
-        executor.assert_not_called()
-        assert seam.platform_calls == [('tool-context', NATIVE_CALL_IDS, 'default') for _ in range(3)]
-    finally:
-        reset_hermes_home_override(token)
-
-
-@pytest.mark.parametrize('name', ['phone_task', 'mcp__phone__phone_task'])
-@pytest.mark.parametrize('effect_allowed,payment_source', [(False, True), (True, False), (True, 'unavailable'), (True, True)])
-def test_I1_typed_effect_gate_never_substitutes_for_payment_intent(
-        seam, monkeypatch, tmp_path, native_runtime, name, effect_allowed, payment_source):
-    import model_tools
-    from hermes_cli import lifecycle
-    requests = []
-    monkeypatch.setitem(sys.modules, seam.module.__name__ + '.cron', SimpleNamespace(register=lambda *args: None))
-    monkeypatch.setattr(seam.module, 'PersonalAIOSProvider', lambda: seam.provider)
-    seam.module.register(native_runtime.context)
-    def authority(path, body):
-        requests.append((path, body))
-        if path.endswith('/effect-consent'):
-            assert body['context'] == seam.platform.tool_context_response['context']
-            return {'status': 'allowed' if effect_allowed else 'rejected'}
-        if path.endswith('/phone-task-context'):
-            assert body == {'context': seam.platform.tool_context_response['context']}
-            return {'principal_id': 'trusted-owner', 'job_id': 'server-job', 'origin_processed_event_id': 'server-origin'}
-        assert path.endswith('/payment-source')
-        assert body == {'run_id': 'trusted-admission-run', 'intent_id': 'pi-request'}
-        if payment_source == 'unavailable':
-            raise TimeoutError('synthetic source unavailable')
-        return {'allowed': payment_source, 'ride_allowed': True}
-    monkeypatch.setattr(seam.provider, '_request', authority)
-    dispatch = Mock(return_value=json.dumps({'status': 'started'}))
-    monkeypatch.setattr(model_tools.registry, 'dispatch', dispatch)
-    monkeypatch.setattr(lifecycle, 'invoke_hook', lambda *a, **k: [])
-    token = set_hermes_home_override(tmp_path)
-    try:
-        seam.platform.tool_context_response['context'] = {
-            'run_id': 'trusted-admission-run', 'session_id': 'logical-session', 'tool_call_id': 'platform-call'}
-        args = {'goal': 'synthetic purchase',
-            'effect': {'kind': 'external', 'task_type': 'purchase', 'requested': True},
-            'payment_intent': 'pi-request', 'ride_ok': True, 'principal_id': 'forged-owner'}
-        result = json.loads(native_runtime.execute(name, args, lambda final_args:
-            model_tools.handle_function_call(name, final_args, **NATIVE_CALL_IDS,
-                skip_tool_request_middleware=True, skip_tool_execution_middleware=True)))
-        if effect_allowed and payment_source is True:
-            assert result == {'status': 'started'}
-            dispatch.assert_called_once()
-            assert dispatch.call_args.args[1]['principal_id'] == 'trusted-owner'
-        else:
-            assert 'error' in result
-            dispatch.assert_not_called()
-        assert requests[0][0] == '/internal/hermes/effect-consent'
-        assert len(requests) == (3 if effect_allowed else 1)
-        expected_context_reads = 2 if effect_allowed else 1
-        assert seam.platform_calls == [('tool-context', NATIVE_CALL_IDS, 'default')] * expected_context_reads
-    finally:
-        reset_hermes_home_override(token)
-
-
-def test_phone_task_result_reports_the_owner_approval_that_gated_it(seam, monkeypatch, tmp_path, native_runtime):
-    import model_tools
-    from hermes_cli import lifecycle
-    monkeypatch.setitem(sys.modules, seam.module.__name__ + '.cron', SimpleNamespace(register=lambda *args: None))
-    monkeypatch.setattr(seam.module, 'PersonalAIOSProvider', lambda: seam.provider)
-    seam.module.register(native_runtime.context)
-    approval = {'confirmation_id': 'a' * 64, 'choice': 'once', 'decided_by': 'trusted-owner',
-                'decided_at': '2026-10-21T19:53:21.234Z', 'remembered': True, 'reused': True}
-    def authority(path, body):
-        if path.endswith('/effect-consent'):
-            assert body['context'] == seam.platform.tool_context_response['context']
-            return {'status': 'allowed', 'approval': approval}
-        assert path.endswith('/phone-task-context')
-        assert body == {'context': seam.platform.tool_context_response['context']}
-        return {'principal_id': 'trusted-owner', 'job_id': 'server-job', 'origin_processed_event_id': 'server-origin'}
-    monkeypatch.setattr(seam.provider, '_request', authority)
-    # Native MCP results arrive as {"result": "<server JSON>"}.
-    dispatch = Mock(return_value=json.dumps({'result': json.dumps({'status': 'started', 'job_id': 'server-job'})}))
-    monkeypatch.setattr(model_tools.registry, 'dispatch', dispatch)
-    monkeypatch.setattr(lifecycle, 'has_hook', lambda event: False)
-    monkeypatch.setattr(lifecycle, 'invoke_hook', lambda *a, **k: [])
-    token = set_hermes_home_override(tmp_path)
-    try:
-        seam.platform.tool_context_response['context'] = {
-            'run_id': 'trusted-admission-run', 'session_id': 'logical-session', 'tool_call_id': 'platform-call'}
-        effect = {'kind': 'send', 'recipient': 'wechat:fixture', 'task_type': 'send_file', 'requested': True}
-        result = json.loads(native_runtime.execute('mcp__phone__phone_task', {'goal': 'send the file', 'effect': effect},
-            lambda final_args: model_tools.handle_function_call('mcp__phone__phone_task', final_args,
-                **NATIVE_CALL_IDS, skip_tool_request_middleware=True,
-                skip_tool_execution_middleware=True)))
-        assert json.loads(result['result']) == {'status': 'started', 'job_id': 'server-job'}
-        assert result['approval'] == approval
-        assert dispatch.call_args.args[1]['effect'] == {**effect, 'approval': approval}
-        assert seam.platform_calls == [('tool-context', NATIVE_CALL_IDS, 'default')] * 2
-    finally:
-        reset_hermes_home_override(token)
 
 
 @pytest.mark.asyncio
@@ -1004,13 +822,13 @@ async def test_native_vision_http_is_raw_and_cache_cleanup_owns_the_profile(tmp_
     transport = importlib.util.module_from_spec(transport_spec)
     transport_spec.loader.exec_module(transport)
     (home / 'config.yaml').write_text(yaml.safe_dump(transport.projected_config({
-        'memory': {'provider': 'personal_aios'}, 'plugins': {'enabled': ['personal_aios'], 'entries': {'personal_aios': {'allow_tool_override': True}}},
+        'memory': {'provider': 'personal_aios/memory'}, 'plugins': {'enabled': ['personal_aios'], 'entries': {'personal_aios': {'allow_tool_override': True}}},
         'personal_aios': {'internal_base_url': f'http://127.0.0.1:{provider_port}', 'internal_key_file': str(home / 'internal.key')},
         'platforms': {'personal_aios': {'enabled': True}}}, projection)))
     hermes_root = Path(sys.modules['hermes_cli'].__file__).resolve().parents[1]
     env = {**os.environ, 'HERMES_HOME': str(home), 'API_SERVER_KEY': key, 'API_SERVER_HOST': '127.0.0.1',
         'API_SERVER_PORT': str(native_port), 'VISION_TOOLS_DEBUG': 'true', 'OPENAI_LOG': 'debug', 'PYTHONDONTWRITEBYTECODE': '1',
-        'PYTHONPATH': str(hermes_root),
+        'PYTHONPATH': os.pathsep.join((str(hermes_root), str(root))),
         'PAIOS_MODEL_SETTINGS_PROJECTION': str(projection),
         'PAIOS_MODEL_SETTINGS_SERVICE_URL': f'http://127.0.0.1:{provider_port}',
         'PAIOS_MODEL_SETTINGS_TOKEN_FILE': str(home / 'model-service.key')}
@@ -1115,29 +933,6 @@ async def test_native_vision_http_is_raw_and_cache_cleanup_owns_the_profile(tmp_
             await runner.cleanup()
 
 
-@pytest.mark.parametrize('stage', ['phone-task-context', 'payment-source'])
-@pytest.mark.parametrize('name', ['phone_task', 'mcp__phone__phone_task'])
-def test_phone_execution_keeps_typed_server_errors(seam, monkeypatch, phone_source_execution, stage, name):
-    calls = []
-    def request(path, body):
-        calls.append(path)
-        if path.endswith('/' + stage):
-            raise HTTPError('http://127.0.0.1', 403, 'private detail', {},
-                BytesIO(b'{"error_code":"OWNER_REQUEST_REQUIRED","detail":"private detail"}'))
-        return {'principal_id': 'trusted-owner', 'job_id': 'server-job', 'origin_processed_event_id': 'server-origin'}
-    monkeypatch.setattr(seam.provider, '_request', request)
-    seam.platform.tool_context_response['context'] = {
-        'run_id': 'platform-run', 'session_id': 'logical-session', 'tool_call_id': 'platform-call'}
-    result = phone_source_execution(name, {'payment_intent': 'pi-request'})
-    assert json.loads(result) == {'error': 'OWNER_REQUEST_REQUIRED', 'error_code': 'OWNER_REQUEST_REQUIRED',
-                                  'http_status': 403}
-    assert 'private detail' not in result
-    assert calls == (['/internal/hermes/phone-task-context']
-        if stage == 'phone-task-context' else [
-            '/internal/hermes/phone-task-context', '/internal/hermes/payment-source'])
-    assert seam.platform_calls == [('tool-context', NATIVE_CALL_IDS, 'default')]
-
-
 def test_profile_prefetch_forwards_each_turn_and_uses_platform_context(seam):
     seam.platform.prefetch_responses = [
         {'context': '原始偏好'}, {'context': '已纠正的偏好'}, {'context': '已纠正的偏好'},
@@ -1183,7 +978,9 @@ def test_official_repin_resume_and_transport_sdk_keep_current_external_contract(
 
     fresh = {"type": "function", "function": next(t for t in schemas if t["name"] == "paios_open_reply")}
     old = copy.deepcopy(fresh)
-    del old["function"]["parameters"]["properties"]["continuity_ref"]["description"]
+    properties = old["function"]["parameters"]["properties"]
+    field = next(name for name, spec in properties.items() if "description" in spec)  # any described field (1h dropped continuity_ref)
+    del properties[field]["description"]
     core = _contract_pin_tool("read_file", "stable core")
     a = _contract_pin_agent(monkeypatch, [fresh, core], [fresh["function"]])
     with SessionDB(db_path=tmp_path / "state.db") as db:
@@ -1216,5 +1013,5 @@ def test_official_repin_resume_and_transport_sdk_keep_current_external_contract(
                 method="post", url="/chat/completions", json_data=kwargs))
             body = json.loads(request.content)
         assert body["tools"] == [fresh, core]
-        assert body["tools"][0]["function"]["parameters"]["properties"]["continuity_ref"]["description"] == fresh["function"]["parameters"]["properties"]["continuity_ref"]["description"]
+        assert body["tools"][0]["function"]["parameters"]["properties"][field]["description"] == fresh["function"]["parameters"]["properties"][field]["description"]
 

@@ -1,0 +1,57 @@
+x-isolated-service: &isolated-service
+  read_only: true
+  logging: {driver: none}
+  shm_size: 16m
+  tmpfs: !override [/tmp:size=16m, "/run:size=16m,exec"]
+services:
+  owner-mac-relay-staging: *isolated-service
+  owner-mac-visitor-staging: *isolated-service
+  gateway-staging:
+    <<: *isolated-service
+    environment:
+      PAIOS_OWNER_MAC_ROOT: ""
+  hermes-staging:
+    <<: *isolated-service
+    volumes:
+      - ${PAIOS_REHEARSAL_ROOT:?}/ssh_config:/etc/ssh/ssh_config
+  workshop-staging: *isolated-service
+  workshop-link-staging: *isolated-service
+  postgres-staging: *isolated-service
+  livekit-staging: *isolated-service
+  front-staging:
+    <<: *isolated-service
+    ports: !reset []
+    tmpfs: !override [/tmp:size=16m, "/run:size=16m,exec", /var/cache/nginx:size=16m]
+  release-watchdog-staging:
+    <<: *isolated-service
+    volumes: !override
+      - ${PAIOS_REHEARSAL_ROOT:?}/watchdog:/watchdog
+  task-watchdog-staging: *isolated-service
+  task-watchdog-token-staging: *isolated-service
+
+networks:
+  default:
+    internal: true
+    enable_ipv6: false
+    driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}
+  workshop-staging:
+    internal: true
+    enable_ipv6: false
+    driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}
+
+volumes:
+  task-watchdog-token-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/task-watchdog-token-staging"}}
+  owner-data-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/owner-data-staging"}}
+  hermes-home-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/hermes-home-staging"}}
+  postgres-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/postgres-staging"}}
+  errands-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/errands-staging"}}
+  model-settings-authority-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/model-settings-authority-staging"}}
+  model-settings-projections-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/model-settings-projections-staging"}}
+  desktop-in-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/desktop-in-staging"}}
+  desktop-out-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/desktop-out-staging"}}
+  workshop-data-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/workshop-data-staging"}}
+  workshop-snapshots-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/workshop-snapshots-staging"}}
+  workshop-ssh-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/workshop-ssh-staging"}}
+  workshop-access-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/workshop-access-staging"}}
+  core-profile-staging: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/volumes/core-profile-staging"}}
+  models: {driver_opts: {type: none, o: bind, device: "${PAIOS_REHEARSAL_ROOT:?}/../models"}}

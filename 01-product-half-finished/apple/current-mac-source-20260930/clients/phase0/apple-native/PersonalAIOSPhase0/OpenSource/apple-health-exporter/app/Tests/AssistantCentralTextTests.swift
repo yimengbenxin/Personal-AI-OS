@@ -338,7 +338,7 @@ final class AssistantCentralTextTests: XCTestCase {
     }
 
     /// "确认是我": prompts arrive as a snapshot with a deadline from arrival; a tap is encoded per contract and starts
-    /// following the confirmed request; a refusal clears the tap; an expired prompt cannot be tapped.
+    /// following the confirmed request; a refusal clears the tap.
     func testTrustWindowUsesDeviceAuthorityAndConfirmsWithoutObservation() throws {
         var consumer = try ownerVoiceConsumer()
         let owner: [String: Any] = ["enrolled": false, "reenrollment_required": false, "samples": 0]
@@ -357,7 +357,8 @@ final class AssistantCentralTextTests: XCTestCase {
         try consumer.accept(central(["operation": "voice_confirmations", "confirmations": [
             ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 60_000,
              "text": "接下来 1 分钟是我在说", "purpose": "trust_window"]]]))
-        _ = try consumer.confirmVoice(id, auth: "face_id")
+        let prompt = try XCTUnwrap(consumer.ownerVoice.confirmations.first)
+        _ = try consumer.confirmVoice(prompt, auth: "face_id")
         XCTAssertNil(consumer.submissionDelivery(eventID: "voice-confirm:" + id), "trust changes identity scope without creating a user turn")
         try consumer.accept(central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"]))
         XCTAssertTrue(consumer.ownerVoice.confirming.isEmpty)
@@ -368,21 +369,18 @@ final class AssistantCentralTextTests: XCTestCase {
         XCTAssertEqual(consumer.ownerVoice.voiceprint.controlError, "VOICE_TRUST_DEVICE_REQUIRED")
     }
 
-    func testVoiceConfirmationsArePushedTappedAndExpire() throws {
+    func testVoiceConfirmationsArePushedTappedAndSettled() throws {
         var consumer = try ownerVoiceConsumer()
-        let id = String(repeating: "c", count: 64), late = String(repeating: "d", count: 64)
+        let id = String(repeating: "c", count: 64)
         try consumer.accept(central(["operation": "voice_confirmations", "confirmations": [
-            ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 118_000, "text": "依米，帮我叫车回家"],
-            ["confirmation_id": late, "event_id": "voice-confirm:" + late, "expires_in_ms": 0]]]))
-        XCTAssertEqual(consumer.ownerVoice.confirmations.map(\.text), ["依米，帮我叫车回家", nil])
-        XCTAssertThrowsError(try consumer.confirmVoice(late), "an expired prompt cannot be confirmed")
-        XCTAssertThrowsError(try consumer.confirmVoice(id, choice: .deny), "identity confirmation does not accept an action decision")
-        XCTAssertThrowsError(try consumer.confirmVoice(id), "identity confirmation requires biometrics")
+            ["confirmation_id": id, "event_id": "voice-confirm:" + id, "expires_in_ms": 0, "text": "依米，帮我叫车回家"]]]))
+        XCTAssertEqual(consumer.ownerVoice.confirmations.map(\.text), ["依米，帮我叫车回家"])
+        let prompt = try XCTUnwrap(consumer.ownerVoice.confirmations.first)
         XCTAssertTrue(consumer.ownerVoice.confirming.isEmpty)
-        let tap = try XCTUnwrap(JSONSerialization.jsonObject(with: consumer.confirmVoice(id, auth: "face_id")) as? [String: Any])
+        let tap = try XCTUnwrap(JSONSerialization.jsonObject(with: consumer.confirmVoice(prompt, auth: "face_id")) as? [String: Any])
         XCTAssertEqual(tap as NSDictionary, ["operation": "voice_confirm", "confirmation_id": id, "auth": "face_id"])
         XCTAssertEqual(consumer.ownerVoice.confirming, [id: "voice-confirm:" + id])
-        XCTAssertThrowsError(try consumer.confirmVoice(id), "one tap in flight")
+        XCTAssertThrowsError(try consumer.confirmVoice(prompt, auth: "face_id"), "one tap in flight")
         // The confirmed request is followed like an observation: its admission is accepted for that event.
         try consumer.accept(central(["operation": "accepted", "event_id": "voice-confirm:" + id, "processed_event_id": "D-confirm",
             "admission": ["state": "accepted", "run_id": "run", "idempotency_key": "key"]]))
@@ -391,6 +389,8 @@ final class AssistantCentralTextTests: XCTestCase {
         XCTAssertEqual(consumer.ownerVoice.confirmationError, "VOICE_CONFIRMATION_EXPIRED"); XCTAssertTrue(consumer.ownerVoice.confirming.isEmpty)
         try consumer.accept(central(["operation": "voice_confirmations", "confirmations": []]))
         XCTAssertTrue(consumer.ownerVoice.confirmations.isEmpty, "a decided or expired prompt leaves")
+        try consumer.accept(central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": "approve"]))
+        XCTAssertNil(consumer.ownerVoice.confirmationError, "a decided confirmation leaves no stale refusal")
         XCTAssertThrowsError(try AssistantCentralTextWire.voiceConfirm(confirmationID: "not-hex"))
     }
 
@@ -406,10 +406,10 @@ final class AssistantCentralTextTests: XCTestCase {
                  "kind": "native_approval", "text": question]]]))
             XCTAssertEqual(consumer.ownerVoice.confirmations.first?.text, question)
             XCTAssertTrue(try XCTUnwrap(consumer.ownerVoice.confirmations.first).isNativeApproval)
-            XCTAssertThrowsError(try consumer.confirmVoice(id), "native approvals require an explicit choice")
-            let tap = try XCTUnwrap(JSONSerialization.jsonObject(with: consumer.confirmVoice(id, choice: choice)) as? [String: Any])
+            let prompt = try XCTUnwrap(consumer.ownerVoice.confirmations.first)
+            let tap = try XCTUnwrap(JSONSerialization.jsonObject(with: consumer.confirmVoice(prompt, choice: choice)) as? [String: Any])
             XCTAssertEqual(tap as NSDictionary, ["operation": "voice_confirm", "confirmation_id": id, "choice": choice.rawValue])
-            XCTAssertThrowsError(try consumer.confirmVoice(id, choice: choice), "one decision in flight")
+            XCTAssertThrowsError(try consumer.confirmVoice(prompt, choice: choice), "one decision in flight")
             try consumer.accept(central(["operation": "voice_confirmation_decided", "confirmation_id": id, "choice": choice.rawValue]))
             XCTAssertTrue(consumer.ownerVoice.confirming.isEmpty)
             XCTAssertTrue(consumer.ownerVoice.confirmations.isEmpty)

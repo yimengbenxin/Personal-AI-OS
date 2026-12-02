@@ -29,7 +29,7 @@ import {
 import type {
   ProductionMemoryRuntime,
   RecallMemoryContextInput,
-} from "../../platform-data/src/memory-runtime.ts";
+} from "../../platform-data/src/memory-runtime-entry.ts";
 
 const BINDING_KEYS = Object.freeze([
   "clientInstanceId",

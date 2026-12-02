@@ -7,23 +7,31 @@ struct ToolContract {
     let tools: [Value]
     let byName: [String: Value]
     init() throws {
-        let url = Bundle.module.url(forResource: "desktop-tools.v1", withExtension: "json")!
-        let manifest = try JSONDecoder().decode(Value.self, from: Data(contentsOf: url))
-        tools = manifest.objectValue!["tools"]!.arrayValue!
+        tools = try ["desktop-tools.v1", "presentation-tools.v1"].flatMap { name in
+            let manifest = try Self.resource(name)
+            guard let tools = manifest.objectValue?["tools"]?.arrayValue else { throw InvalidParams() }
+            return tools
+        }
         byName = Dictionary(uniqueKeysWithValues: tools.map { ($0.objectValue!["name"]!.stringValue!, $0) })
+    }
+    static func resource(_ name: String) throws -> Value {
+        guard let url = Bundle.module.url(forResource: name, withExtension: "json") else { throw InvalidParams() }
+        return try JSONDecoder().decode(Value.self, from: Data(contentsOf: url))
     }
     func tool(_ name: String) throws -> [String: Value] {
         guard let tool = byName[name]?.objectValue else { throw ToolFailure("GUARD_TYPE_UNSUPPORTED", "这个工具不在电脑的工具清单里") }
         return tool
     }
     func validate(_ name: String, _ arguments: [String: Value]) throws {
+        // Presentation input admission belongs to the authenticated platform gateway.
+        if name.hasPrefix("presentation_") { return }
         let schema = try tool(name)["inputSchema"]!
         var publicArguments = arguments
         if name == "save_from_workshop" { publicArguments.removeValue(forKey: "_transfer") }
         try Self.validate(.object(publicArguments), schema)
     }
     static func validate(_ value: Value, _ schema: Value) throws {
-        let s = schema.objectValue!
+        guard let s = schema.objectValue else { throw InvalidParams() }
         func invalid() throws { throw InvalidParams() }
         if let options = s["enum"]?.arrayValue, !options.contains(value) { try invalid() }
         switch s["type"]?.stringValue {

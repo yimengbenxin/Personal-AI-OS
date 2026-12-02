@@ -1,28 +1,30 @@
 import type {DatabaseSync, SQLInputValue} from 'node:sqlite';
 import {canonical, sha256} from '../contracts.ts';
-import {inTransaction, openOwnerDatabase} from '../owner-db.ts';
+import {inTransaction, openOwnerDatabase} from '../memory/owner-db-entry.ts';
 import type {AuditEvent, LockRow, Payment, PaymentGrant, PaymentIntent, PaymentPolicy} from './contracts.ts';
-import {TERMINAL_STATES} from './contracts.ts';
+import {AUTO_SWITCH_ACTOR,TERMINAL_STATES} from './contracts.ts';
 export {canonical} from '../contracts.ts';
 
 const TERMINAL=`state IN (${TERMINAL_STATES.map(state=>`'${state}'`).join(',')})`,ACTIVE=`NOT (${TERMINAL})`;
-const DDL=`
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS intents(
-  intent_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, run_id TEXT NOT NULL, tool_call_id TEXT NOT NULL,
+const INTENTS_DDL=`CREATE TABLE IF NOT EXISTS intents(
+  intent_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, run_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, child_id TEXT,
   session_id TEXT NOT NULL, processed_event_id TEXT NOT NULL,
   initiating TEXT NOT NULL,            -- JSON Initiating (A4.0); utterance refs, never audio or embeddings
   initiating_text TEXT,                -- ≤ 80 chars of the owner's words, for the record timeline
   purpose TEXT NOT NULL, app TEXT NOT NULL, budget_fen INTEGER CHECK(budget_fen IS NULL OR budget_fen > 0),
   created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
   state TEXT NOT NULL CHECK(state IN ('open','bound','closed')), closed_reason TEXT,
-  UNIQUE(run_id, tool_call_id)) STRICT;
+  UNIQUE(run_id, child_id, tool_call_id)) STRICT;
+`;
+const DDL=`
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+${INTENTS_DDL}
 CREATE TABLE IF NOT EXISTS payments(
   payment_id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES intents(intent_id), principal_id TEXT NOT NULL,
   job_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq >= 1), supersedes TEXT REFERENCES payments(payment_id),
-  app TEXT NOT NULL, checkout TEXT NOT NULL CHECK(checkout IN ('order_card','cashier')),
+  app TEXT NOT NULL, checkout TEXT NOT NULL CHECK(checkout IN ('order_card','cashier','external')),
   amount_fen INTEGER NOT NULL CHECK(amount_fen > 0), payee TEXT, payee_key TEXT, items TEXT NOT NULL, delivery TEXT,
-  screen_sha256 TEXT NOT NULL,
+  screen_sha256 TEXT, external_checkout TEXT,
   state TEXT NOT NULL CHECK(state IN ('awaiting_owner','auto_pending','verifying','granted','paying',
     'paid','outcome_unknown','cancelled','expired','superseded','failed')),
   version INTEGER NOT NULL, decision_nonce TEXT NOT NULL,
@@ -51,7 +53,7 @@ CREATE TABLE IF NOT EXISTS locks(
   device_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, device_type TEXT NOT NULL CHECK(device_type IN ('phone','glasses')),
   enabled INTEGER NOT NULL, relock_s INTEGER, updated_at_ms INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS device_keys(
-  device_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('device','user','model_settings','model_settings_pending')), principal_id TEXT NOT NULL,
+  device_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('device','user','model_settings','model_settings_pending','mac_payment')), principal_id TEXT NOT NULL,
   public_x963_b64 TEXT NOT NULL, created_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER,
   PRIMARY KEY(device_id, role)) STRICT;
 CREATE TABLE IF NOT EXISTS voice_attempts(
@@ -67,15 +69,17 @@ CREATE INDEX IF NOT EXISTS events_payment ON events(payment_id, seq);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'PAYMENT_AUDIT_IMMUTABLE'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'PAYMENT_AUDIT_IMMUTABLE'); END;
 `;
-const JSON_FIELDS=new Set(['initiating','items','notice','limits','data']);
+const JSON_FIELDS=new Set(['initiating','items','notice','limits','data','external_checkout']);
 const BOOLEAN_FIELDS=new Set(['voice_enabled','auto_enabled','enabled']);
 function decode<T>(row:unknown):T|undefined {
   if(!row)return undefined;
-  return Object.fromEntries(Object.entries(row as Record<string,unknown>).map(([k,v])=>[k,
+  const record=row as Record<string,unknown>;
+  return Object.fromEntries(Object.entries(record).filter(([k,v])=>k!=='external_checkout'||v!==null).map(([k,v])=>[k,
+    k==='method'&&v==='auto'&&(record.device_id===AUTO_SWITCH_ACTOR||record.decided_by_device===AUTO_SWITCH_ACTOR)?'auto_switch':
     JSON_FIELDS.has(k)&&typeof v==='string'?JSON.parse(v):BOOLEAN_FIELDS.has(k)?Boolean(v):v])) as T;
 }
 function values(row:object):SQLInputValue[] {
-  return Object.entries(row).map(([k,v])=>JSON_FIELDS.has(k)&&v!==null?canonical(v):typeof v==='boolean'?Number(v):v as SQLInputValue);
+  return Object.entries(row).map(([k,v])=>k==='method'&&v==='auto_switch'?'auto':JSON_FIELDS.has(k)&&v!==null?canonical(v):typeof v==='boolean'?Number(v):v as SQLInputValue);
 }
 /** A3 payee identity: punctuation and symbols do not distinguish a payee; branch names do. */
 export function payeeKey(principal:string,app:string,payee:string|null):string|null {
@@ -90,13 +94,35 @@ export class PaymentStore {
   static open(directory:string):PaymentStore {
     const store=new PaymentStore(openOwnerDatabase(directory,'payment.sqlite',DDL,'paios.payment-store.v1','PAYMENT_STORE'));
     const table=store.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='device_keys'").get() as {sql:string};
-    if(!table.sql.includes("'model_settings_pending'"))store.tx(()=>store.db.exec(`
+    if(!table.sql.includes("'mac_payment'"))store.tx(()=>store.db.exec(`
       ALTER TABLE device_keys RENAME TO device_keys_previous;
-      CREATE TABLE device_keys(device_id TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('device','user','model_settings','model_settings_pending')),
+      CREATE TABLE device_keys(device_id TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('device','user','model_settings','model_settings_pending','mac_payment')),
         principal_id TEXT NOT NULL,public_x963_b64 TEXT NOT NULL,created_at_ms INTEGER NOT NULL,revoked_at_ms INTEGER,
         PRIMARY KEY(device_id,role)) STRICT;
       INSERT INTO device_keys SELECT * FROM device_keys_previous;
       DROP TABLE device_keys_previous;`));
+    if(!(store.db.prepare('PRAGMA table_info(intents)').all() as {name:string}[]).some(column=>column.name==='child_id')){
+      store.db.exec('PRAGMA foreign_keys=OFF;');
+      try{store.tx(()=>{
+        store.db.exec(INTENTS_DDL.replace('IF NOT EXISTS intents(', 'intents_next('));
+        const columns=(store.db.prepare('PRAGMA table_info(intents)').all() as {name:string}[]).map(column=>column.name).join(',');
+        store.db.exec(`INSERT INTO intents_next(${columns}) SELECT ${columns} FROM intents;
+          DROP TABLE intents; ALTER TABLE intents_next RENAME TO intents;`);
+        if(store.db.prepare('PRAGMA foreign_key_check').all().length)throw new Error('PAYMENT_INTENT_MIGRATION_INVALID');
+      });}finally{store.db.exec('PRAGMA foreign_keys=ON;');}
+    }
+    if(!(store.db.prepare('PRAGMA table_info(payments)').all() as {name:string}[]).some(c=>c.name==='external_checkout')){
+      store.db.exec('PRAGMA foreign_keys=OFF;');
+      try{store.tx(()=>{
+        const definition=DDL.slice(DDL.indexOf('CREATE TABLE IF NOT EXISTS payments('),DDL.indexOf('CREATE INDEX IF NOT EXISTS payments_payee'));
+        store.db.exec(definition.replace('IF NOT EXISTS payments(', 'payments_next('));
+        const columns=(store.db.prepare('PRAGMA table_info(payments)').all() as {name:string}[]).map(c=>c.name).join(',');
+        store.db.exec(`INSERT INTO payments_next(${columns}) SELECT ${columns} FROM payments;
+          DROP TABLE payments; ALTER TABLE payments_next RENAME TO payments;`);
+        store.db.exec(DDL);
+        if(store.db.prepare('PRAGMA foreign_key_check').all().length)throw new Error('PAYMENT_CHECKOUT_MIGRATION_INVALID');
+      });}finally{store.db.exec('PRAGMA foreign_keys=ON;');}
+    }
     return store;
   }
   close():void {if(this.db.isOpen)this.db.close();}
@@ -108,7 +134,10 @@ export class PaymentStore {
     const keys=Object.keys(patch);if(keys.length===0)return;
     this.db.prepare(`UPDATE ${table} SET ${keys.map(k=>`${k}=?`).join(',')} WHERE ${key}=?`).run(...values(patch),id);
   }
-  getIntent(id:string):PaymentIntent|undefined {return decode(this.db.prepare('SELECT * FROM intents WHERE intent_id=?').get(id));}
+  getIntent(id:string):PaymentIntent|undefined {
+    const intent=decode<PaymentIntent>(this.db.prepare('SELECT * FROM intents WHERE intent_id=?').get(id));
+    if(intent?.child_id===null)delete intent.child_id;return intent;
+  }
   getPayment(id:string):Payment|undefined {return decode(this.db.prepare('SELECT * FROM payments WHERE payment_id=?').get(id));}
   getGrant(paymentId:string):PaymentGrant|undefined {return decode(this.db.prepare('SELECT * FROM grants WHERE payment_id=?').get(paymentId));}
   insertIntent(intent:PaymentIntent):void {this.insert('intents',intent);}
@@ -129,16 +158,18 @@ export class PaymentStore {
     return rows.map(r=>decode<Payment>(r)!);
   }
   activePaymentCount(principal:string):number {
-    return (this.db.prepare(`SELECT COUNT(*) AS n FROM payments WHERE principal_id=? AND ${ACTIVE}`).get(principal) as {n:number}).n;
+    return (this.db.prepare(`SELECT (SELECT COUNT(*) FROM payments WHERE principal_id=? AND ${ACTIVE})+
+      (SELECT COUNT(*) FROM intents JOIN meta ON meta.key='external-dispatch:'||intents.intent_id WHERE intents.principal_id=? AND intents.state='open') AS n`)
+      .get(principal,principal) as {n:number}).n;
   }
   activePayments(principal:string,count:number):Payment[] {
     return this.db.prepare(`SELECT * FROM payments WHERE principal_id=? AND ${ACTIVE} ORDER BY created_at_ms DESC,payment_id LIMIT ?`).all(principal,count).map(r=>decode<Payment>(r)!);
   }
   latestAwaitingPayment(principal:string,now:number):Payment|undefined {
-    return decode(this.db.prepare("SELECT * FROM payments WHERE principal_id=? AND state='awaiting_owner' AND expires_at_ms>? ORDER BY created_at_ms DESC,payment_id LIMIT 1").get(principal,now));
+    return decode(this.db.prepare("SELECT * FROM payments WHERE principal_id=? AND state='awaiting_owner' AND checkout<>'external' AND expires_at_ms>? ORDER BY created_at_ms DESC,payment_id LIMIT 1").get(principal,now));
   }
   recentPayments(principal:string,since:number,count:number):Payment[] {
-    return this.db.prepare(`SELECT * FROM payments WHERE principal_id=? AND ${TERMINAL} AND finished_at_ms>=? ORDER BY created_at_ms DESC,payment_id LIMIT ?`).all(principal,since,count).map(r=>decode<Payment>(r)!);
+    return this.db.prepare(`SELECT * FROM payments WHERE principal_id=? AND ${TERMINAL} AND (checkout<>'external' OR state='paid') AND finished_at_ms>=? ORDER BY created_at_ms DESC,payment_id LIMIT ?`).all(principal,since,count).map(r=>decode<Payment>(r)!);
   }
   policy(principal:string):PaymentPolicy {
     return decode<PaymentPolicy>(this.db.prepare('SELECT * FROM policy WHERE principal_id=?').get(principal))??
@@ -178,7 +209,7 @@ export class PaymentStore {
   }
   autoUsed(principal:string,start:number,end:number):number {
     // A grant reserves its issue day's budget; card creation and later result delivery do not move it.
-    return (this.db.prepare("SELECT COALESCE(SUM(g.amount_fen),0) AS used FROM grants g JOIN payments p ON p.payment_id=g.payment_id WHERE p.principal_id=? AND g.method='auto' AND p.state IN ('granted','paying','paid','outcome_unknown') AND g.issued_at_ms>=? AND g.issued_at_ms<?").get(principal,start,end) as {used:number}).used;
+    return (this.db.prepare("SELECT COALESCE(SUM(g.amount_fen),0) AS used FROM grants g JOIN payments p ON p.payment_id=g.payment_id WHERE p.principal_id=? AND g.method='auto' AND g.device_id!=? AND p.state IN ('granted','paying','paid','outcome_unknown') AND g.issued_at_ms>=? AND g.issued_at_ms<?").get(principal,AUTO_SWITCH_ACTOR,start,end) as {used:number}).used;
   }
   anomalyCount(principal:string,start:number,end:number):number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE principal_id=? AND at_ms>=? AND at_ms<? AND (kind='amount_changed' OR (kind='voice_attempt' AND json_extract(data,'$.verdict') IN ('uncertain','fail')))").get(principal,start,end) as {n:number}).n;

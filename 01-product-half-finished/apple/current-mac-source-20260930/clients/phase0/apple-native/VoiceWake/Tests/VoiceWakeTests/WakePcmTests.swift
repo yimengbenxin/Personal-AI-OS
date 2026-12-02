@@ -2,6 +2,19 @@ import XCTest
 @testable import VoiceWake
 
 final class WakePcmTests: XCTestCase {
+    func testWakePrefixKeepsTheMicrophoneOfEachCapturedFrame() {
+        let queue = WakePcmBuffer()
+        queue.setArmed(true)
+        queue.append(samples: Array(repeating: 1, count: 1600), capturedAtMs: 0, microphoneID: "built-in")
+        queue.append(samples: Array(repeating: 2, count: 1600), capturedAtMs: 100, microphoneID: "headset")
+        queue.begin(generation: 1); queue.unlock()
+        let first = queue.next()
+        XCTAssertEqual(first?.microphoneID, "built-in"); XCTAssertEqual(first?.samples.first, 1)
+        queue.acknowledge(sequence: first!.sequence)
+        let second = queue.next()
+        XCTAssertEqual(second?.microphoneID, "headset"); XCTAssertEqual(second?.samples.first, 2)
+    }
+
     func testQuestionSeventyMillisecondsAfterWakePrecedesLiveAudioAfterLateReceipt() {
         let queue = WakePcmBuffer()
         queue.setArmed(true)

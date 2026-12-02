@@ -183,16 +183,16 @@ test('explicit voice forgetting clears its watermark scope while other channels 
 
 test('retiring activation rejects queued scoring and enrollment even if the same model is selected again', async t => {
   const open = await fixture(t), entered = deferred(), release = deferred();
-  let generation = 1, block = false;
-  const registry = open(A, {model_active: () => generation === 1, owner_override_active: async () => {
-    if (block) {entered.resolve(); await release.promise;} return false;
-  }});
+  let generation = 1;
+  const registry = open(A, {model_active: () => generation === 1});
   await registry.enrollOwner({speaker_model: A, channel: 'phone_app', mode: 'replace', samples});
-  block = true;
-  const scoring = registry.identify(vector, input);
+  const replace=open.storage.replace.bind(open.storage);
+  open.storage.replace=async(...args)=>{entered.resolve();await release.promise;return replace(...args);};
+  const forgetting=registry.forgetOwner('phone_app');
   await entered.promise;
+  const scoring = registry.identify(vector, input);
   generation = 3; // A -> B -> A does not restore generation 1.
-  release.resolve();
+  release.resolve();await forgetting;
   await assert.rejects(scoring, /VOICEPRINT_MODEL_RETIRED/);
   await assert.rejects(registry.enrollOwner({speaker_model: A, channel: 'phone_app', mode: 'replace', samples}), /VOICEPRINT_MODEL_RETIRED/);
   assert.throws(() => registry.confirmDeviceOwner(vector, {speaker_model: A, channel: 'call', speech_ms: 2000,

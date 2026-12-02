@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -9,7 +10,6 @@ import {createPersonalAIOSAssembly} from '../src/assembly.ts';
 import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
 import {sha256} from '../src/contracts.ts';
 import {sourceClient,type NativeRun} from './native-source-fixture.ts';
-async function until(read:()=>Promise<boolean>){for(let n=0;n<300;n++){if(await read())return;await new Promise(r=>setTimeout(r,5));}throw Error('OWNED_WINDOW_TIMEOUT');}
 for(const terminal of ['completed','cancelled','expired','failed'] as const){
  test(`actual admission ${terminal} durable before pending cleanup refuses late tool; running permits original OPEN`,async()=>{
   const home=await mkdtemp(join(tmpdir(),'native-tool-window-'));

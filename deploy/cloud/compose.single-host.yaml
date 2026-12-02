@@ -43,7 +43,7 @@ services:
       - ${PAIOS_SECRETS_DIR:?}/model-settings-service.key:/run/secrets/model-settings-service.key:ro
       - ${PAIOS_SECRETS_DIR:?}/payment-executor.key:/run/secrets/payment-executor.key:ro
       - ${PAIOS_SECRETS_DIR:?}/tavily.key:/run/secrets/tavily.key:ro
-      - ${PAIOS_SECRETS_DIR:?}/amap.key:/run/secrets/amap.key:ro
+      - ${PAIOS_SECRETS_DIR:?}-capability:/run/secrets/capability:ro
       - ${PAIOS_SECRETS_DIR:?}/agentbay.key:/run/secrets/agentbay.key:ro
       - ${PAIOS_SECRETS_DIR:?}/agentbay.adbkey:/run/secrets/agentbay.adbkey:ro
       - ${PAIOS_SECRETS_DIR:?}/agentbay.adbkey.pub:/run/secrets/agentbay.adbkey.pub:ro

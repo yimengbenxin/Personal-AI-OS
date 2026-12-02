@@ -2,6 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {peopleFixture,peopleRows} from './people-fixture.ts';
 import {prepareCall} from '../../../../../capability/packages/ts-personal/server/index.ts';
+import {peopleResult} from '../src/voiceprint/people-result.ts';
+
+test('people result filters before paging and keeps nearby pagination independent',()=>{
+  const rows=peopleRows(),result=peopleResult(rows,[rows[124]!,rows[125]!],{filter:'named',offset:1,limit:1});
+  assert.deepEqual(result.people,[rows[125]]);assert.deepEqual(result.nearby,[rows[125]]);
+  assert.deepEqual(result.page,{filter:'named',total:3,offset:1,limit:1,next_offset:2});
+  assert.deepEqual(result.nearby_page,{filter:'named',total:2,offset:1,limit:1,next_offset:null});
+});
 
 test('127 people: default source response contains counts and named entries, below native MCP spillover',async t=>{
   const f=await peopleFixture(t),wire=await f.call('paios_people'),body=wire.structuredContent;

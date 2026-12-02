@@ -1,4 +1,7 @@
 fixtures:
+  - name: background_open_ack
+    tool: wechat_open
+    state: succeeded
   - name: posted_is_not_delivery
     tool: wechat_send_text
     state: unknown
@@ -10,4 +13,10 @@ fixtures:
     state: unknown
   - name: visible_chat
     tool: wechat_read_recent
+    state: succeeded
+  - name: named_chat_opened_and_verified
+    tool: wechat_read_recent
+    args: {recipient: fixture}
+    native: {ok: true, chat_title: fixture, content_exposed: true,
+             windows: [{content_exposed: true, chat_titles: [fixture], recent_visible_messages: []}]}
     state: succeeded

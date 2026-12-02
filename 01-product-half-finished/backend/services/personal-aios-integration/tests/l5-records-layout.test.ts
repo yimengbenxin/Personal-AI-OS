@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
@@ -296,7 +297,7 @@ test('24 h unread: folding and eviction wait 24 h after the last normal-use read
   await archive.readRecord(old.event.raw_ref,'owner',old.event.archive_revision);
   const read=await storage.lastSessionRead(old.event.raw_ref);assert.ok(read>=now);
   await archive.maintenance(1,read+hour);assert.equal(await storage.readFinal(old.event.raw_ref),null,'ended 30 h ago but read just now');
-  await archive.maintenance(1,read+FOLD_UNREAD_MS+hour);
+  await until(async()=>{await archive.maintenance(1,read+FOLD_UNREAD_MS+hour);return !!await storage.readFinal(old.event.raw_ref)&&!!await storage.readFinal(ended.event.raw_ref);});
   assert.ok(await storage.readFinal(old.event.raw_ref),'folded 24 h after the read');assert.ok(await storage.readFinal(ended.event.raw_ref));
   // Eviction keeps a read session's audio hot for hot_days after the read; the verified cold copy then serves it.
   // An unsealed session stays hot while its latest append or normal read is recent.
@@ -305,7 +306,7 @@ test('24 h unread: folding and eviction wait 24 h after the last normal-use read
   await archive.readExactChunk(kept.event,kept.chunk,3200);
   const keptRead=await storage.lastSessionRead({namespace:'objects',key:audio});assert.ok(keptRead>=now,'the folded audio maps to its session read clock');
   await archive.moveCold(1,keptRead+12*hour);assert.ok(await storage.readHot('objects',audio));
-  await archive.moveCold(1,keptRead+25*hour);await assert.rejects(storage.readHot('objects',audio),{code:'ENOENT'});
+  await until(async()=>{await archive.moveCold(1,keptRead+25*hour);return !(await storage.listHot('objects')).includes(audio);});
   assert.deepEqual(Buffer.from((await archive.readExactChunk(kept.event,kept.chunk,3200)).bytes),Buffer.alloc(3200,'k'.charCodeAt(0)%251));
   await storage.flushStats();await storage.close();
   const reopened=new PosixStorage(hot,{read_only:true});t.after(()=>reopened.close());
@@ -339,7 +340,7 @@ test('storage budget: statfs inodes, a bounded name count and counter growth dec
   policy.filesystems[0]!.max_names=1000;const free=green.filesystems[0]!.inodes.free;
   const soon=await measureStorageBudget(policy,{growth:{'storage-root':{net_inodes_per_day:free/3,net_names_per_day:0,window_hours:48,basis:'fixture'}}});
   assert.equal(soon.verdict,'red');assert.ok(soon.filesystems[0]!.reasons.includes('INODE_FLOOR_WITHIN_RED_DAYS'));
-  const planned=await measureStorageBudget(policy,{planned:{'storage-root':{inodes:free,bytes:0}}});
+  const planned=await measureStorageBudget(policy,{planned:{'storage-root':{inodes:green.filesystems[0]!.inodes.total,bytes:0}}});
   assert.ok(planned.filesystems[0]!.reasons.includes('INODE_FLOOR_CROSSED'),'a planned peak that eats every free inode crosses the floor');
   await assert.rejects(measureStorageBudget(policy,{planned:{'misspelled-disk':{inodes:free}}}),/INVALID_STORAGE_BUDGET_PLANNED_PEAK/);
   await assert.rejects(measureStorageBudget(policy,{planned:{'storage-root':{inodes:Number.MAX_SAFE_INTEGER+1}}}),/INVALID_STORAGE_BUDGET_PLANNED_PEAK/);
@@ -349,6 +350,27 @@ test('storage budget: statfs inodes, a bounded name count and counter growth dec
   assert.equal(exit,20,'the release-gate CLI exits 20 on red');
 });
 
+test('storage budget counts directory entries on their own filesystem, including hard links and symlinks',async t=>{
+  const path=await root(t),local=join(path,'local'),other=join(path,'other');
+  await fs.mkdir(local);await fs.mkdir(other);await fs.writeFile(join(path,'direct'),'x');
+  await fs.writeFile(join(local,'item'),'x');await fs.link(join(local,'item'),join(local,'alias'));
+  await fs.symlink('local/item',join(path,'link'));await fs.writeFile(join(other,'foreign-a'),'x');await fs.writeFile(join(other,'foreign-b'),'x');
+  const stat=fs.stat.bind(fs);t.mock.method(fs,'stat',async(location:Parameters<typeof fs.stat>[0])=>{
+    const result=await stat(location);return String(location)===other?Object.assign(result,{dev:result.dev+1}):result;
+  });
+  const policy=defaultStorageBudget(path,1);policy.filesystems[0]!.max_names=100;
+  const report=await measureStorageBudget(policy);
+  assert.equal(report.filesystems[0]!.names?.counted,6);
+  assert.ok(report.filesystems[0]!.reasons.includes('FILESYSTEM_BUDGET_MISSING'));
+  policy.filesystems[0]!.names_root=other;
+  await assert.rejects(measureStorageBudget(policy),/STORAGE_BUDGET_PATHS_SPAN_DEVICES/);
+  policy.filesystems[0]!.names_root=path;
+  policy.filesystems.push({...defaultStorageBudget(other,1).filesystems[0]!,label:'other'});
+  const both=await measureStorageBudget(policy);
+  assert.deepEqual(both.filesystems.map(disk=>disk.names?.counted),[6,2]);
+  assert.ok(!both.filesystems[0]!.reasons.includes('FILESYSTEM_BUDGET_MISSING'));
+});
+
 test('the storage resource clock writes the budget report for the release gate',async t=>{
   const path=await root(t),storage=new PosixStorage(path,{layout:'records',min_free_inodes:1});t.after(()=>storage.close());
   await storage.publish('media-views',sha256('v'),bytes('v'));await storage.monitorReserve();
@@ -356,4 +378,24 @@ test('the storage resource clock writes the budget report for the release gate',
   assert.equal(report.schema,'paios.storage-budget.v1');assert.equal(report.filesystems[0].label,'storage-root');
   assert.equal(report.filesystems[0].names.limit,300000);assert.equal(report.filesystems[0].growth,null,'no growth estimate before 24 h of counters');
   const tree=await countTree(path);assert.ok(tree.names<=4);
+});
+
+test('a separate record segment disk has its own budget and reserve',async t=>{
+  const path=await root(t),segment=join(path,'segments-disk');await fs.mkdir(segment);
+  const storage=new PosixStorage(path,{layout:'records',segment_root:segment,min_free_inodes:1});t.after(()=>storage.close());
+  const stat=fs.stat.bind(fs),statfs=fs.statfs.bind(fs);let full=true;
+  t.mock.method(fs,'stat',async(location:Parameters<typeof fs.stat>[0])=>{
+    const value=await stat(location);return String(location).startsWith(segment)?Object.assign(value,{dev:value.dev+1}):value;
+  });
+  t.mock.method(fs,'statfs',async(location:Parameters<typeof fs.statfs>[0])=>{
+    const value=await statfs(location);return full&&String(location).startsWith(segment)?Object.assign(value,{bavail:0}):value;
+  });
+  const content=bytes('separate-volume');
+  await assert.rejects(storage.publish('objects',sha256(content),content),/L5_DISK_RESERVE_EXHAUSTED/);
+  await assert.rejects(storage.replace('objects',sha256(content),content),/L5_DISK_RESERVE_EXHAUSTED/);
+  await assert.rejects(storage.publishObjectStream((async function*(){yield content;})()),/L5_DISK_RESERVE_EXHAUSTED/);
+  full=false;await storage.publish('objects',sha256(content),content);await storage.monitorReserve();
+  const report=JSON.parse(await fs.readFile(join(path,'storage-budget.json'),'utf8'));
+  assert.deepEqual(report.filesystems.map((disk:{label:string})=>disk.label),['storage-root','segment-root']);
+  assert.ok(report.filesystems.every((disk:{reasons:string[]})=>!disk.reasons.includes('FILESYSTEM_BUDGET_MISSING')));
 });

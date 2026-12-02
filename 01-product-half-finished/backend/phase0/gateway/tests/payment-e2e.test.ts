@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -101,9 +102,9 @@ export async function fixture(t:test.TestContext,options:HarnessOptions={}){
     const event_id=`event-${++serial}`,audio=text?await record(source,undefined,text):undefined;
     const raw:RawEvent={schema_version:'paios.event.v1',event_id,device_id:source.device_id,device_type:source.device_type,captured_at:new Date(now).toISOString(),
       source:{channel:source.channel},media_type:text?'app_event':prompt?'text':'app_event',mime:text||!prompt?'application/json':'text/plain;charset=utf-8',representation:'uploaded_original',
-      payload:Buffer.from(text?JSON.stringify({kind:'voice_turn',speaker:'owner',user:text,assistant:'',call_id:'synthetic-mirror',turn:serial,audio}):prompt?'帮我点一杯一点点，预算16.6元':JSON.stringify({kind:'payment_update',event:'card_opened'}))};
+      payload:Buffer.from(text?JSON.stringify({kind:'voice_turn',speaker:'owner',user:text,assistant:'',call_id:'synthetic-mirror',turn:serial,audio,route:'handoff'}):prompt?'帮我点一杯一点点，预算16.6元':JSON.stringify({kind:'payment_update',event:'card_opened'}))};
     const accepted=text?await runtime.submitCallTurn(raw,source,session_id):await runtime.submit(raw,source,session_id,prompt);let entry=accepted.admission;
-    for(let n=0;!entry?.run_id&&n<100;n++){await new Promise(r=>setTimeout(r,5));entry=(await runtime.event(source,session_id,accepted.processed_event.processed_event_id)).admission;}
+    await waitForCondition(async()=>{if(!entry?.run_id)entry=(await runtime.event(source,session_id,accepted.processed_event.processed_event_id)).admission;return !!entry?.run_id;});
     assert.ok(entry?.run_id);return {run_id:entry.run_id,session_id,processed_event_id:accepted.processed_event.processed_event_id,raw};
   }
   const server=createServer((req,res)=>{void handlePaymentExecutor(req,res,authority,'fixture-executor-key',100000).then(handled=>{if(!handled){res.writeHead(404);res.end();}});});
@@ -138,8 +139,11 @@ test('S1 server orchestration: owner tool → manual HTTP checkpoint/tap/result 
   const run=await f.submit(iphone.source,true,'session'),call={context:{run_id:run.run_id,session_id:'session',tool_call_id:'buy-tea'},args:{action:'request',purpose:'奶茶',app:'千问',budget_yuan:16.6}};
   const intent=await f.runtime.tool('paios_payment',call) as Record<string,unknown>;assert.equal(intent.status,'accepted');
   assert.deepEqual(await f.runtime.tool('paios_payment',call),intent,'replayed owner tool call keeps one intent');
-  assert.equal(f.runtime.paymentSource(run.run_id,intent.intent_id as string).allowed,true);
-  assert.equal(f.runtime.paymentSource('foreign-run',intent.intent_id as string).allowed,false);
+  assert.equal(f.runtime.paymentSource(run.run_id,intent.intent_id as string,null,iphone.source.principal_id).allowed,true);
+  assert.equal(f.runtime.paymentSource('foreign-run',intent.intent_id as string,null,iphone.source.principal_id).allowed,false);
+  assert.equal(f.runtime.paymentSource(run.run_id,intent.intent_id as string).allowed,false);
+  assert.equal(f.runtime.paymentSource(run.run_id,intent.intent_id as string,'other-child',iphone.source.principal_id).allowed,false);
+  assert.equal(f.runtime.paymentSource(run.run_id,intent.intent_id as string,null,'other-principal').allowed,false);
   await assert.rejects(f.runtime.tool('paios_payment',{...call,args:{...call.args,initiating:{kind:'voice'}}}),/UNKNOWN_TOOL_ARGUMENT/);
   const observation=await f.submit(iphone.source,false,'observation-session');
   assert.deepEqual(await f.runtime.tool('paios_payment',{...call,context:{...call.context,run_id:observation.run_id,session_id:'observation-session'}}),{status:'rejected',error_code:'PAYMENT_SOURCE_NOT_OWNER'});
@@ -151,7 +155,7 @@ test('S1 server orchestration: owner tool → manual HTTP checkpoint/tap/result 
   assert.equal(card.payment_id,payment_id);assert.equal(card.amount_fen,1660);assert.equal(card.state,'awaiting_owner');
   const notice=spectacles.messages.filter(m=>m.operation==='payment_notice').at(-1)!.notice as Record<string,unknown>;
   assert.equal(notice.payment_id,payment_id);assert.equal(notice.voice_hint,false,'typed request never gives glasses voice permission');
-  const decision={operation:'payment_decide',control_id:'pay',payment_id,decision:'pay',...signed(keys,{purpose:'payment_decide',device_id:'phone',payment_id,decision:'pay',amount_fen:1660,payee_key:card.payee_key??null,nonce:card.decision_nonce})};
+  const decision={operation:'payment_decide',control_id:'pay',payment_id,decision:'pay',...signed(user,{purpose:'payment_decide',device_id:'phone',payment_id,decision:'pay',amount_fen:1660,payee_key:card.payee_key??null,nonce:card.decision_nonce})};
   await assert.rejects(spectacles.send(decision),/PAYMENT_TERMINAL_NOT_ALLOWED/);
   assert.equal((await iphone.send(decision))!.ok,true);assert.equal((await iphone.send(decision))!.ok,true);
   const poll=await f.executor(`/payments/${payment_id}`);assert.equal(poll.body.state,'granted');
@@ -212,13 +216,13 @@ async function controls(t:test.TestContext,config:Record<string,unknown>={},port
   const status=async(id:string)=>(await f.executor(`/payments/${id}`)).body;
   const card=(id:string)=>(iphone.latest('payment_cards').cards as Record<string,unknown>[]).find(c=>c.payment_id===id)!;
   const pay=async(id:string)=>{const c=card(id);assert.ok(c);return iphone.send({operation:'payment_decide',control_id:`pay-${++seq}`,payment_id:id,decision:'pay',
-    ...signed(dev,{purpose:'payment_decide',device_id:'phone',payment_id:id,decision:'pay',amount_fen:c.amount_fen,payee_key:c.payee_key??null,nonce:c.decision_nonce})});};
+    ...signed(user,{purpose:'payment_decide',device_id:'phone',payment_id:id,decision:'pay',amount_fen:c.amount_fen,payee_key:c.payee_key??null,nonce:c.decision_nonce})});};
   const cancel=async(id:string)=>iphone.send({operation:'payment_decide',control_id:`cancel-${++seq}`,payment_id:id,decision:'cancel'});
   const complete=async(id:string)=>{const grant=(await status(id)).grant as Record<string,unknown>;assert.ok(grant);
     assert.equal((await f.executor(`/payments/${id}/tap`,{grant_id:grant.grant_id,step:1,read_amount_fen:grant.amount_fen,screen_sha256:'b'.repeat(64)})).status,200);
     assert.equal((await f.executor(`/payments/${id}/result`,{grant_id:grant.grant_id,outcome:'paid',signs:['支付成功'],screen_sha256:'c'.repeat(64)})).status,200);};
   const known=async()=>{const c=await open();await pay(c.payment_id);await complete(c.payment_id);await f.advance(f.config.auto.same_payee_window_s*1000+1);};
-  const ready=async(auto=false)=>{await seedVoice();await locks();await known();await settings({kind:'voice',enabled:true});if(auto)await settings({kind:'auto',enabled:true});};
+  const ready=async()=>{await seedVoice();await locks();await known();await settings({kind:'voice',enabled:true});};
   const voice=async(source= spectacles)=>{await f.advance(2400);return f.submit(source.source,true,`pay-phrase-${++seq}`,'付吧');};
   await settings({kind:'phone_lock',enabled:true,relock_s:60});await unlock();
   return {...f,get runtime(){return f.runtime;},get authority(){return f.authority;},iphone,spectacles,dev,user,settings,approve,unlock,locks,seedVoice,open,status,card,pay,cancel,complete,known,ready,voice};
@@ -295,7 +299,7 @@ test('S5 S6 fake-verifier runtime voice: glasses pays by voice; two other-speake
 test('PR05 marker enrollment + fake verifier: Mac-only owner cannot authorize phone or glasses voice/auto',async t=>{
   let initiatingChecks=0,payChecks=0;
   const verifier:PaymentVoiceVerifier={verifyInitiating:async()=>{initiatingChecks++;return passing;},verifyPay:async()=>{payChecks++;return passing;}};
-  const f=await controls(t,{}, {verifier});await f.ready(true);
+  const f=await controls(t,{}, {verifier});await f.ready();
   const mac=await f.runtime.authenticate('mac-token'),samples:string[]=[];
   // Mac enrolls through authenticated runtime + archived PCM, without attaching a payment watcher.
   for(let n=0;n<5;n++){
@@ -311,11 +315,11 @@ test('PR05 marker enrollment + fake verifier: Mac-only owner cannot authorize ph
   const ports=(f.authority as unknown as {ports:PaymentPorts}).ports;
   assert.deepEqual(await ports.owner(mac.principal_id),{live:true,phone_app:false,glasses:false});
   const settings=await f.iphone.send({operation:'payment_settings_get',request_id:'mac-only-settings'});
-  assert.equal(settings!.voice_enabled,true);assert.equal(settings!.auto_enabled,true);
+  assert.equal(settings!.voice_enabled,true);assert.equal(settings!.auto_enabled,false);
   for(const terminal of [f.iphone,f.spectacles]){
     const c=await f.open({voice:terminal});
     assert.equal((await f.status(c.payment_id)).state,'awaiting_owner');
-    assert.equal((await f.status(c.payment_id)).reason,'VOICE_UNAVAILABLE');
+    assert.equal((await f.status(c.payment_id)).reason,undefined);
     await f.voice(terminal);await f.advance(f.config.auto.undo_s*1000);
     assert.equal((await f.status(c.payment_id)).state,'awaiting_owner');
     assert.equal((await f.status(c.payment_id)).reason,'VOICE_UNAVAILABLE');
@@ -326,31 +330,24 @@ test('PR05 marker enrollment + fake verifier: Mac-only owner cannot authorize ph
   assert.equal(initiatingChecks,2,'even explicit fake initiating passes cannot substitute for channel enrollment');
   assert.equal(payChecks,0,'Mac enrollment cannot reach pay verification on another capture channel');
 });
-test('S7 S8 S20 fake-verifier runtime auto: undo grants once, cancel prevents it, typed requests remain card-only',async t=>{
-  const f=await controls(t);await f.ready(true);const c=await f.open({voice:f.spectacles});assert.equal((await f.status(c.payment_id)).state,'auto_pending');
-  await f.advance(4999);assert.equal((await f.status(c.payment_id)).state,'auto_pending');await f.advance(1);await f.complete(c.payment_id);
-  assert.equal(f.iphone.latest('payment_settings').today_auto_used_fen,1660);
-  await f.advance(f.config.auto.same_payee_window_s*1000+1);
-  const cancelled=await f.open({voice:f.spectacles});await f.cancel(cancelled.payment_id);await f.advance(5000);
-  assert.equal((await f.status(cancelled.payment_id)).state,'cancelled');assert.equal((await f.status(cancelled.payment_id)).grant,undefined);
-  const typed=await f.open();assert.equal((await f.status(typed.payment_id)).reason,'INITIATING_NOT_VOICE');
+test('each order needs its own signed decision through the payment wire',async t=>{
+  const f=await controls(t);await f.ready();
+  const first=await f.open({voice:f.spectacles}),second=await f.open();
+  await f.advance(f.config.auto.undo_s*1000);
+  assert.equal((await f.status(first.payment_id)).state,'awaiting_owner');
+  assert.equal((await f.status(second.payment_id)).state,'awaiting_owner');
+  await f.pay(first.payment_id);await f.complete(first.payment_id);
+  assert.equal((await f.status(second.payment_id)).state,'awaiting_owner');
+  await f.pay(second.payment_id);await f.complete(second.payment_id);
+  assert.equal((await f.status(second.payment_id)).state,'paid');
 });
-test('S9 S10 S11 S12 fake-verifier runtime auto: limits, first payee, recent payee and daily total require a card',async t=>{
-  const f=await controls(t);await f.ready(true);
-  for(const [options,reason] of [[{amount:6840},'OVER_AUTO_LIMIT'],[{payee:'new payee'},'NEW_PAYEE']] as const){
-    const c=await f.open({voice:f.spectacles,...options});assert.equal((await f.status(c.payment_id)).reason,reason);await f.cancel(c.payment_id);}
-  const first=await f.open({voice:f.spectacles});await f.advance(5000);await f.complete(first.payment_id);
-  const recent=await f.open({voice:f.spectacles});assert.equal((await f.status(recent.payment_id)).reason,'SAME_PAYEE_RECENT');await f.cancel(recent.payment_id);
-  await f.advance(f.config.auto.same_payee_window_s*1000+1);await f.settings({kind:'limits',auto_day_fen:2000});
-  const day=await f.open({voice:f.spectacles});assert.equal((await f.status(day.payment_id)).reason,'OVER_AUTO_DAY_LIMIT');
-});
-test('S13 S14 wire identity: signed glasses approval, takeoff locks; Watch/Mac/model and foreign intent are denied',async t=>{
+test('S13 S14 wire identity: signed glasses approval, takeoff locks; Watch/forged Mac/model and foreign intent are denied',async t=>{
   const f=await controls(t);await f.ready();assert.equal(f.spectacles.latest('payment_lock_state').locked,false);
   const c=await f.open({voice:f.spectacles});await f.runtime.wearState(f.spectacles.source,false,2);await f.voice();
   assert.equal((await f.status(c.payment_id)).reason,'TERMINAL_LOCKED');
   assert.equal((f.spectacles.latest('payment_notice').notice as Record<string,unknown>).reason,'TERMINAL_LOCKED');
   for(const device_type of ['watch','mac'])await assert.rejects(dispatchPayment(f.runtime,{...f.iphone.source,device_type} as RegisteredDevice,
-    {operation:'payment_decide',control_id:'wrong',payment_id:c.payment_id,decision:'cancel'}),/PAYMENT_TERMINAL_NOT_ALLOWED/);
+    {operation:'payment_decide',control_id:'wrong',payment_id:c.payment_id,decision:'cancel'}),device_type==='mac'?/DEVICE_REGISTRY_BINDING_REQUIRED/:/PAYMENT_TERMINAL_NOT_ALLOWED/);
   const observation=await f.submit(f.iphone.source,false),denied=await f.runtime.tool('paios_payment',{context:{...observation,tool_call_id:'model'},args:{action:'request',purpose:'tea',app:'千问'}}) as Record<string,unknown>;
   assert.equal(denied.error_code,'PAYMENT_SOURCE_NOT_OWNER');assert.equal(f.runtime.paymentSource('foreign-run',c.intent_id).allowed,false);
   assert.ok(f.authority.store.events().some(e=>e.kind==='intent_refused'));
@@ -367,8 +364,8 @@ test('S15 S19 server orchestration: missing result after manual tap times out; m
   assert.equal((record!.payment as Record<string,unknown>).order_cancel,'not_needed');assert.equal(f.authority.store.getGrant(verify.payment_id)!.taps,0);
 });
 test('S16 real runtime reopen: undo becomes card, awaiting card survives and HTTP poll resumes',async t=>{
-  const f=await controls(t);await f.ready(true);const auto=await f.open({voice:f.spectacles}),card=await f.open();
-  assert.equal((await f.status(auto.payment_id)).state,'auto_pending');await f.restart();
+  const f=await controls(t);await f.ready();const auto=await f.open({voice:f.spectacles}),card=await f.open();
+  f.authority.store.updatePayment(auto.payment_id,{state:'auto_pending',auto_at_ms:f.now+5000});await f.restart();
   const phone2=await f.client('phone-token');await phone2.attach();
   assert.equal((await f.status(auto.payment_id)).state,'awaiting_owner');assert.equal((await f.status(auto.payment_id)).reason,'AUTO_INTERRUPTED');
   assert.equal((await f.status(card.payment_id)).state,'awaiting_owner');assert.ok((phone2.latest('payment_cards').cards as Record<string,unknown>[]).some(c=>c.payment_id===card.payment_id));
@@ -383,7 +380,7 @@ test('S17 wire settings: missing voiceprint, invalid signature, unsigned off, th
   // settings before a separate signed enable, which requires the current version.
   const refreshed=await f.iphone.send({operation:'payment_settings_get',request_id:'after-off'});
   assert.ok(Number(refreshed!.policy_version)>beforeOff);
-  await f.settings({kind:'voice',enabled:true});await f.settings({kind:'auto',enabled:true});await f.runtime.voiceprintForget(f.iphone.source);
+  await f.settings({kind:'voice',enabled:true});await assert.rejects(f.settings({kind:'auto',enabled:true}),/PAYMENT_CONFIRMATION_REQUIRED/);await f.runtime.voiceprintForget(f.iphone.source);
   await f.iphone.waitFor('payment_settings',frame=>frame.voice_enabled===false&&frame.auto_enabled===false);
   assert.equal(f.iphone.latest('payment_settings').voice_enabled,false);assert.equal(f.iphone.latest('payment_settings').auto_enabled,false);
 });
@@ -398,13 +395,13 @@ test('S18 marker speech, not real4a: wire approval grants eight archived glasses
   assert.equal((enrolled!.enrollment as Record<string,unknown>).status,'enrolled');assert.equal(await f.runtime.paymentEnrolmentAllowed(f.spectacles.source),false);
   await grant();await f.advance(f.config.enrolment.grant_ttl_s*1000);await assert.rejects(f.spectacles.send({operation:'voiceprint_read',control_id:'expired'}),/VOICEPRINT_ENROL_GRANT_EXPIRED/);
 });
-test('S21 fake-verifier D13: glasses off during undo, lease ends during verification, and signed tap after relock never grant',async t=>{
+test('S21 fake-verifier D13: voice verification stops at relock; a biometric card decision still works',async t=>{
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<VoiceVerdict>();let held=false;
   const verifier:PaymentVoiceVerifier={verifyInitiating:async()=>passing,verifyPay:async()=>{
     if(!held)return passing;entered.resolve();return release.promise;
   }};
-  const f=await controls(t,{}, {verifier});await f.ready(true);const auto=await f.open({voice:f.spectacles});await f.runtime.wearState(f.spectacles.source,false,2);await f.advance(5000);
-  assert.equal((await f.status(auto.payment_id)).reason,'TERMINAL_LOCKED');assert.equal((await f.status(auto.payment_id)).grant,undefined);await f.cancel(auto.payment_id);
+  const f=await controls(t,{}, {verifier});await f.ready();const auto=await f.open({voice:f.spectacles});await f.runtime.wearState(f.spectacles.source,false,2);await f.advance(5000);
+  assert.equal((await f.status(auto.payment_id)).state,'awaiting_owner');assert.equal((await f.status(auto.payment_id)).grant,undefined);await f.cancel(auto.payment_id);
   await f.settings({kind:'auto',enabled:false},null);const voice=await f.open({voice:f.iphone});
   held=true;const verifying=f.voice(f.iphone);
   try{
@@ -417,5 +414,5 @@ test('S21 fake-verifier D13: glasses off during undo, lease ends during verifica
     release.resolve(passing);await verifying;
   }
   assert.equal((await f.status(voice.payment_id)).reason,'TERMINAL_LOCKED');assert.equal((await f.status(voice.payment_id)).grant,undefined);
-  await assert.rejects(f.pay(voice.payment_id),/PAYMENT_TERMINAL_LOCKED/);
+  assert.equal((await f.pay(voice.payment_id))!.ok,true);
 });

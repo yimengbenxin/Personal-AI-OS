@@ -1,14 +1,18 @@
 import {randomUUID,createHmac} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import type {DatabaseSync} from 'node:sqlite';
 import {canonical,check,sha256,digest} from './contracts.ts';
-import {openOwnerDatabase,inTransaction} from './owner-db.ts';
+import {openOwnerDatabase,inTransaction} from './memory/owner-db-entry.ts';
 import {ModelVault,loadModelMasterKey,type SealedModelKey} from './model-settings-vault.ts';
-import {validateModelSnapshot,mergeModelSnapshot,immutableReadOnly,modelRoleKey,executorModelRoles,type ModelSnapshot,type ModelResolution,type ModelRole,type SettingsAction,type SettingsDraftRequest} from './model-settings-contract.ts';
+import {validateModelSnapshot,validateModelParameters,mergeModelSnapshot,immutableReadOnly,inheritedRoute,effectiveRouteParameters,modelRoleKey,modelSettingsPageLimit,executorModelRoles,type ModelSnapshot,type ModelResolution,type ModelRole,type ModelProvider,type ModelParameters,type SettingsAction,type SettingsDraftRequest} from './model-settings-contract.ts';
 import {ModelSettingsIntegrity} from './model-settings-integrity.ts';
 import {projectModelSettings} from './model-settings-projection.ts';
 import {probeModelConnection} from './model-settings-probe.ts';
 import {splitRevision,mergeRevision,extensionInForce,type Invalidated} from './model-settings-legacy-record.ts';
 import {fetchModelCatalog} from './model-settings-catalog.ts';
+import {modelSettingsPage} from './model-settings-view.ts';
+import {migrateStoredVoiceSettings,migrateVoiceSnapshot} from './model-settings-voice-migration.ts';
 import {defaultCacheWriteBilling,type ModelUsage,type UsageAttempt} from './model-usage.ts';
 import {localModelKinds,localModelPin,localModelInstalled,validateLocalSwitch,type LocalModelKind,type LocalModelEntry,type LocalModelSelection,type LocalModelCatalog} from './model-settings-local-catalog.ts';
 
@@ -16,6 +20,7 @@ interface Actor {principal_id:string;device_id:string}
 type Group='brain'|'build';
 interface GroupState {desired:number;effective:number;status:'pending'|'applying'|'effective'|'failed';error:string|null}
 interface Revision {revision:number;snapshot:ModelSnapshot;versions:Record<string,number>}
+interface KeyProbe {provider_ref:string;model_id:string;parameters:ModelParameters}
 export interface LocalModelState {
   kind:LocalModelKind;desired:LocalModelSelection;effective:LocalModelSelection;previous?:LocalModelSelection;
   installing?:LocalModelSelection;status:'effective'|'restart_required'|'pending'|'applying'|'failed';error:string|null;
@@ -60,13 +65,14 @@ export class ModelSettingsAuthority {
   private readonly vault:ModelVault;
   private readonly now:()=>number;
   private readonly options:Options;
+  private readonly directory:string;
   private readonly handleKey:Buffer;
   private readonly integrity:ModelSettingsIntegrity;
   private readonly listeners=new Set<()=>void>();
   private readonly activating=new Map<Group,Promise<GroupState>>();
   private readonly localActivating=new Map<LocalModelKind,{controller:AbortController;work:Promise<LocalModelState>}>();
-  private constructor(db:DatabaseSync,options:Options){
-    this.db=db;this.options=options;this.environment_id=options.environment_id;this.now=options.now??Date.now;
+  private constructor(db:DatabaseSync,options:Options,directory:string){
+    this.db=db;this.options=options;this.directory=directory;this.environment_id=options.environment_id;this.now=options.now??Date.now;
     const environment=db.prepare("SELECT value FROM meta WHERE key='environment'").get() as {value:string}|undefined;
     check(!environment||environment.value===this.environment_id,'MODEL_SETTINGS_ENVIRONMENT_MISMATCH',503);
     db.prepare("INSERT OR IGNORE INTO meta VALUES('environment',?)").run(this.environment_id);
@@ -77,6 +83,7 @@ export class ModelSettingsAuthority {
     db.prepare("UPDATE model_groups SET status='pending',error=NULL WHERE status='applying'").run();
     db.prepare(`INSERT OR IGNORE INTO model_projection_publications SELECT name,effective FROM model_groups
       WHERE error='MODEL_SETTINGS_PROJECTION_PUBLISH_FAILED'`).run();
+    migrateStoredVoiceSettings(db);
     this.integrity=new ModelSettingsIntegrity(db,this.environment_id,master,this.now,options.allow_private_hosts);
     const projections=options.projection_dir??(db.prepare("SELECT value FROM meta WHERE key='model_projection_directory'").get() as {value:string}|undefined)?.value;
     // A removed current projection is republished from the authority at the group's next publication.
@@ -88,7 +95,7 @@ export class ModelSettingsAuthority {
   static open(directory:string,options:Options):ModelSettingsAuthority {
     check(/^[a-z0-9][a-z0-9_.-]{0,127}$/u.test(options.environment_id)&&!!(options.master_key||options.master_key_file),'MODEL_SETTINGS_BOOTSTRAP_INVALID',503);
     const db=openOwnerDatabase(directory,'model-settings.sqlite3',DDL,'paios.model-settings.v1','MODEL_SETTINGS');
-    try{return new ModelSettingsAuthority(db,options);}catch(error){db.close();throw error;}
+    try{return new ModelSettingsAuthority(db,options,directory);}catch(error){db.close();throw error;}
   }
   close():void {if(this.db.isOpen)this.db.close();}
   watch(listener:()=>void):()=>void {this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
@@ -225,12 +232,12 @@ export class ModelSettingsAuthority {
   }
   private groupFacts(value:Revision,group:Group) {
     const roles=value.snapshot.roles.filter(role=>role.activation_boundary===(group==='brain'?'brain_idle':'build_idle'));
-    const inherited=new Map<string,ModelRole>();
+    const inherited=new Map<string,ModelRole>(),roleMap=new Map(value.snapshot.roles.map(role=>[modelRoleKey(role),role])),
+      providersMap=new Map(value.snapshot.providers.map(provider=>[provider.id,provider]));
     const refs=new Set(roles.flatMap(role=>{
-      let route=role,disabled=false;
-      for(;;){disabled||=!!route.disabled;if(route!==role)inherited.set(modelRoleKey(route),route);
-        if(!route.inherit_from)break;route=value.snapshot.roles.find(candidate=>candidate.profile===role.profile&&candidate.id===route.inherit_from)!;}
-      return disabled?[]:[route.provider_ref,...role.ordered_fallbacks.map(route=>route.provider_ref)];}));
+      const {root,chain}=inheritedRoute(role,roleMap,providersMap);
+      for(const parent of chain.slice(1))inherited.set(modelRoleKey(parent),parent);
+      return chain.some(route=>route.disabled)?[]:[root.provider_ref,...root.ordered_fallbacks.map(route=>route.provider_ref)];}));
     const providers=value.snapshot.providers.filter(provider=>refs.has(provider.id));
     const versions=Object.fromEntries(providers.filter(provider=>provider.credential_ref!==null).map(provider=>[provider.credential_ref!,value.versions[provider.credential_ref!]]));
     return {roles,inherited:[...inherited.values()],providers,versions};
@@ -277,12 +284,14 @@ export class ModelSettingsAuthority {
   }
   /** Called only for an explicitly supplied deployment import, once. Never reads old runtime defaults. */
   bootstrap(snapshot:ModelSnapshot,keys:Record<string,string>={}):void {
+    snapshot=structuredClone(snapshot);migrateVoiceSnapshot(snapshot);
     check(this.latest()===0,'MODEL_SETTINGS_ALREADY_IMPORTED',409);validateModelSnapshot(snapshot,this.options.allow_private_hosts);
     inTransaction(this.db,()=>{
       for(const [ref,key] of Object.entries(keys)){check(snapshot.providers.some(p=>p.credential_ref===ref),'MODEL_SETTINGS_CREDENTIAL_UNKNOWN');this.vault.save(this.vault.seal(ref,key));}
       const body:Revision={revision:1,snapshot:structuredClone(snapshot),versions:this.versions(snapshot)};
       this.insertRevision(body,null,{source:'explicit_import'});
       for(const group of ['brain','build'])this.db.prepare("UPDATE model_groups SET desired=1,effective=1,status='effective',error=NULL WHERE name=?").run(group);
+      for(const [index] of snapshot.providers.entries())modelSettingsPage(this,undefined,{revision:1,offset:index});
     });this.changed();
   }
   notices(revision=this.read().desired){return this.options.notices?.(revision)??[];}
@@ -302,21 +311,26 @@ export class ModelSettingsAuthority {
     return {environment_id:this.environment_id,desired,groups,providers:current?.snapshot.providers??[],roles:current?.snapshot.roles??[],credentials,
       ...(quarantine.length?{integrity:{status:'quarantined' as const,blocked,objects:quarantine}}:{}),...(locals.length?{local_models:locals}:{})};
   }
-  resolve(environment:string,profile:string,roleId:string,revision:number):ModelResolution {
+  resolve(environment:string,profile:string,roleId:string,revision:number,draft?:Revision,probe?:KeyProbe):ModelResolution {
     check(environment===this.environment_id,'MODEL_SETTINGS_ENVIRONMENT_MISMATCH',403);
-    const value=this.revision(revision),roles=value.snapshot.roles;
-    const role=roles.find(role=>role.profile===profile&&role.id===roleId);check(role,'MODEL_SETTINGS_ROLE_UNKNOWN',404);
-    const chain:ModelRole[]=[role];while(chain.at(-1)!.inherit_from)chain.push(roles.find(candidate=>candidate.profile===profile&&candidate.id===chain.at(-1)!.inherit_from)!);
-    const resolved=chain.at(-1)!,disabled=chain.some(role=>role.disabled===true);
-    const parameters=Object.assign({},...chain.toReversed().map(role=>role.parameters));
+    const value=draft??this.revision(revision),roles=value.snapshot.roles;
+    const role:ModelRole|undefined=probe?{id:roleId,profile,...probe,ordered_fallbacks:[],activation_boundary:'brain_idle'}:
+      roles.find(role=>role.profile===profile&&role.id===roleId);check(role,'MODEL_SETTINGS_ROLE_UNKNOWN',404);
+    const {root:resolved,chain}=inheritedRoute(role,new Map(roles.map(item=>[modelRoleKey(item),item])),
+      new Map(value.snapshot.providers.map(provider=>[provider.id,provider]))),disabled=chain.some(role=>role.disabled===true);
+    const parameters=effectiveRouteParameters(role);
     const credential=(ref:string|null)=>{
       if(ref===null)return {};const credential_version=value.versions[ref]??0;
       return {credential_version,credential_handle:createHmac('sha256',this.handleKey).update(canonical({environment_id:environment,profile,revision,ref,version:credential_version})).digest('base64url')};
     };
     if(disabled)return {environment_id:environment,profile,role:roleId,revision,disabled:true,parameters,ordered_fallbacks:[]};
     const provider=value.snapshot.providers.find(p=>p.id===resolved.provider_ref)!;
-    const ordered_fallbacks=role.ordered_fallbacks.map(route=>{const provider=value.snapshot.providers.find(p=>p.id===route.provider_ref)!;return {...route,provider,...credential(provider.credential_ref)};});
-    return {environment_id:environment,profile,role:roleId,revision,disabled:false,provider,model_id:resolved.model_id!,parameters,...credential(provider.credential_ref),ordered_fallbacks};
+    const realtime=provider.wire_protocol==='dashscope_realtime'?provider.models?.find(model=>model.id===resolved.model_id):undefined;
+    if(provider.wire_protocol==='dashscope_realtime')check(realtime?.dialect,'MODEL_SETTINGS_PROVIDER_INVALID');
+    const ordered_fallbacks=resolved.ordered_fallbacks.map(route=>{const provider=value.snapshot.providers.find(p=>p.id===route.provider_ref)!;
+      return {...route,parameters:effectiveRouteParameters(role,route),provider,...credential(provider.credential_ref)};});
+    return {environment_id:environment,profile,role:roleId,revision,disabled:false,provider,model_id:resolved.model_id!,parameters,...credential(provider.credential_ref),ordered_fallbacks,
+      ...(realtime?{dialect:realtime.dialect,...(realtime.transcription_model?{transcription_model:realtime.transcription_model}:{})}:{})};
   }
   credential(input:{environment_id:string;profile:string;revision:number;handle:string}):string {
     check(input.environment_id===this.environment_id,'MODEL_SETTINGS_ENVIRONMENT_MISMATCH',403);
@@ -325,6 +339,21 @@ export class ModelSettingsAuthority {
       const result=this.resolve(input.environment_id,input.profile,role.id,input.revision);return [result,...result.ordered_fallbacks];});
     const route=routes.find(route=>route.credential_handle===input.handle);check(route&&route.provider?.credential_ref,'MODEL_SETTINGS_CREDENTIAL_SCOPE_DENIED',403);
     return this.vault.reveal(route.provider.credential_ref,route.credential_version!,this.staged(route.provider.credential_ref,route.credential_version!,input.revision));
+  }
+  /** Capture one effective generation for model gateways; no persisted projection is rewritten. */
+  effectiveRoutes(profile:string,group:'brain'|'build'){
+    check(typeof profile==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(profile),'MODEL_SETTINGS_PROFILE_INVALID');
+    check(group==='brain'||group==='build','MODEL_SETTINGS_GROUP_INVALID');
+    const revision=this.read().groups[group].effective,value=this.revision(revision);
+    const roles=value.snapshot.roles.filter(role=>role.profile===profile&&
+      role.activation_boundary===(group==='brain'?'brain_idle':'build_idle')).map(role=>{
+      const route=this.resolve(this.environment_id,profile,role.id,revision);
+      const handle=(route_index:number)=>({environment_id:this.environment_id,profile,role:role.id,revision,route_index});
+      return {...route,...(route.disabled?{}:{route_handle:handle(0)}),
+        ordered_fallbacks:route.ordered_fallbacks.map((fallback,index)=>({...fallback,route_handle:handle(index+1)}))};
+    });
+    check(roles.length>0,'MODEL_SETTINGS_PROFILE_UNKNOWN',404);
+    return {environment_id:this.environment_id,profile,group,revision,roles};
   }
   /** Service-only task snapshot. Credentials stay handles; pending generations never reach a task. */
   executorModels(tier:'fast'|'thorough'){
@@ -413,12 +442,31 @@ export class ModelSettingsAuthority {
     }else check(action==='resume','MODEL_SETTINGS_ACTION_INVALID');
     return this.saveDraft(source,action,payload,snapshot,versions);
   }
-  keyDraft(source:Actor,request:{expected_revision:number;credential_ref:string;key:string}){
+  keyDraft(source:Actor,request:{expected_revision:number;credential_ref:string;key:string;provider?:ModelProvider;probe?:KeyProbe;role?:ModelRole}){
     check(request.expected_revision===this.latest(),'MODEL_SETTINGS_REVISION_CONFLICT',409);const current=this.revision(request.expected_revision);
     check(typeof request.credential_ref==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(request.credential_ref),'MODEL_SETTINGS_CREDENTIAL_UNKNOWN');
+    let provider=request.provider;
+    if(provider&&!current.snapshot.providers.some(value=>value.id===provider!.id)){
+      let egress:Record<string,string>={};
+      try{egress=JSON.parse(readFileSync(join(this.directory,'egress.json'),'utf8')) as Record<string,string>;}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+      const host=URL.parse(provider.base_url)?.hostname??'',proxy=Object.hasOwn(egress,host)?egress[host]:undefined;
+      if(proxy!==undefined)provider={...provider,egress_proxy:proxy};
+    }
+    const snapshot=provider||request.role?mergeModelSnapshot(current.snapshot,{...(provider?{providers:[provider]}:{}),...(request.role?{roles:[request.role]}:{})}):current.snapshot;
+    if(provider||request.role){validateModelSnapshot(snapshot,this.options.allow_private_hosts);immutableReadOnly(current.snapshot,snapshot);}
+    if(request.role)check(request.probe&&request.role.id==='call.voice'&&request.role.profile==='owner'&&!request.role.disabled&&
+      request.role.provider_ref===request.probe.provider_ref&&request.role.model_id===request.probe.model_id&&
+      canonical(request.role.parameters)===canonical(request.probe.parameters),'MODEL_SETTINGS_PROBE_INVALID');
+    if(request.probe){
+      const provider=snapshot.providers.find(value=>value.id===request.probe!.provider_ref);
+      check(provider?.credential_ref===request.credential_ref&&typeof request.probe.model_id==='string'&&request.probe.model_id.length>0&&request.probe.model_id.length<=200,'MODEL_SETTINGS_PROBE_INVALID');
+      validateModelParameters(request.probe.parameters);
+    }
     return inTransaction(this.db,()=>{
-      const sealed=this.vault.seal(request.credential_ref,request.key),versions={...current.versions,[request.credential_ref]:sealed.version};
-      return this.saveDraft(source,'set_key',{expected_revision:request.expected_revision,credential_ref:request.credential_ref},current.snapshot,versions,sealed);
+      const sealed=this.vault.seal(request.credential_ref,request.key),versions={...this.versions(snapshot,current.versions),[request.credential_ref]:sealed.version};
+      return this.saveDraft(source,'set_key',{expected_revision:request.expected_revision,credential_ref:request.credential_ref,
+        ...(provider?{provider}:{}),...(request.probe?{probe:request.probe}:{}),...(request.role?{role:request.role}:{})},snapshot,versions,sealed);
     });
   }
   private saveDraft(source:Actor,action:SettingsAction,payload:object,snapshot:ModelSnapshot,versions:Record<string,number>,sealed_key?:SealedModelKey){
@@ -430,21 +478,35 @@ export class ModelSettingsAuthority {
           local_model:{id:(payload as {local_entry:LocalModelEntry}).local_entry.id,display_name:(payload as {local_entry:LocalModelEntry}).local_entry.display_name,pin:(payload as {local_pin:string}).local_pin},
           requires:(payload as SettingsDraftRequest).local_kind==='embedding'?'reindex':(payload as SettingsDraftRequest).local_kind==='voiceprint'?'service_restart_then_reenrollment_and_calibration':'service_restart'}:{}),
         ...(sealed_key?{key:{credential_ref:sealed_key.ref,configured:true,last4:sealed_key.last4}}:{})},...(sealed_key?{sealed_key}:{})};
-    this.db.prepare('INSERT INTO model_drafts VALUES(?,?)').run(draft.draft_id,canonical(draft));
-    return this.publicDraft(draft);
+    return inTransaction(this.db,()=>{
+      this.db.prepare('INSERT INTO model_drafts VALUES(?,?)').run(draft.draft_id,canonical(draft));
+      const previous=this.revision(draft.expected_revision).snapshot.providers;
+      const changed=snapshot.providers.map((provider,index)=>({provider,index})).filter(({provider})=>{
+        const old=previous.find(value=>value.id===provider.id);
+        return !old||canonical(old)!==canonical(provider)||(draft.payload.provider as ModelProvider|undefined)?.id===provider.id;
+      });
+      if(changed.length){
+        let usage:ReturnType<ModelUsage['summary']>|null=null;
+        try{usage=this.options.probeUsage?.().summary(this.environment_id,source.principal_id)??null;}
+        catch(error){if((error as {code?:string}).code!=='MODEL_SETTINGS_USAGE_UNAVAILABLE')throw error;}
+        for(const {index} of changed)modelSettingsPage(this,source,{draft_id:draft.draft_id,offset:index},usage);
+      }
+      return this.publicDraft(draft);
+    });
   }
   private publicDraft(draft:ModelSettingsDraft){return {draft_id:draft.draft_id,action:draft.action,expected_revision:draft.expected_revision,change_sha256:draft.change_sha256,expires_at_ms:draft.expires_at_ms,principal_id:draft.principal_id,preview:draft.preview};}
   getDraft(source:Actor,id:string):ModelSettingsDraft {
     const row=this.db.prepare('SELECT body FROM model_drafts WHERE id=?').get(id) as {body:string}|undefined;check(row,'MODEL_SETTINGS_DRAFT_UNKNOWN',404);
     const draft=JSON.parse(row.body) as ModelSettingsDraft;
-    check(draft.principal_id===source.principal_id&&draft.device_id===source.device_id,'MODEL_SETTINGS_DRAFT_SOURCE_MISMATCH',403);return draft;
+    check(draft.principal_id===source.principal_id&&draft.device_id===source.device_id,'MODEL_SETTINGS_DRAFT_SOURCE_MISMATCH',403);
+    migrateVoiceSnapshot(draft.snapshot);return draft;
   }
   private requireKeys(snapshot:ModelSnapshot,versions:Record<string,number>,staged?:SealedModelKey,revision=this.latest()):void {
     const liveRefs=new Set<string>();
+    const roleMap=new Map(snapshot.roles.map(role=>[modelRoleKey(role),role])),providers=new Map(snapshot.providers.map(provider=>[provider.id,provider]));
     const refs=new Set(snapshot.roles.filter(role=>!role.disabled&&(!role.read_only||role.id==='call.voice')).flatMap(role=>{
-      let selected=role;for(;;){if(selected.disabled)return [];if(!selected.inherit_from)break;
-        selected=snapshot.roles.find(candidate=>candidate.profile===role.profile&&candidate.id===selected.inherit_from)!;}
-      return [selected.provider_ref,...role.ordered_fallbacks.map(route=>route.provider_ref)].map(id=>{
+      const {root,chain}=inheritedRoute(role,roleMap,providers);if(chain.some(item=>item.disabled))return [];
+      return [root.provider_ref,...root.ordered_fallbacks.map(route=>route.provider_ref)].map(id=>{
         const provider=snapshot.providers.find(p=>p.id===id)!;
         if(provider.wire_protocol==='openai_live'){
           check(provider.credential_ref,'MODEL_SETTINGS_CREDENTIAL_REQUIRED');liveRefs.add(provider.credential_ref);
@@ -456,13 +518,27 @@ export class ModelSettingsAuthority {
   }
   cached(source:Actor,id:string,nonce:string,fingerprint?:string){
     const row=this.db.prepare('SELECT rowid,draft,fingerprint,body FROM model_receipts WHERE principal=? AND device=? AND nonce=?').get(source.principal_id,source.device_id,nonce) as {rowid:number;draft:string;fingerprint:string|null;body:string}|undefined;
-    if(!row)return undefined;check(row.draft===id&&(row.fingerprint??undefined)===fingerprint,'MODEL_SETTINGS_NONCE_CONFLICT',409);return JSON.parse(row.body) as ReturnType<ModelSettingsAuthority['read']>;
+    if(!row)return undefined;check(row.draft===id&&(row.fingerprint??undefined)===fingerprint,'MODEL_SETTINGS_NONCE_CONFLICT',409);
+    const value=JSON.parse(row.body) as ReturnType<ModelSettingsAuthority['read']>;migrateVoiceSnapshot(value);return value;
   }
   /** A migration's final commit receipt is its durable completion proof, in the same transaction as its settings. */
-  committedReceipt(source:Actor,nonce:string){
-    const row=this.db.prepare('SELECT body FROM model_receipts WHERE principal=? AND device=? AND nonce=?')
-      .get(source.principal_id,source.device_id,nonce) as {body:string}|undefined;
-    return row?JSON.parse(row.body) as ReturnType<ModelSettingsAuthority['read']>:undefined;
+  committedReceipt(source:Actor,nonce:string,fingerprint?:string){
+    const row=this.db.prepare('SELECT body,fingerprint FROM model_receipts WHERE principal=? AND device=? AND nonce=?')
+      .get(source.principal_id,source.device_id,nonce) as {body:string;fingerprint:string|null}|undefined;
+    if(row&&fingerprint!==undefined)check(row.fingerprint===fingerprint,'MODEL_SETTINGS_REQUEST_CONFLICT',409);
+    if(!row)return undefined;const value=JSON.parse(row.body) as ReturnType<ModelSettingsAuthority['read']>;migrateVoiceSnapshot(value);return value;
+  }
+  /** An owner request can change existing model roles without changing credential or provider bindings. */
+  commitRequested(source:Actor,id:string,nonce:string,fingerprint:string){
+    const draft=this.getDraft(source,id),previous=this.revision(draft.expected_revision);
+    const bindings=(roles:ModelRole[])=>roles.map(({id,profile,provider_ref,inherit_from,disabled,read_only,activation_boundary,ordered_fallbacks})=>
+      [id,profile,provider_ref??null,inherit_from??null,disabled??false,read_only??false,activation_boundary,
+        ordered_fallbacks.map(route=>route.provider_ref)]);
+    if(!['commit','undo','pause','resume'].includes(draft.action)||
+      canonical(draft.snapshot.providers)!==canonical(previous.snapshot.providers)||
+      canonical(draft.versions)!==canonical(previous.versions)||
+      canonical(bindings(draft.snapshot.roles))!==canonical(bindings(previous.snapshot.roles)))return;
+    return this.commitDraft(source,id,nonce,fingerprint);
   }
   /** Committed approval generation is the cross-store replay authority, independent of registry commit timing. */
   latestMacAuthorization(principal_id:string,device_id:string):{revision:number;public_x963_b64:string}|undefined {
@@ -476,6 +552,7 @@ export class ModelSettingsAuthority {
     const cached=this.cached(source,id,nonce,fingerprint);if(cached)return cached;
     const draft=this.getDraft(source,id);check(draft.expires_at_ms>this.now(),'MODEL_SETTINGS_DRAFT_EXPIRED',409);
     check(draft.expected_revision===this.latest(),'MODEL_SETTINGS_REVISION_CONFLICT',409);
+    if(draft.payload.probe)check(draft.sealed_key?.test_status==='passed','MODEL_SETTINGS_PROBE_REQUIRED',409);
     if(['commit','undo','set_key'].includes(draft.action))this.requireKeys(draft.snapshot,draft.versions,draft.sealed_key);
     if(draft.action==='switch_local'){
       const kind=draft.payload.local_kind as LocalModelKind,state=this.localState(kind)!;
@@ -494,11 +571,15 @@ export class ModelSettingsAuthority {
       if(['commit','undo','set_key'].includes(draft.action)){
         const previous=this.revision(draft.expected_revision);
         this.stageRemoteEmbedding(draft.expected_revision,draft.revision);
+        for(const provider of draft.snapshot.providers){
+          const old=previous.snapshot.providers.find(value=>value.id===provider.id);
+          if(old&&provider.credential_ref&&canonical([old.wire_protocol,old.base_url,old.region??null,old.egress_proxy??null,old.credential_ref])!==
+            canonical([provider.wire_protocol,provider.base_url,provider.region??null,provider.egress_proxy??null,provider.credential_ref]))this.vault.untested(provider.credential_ref);
+        }
         for(const group of ['brain','build'] as const){
           const before=canonical(this.groupFacts(previous,group)),after=canonical(this.groupFacts(draft,group));
           if(before!==after){
             this.db.prepare("UPDATE model_groups SET desired=?,status='pending',error=NULL WHERE name=?").run(draft.revision,group);
-            for(const ref of Object.keys(this.groupFacts(draft,group).versions))this.vault.untested(ref);
           }
         }
       }
@@ -553,29 +634,45 @@ export class ModelSettingsAuthority {
       return this.read().groups[group];
     });this.activating.set(group,work);return work;
   }
-  async testConnection(source:Actor,request:{draft_id:string;profile:string;role:string}){
+  async testConnection(source:Actor,request:{draft_id:string;profile?:string;role?:string}){
     const draft=this.getDraft(source,request.draft_id);check(draft.expires_at_ms>this.now(),'MODEL_SETTINGS_DRAFT_EXPIRED',409);
-    const role=draft.snapshot.roles.find(role=>role.profile===request.profile&&role.id===request.role);check(role&&!role.disabled,'MODEL_SETTINGS_ROLE_UNAVAILABLE');
-    let route=role;while(route.inherit_from)route=draft.snapshot.roles.find(candidate=>candidate.profile===request.profile&&candidate.id===route.inherit_from)!;
-    const provider=draft.snapshot.providers.find(provider=>provider.id===route.provider_ref)!;
+    const probe=draft.payload.probe as KeyProbe|undefined;
+    const role=probe?{id:'settings_probe',profile:'owner',provider_ref:probe.provider_ref,model_id:probe.model_id,parameters:probe.parameters}:
+      draft.snapshot.roles.find(role=>role.profile===request.profile&&role.id===request.role);
+    check(role&&!('disabled' in role&&role.disabled),'MODEL_SETTINGS_ROLE_UNAVAILABLE');
+    const resolved=this.resolve(this.environment_id,role.profile,role.id,draft.revision,draft,probe);
+    check(!resolved.disabled,'MODEL_SETTINGS_ROLE_UNAVAILABLE');
+    const provider=resolved.provider!,parameters=resolved.parameters,model_id=resolved.model_id!;
+    if(provider.wire_protocol==='breeze_tts'||provider.wire_protocol==='vidu_component')check(probe&&draft.sealed_key?.ref===provider.credential_ref&&
+      (provider.wire_protocol!=='breeze_tts'||parameters.extra_body?.transport==='hosted'),'MODEL_SETTINGS_PROBE_PROTOCOL_UNSUPPORTED');
+    if(probe)check(draft.sealed_key?.ref===provider.credential_ref,'MODEL_SETTINGS_KEY_REENTRY_REQUIRED',409);
     check(provider.credential_ref,'MODEL_SETTINGS_KEY_REQUIRED');const version=draft.versions[provider.credential_ref]!;
     const key=this.vault.reveal(provider.credential_ref,version,draft.sealed_key?.ref===provider.credential_ref?draft.sealed_key:this.staged(provider.credential_ref,version,draft.revision));
+    if(probe)this.db.prepare("UPDATE model_drafts SET body=json_remove(body,'$.sealed_key.test_status','$.sealed_key.tested_at') WHERE id=?").run(draft.draft_id);
     const usage=this.options.probeUsage?.(),trace_id=randomUUID();
     const attempt:UsageAttempt={attempt_id:trace_id,request_id:trace_id,environment:this.environment_id,owner:source.principal_id,
-      provider_id:provider.id,model_id:route.model_id!,role:role.id,revision:String(draft.expected_revision),owner_chat:false,
+      provider_id:provider.id,model_id,role:role.id,revision:String(draft.expected_revision),owner_chat:false,
       captured_at:new Date(this.now()).toISOString(),status:'started',input_tokens:null,output_tokens:null,
       cost:{kind:'unknown',amount:null,currency:'CNY'},credential_version:version,original_usage:{},
       source_context:{kind:'settings_probe',draft_id:draft.draft_id,change_sha256:draft.change_sha256,...source}};
     if(usage){check(usage.admission(this.environment_id,source.principal_id,false).allowed,'MODEL_USAGE_PAUSED',409);await usage.record(attempt);}
     let result:Awaited<ReturnType<typeof probeModelConnection>>;
-    try{result=await (this.options.probe??probeModelConnection)({provider,model_id:route.model_id!,parameters:{...route.parameters,...role.parameters},key,...(this.options.allow_private_hosts?{allow_private_hosts:this.options.allow_private_hosts}:{}),trace_id});}
+    try{result=await (this.options.probe??probeModelConnection)({provider,model_id,parameters,key,
+      ...(resolved.dialect?{dialect:resolved.dialect}:{}),...(resolved.transcription_model?{transcription_model:resolved.transcription_model}:{}),
+      ...(this.options.allow_private_hosts?{allow_private_hosts:this.options.allow_private_hosts}:{}),trace_id});}
     catch(error){if(usage)await usage.record({...attempt,status:'failed'});throw error;}
     const read=result.usage?.cached_tokens??result.usage?.cache_read_input_tokens,write=result.usage?.cache_creation_input_tokens;
     if(usage)await usage.record({...attempt,status:result.status==='passed'?'completed':'failed',
       input_tokens:result.usage?.input_tokens??result.usage?.prompt_tokens??null,
       output_tokens:result.usage?.output_tokens??result.usage?.completion_tokens??null,
       ...(read!==undefined?{cache_read_tokens:read}:{}),...(write!==undefined?{cache_write_tokens:write}:{}),
-      original_usage:result.usage??{}},defaultCacheWriteBilling(provider,route.model_id!));
+      original_usage:result.usage??{}},defaultCacheWriteBilling(provider,model_id));
+    if(probe){
+      const latest=this.getDraft(source,draft.draft_id);check(latest.expires_at_ms>this.now(),'MODEL_SETTINGS_DRAFT_EXPIRED',409);
+      check(latest.sealed_key?.ref===provider.credential_ref&&latest.sealed_key.version===version,'MODEL_SETTINGS_KEY_REENTRY_REQUIRED',409);
+      this.db.prepare("UPDATE model_drafts SET body=json_set(body,'$.sealed_key.test_status',?,'$.sealed_key.tested_at',?) WHERE id=?")
+        .run(result.status==='passed'?'passed':'failed',new Date(this.now()).toISOString(),latest.draft_id);
+    }
     const current=this.revision(this.latest());
     if(canonical(draft.snapshot)===canonical(current.snapshot)&&canonical(draft.versions)===canonical(current.versions))
       this.vault.tested(provider.credential_ref,version,result.status==='passed'?'passed':'failed');
@@ -587,7 +684,7 @@ export class ModelSettingsAuthority {
     let key='';
     if(provider.catalog_capability!=='unavailable'&&provider.wire_protocol!=='local_onnx'&&provider.credential_ref){
       const ref=provider.credential_ref,version=draft.versions[ref]!;
-      key=this.vault.reveal(ref,version,draft.sealed_key?.ref===ref?draft.sealed_key:this.staged(ref,version,draft.revision));
+      if(version)key=this.vault.reveal(ref,version,draft.sealed_key?.ref===ref?draft.sealed_key:this.staged(ref,version,draft.revision));
     }
     const result=await fetchModelCatalog({provider,key,...(this.options.allow_private_hosts?{allow_private_hosts:this.options.allow_private_hosts}:{}),now:this.now});
     const offset=request.offset??0;
@@ -597,7 +694,7 @@ export class ModelSettingsAuthority {
       credential_version:provider.credential_ref?draft.versions[provider.credential_ref]??0:null};
     for(let index=offset;index<result.models.length&&page.models.length<16;index++){
       const next={...page,models:[...page.models,result.models[index]!],next_offset:index+1<result.models.length?index+1:null};
-      if(Buffer.byteLength(JSON.stringify(next))>8000){check(page.models.length>0,'MODEL_SETTINGS_ROW_TOO_LARGE',413);break;}
+      if(Buffer.byteLength(JSON.stringify(next))>modelSettingsPageLimit){check(page.models.length>0,'MODEL_SETTINGS_ROW_TOO_LARGE',413);break;}
       page.models=next.models;page.next_offset=next.next_offset;
     }
     return page;

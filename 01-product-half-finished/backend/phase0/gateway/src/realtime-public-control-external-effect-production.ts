@@ -2,8 +2,8 @@ import type {
   CredentialFencePort,
   CredentialFenceSnapshot,
   CredentialFenceTuple,
-} from "../../../services/platform-data/src/realtime-credential-fence.ts";
-import { normalizeCredentialFenceTuple } from "../../../services/platform-data/src/realtime-credential-fence.ts";
+} from "../../../services/platform-data/src/realtime-credential-fence-entry.ts";
+import { normalizeCredentialFenceTuple } from "../../../services/platform-data/src/realtime-credential-fence-entry.ts";
 import type {
   RealtimeExternalEffectBinding,
   RealtimeExternalEffectBindingResolver,

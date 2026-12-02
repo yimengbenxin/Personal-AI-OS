@@ -14,13 +14,16 @@ def test_shared_reporting_contract_reaches_native_parent_and_child(consent):
     heading = '### 只报告记录支持的事实'
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
     rules = (heading + main.split(heading, 1)[1].split('\n### ', 1)[0]).strip()
+    heading = '### 子代理需要主人介入'
+    owner_input = (heading + main.split(heading, 1)[1].split('\n### ', 1)[0]).strip()
     for task in ('', _build_child_system_prompt('自检：投递报告')):
         agent = AIAgent(api_key='fixture', base_url='http://127.0.0.1:1/v1', model='fixture',
                         platform='api_server', enabled_toolsets=[], skip_context_files=True,
                         skip_memory=True, skip_background_review=True, quiet_mode=True,
                         ephemeral_system_prompt=task or None)
         try:
-            assert agent._build_system_prompt().count(rules) == 1
+            prompt = agent._build_system_prompt()
+            assert prompt.count(rules) == 1 and prompt.count(owner_input) == 1
         finally:
             agent.close()
     for file in ('skills/personal-aios-main/SKILL.md', 'errands/failure-selfcheck/SKILL.md'):
@@ -50,14 +53,13 @@ def test_native_reporting_section_uses_current_platform_receipt_contract(consent
     for obsolete in ('task_records', 'confirmation_receipts', 'prior_reports',
                      'local_reports', 'report_delta', 'observation_facts'):
         assert obsolete not in main, obsolete
-    for rule in ('模型说法不是事实', '账户批准不证明实体点击',
-                 '未变化的事实不是新进展', '读取 report 不产生 ACK',
-                 '只有 OUT 验证的设备显示或播放 ACK 才推进已送达事实记录',
-                 'ACK 未知不把同一事实变成新事实', '已经说过的内容不重复总结',
-                 '报告投递失败不撤销原任务成功', 'task_retry_allowed=false',
-                 'unknowns 和已鉴权原始来源中的未知均须保留',
-                 '不补造数值或单位', '101 ms 就是 101 ms',
-                 '已鉴权 task_failure D 中的 execution、delivery、request_context'):
+    for rule in ('只报告本轮可报告的事实', '旧对话只用来判断新旧', '不复述旧结果',
+                 '读取或生成报告不是发布或 ACK', '发布也不是 ACK',
+                 '主体、目标、动作、范围和时间', '实际影响及其核验',
+                 '不能据此补出实体行为、界面显示', '明确保留 unknown 的对象及范围',
+                 '数值、单位、内容、来源和记录时间沿用回执',
+                 '执行结果、结果投递和各自的因果分开报告',
+                 '结果确实未知时只读查询一次', '不重复原动作'):
         assert rule in reporting, rule
     assert '平台根据已鉴权失败观察' in main
     assert '由原生层分派' not in main

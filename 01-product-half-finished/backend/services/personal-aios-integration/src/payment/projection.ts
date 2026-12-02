@@ -7,20 +7,23 @@ const shownReasons=new Set(['INITIATING_NOT_VOICE','INITIATING_NOT_OWNER_VERIFIE
 const remaining=(deadline:number,now:number)=>Math.max(0,deadline-now);
 const terminal=(store:PaymentStore,p:Payment)=>{
   const g=store.getGrant(p.payment_id);if(!g)return undefined;
-  if(g.method==='card')return 'phone';
+  if(g.method==='auto_switch')return undefined;
+  if(g.method==='card')return store.events(p.payment_id).some(e=>e.kind==='decision_received'&&e.device_id===g.device_id&&e.actor==='owner_mac')?undefined:'phone';
   const initiating=store.getIntent(p.intent_id)!.initiating;
   if(g.device_id===initiating.device_id&&(initiating.device_type==='phone'||initiating.device_type==='glasses'))return initiating.device_type;
   const event=store.events(p.payment_id).find(e=>e.kind==='decision_received'&&e.device_id===g.device_id);
   return event?.actor==='owner_glasses'?'glasses':event?.actor==='owner_phone'?'phone':undefined;
 };
-/** A7 cards expose no grant or scores. The only nonce is the paired phone's decision nonce. */
+/** A7 cards expose no grant or scores. The only nonce binds the owner's exact card decision. */
 export function cardProjection(store:PaymentStore,p:Payment,now:number,methods:Methods,used:number):Record<string,unknown>{
+  if(p.external_checkout){const e=p.external_checkout;return {type:'external_checkout',action:'open_link',merchant:e.merchant,order_id:e.order_id,
+    amount:{value:p.amount_fen,unit:'fen'},...(e.payment_url?{payment_url:e.payment_url}:{qr_url:e.qr_url}),quote_receipt_ref:e.quote_receipt_ref,payment_status:e.payment_status};}
   const decidable=['awaiting_owner','auto_pending','verifying'].includes(p.state),notice=p.notice??(p.reason&&shownReasons.has(p.reason)?{reason:p.reason}:undefined);
   const device=terminal(store,p);
   return {payment_id:p.payment_id,intent_id:p.intent_id,version:p.version,state:p.state,amount_fen:p.amount_fen,app:p.app,items:p.items,
     ...(p.payee?{payee:p.payee}:{}),...(p.payee_key?{payee_key:p.payee_key}:{}),...(p.delivery?{delivery:p.delivery}:{}),expires_in_ms:remaining(p.expires_at_ms,now),
     ...(p.state==='auto_pending'&&p.auto_at_ms!==null?{auto_in_ms:remaining(p.auto_at_ms,now)}:{}),...(decidable?{decision_nonce:p.decision_nonce}:{}),methods,
-    ...(notice?{notice}:{}),...(p.finished_at_ms!==null?{result:{...(p.method?{method:p.method}:{}),...(device?{terminal:device}:{}),...(p.order_cancel?{order_cancel:p.order_cancel}:{}),finished_ago_ms:remaining(now,p.finished_at_ms)}}:{}),today_auto_used_fen:used};
+    ...(notice?{notice}:{}),...(p.finished_at_ms!==null?{result:{...(p.method?{method:p.method==='auto_switch'?'auto':p.method}:{}),...(device?{terminal:device}:{}),...(p.order_cancel?{order_cancel:p.order_cancel}:{}),finished_ago_ms:remaining(now,p.finished_at_ms)}}:{}),today_auto_used_fen:used};
 }
 export function noticeProjection(p:Payment|undefined,now:number,locked:boolean,methods?:Methods):Record<string,unknown>|null{
   if(!p)return null;
@@ -37,7 +40,7 @@ export function settingsProjection(input:{policy:PaymentPolicy;config:PaymentCon
 }
 function recordItem(store:PaymentStore,p:Payment):Record<string,unknown>{const device=terminal(store,p);
   return {payment_id:p.payment_id,at:new Date(p.created_at_ms).toISOString(),app:p.app,...(p.payee?{payee:p.payee}:{}),summary:Array.from(p.items.join('、')).slice(0,400).join('')||p.app,
-    amount_fen:p.amount_fen,state:p.state,...(p.method?{method:p.method}:{}),...(device?{terminal:device}:{})};}
+    amount_fen:p.amount_fen,state:p.state,...(p.method?{method:p.method==='auto_switch'?'auto':p.method}:{}),...(device?{terminal:device}:{})};}
 export function recordsProjection(store:PaymentStore,principal:string,before?:string,limit=50,frame:PaymentFrame={}):Record<string,unknown>{
   let cursor:readonly [number,string]|undefined;
   if(before!==undefined){

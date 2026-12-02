@@ -2679,7 +2679,7 @@
     {
       "rule": "home-path",
       "file": "tests/hermes/test_owner_mac.py",
-      "line_pattern": "assert\\ json\\.loads\\(result\\.content\\[0\\]\\.text\\)\\ ==\\ \\{'output':\\ '/Users/alice',\\ 'returncode':\\ 0\\}",
+      "line_pattern": "assert\\ result\\.structured_content\\['content'\\]\\[0\\]\\['text'\\]\\ ==\\ '/Users/alice'",
       "reason": "Fictional Mac account/path input exercises file contracts and quoting; no personal home path."
     },
     {
@@ -2715,7 +2715,7 @@
     {
       "rule": "home-path",
       "file": "tests/hermes/test_owner_mac.py",
-      "line_pattern": "sent\\ =\\ json\\.loads\\(\\(await\\ server\\.call_tool\\('put',\\ \\{'source':\\ str\\(source\\),\\ 'path':\\ '/Users/a/r\\.xlsx',\\ 'context':\\ \\{\\}\\}\\)\\)\\.content\\[0\\]\\.text\\)",
+      "line_pattern": "sent_receipt\\ =\\ \\(await\\ server\\.call_tool\\('put',\\ \\{'source':\\ str\\(source\\),\\ 'path':\\ '/Users/a/r\\.xlsx',\\ 'context':\\ \\{\\}\\}\\)\\)\\.structured_content",
       "reason": "Fictional Mac account/path input exercises file contracts and quoting; no personal home path."
     },
     {
@@ -3337,13 +3337,7 @@
     {
       "rule": "home-path",
       "file": "tests/hermes/test_mac_packages.py",
-      "line_pattern": "env\\.execute\\.return_value\\ =\\ \\{'output':\\ '/Users/owner',\\ 'returncode':\\ 0\\}",
-      "reason": "Fictional generic owner home returned by offline pwd fixtures; no personal host path."
-    },
-    {
-      "rule": "home-path",
-      "file": "tests/hermes/test_mac_packages.py",
-      "line_pattern": "yield\\ SimpleNamespace\\(execute=lambda\\ \\*args,\\ \\*\\*kwargs:\\ \\{'returncode':\\ 0,\\ 'output':\\ '/Users/owner'\\}\\)",
+      "line_pattern": "env\\.execute\\.return_value\\ =\\ \\{'output':\\ '/Users/owner',\\ 'returncode':\\ 0,\\ 'cwd':\\ '/Granted',\\ 'cwd_observed':\\ True,",
       "reason": "Fictional generic owner home returned by offline pwd fixtures; no personal host path."
     },
     {
@@ -3575,16 +3569,260 @@
       "reason": "Public OpenCode Go API endpoint in the RQ-143 approved migration action and offline authority/continuity tests; no account identifier or credential. Exact complete lines only."
     },
     {
-      "rule": "home-path",
-      "file": "tests/hermes/test_owner_mac.py",
-      "line_pattern": "home='/Users/alice',\\ visitor_port=22001\\)\\)",
-      "reason": "Fictional Mac account/path input exercises file contracts and quoting; no personal home path."
+      "rule": "address",
+      "reason": "Fictional route-persistence fixture and its redaction assertion; no contact or address from a device or account.",
+      "scope": [
+        {
+          "file": "capability/packages/phone/tests/test_routes.py",
+          "line_patterns": [
+            "private\\ =\\ \\[\"收件人示例甲\",\\ \"测试市隐私路321号\",\\ \"13988887777\",\\ \"￥735\\.19\",\\ \"994273\",\\ \"聊天旧内容\\ SECRET\\-INCIDENTAL\"\\]"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "domain",
+      "reason": "Exact fictional Android package identifier in an isolated fixture or runtime instruction example; no network endpoint.",
+      "scope": [
+        {
+          "file": "capability/packages/phone/skills/phone/SKILL.md",
+          "line_patterns": [
+            "开启后，手机执行模型可在同一个\\ `<function_calls>`\\ 中给出\\ 1–20\\ 个原有\\ `<invoke>`；不新增\\ do_steps\\ 工具，不写固定路线脚本。每个\\ invoke\\ 除原动作参数，还必须在\\ `<parameter\\ name=\"expect\">`\\ 内写\\ JSON\\ 对象文本，包含\\ `before`\\ 和\\ `after`；两者都写\\ `package`\\ 与完整非空可见文字集合\\ `exact`，例如\\ `\\{\"before\":\\{\"package\":\"example\\.app\",\"exact\":\\[\"列表\",\"详情\"\\]\\},\"after\":\\{\"package\":\"example\\.app\",\"exact\":\\[\"详情页\",\"返回\"\\],\"stable\":true\\}\\}`。固定版本的\\ XML\\ 解析器保留它为字符串，由批次入口统一解析并校验一次。这是当前屏幕的短期核对条件，不是授权或影响分类。索引动作还应在\\ `before\\.indexed`\\ 绑定索引和真实目标文字；坐标动作另用\\ `before\\.bounds`\\ 绑定这些目标的原生设备边界，如\\ `\\{\"3\":\"0,100,200,160\"\\}`，不把缩放后的截图坐标当成原生边界。不知道目标或边界就用单步，不猜未来页面的索引、坐标或内容。"
+          ]
+        },
+        {
+          "file": "capability/packages/phone/tests/test_routes.py",
+          "line_patterns": [
+            "self\\.package,\\ self\\.versions\\ =\\ \"fixture\\.app\",\\ \\{\"fixture\\.app\":\\ \"42\"\\}"
+          ]
+        },
+        {
+          "file": "integrations/connectors/phone_executor/test_batch_agent.py",
+          "line_patterns": [
+            "'after':\\ \\{'package':\\ 'fixture\\.app',\\ 'exact':\\ after,\\ 'stable':\\ False\\}\\}",
+            "chosen\\ =\\ self\\.make\\(route=RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)\\)",
+            "current\\ =\\ self\\.make\\(route=RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)\\)",
+            "expect\\ =\\ \\{'before':\\ \\{'package':\\ 'fixture\\.app',\\ 'exact':\\ before,\\ 'stable':\\ False,",
+            "learning\\ =\\ RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)",
+            "popup\\ =\\ UIState\\(\\[\\{'text':\\ 'unplanned'\\}\\],\\ 'unplanned',\\ '',\\ \\{'packageName':\\ 'fixture\\.app'\\},\\ 2,\\ 2\\)",
+            "return\\ RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)",
+            "return\\ UIState\\(elements,\\ '\\\\n'\\.join\\(texts\\),\\ '',\\ \\{'packageName':\\ 'fixture\\.app'\\},\\ 2,\\ 2\\)",
+            "route\\ =\\ RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)",
+            "self\\.assertFalse\\(route\\.suggest\\(\\{'fixture\\.app':\\ '1'\\}\\)\\)",
+            "self\\.assertIn\\('\\$\\{s',\\ RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)\\.suggest\\(\\{'fixture\\.app':\\ '1'\\}\\)\\)",
+            "suggestion\\ =\\ RouteSession\\(folder,\\ 'fixture\\.app',\\ 'purchase_errand'\\)\\.suggest\\(\\{'fixture\\.app':\\ '1'\\}\\)"
+          ]
+        },
+        {
+          "file": "integrations/connectors/phone_executor/test_checkout_guard.py",
+          "line_patterns": [
+            "await\\ driver\\.start_app\\(\"com\\.example\\.app\"\\)",
+            "self\\.phone\\.start_app\\.assert_awaited_once_with\\(\"com\\.example\\.app\"\\)"
+          ]
+        },
+        {
+          "file": "integrations/connectors/phone_executor/test_page_expectations.py",
+          "line_patterns": [
+            "await\\ pages\\.wait_for_page\\(provider,\\ pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"目标\",\\)\\)\\)",
+            "def\\ frame\\(self,\\ \\*texts,\\ package=\"example\\.app\",\\ image=b\"fake\\-page\"\\):",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ exact=\\(\"目标\",\\),\\ stable=False\\)\\)",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ exact=\\(\"继续\",\\),\\ indexed=\\{0:\\ \"继续\"\\},",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ exact=\\(\"详情\",\\),\\ stable=False\\),",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"列表\",\\),\\ gone=\\(\"加载中\",\\),\\ stable=False\\)\\)",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"目标元素\",\\),\\ reject=\\(\"请求登录\",\\)\\)\\)",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"目标元素\",\\),\\ stable=False\\)\\)",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"目标元素\",\\)\\)\\)",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"订单详情\",\\),\\ stable=False,\\ changed=True\\),",
+            "pages\\.PageExpectation\\(\"example\\.app\",\\ present=\\(\"订单详情\",\\)\\)\\)",
+            "unexpected\\ =\\ self\\.frame\\(\"目标元素\",\\ package=\"other\\.app\",\\ image=b\"other\\-app\"\\)"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "domain",
+      "reason": "Exact payment intent field access in a comparison; no network address.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/payment/authority.ts",
+          "line_patterns": [
+            "check\\(row\\.package===packageName\\&\\&row\\.package_version===packageVersion\\&\\&row\\.version_digest===versionDigest\\&\\&merchant\\?\\.app===intent\\.app,",
+            "const\\ merchant=EXTERNAL_MERCHANTS\\[row\\.package!\\];check\\(merchant\\&\\&merchant\\.app===intent\\.app\\&\\&merchant\\.merchant===data\\.merchant,'PAYMENT_CHECKOUT_SCOPE_DENIED',403\\);"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "email",
+      "reason": "Exact fictional process or Git identity in an isolated local test; no personal or product email.",
+      "scope": [
+        {
+          "file": "tests/hermes/test_plugin_startup.py",
+          "line_patterns": [
+            "command=\\('ssh',\\ '\\-T',\\ '\\-o',\\ 'ControlMaster=no',\\ '\\-o',\\ 'ControlPath=none',\\ 'owner@offline\\.invalid'\\)\\)"
+          ]
+        },
+        {
+          "file": "tools/dependencies/dependency-boundaries.test.mjs",
+          "line_patterns": [
+            "'commit',\\ '\\-q',\\ '\\-m',\\ 'fixture\\\\n\\\\nCo\\-authored\\-by:\\ Codex\\ \\(gpt\\-6\\.1\\-sol\\)\\ <noreply@openai\\.com>\\\\nPlan\\-Id:\\ PLAN\\-0045'\\);",
+            "const\\ commit\\ =\\ \\(\\)\\ =>\\ git\\('\\-c',\\ 'user\\.name=Graph\\ Test',\\ '\\-c',\\ 'user\\.email=graph@example\\.test',"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "gitleaks:generic-api-key",
+      "reason": "Exact synthetic credential or offline transport assertion in an isolated test; no real credential or account.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-control.test.ts",
+          "line_patterns": [
+            "const\\ request=\\{expected_revision:1,provider,role,credential_ref:provider\\.credential_ref,key:'synthetic\\-live\\-1234',"
+          ]
+        },
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings.test.ts",
+          "line_patterns": [
+            "const\\ rotation=authority\\.keyDraft\\(actor,\\{expected_revision:2,credential_ref:'credential\\-custom',key:'fixture\\-rotated\\-9012',"
+          ]
+        },
+        {
+          "file": "tests/hermes/test_model_transport.py",
+          "line_patterns": [
+            "assert\\ child\\.api_key=='fixture\\-route\\-key\\-0123456789'\\ and\\ child\\.base_url=='https://route\\-provider\\.invalid/v1'",
+            "assert\\ parent\\.max_tokens==32\\ and\\ parent\\.api_key=='fixture\\-brain\\-key\\-0123456789'"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "gitleaks:generic-api-key",
+      "reason": "Swift type declaration for the test signer; no literal private key.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Tests/AssistantPaymentTests.swift",
+          "line_patterns": [
+            "let\\ key:\\ P256\\.Signing\\.PrivateKey"
+          ]
+        }
+      ]
     },
     {
       "rule": "home-path",
-      "file": "tests/hermes/test_owner_mac.py",
-      "line_pattern": "home='/Users/alice',\\ visitor_port=port\\)\\)",
-      "reason": "Fictional Mac account/path input exercises file contracts and quoting; no personal home path."
+      "reason": "Exact fictional location or mock SSH path in an isolated regression fixture; no deployed filesystem path.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/timeline-runtime.test.ts",
+          "line_patterns": [
+            "const\\ targets=Array\\.from\\(\\{length:count\\},\\(_,index\\)=>\\(\\{\\.\\.\\.demo\\.plan\\.target,target_device_id:'mac',target_id:`deck:choice\\-\\$\\{index\\+1\\}`,file_url:`file:///Users/demo/choice\\-\\$\\{index\\+1\\}\\.key`,display_name:`Choice\\ \\$\\{index\\+1\\}`\\}\\)\\),target=targets\\[count>5\\?6:0\\]!;"
+          ]
+        },
+        {
+          "file": "tests/hermes/test_owner_mac.py",
+          "line_patterns": [
+            "'owner\\-mac\\-mac_a',\\ 'alice',\\ 22001,\\ '/Users/alice',\\ str\\(tmp_path\\ /\\ 'mac_a/client_key'\\)\\)",
+            "baseline\\ =\\ native\\.SSHEnvironment\\(host='owner\\-mac\\-mac_a',\\ user='alice',\\ port=22001,\\ cwd='/Users/alice',",
+            "binding\\ =\\ dict\\(device_id='mac_a',\\ ssh_user='alice',\\ home='/Users/alice',\\ visitor_port=22001\\)"
+          ]
+        },
+        {
+          "file": "tests/hermes/test_owner_mac_computer.py",
+          "line_patterns": [
+            "'\\ \\ \\ \\ return\\ \\{\"device_id\":\\ \"mac\\-a\",\\ \"ssh_user\":\\ \"alice\",\\ \"home\":\\ \"/Users/alice\",\\ \"visitor_port\":\\ 22001\\}\\\\n'",
+            "cwd='/Users/wen',\\ key_path='/run/owner\\-mac/mac\\-a/client_key',",
+            "return\\ \\{'device_id':\\ 'actual\\-mac',\\ 'home':\\ '/Users/owner'\\}"
+          ]
+        },
+        {
+          "file": "tests/hermes/test_plugin_startup.py",
+          "line_patterns": [
+            "port=22001,\\ cwd='/Users/owner',\\ key_path='/run/owner\\-mac/offline\\-mac/client_key',"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "ipv4",
+      "reason": "Exact simulated DNS answer in an isolated provider destination check; no deployment address.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-executor.test.ts",
+          "line_patterns": [
+            "t\\.mock\\.method\\(dns,'lookup',async\\(\\)=>\\[\\{address:'93\\.184\\.216\\.34',family:4\\}\\]\\ as\\ any\\);"
+          ]
+        },
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-route.test.ts",
+          "line_patterns": [
+            "t\\.mock\\.method\\(dns,'lookup',async\\(\\)=>\\[\\{address:'93\\.184\\.216\\.34',family:4\\}\\]\\ as\\ any\\);"
+          ]
+        },
+        {
+          "file": "tests/hermes/test_model_usage.py",
+          "line_patterns": [
+            "dns\\.lookup=async\\(\\)=>\\[\\{address:'93\\.184\\.216\\.34',family:4\\}\\];"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "key-literal",
+      "reason": "Exact synthetic credential or offline transport assertion in an isolated test; no real credential or account.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/DesktopReconnectTests.swift",
+          "line_patterns": [
+            "userID:\\ id,\\ token:\\ \"test\\-pairing\\-token\\-00000000\",\\ governance:\\ \\.init\\(purposeScopes:\\ \\[\"personal_assistant\"\\],"
+          ]
+        },
+        {
+          "file": "01-product-half-finished/backend/phase0/gateway/tests/voice-call-lifecycle.test.ts",
+          "line_patterns": [
+            "const\\ media=\\{provider:'artc'\\ as\\ const,app_id:'test\\-app',channel_id:'test\\-channel',user_id:'test\\-user',token:'short\\-lived\\-fixture\\-token',token_expire_at:'2000000000'\\};",
+            "endpoint:'wss://scripted\\.invalid/api\\-ws/v1/realtime',voice:'Tina',instructions:'只产候选。',apiKey:'scripted\\-offline\\-only'\\},",
+            "http:\\{internal_token:'reply\\-batch\\-test\\-token\\-no\\-secret',max_request_bytes:65536,request_timeout_ms:10000\\},voice\\},"
+          ]
+        },
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/activity-runtime.test.ts",
+          "line_patterns": [
+            "max_event_bytes:65536,max_read_bytes:65536,http:\\{internal_token:'fixture\\-internal\\-key\\-abcdefghijklmnop',max_request_bytes:65536,request_timeout_ms:1000\\}\\}\\);"
+          ]
+        },
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/capability-confirmation-restart-http.test.ts",
+          "line_patterns": [
+            "internal_token:'synthetic\\-in\\-memory\\-internal\\-key',max_request_bytes:65536,request_timeout_ms:5000\\};"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "pem-private-key",
+      "reason": "PEM delimiter in a regular expression for a key generated inside this isolated test; no private key bytes.",
+      "scope": [
+        {
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-probe-safety.test.ts",
+          "line_patterns": [
+            "const\\ privateKey=pem\\.match\\(/\\-\\-\\-\\-\\-BEGIN\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-\\[\\\\s\\\\S\\]\\*\\?\\-\\-\\-\\-\\-END\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-/\\)!\\[0\\];"
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "phone",
+      "reason": "Fictional route-persistence fixture and its redaction assertion; no contact or address from a device or account.",
+      "scope": [
+        {
+          "file": "capability/packages/phone/tests/test_routes.py",
+          "line_patterns": [
+            "private\\ =\\ \\[\"收件人示例甲\",\\ \"测试市隐私路321号\",\\ \"13988887777\",\\ \"￥735\\.19\",\\ \"994273\",\\ \"聊天旧内容\\ SECRET\\-INCIDENTAL\"\\]",
+            "private\\ =\\ private\\ or\\ \\[\"fixture\\ recipient\",\\ \"fixture\\ address\",\\ \"13900000123\",\\ \"32\\.70元\",\\ \"887601\",",
+            "self\\.assertNotIn\\(\"13900000123\",\\ self\\.data\\.joinpath\\(\"routes\\.tmp\"\\)\\.read_text\\(\\)\\)"
+          ]
+        }
+      ]
     }
   ],
   "public_namespaces": [
@@ -3761,6 +3999,7 @@
   },
   "public_domains": [
     "agentbay.com",
+    "alitrip.com",
     "aliyun.com",
     "aliyuncs.com",
     "amap.com",
@@ -3770,9 +4009,12 @@
     "dashscope.aliyuncs.com",
     "debian.org",
     "deepseek.com",
+    "didichuxing.com",
     "example.com",
     "example.net",
     "example.org",
+    "feizhu.com",
+    "fliggy.com",
     "github.com",
     "githubassets.com",
     "githubusercontent.com",
@@ -3782,23 +4024,31 @@
     "json-schema.org",
     "k2-fsa.github.io",
     "livekit.io",
+    "lkcoffee.com",
     "localhost",
+    "mcd.cn",
     "mobilerun.dev",
+    "modelcontextprotocol.io",
     "modelscope.cn",
     "npmjs.com",
     "npmjs.org",
     "npmmirror.com",
     "openai.com",
+    "opencode.ai",
     "opensource.org",
     "pypi.org",
     "python.org",
     "pythonhosted.org",
+    "rhino3d.com",
     "schema.org",
     "siliconflow.cn",
     "socket.io",
     "swift.org",
+    "taobao.com",
     "taobao.org",
+    "tb.cn",
     "tsinghua.edu.cn",
+    "vidu.cn",
     "vidu.com",
     "w3.org"
   ]

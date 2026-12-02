@@ -4,16 +4,30 @@ import importlib
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from capability.packages.load import load_packages
 from capability.hosts.python import Host
 from capability.packages.phone.server.registration import select_transport
+from test_workshop_transport import bridge as workshop_tls
 
 ROOT = Path(__file__).parents[2]
 NAMES = ['mijia', 'phone', 'messaging', 'wechat-mac', 'ts-delivery', 'ts-erasure', 'ts-health',
          'ts-location', 'ts-memory', 'ts-model-settings', 'ts-personal', 'ts-personality', 'ts-schedule', 'desktop', 'owner-mac']
+
+
+def test_luckin_registers_the_operation_contract():
+    from capability.packages.luckin.server.server import register
+    tools = {}
+    register(SimpleNamespace(add=lambda name, call, schema, description: tools.update({name: (call, schema)})))
+    call, schema = tools['luckin_query']
+    assert schema['required'] == ['operation', 'arguments']
+    assert 'queryShopList' in schema['properties']['operation']['enum']
+    result = call('not-an-operation', {})
+    assert result['status']['state'] == 'failed'
+    assert result['status']['reason_code'] == 'LUCKIN_OPERATION_NOT_AVAILABLE'
 
 
 def test_package_boundary_converts_images_and_preserves_media_without_kernel_mutation():
@@ -62,7 +76,7 @@ def test_dynamic_package_cannot_select_the_native_messaging_alias_with_server_me
 
 def test_all_families_share_transports_without_rewriting_module_arguments(tmp_path):
     product = {'capability_packages': {'enabled': NAMES, 'gateway': NAMES}}
-    servers, skills, tools = load_packages(ROOT, product, tmp_path, environ={
+    servers, skills, tools = load_packages(ROOT, product, tmp_path, secrets_dir=tmp_path, environ={
         'PAIOS_INTEGRATION_PORT': '19661', 'PAIOS_MODEL_SETTINGS_SERVICE_URL': 'http://127.0.0.1:19661',
         'PAIOS_MODEL_SETTINGS_TOKEN_FILE': str(tmp_path / 'model-settings-service.key')})
     assert set(servers) == {'mijia', 'phone', 'yimi_shared', 'platform_ts', 'desktop', 'owner_mac'}
@@ -87,12 +101,78 @@ def test_all_families_share_transports_without_rewriting_module_arguments(tmp_pa
     assert phone['args'] == [str(ROOT / 'capability/packages/phone/server/main.py')]
 
 
-@pytest.mark.parametrize('family', NAMES[1:])
+@pytest.mark.parametrize(('family', 'secret'), [
+    ('amap', 'AMAP_WEB_SERVICE_KEY'), ('didi', 'DIDI_MCP_KEY'),
+    ('luckin', 'LUCKIN_MCP_TOKEN'), ('mcd', 'MCD_MCP_TOKEN')])
+def test_official_packages_mount_only_when_configured(tmp_path, family, secret):
+    product = {'capability_packages': {'enabled': [], 'gateway': []}}
+    declared = {'capability_packages': {'enabled': [family], 'gateway': [family]}}
+    path = tmp_path / secret
+    for contents in (None, '', '\n '):
+        if contents is not None:
+            path.write_text(contents)
+        for selection in (product, declared):
+            servers, skills, tools = load_packages(ROOT, selection, tmp_path, secrets_dir=tmp_path)
+            assert not servers and not skills and not tools
+    path.write_text('fixture')
+    servers, skills, tools = load_packages(ROOT, product, tmp_path, secrets_dir=tmp_path)
+    assert family in servers and skills and tools
+    assert servers[family]['env'][secret] == str(path)
+    disabled = {'capability_packages': {'enabled': [family], 'gateway': []}}
+    assert family not in load_packages(ROOT, disabled, tmp_path, secrets_dir=tmp_path)[0]
+    path.unlink()
+    product = {'capability_packages': {'enabled': [family], 'gateway': [family]}}
+    servers, skills, tools = load_packages(ROOT, product, tmp_path, staging=True, secrets_dir=tmp_path)
+    assert family in servers and skills and tools
+
+
+def test_bundled_workshop_package_receives_only_declared_credential_path(tmp_path):
+    import shutil
+    root = tmp_path / 'image'
+    shutil.copytree(ROOT / 'capability/contracts', root / 'capability/contracts')
+    package = root / 'capability/packages/example'
+    shutil.copytree(ROOT / 'capability/templates/yimi-capability-template', package)
+    manifest = json.loads((package / 'plugin.json').read_text())
+    manifest['extensions']['ai.yimi.capability']['secrets'] = [{'name': 'EXAMPLE_KEY'}]
+    manifest['extensions']['ai.yimi.capability']['runtime']['host'] = 'dedicated'
+    (package / 'plugin.json').write_text(json.dumps(manifest))
+    product = {'capability_packages': {'enabled': [], 'gateway': []}}
+    assert not load_packages(root, product, tmp_path, secrets_dir=tmp_path)[0]
+    (tmp_path / 'EXAMPLE_KEY').write_text('fixture')
+    servers, _, _ = load_packages(root, product, tmp_path, secrets_dir=tmp_path)
+    server = manifest['extensions']['ai.yimi.capability']['runtime']['server']
+    assert servers[server]['env']['EXAMPLE_KEY'] == str(tmp_path / 'EXAMPLE_KEY')
+
+
+def test_native_host_registers_the_configured_didi_package(tmp_path, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.mcp_tool_discovery import register_mcp_servers
+    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from tools.registry import registry
+    credential = tmp_path / 'DIDI_MCP_KEY'
+    credential.write_text('fixture')
+    product = {'capability_packages': {'enabled': ['didi'], 'gateway': ['didi']}}
+    servers, _, _ = load_packages(ROOT, product, tmp_path, secrets_dir=tmp_path)
+    token = set_hermes_home_override(tmp_path)
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    try:
+        name = 'mcp__didi__didi_query'
+        assert name in register_mcp_servers(servers)
+        result = json.loads(registry.get_entry(name).handler({'operation': 'prepare_ride', 'arguments': {}}))
+        assert result['structuredContent']['status']['reason_code'] == 'RIDE_INTEGRATION_PENDING'
+    finally:
+        shutdown_mcp_servers()
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize('family', NAMES)
 def test_per_family_gateway_rollback_removes_only_its_new_transport_and_skills(tmp_path, family):
     product = {'capability_packages': {'enabled': NAMES, 'gateway': [name for name in NAMES if name != family]}}
-    servers, skills, tools = load_packages(ROOT, product, tmp_path)
+    servers, skills, tools = load_packages(ROOT, product, tmp_path, secrets_dir=tmp_path)
     extension = json.loads((ROOT / 'capability/packages' / family / 'plugin.json').read_text())['extensions']['ai.yimi.capability']
     assert str(ROOT / 'capability/packages' / family / 'skills') not in skills
+    if family == 'mijia':
+        assert 'mijia' not in servers  # No direct physical-action transport without gateway registration.
     for tool in extension['tools']:
         assert 'mcp__' + extension['runtime']['server'] + '__' + tool not in tools
     if family == 'phone':
@@ -106,7 +186,7 @@ def test_shared_host_carries_each_members_declared_runtime_env_through_the_nativ
     import shutil
     from tools.mcp_tool_config import _build_safe_env
     product = {'capability_packages': {'enabled': ['messaging', 'wechat-mac'], 'gateway': ['messaging', 'wechat-mac']}}
-    servers, _, _ = load_packages(ROOT, product, tmp_path / 'home', environ={'PAIOS_INTEGRATION_PORT': '19661'})
+    servers, _, _ = load_packages(ROOT, product, tmp_path / 'home', secrets_dir=tmp_path, environ={'PAIOS_INTEGRATION_PORT': '19661'})
     env = servers['yimi_shared']['env']
     assert env['PAIOS_INTEGRATION_PORT'] == '19661'
     assert not {'PLUGIN_ROOT', 'PLUGIN_DATA'} & env.keys(), 'per-package paths must not leak into the shared process'
@@ -121,7 +201,7 @@ def test_shared_host_carries_each_members_declared_runtime_env_through_the_nativ
     definition['mcpServers']['messaging']['env'] = {'PAIOS_INTEGRATION_PORT': '1'}
     manifest.write_text(json.dumps(definition))
     with pytest.raises(ValueError, match='capability_server_conflict'):
-        load_packages(root, product, tmp_path / 'home', environ={'PAIOS_INTEGRATION_PORT': '19661'})
+        load_packages(root, product, tmp_path / 'home', secrets_dir=tmp_path, environ={'PAIOS_INTEGRATION_PORT': '19661'})
 
 
 def test_shared_host_keeps_declared_names_distinct_and_uses_the_same_receipt_contract(tmp_path):
@@ -130,14 +210,16 @@ def test_shared_host_keeps_declared_names_distinct_and_uses_the_same_receipt_con
         module = importlib.import_module('capability.packages.' + package + '.server.server')
         host.namespace = package + '__'
         module.register(host, directory=tmp_path / package, **kwargs)
-    assert len(host.tools) == 8
+    declared = {package + '__' + name for package in ('messaging', 'wechat-mac') for name in json.loads(
+        (ROOT / 'capability/packages' / package / 'plugin.json').read_text())['extensions']['ai.yimi.capability']['tools']}
+    assert set(host.tools) == declared
     assert {'messaging__send_message', 'wechat-mac__wechat_send_text', 'wechat-mac__wechat_release_attachment',
             'wechat-mac__wechat_release_settled_attachment'} <= host.tools.keys()
     for _, tool in host.tools.values():
-        assert tool.output_schema['$id'] == 'urn:yimi:capability:receipt:1'
+        assert tool.model_dump(by_alias=True)['outputSchema']['$id'] == 'urn:yimi:capability:receipt:1'
 
 
-def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_path, monkeypatch):
+def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_path, monkeypatch, workshop_tls):
     import importlib.util
     import yaml
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
@@ -147,18 +229,30 @@ def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_
     from tools.registry import registry
     token = set_hermes_home_override(tmp_path)
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    builder, _, service, _, _ = workshop_tls
+    builder_env = {'PAIOS_BUILDER_URL': service['builder_url'],
+                   'PAIOS_BUILDER_TOKEN_FILE': service['builder_token_file'],
+                   'PAIOS_BUILDER_CA_FILE': service['builder_ca_file']}
+    for key, value in builder_env.items():
+        monkeypatch.setenv(key, value)
     config = {'plugins': {'enabled': []}, 'skills': {'external_dirs': []}, 'mcp_servers': {'yimi_shared': {
-        'command': sys.executable, 'args': ['-B', '-m', 'capability.hosts.python', 'registry=capability.hosts.registry'],
-        'cwd': str(ROOT), 'env': {'HERMES_HOME': str(tmp_path), 'PYTHONPATH': str(ROOT) + ':' + os.environ['PAIOS_NATIVE_SOURCE_TEST_ROOT']},
+        'command': sys.executable, 'args': ['-B', '-m', 'capability.hosts.python', 'registry=integrations.hermes.personal_aios.package_host_registry'],
+        'cwd': str(ROOT), 'env': {'HERMES_HOME': str(tmp_path), 'PYTHONPATH': str(ROOT) + ':' + os.environ['PAIOS_NATIVE_SOURCE_TEST_ROOT'], **builder_env},
         'timeout': 15}}, 'personal_aios': {'capability_tools': []}}
     (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
     template = ROOT / 'capability/templates/yimi-capability-template'
     files = {str(path.relative_to(template)): path.read_text() for path in template.rglob('*') if path.is_file()}
     manifest = json.loads(files['plugin.json'])
-    def bridge(path, body):
-        assert path == '/capability-invoke'
-        return {'result': {'tools': [{'name': 'sample', 'inputSchema': {'type': 'object', 'properties': {}}}]}}
-    monkeypatch.setattr(live, 'request', bridge)
+    def invoke(body):
+        call = body['call']
+        if call['method'] == 'tools/list':
+            return {'result': {'tools': [{'name': 'sample', 'inputSchema': {'type': 'object', 'properties': {}}}]}}
+        assert body['files']['server/server.py'] == files['server/server.py']
+        spec = importlib.util.spec_from_file_location('sample_package', template / 'server/server.py')
+        server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server)
+        return {'result': server.call(call['params']['name'], call['params']['arguments'])}
+    monkeypatch.setattr(builder, 'invoke_capability', invoke)
     def version(number):
         return {'name': manifest['name'], 'version': '0.' + str(number) + '.0', 'digest': str(number) * 64,
                 'root': str(template), 'manifest': manifest}
@@ -172,6 +266,9 @@ def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_
         name = live.identity(stored, 'sample')
         assert registry.get_entry(name)
         old_handler = registry.get_entry(name).handler
+        response = json.loads(old_handler({}))
+        assert response['structuredContent']['status']['state'] == 'succeeded'
+        assert response['structuredContent']['values'][0]['value'] == 1
         assert _get_connected_server_for_call('yimi_shared') is host
         second = version(2)
         live.prepare({'principal_id': 'owner', 'version': second, 'files': files})
@@ -179,13 +276,16 @@ def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_
         assert _get_connected_server_for_call('yimi_shared') is host
         assert any(tool.meta.get('yimi.version') == second['digest'] for tool in host._tools)
         assert registry.get_entry(name) is None
+        current = live.identity(next(iter(live.read_installed().values())), 'sample')
+        current_handler = registry.get_entry(current).handler
         late = old_handler({})
         assert json.loads(late).get('error'), 'a call that passed preflight before the swap cannot execute the new version'
         from integrations.hermes.personal_aios.capability_runtime import execute
         with pytest.raises(ValueError, match='TOOL_NOT_ENABLED'):
             execute({'tool_name': name, 'package_digest': first['digest']})
         live.activate({'principal_id': 'owner', 'name': first['name'], 'expected': second['digest'], 'next': None})
-        assert registry.get_entry(name) is None
+        assert registry.get_entry(current) is None
+        assert json.loads(current_handler({})).get('error')
         assert _get_connected_server_for_call('yimi_shared') is host
     finally:
         shutdown_mcp_servers()

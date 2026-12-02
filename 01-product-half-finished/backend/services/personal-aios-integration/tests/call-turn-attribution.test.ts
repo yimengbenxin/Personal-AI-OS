@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { promises as fs } from 'node:fs';
@@ -11,7 +12,7 @@ import { RunAdmission, type AdmissionPolicy, type NativeRun } from './native-sou
 import { MemoryToolAuthority, type TrustedMemoryContext } from '../src/memory/tools.ts';
 import type { AssertionInput, L3Command } from '../src/memory/contracts.ts';
 import {DatabaseSync} from 'node:sqlite';
-import {sha256} from '../src/contracts.ts';
+import {digest,sha256} from '../src/contracts.ts';
 import {migrateLegacyOriginals,readTurnCorpus,readTurnAudio} from '../tools/turn-eval.ts';
 import {acquireProcessLock} from '../src/process-lock.ts';
 import {execFile} from 'node:child_process';
@@ -75,7 +76,7 @@ test('attributed turns never request a native memory writer', async t => {
   const guest=admission.findNativeBinding('owner','s3',observation.processed_event_id)!;
   assert.equal(guest.scope,'guest');assert.equal(guest.profile,'yimi-guest');
   assert.notEqual(guest.requested_session_id,'s3');
-  for (let i = 0; i < 400 && bodies.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  await waitForCondition(()=>bodies.length>=3);
   // Join owned admission work before the temporary storage root is removed.
   await admission.close();
   assert.deepEqual(Object.fromEntries(bodies.map(b => [b.session, b.memory_write])), {s1: false, s2: false, [guest.requested_session_id]: false});
@@ -84,7 +85,8 @@ test('attributed turns never request a native memory writer', async t => {
 test('L3 subject port: an owner call turn may name the principal as known_person; an unattributed observation may not', async t => {
   const {storage, archive, accept} = await setup(t);
   const commits: L3Command[] = [];
-  const l3 = {receipt: async () => undefined, commit: async (command: L3Command, trusted: {context_ref: string}) => {
+  const l3 = {receipt: async () => undefined, commit: async (command: L3Command, trusted: {context_ref: string;evidenceAvailable:(ref:L3Command['evidence_refs'][number])=>Promise<boolean>}) => {
+    if(!await trusted.evidenceAvailable(command.evidence_refs[0]!))throw Error('L3_EVIDENCE_UNAVAILABLE');
     commits.push(command);
     return {receipt_ref: `l3:owner:${command.command_id}`, command_id: command.command_id, payload_sha256: command.payload_sha256,
       status: 'committed', assertion_id: command.assertion.assertion_id, version: 1, previous_version: null,
@@ -93,9 +95,10 @@ test('L3 subject port: an owner call turn may name the principal as known_person
   const processed = new Map<string, ProcessedEvent>();
   const tools = new MemoryToolAuthority({l3: l3 as never, archive, storage,
     lookupProcessed: async (_principal, dId) => processed.get(dId)});
-  async function attempt(d: ProcessedEvent, id: string) {
+  async function attempt(d: ProcessedEvent, id: string, audio?:{raw_ref:string;archive_revision:string;start_ms:number;end_ms:number}) {
     processed.set(d.processed_event_id, d);
-    const ref = {event_id: d.event_id, processed_event_id: d.processed_event_id, raw_ref: d.raw_ref, archive_revision: d.archive_revision, time_range: d.time_range};
+    const ref = {event_id: d.event_id, processed_event_id: d.processed_event_id, raw_ref: audio?.raw_ref??d.raw_ref, archive_revision: audio?.archive_revision??d.archive_revision,
+      time_range:audio?{kind:'interval' as const,timebase_id:'utc_epoch_ms',start_ms:audio.start_ms,end_ms:audio.end_ms}:d.time_range};
     const assertion: AssertionInput = {assertion_id: id, kind: 'preference', subject_ref: {type: 'known_person', id: 'owner'},
       predicate: 'likes', value: 'less sugar milk tea', scope: {principal_id: 'owner', purpose: 'errands', situation: 'ordering', role: 'customer', evaluation_frame: 'preference'},
       evidence_refs: [ref], evidence_status: 'available', unknown_conditions: [], conflicts: [], status: 'candidate',
@@ -103,11 +106,21 @@ test('L3 subject port: an owner call turn may name the principal as known_person
     const context: TrustedMemoryContext = {principal_id: 'owner', run_id: `run-${id}`, session_id: 'call-session', tool_call_id: 'tc-1', d};
     return tools.commit(context, {command_id: `cmd-${id}`, operation: 'create', expected_version: 0, assertion, evidence_refs: [ref]});
   }
-  const receipt = await attempt(await accept(raw('voice-turn:m', 'app_event', turn), 'owner_call_turn'), 'tea-call') as unknown as {status: string; context_ref: string};
+  const call=await accept(raw('voice-turn:m', 'app_event', turn), 'owner_call_turn');
+  const receipt = await attempt(call, 'tea-call') as unknown as {status: string; context_ref: string};
   assert.equal(receipt.status, 'committed'); assert.match(receipt.context_ref, /^tool:/); assert.equal(commits.length, 1);
   await assert.rejects(attempt(await accept(raw('app-m', 'app_event', turn), 'observation'), 'tea-observed'), /MEM_SUBJECT_UNRESOLVED/);
   assert.equal(commits.length, 1);
   assert.equal(((await attempt(await accept(raw('typed-m', 'text', '记住我喜欢少糖'), 'explicit_text'), 'tea-typed')) as {status: string}).status, 'committed');
+  const start=Date.parse('2026-10-08T00:00:00.000Z'),end=start+100;
+  const original=await archive.archive({schema_version:EVENT_SCHEMA,event_id:'memory-call-audio',device_id:'phone',device_type:'phone',captured_at:new Date(start).toISOString(),
+    source:{channel:'formal'},media_type:'audio',mime:'audio/pcm',representation:'received_decoded_sample',payload:Buffer.alloc(3200),
+    time_range:{kind:'interval',timebase_id:'utc_epoch_ms',start_ms:start,end_ms:end}},{...device,submission:'observation'});
+  const audio={raw_ref:original.raw_ref,archive_revision:original.archive_revision,start_ms:start,end_ms:end};
+  await assert.rejects(attempt(call,'unlinked-audio',audio),/L3_EVIDENCE_UNAVAILABLE/);
+  await storage.publish('processed-event-sources',digest({principal_id:call.principal_id,processed_event_id:call.processed_event_id}),Buffer.from(JSON.stringify({...audio,call_turn:true})));
+  assert.equal(((await attempt(call,'linked-audio',audio)) as {status:string}).status,'committed');
+  await assert.rejects(attempt(call,'wrong-audio-range',{...audio,start_ms:start+1}),/L3_EVIDENCE_UNAVAILABLE/);
 });
 
 test('explicit legacy import resumes without a new call or enabled collection and retains unresolved originals',async t=>{

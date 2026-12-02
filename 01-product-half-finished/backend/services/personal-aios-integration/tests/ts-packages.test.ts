@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync, readdirSync} from 'node:fs';
@@ -37,7 +38,7 @@ const receiptValid = validator('receipt.v1.schema.json');
 
 test('one manifest entry per TS tool, excluding payment, with one shared HTTP host and no new effect parameter', () => {
   const names = [...catalog.values()].map(tool => tool.name);
-  assert.equal(names.length, 31); assert.equal(new Set(names).size, 31);
+  assert.equal(names.length, 32); assert.equal(new Set(names).size, 32);
   assert.deepEqual([...names].sort(), allSchemas().map(tool => tool.name).filter(name => !['paios_payment', 'paios_glasses_pay'].includes(name)).sort());
   assert.ok([...catalog.values()].every(tool => tool.server === 'platform_ts'));
   for (const schema of allSchemas()) assert.equal('effect' in schema.parameters.properties, false);
@@ -62,6 +63,7 @@ for (const name of packageNames) {
     const input = {name: sample.tool, args: sample.args, result: sample.raw, policy, now};
     const receipt = mapResult(input);
     assert.equal(receipt.status.state, sample.expected.state);
+    if (name === 'ts-model-settings' && sample.id === 'owner-model-change') assert.equal(receipt.effects[0]?.kind, 'self_change');
     assert.equal(receiptValid(receipt), true, ajv.errorsText(receiptValid.errors));
     assert.deepEqual(admitReceipt(receipt), receipt, 'package must already honor receipt invariants');
     assert.deepEqual(JSON.parse(receipt.content[0]!.text), sample.raw, 'business data must remain lossless');
@@ -143,12 +145,39 @@ test('wire context and arguments are validated before runtime; gateway context r
   const args = {action: 'list', _context: {run_id: 'forged'}};
   const denied = await host.callTool('paios_desktop_queue', args);
   assert.equal(denied.structuredContent.status.reason_code, 'TOOL_CONTEXT_REQUIRED'); assert.deepEqual(called, []);
-  const trusted = {run_id: 'bound', session_id: 'session', tool_call_id: 'call'};
+  const trusted = {run_id: 'bound', session_id: 'session', tool_call_id: 'call',
+    source_lineage: [{processed_event_id: 'original', raw_ref: 'l5:original'}]};
   const ok = await host.callTool('paios_desktop_queue', gatewayContextStub(trusted, args));
   assert.equal(ok.structuredContent.status.state, 'succeeded');
   assert.deepEqual(called, [{context: trusted, args: {action: 'list'}}]);
   const bad = await host.callTool('paios_desktop_queue', gatewayContextStub(trusted, {action: 'list', effect: 'observe'}));
   assert.equal(bad.structuredContent.status.reason_code, 'CAPABILITY_TOOL_ARGUMENT_INVALID'); assert.equal(called.length, 1);
+});
+
+test('memory calls report actionable argument errors before dispatch', async () => {
+  const sample = cases('ts-memory').find(row => row.tool === 'paios_l3_commit')!;
+  const query = cases('ts-memory').find(row => row.id === 'query-page')!;
+  const called: unknown[] = [];
+  const host = createTSMcpHost({toolSchemas: allSchemas, tool: async (name, call) => {
+    called.push(call); return name === query.tool ? query.raw : sample.raw;
+  }}, () => catalog, 262144);
+  const {expected_version, evidence_refs, ...observed} = sample.args;
+  const context = {run_id: 'run', session_id: 'session', tool_call_id: 'call'};
+  const assertion = structuredClone(observed.assertion) as {subject_ref: {id: string | null}};
+  assertion.subject_ref.id = null;
+  const invalid = await host.callTool(sample.tool, gatewayContextStub(context, {...observed, assertion, owner_requested: true, status: 'active'}));
+  assert.equal(invalid.structuredContent.status.reason_code, 'CAPABILITY_TOOL_ARGUMENT_INVALID');
+  assert.equal(invalid.structuredContent.next.retry, 'allowed');
+  const details = JSON.parse((invalid.content[0] as {text: string}).text).field_errors as {path: string; reason: string}[];
+  for (const path of ['status', 'expected_version', 'evidence_refs', 'assertion.subject_ref.id']) assert.ok(details.some(field => field.path === path), path);
+  assert.equal(called.length, 0);
+  const corrected = await host.callTool(sample.tool, gatewayContextStub(context, {...observed, expected_version, evidence_refs}));
+  assert.equal(corrected.structuredContent.status.state, 'succeeded');
+  assert.deepEqual(called, [{context, args: sample.args}]);
+  assert.equal(JSON.parse(corrected.structuredContent.content[0]!.text).receipt_ref, sample.raw.receipt_ref);
+  const queried = await host.callTool(query.tool, gatewayContextStub(context, query.args));
+  assert.deepEqual(called[1], {context, args: query.args});
+  assert.deepEqual(JSON.parse(queried.structuredContent.content[0]!.text), query.raw);
 });
 
 test('model usage keeps currency, token units, estimate provenance and unknown costs', async () => {
@@ -190,12 +219,12 @@ async function runtimeFixture(t: test.TestContext, scope = 'owner') {
     payload: Buffer.from(scope === 'owner' ? '读取我的记录' : JSON.stringify(app))}, source, 'session', scope === 'owner');
   await accepted.promise;
   // The source callback resolves before admission finishes recording its native binding.
-  for (let n = 0; !admission.find('run', 'session') && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 5));
+  await waitForCondition(()=>Boolean(admission.find('run', 'session')));
   assert.ok(admission.find('run', 'session'));
   return {runtime, admission, reservedInput};
 }
 
-for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 'cron']) test(`all 31 tools: actual runtime admission equivalence in ${scope}`, async t => {
+for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 'cron']) test(`all 32 tools: actual runtime admission equivalence in ${scope}`, async t => {
   const {runtime} = await runtimeFixture(t, scope);
   const host = createTSMcpHost({toolSchemas: allSchemas, tool: runtime.tool.bind(runtime)}, () => catalog, 262144);
   let count = 0;
@@ -213,7 +242,7 @@ for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 
       reason: receipt.status.reason_code ?? null});
     assert.equal(receiptValid(receipt), true, `${tool.name}: ${ajv.errorsText(receiptValid.errors)}`);
   }
-  assert.equal(count, 31);
+  assert.equal(count, 32);
   if (['guest', 'owner_uncertain', 'care'].includes(scope)) assert.ok(decisions.some(row =>
     (row as {legacy: string}).legacy === 'RUN_SCOPE_TOOL_DENIED'), 'the intended admission scope must reach its real gate');
   t.diagnostic(JSON.stringify({scope, decisions}));

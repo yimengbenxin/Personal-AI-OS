@@ -56,7 +56,13 @@ export function createPresentationValidators(compiler:PresentationCompiler):Pres
     for(const item of typed.elements)check(item.bbox[0]<item.bbox[2]&&item.bbox[1]<item.bbox[3]&&
       sha256(item.text)===item.text_sha256,'PRESENTATION_ELEMENT_INVALID');
     if(typed.image)check(typed.image.target_id===typed.target.target_id&&typed.image.target_device_id===typed.target.target_device_id&&
-      Date.parse(typed.image.expires_at)>Date.parse(typed.image.captured_at),'PRESENTATION_IMAGE_BINDING_INVALID');
+      Number.isFinite(Date.parse(typed.image.captured_at))&&Number.isFinite(Date.parse(typed.image.expires_at))&&
+      Date.parse(typed.image.expires_at)>Date.parse(typed.image.captured_at)&&
+      Date.parse(typed.image.expires_at)-Date.parse(typed.image.captured_at)<=60000,'PRESENTATION_IMAGE_BINDING_INVALID');
+    if(typed.image?.source){const source=typed.image.source;
+      check(source.slide_id===typed.slide_id&&source.slide_number===typed.slide_number&&source.deck_revision===typed.deck_revision&&
+        source.observed_at===typed.image.captured_at&&source.observed_at===typed.observed_at&&typed.cross_check!=='matched','PRESENTATION_EXPORT_BINDING_INVALID');
+    }
   }
   function validateMacEditResult(value:unknown):asserts value is MacEditResult {
     check(result(value),'PRESENTATION_RESULT_INVALID');const typed=value as MacEditResult;

@@ -72,6 +72,13 @@
       "base_url": "https://api.vidu.cn",
       "credential_ref": "vidu",
       "catalog_capability": "unavailable"
+    },
+    {
+      "id": "dashscope-paios",
+      "display_name": "百炼看图",
+      "wire_protocol": "chat_completions",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "credential_ref": "dashscope"
     }
   ],
   "roles": [
@@ -164,7 +171,15 @@
       "parameters": {
         "max_output_tokens": 8192
       },
-      "ordered_fallbacks": [],
+      "ordered_fallbacks": [
+        {
+          "provider_ref": "dashscope-paios",
+          "model_id": "qwen3-vl-plus",
+          "parameters": {
+            "max_output_tokens": 8192
+          }
+        }
+      ],
       "activation_boundary": "brain_idle"
     },
     {
@@ -368,12 +383,20 @@
     {
       "id": "auxiliary.vision",
       "profile": "workshop",
-      "provider_ref": "siliconflow-paios",
-      "model_id": "zai-org/GLM-5.3-Flash",
+      "provider_ref": "opencode-paios",
+      "model_id": "glm-5.3-flash",
       "parameters": {
         "max_output_tokens": 8192
       },
-      "ordered_fallbacks": [],
+      "ordered_fallbacks": [
+        {
+          "provider_ref": "dashscope-paios",
+          "model_id": "qwen3-vl-plus",
+          "parameters": {
+            "max_output_tokens": 8192
+          }
+        }
+      ],
       "activation_boundary": "build_idle"
     },
     {

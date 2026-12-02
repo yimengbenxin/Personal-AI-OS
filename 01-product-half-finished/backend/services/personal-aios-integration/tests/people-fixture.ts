@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -34,10 +35,7 @@ export async function peopleFixture(t:test.TestContext){
   const accepted=await runtime.submit({schema_version:'paios.event.v1',event_id:'fixture',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'http'},media_type:'text',mime:'text/plain;charset=utf-8',
     representation:'uploaded_original',payload:Buffer.from('已知人物和相机策略是什么？')},source,'session',true);
-  for(let index=0;index<200;index++){
-    if((await admission.getAsync('owner','session',accepted.processed_event.processed_event_id))?.run_id)break;
-    await new Promise(resolve=>setTimeout(resolve,5));
-  }
+  await waitForCondition(async()=>!!((await admission.getAsync('owner','session',accepted.processed_event.processed_event_id))?.run_id));
   const catalog=packageCatalog({enabled:['ts-personal'],gateway:['ts-personal']});
   const host=createTSMcpHost(runtime,()=>catalog,262144);
   let id=0;

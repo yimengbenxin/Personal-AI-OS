@@ -29,7 +29,7 @@ export async function sendFixture(t:test.TestContext){
     prepared:{target:recipient,legacy_recipients:['wechat:测试联系人','wechat:测试·联系人']}});
   async function decide(name:string,recipient?:string,approved=false,requested=true,toolCall='call'){
     const resolved=identity(name,recipient),bound={...context,tool_call_id:toolCall};
-    return effectConsent({...ports,storage:sendConsentStorage(storage,resolved)},bound,
+    return effectConsent({...ports,sendIdentity:resolved,storage:sendConsentStorage(storage,resolved)},bound,
       {kind:'send',recipient:resolved.recipient,task_type:resolved.task_type,requested},approved,false,'request',{
         confirmation_id:nativeApprovalId(d.principal_id,'run','request'),confirmed_by:d.principal_id,
         surface:{device_id:'fixture-phone',device_type:'phone'},confirmed_at:'2026-10-26T00:00:00.000Z'});

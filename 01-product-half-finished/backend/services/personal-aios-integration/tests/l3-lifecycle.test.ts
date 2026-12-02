@@ -1,10 +1,15 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {readFile,appendFile} from 'node:fs/promises';
+import {readFile,appendFile,mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {commandDigest,forgetDigest,type AssertionInput,type L3Command,type TrustedL3Context} from '../src/memory/contracts.ts';
+import {RawArchive} from '../src/archive.ts';
+import {PosixStorage} from '../src/storage.ts';
+import {webdav} from './stream-materialized-fixture.ts';
 const moduleUrl=process.env.L3_LIFECYCLE_MODULE??new URL('../src/memory/l3.ts',import.meta.url).href;
 const {L3Service}=await import(moduleUrl);
 const require=createRequire(new URL('../../platform-data/package.json',import.meta.url));
@@ -125,17 +130,123 @@ test('strict forget erases historical derived payloads and preserves replay rece
  assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM paios_l3_forgotten')).rows[0].n,3);
 });
 
+test('forget preserves facts supported by independent evidence and removes only the forgotten support',{skip:!database},async t=>{
+ const f=await fixture(t),other={...evidence,event_id:'independent-e',processed_event_id:'independent-d',raw_ref:'l5:'+'3'.repeat(64)};
+ const root=assertion('root'),dependency={assertion_id:'root',version:1,dependency_kind:'basis'};
+ const both={...assertion('both'),evidence_refs:[evidence,other],depends_on:[dependency],
+  typed_scores:{interpretation_support:{value_or_interval:0.4,scale:[0,1] as [number,number],basis_refs:[evidence.raw_ref,other.raw_ref]}}};
+ const only={...assertion('only'),depends_on:[dependency]};
+ const leaf={...assertion('leaf-independent'),evidence_refs:[other],typed_scores:{},
+  depends_on:[{assertion_id:'only',version:1,dependency_kind:'basis'}]};
+ for(const a of [root,both,only,leaf])await f.service.commit(command('create-'+a.assertion_id,a),trusted);
+ const request={command_id:'forget-root',principal_id:'owner',assertion_id:'root',expected_version:1,
+  scope:'l3_live_payloads_all_versions' as const,retention:'audit_metadata' as const};
+ const context={...trusted,source:'explicit_user_request' as const,consent_ref:'consent'};
+ const receipt=await f.service.forget({...request,payload_sha256:forgetDigest(request)},context);
+ assert.equal((await f.service.inspect(trusted,'root')).status,'erased');
+ assert.equal((await f.service.inspect(trusted,'only')).status,'erased');
+ for(const id of ['both','leaf-independent']){
+  const fact=(await new L3Service(f.pool).query(trusted,id)).assertions[0];
+  assert.equal(fact?.value,'buyer');assert.deepEqual(fact.evidence_refs,[other]);
+  assert.deepEqual(fact.depends_on,[]);
+ }
+ assert(!receipt.invalidated.includes('both'));assert(!receipt.invalidated.includes('leaf-independent'));
+ assert.deepEqual((await f.service.query(trusted,'both')).assertions[0]!.typed_scores.interpretation_support?.basis_refs,[other.raw_ref]);
+ assert.deepEqual(await f.service.forget({...request,payload_sha256:forgetDigest(request)},context),receipt);
+ const survivor=(await f.service.query(trusted,'both')).assertions[0]!;
+ const next={...request,command_id:'forget-both',assertion_id:'both',expected_version:survivor.version};
+ await f.service.forget({...next,payload_sha256:forgetDigest(next)},context);
+ assert.equal((await f.service.inspect(trusted,'both')).status,'erased');
+});
+
+test('forgetting one evidence source preserves the selected fact and independent direct users',{skip:!database},async t=>{
+ const f=await fixture(t),other={...evidence,event_id:'other-e',processed_event_id:'other-d',segment_id:'independent'};
+ const both={...assertion('both'),evidence_refs:[evidence,other]};
+ const direct={...assertion('direct'),evidence_refs:[evidence,other],typed_scores:{}};
+ const dependent={...assertion('a-dependent'),evidence_refs:[evidence,other],typed_scores:{},
+  depends_on:[{assertion_id:'both',version:1,dependency_kind:'basis'}]};
+ const leaf={...assertion('0-leaf'),evidence_refs:[evidence,other],typed_scores:{},
+  depends_on:[{assertion_id:'a-dependent',version:1,dependency_kind:'basis'}]};
+ const only=assertion('only');
+ for(const a of [both,direct,dependent,leaf,only])await f.service.commit(command('create-'+a.assertion_id,a),trusted);
+ const request={command_id:'forget-one-source',principal_id:'owner',assertion_id:'both',expected_version:1,evidence_ref:evidence,
+  scope:'l3_live_payloads_all_versions' as const,retention:'audit_metadata' as const};
+ const context={...trusted,source:'explicit_user_request' as const,consent_ref:'consent'};
+ const receipt=await f.service.forget({...request,payload_sha256:forgetDigest(request)},context);
+ for(const id of ['both','direct'])assert.deepEqual((await f.service.query(trusted,id)).assertions[0]?.evidence_refs,[other]);
+ assert.deepEqual((await f.service.query(trusted,'both')).assertions[0]?.typed_scores,both.typed_scores);
+ assert.equal((await f.service.inspect(trusted,'only')).status,'erased');
+ assert.deepEqual(await new L3Service(f.pool).forget({...request,payload_sha256:forgetDigest(request)},context),receipt);
+ const child=(await f.service.query(trusted,'a-dependent')).assertions[0]!;
+ assert.equal((await f.service.query(trusted,'0-leaf')).assertions[0]!.depends_on[0]!.version,child.version);
+ const followup={command_id:'correct-dependent',operation:'correct' as const,expected_version:child.version,
+  assertion:{...dependent,evidence_refs:[other],depends_on:child.depends_on},evidence_refs:[other]};
+ const updated=await f.service.commit({...followup,payload_sha256:commandDigest(followup)},trusted);
+ assert(updated.invalidated.includes('0-leaf'));
+});
+
+test('scoped L3 forgetting and cold-original deletion keep independent evidence',{skip:!database},async t=>{
+ const f=await fixture(t),root=await mkdtemp(join(tmpdir(),'l3-forget-cold-')),remote=await webdav(t,root);
+ const storage=new PosixStorage(join(root,'hot'),{cold:remote.config}),archive=new RawArchive(storage,65536);
+ t.after(async()=>{await archive.close();await storage.close();await rm(root,{recursive:true,force:true});});
+ const owner={principal_id:'owner',device_id:'mac',device_type:'mac' as const,channel:'text',consent_ref:'consent',submission:'explicit_text' as const};
+ const input={schema_version:'paios.event.v1' as const,device_id:'mac',device_type:'mac' as const,captured_at:new Date().toISOString(),
+  source:{channel:'text'},media_type:'text' as const,mime:'text/plain',representation:'uploaded_original' as const};
+ const first=await archive.archive({...input,event_id:'forgotten-source',payload:Buffer.from('forgotten evidence')},owner);
+ const second=await archive.archive({...input,event_id:'independent-source',payload:Buffer.from('independent evidence')},owner);
+ const refs=[first,second].map(x=>({event_id:x.event_id,processed_event_id:'d-'+x.event_id,raw_ref:x.raw_ref,archive_revision:x.archive_revision}));
+ await archive.moveCold(2,Date.now()+49*3600000);
+ await archive.moveCold(2,Date.now()+49*3600000);
+ await assert.rejects(storage.readHot('objects',first.payload_sha256),{code:'ENOENT'});
+ await assert.rejects(storage.readHot('objects',second.payload_sha256),{code:'ENOENT'});
+ const base={...assertion('cold-root'),evidence_refs:[refs[0]!],typed_scores:{}};
+ const dependent={...assertion('cold-dependent'),evidence_refs:refs,typed_scores:{},
+  depends_on:[{assertion_id:'cold-root',version:1,dependency_kind:'basis'}]};
+ const only={...assertion('cold-only'),evidence_refs:[refs[0]!],typed_scores:{},
+  depends_on:[{assertion_id:'cold-root',version:1,dependency_kind:'basis'}]};
+ for(const a of [base,dependent,only])await f.service.commit(command('create-'+a.assertion_id,a),trusted);
+ const request={command_id:'forget-cold-root',principal_id:'owner',assertion_id:'cold-root',expected_version:1,evidence_ref:refs[0]!,
+  scope:'l3_live_payloads_all_versions' as const,retention:'audit_metadata' as const};
+ const receipt=await f.service.forget({...request,payload_sha256:forgetDigest(request)},
+  {...trusted,source:'explicit_user_request',consent_ref:'consent'});
+ assert.equal(receipt.residual.l5,'not_run');
+ await archive.delete(first.raw_ref,'owner');
+ await assert.rejects(archive.read(first.raw_ref,'owner',first.archive_revision),/RAW_DELETED/);
+ assert.deepEqual(Buffer.from(await archive.read(second.raw_ref,'owner',second.archive_revision)),Buffer.from('independent evidence'));
+ assert.equal((await f.service.inspect(trusted,'cold-only')).status,'erased');
+ assert.deepEqual((await f.service.query(trusted,'cold-dependent')).assertions[0]?.evidence_refs,[refs[1]]);
+});
+
+test('forgetting one source does not revive a fact invalidated by another source',{skip:!database},async t=>{
+ const f=await fixture(t),other={...evidence,event_id:'other-e',processed_event_id:'other-d',raw_ref:'l5:'+'3'.repeat(64)};
+ const root=assertion('root'),second={...assertion('second'),evidence_refs:[other],typed_scores:{}};
+ const dependent={...assertion('dependent'),evidence_refs:[evidence,other],typed_scores:{},depends_on:[
+  {assertion_id:'root',version:1,dependency_kind:'basis'},{assertion_id:'second',version:1,dependency_kind:'basis'}]};
+ for(const a of [root,second,dependent])await f.service.commit(command('create-'+a.assertion_id,a),trusted);
+ await f.service.commit(command('change-second',{...second,value:'seller'},1,'correct'),trusted);
+ const request={command_id:'forget-root',principal_id:'owner',assertion_id:'root',expected_version:1,
+  scope:'l3_live_payloads_all_versions' as const,retention:'audit_metadata' as const};
+ await f.service.forget({...request,payload_sha256:forgetDigest(request)},
+  {...trusted,source:'explicit_user_request',consent_ref:'consent'});
+ assert.equal((await f.service.inspect(trusted,'dependent')).status,'invalidated');
+ assert.deepEqual((await f.service.query(trusted,'dependent')).assertions,[]);
+});
+
 test('forget receipt failure rolls back all derived erasures and tombstones',{skip:!database},async t=>{
  const f=await fixture(t);await chain(f);
+ const other={...evidence,event_id:'other-e',processed_event_id:'other-d',raw_ref:'l5:'+'3'.repeat(64)};
+ await f.service.commit(command('independent',{...assertion('independent'),evidence_refs:[evidence,other],
+  depends_on:[{assertion_id:'root',version:1,dependency_kind:'basis'}]}),trusted);
  await f.pool.query("CREATE FUNCTION fail_forget() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.command_id='forget-fault' THEN RAISE EXCEPTION 'forget receipt failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_forget BEFORE INSERT ON paios_l3_receipts FOR EACH ROW EXECUTE FUNCTION fail_forget()");
  const request={command_id:'forget-fault',principal_id:'owner',assertion_id:'root',expected_version:1,
   scope:'l3_live_payloads_all_versions' as const,retention:'audit_metadata' as const};
  await assert.rejects(f.service.forget({...request,payload_sha256:forgetDigest(request)},
   {...trusted,source:'explicit_user_request',consent_ref:'consent'}),/forget receipt failure/);
- assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM paios_l3_payloads')).rows[0].n,3);
+ assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM paios_l3_payloads')).rows[0].n,4);
  assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM paios_l3_forgotten')).rows[0].n,0);
  assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM paios_l3_invalidations')).rows[0].n,0);
- assert.equal((await f.service.query(trusted)).assertions.length,3);
+ assert.equal((await f.service.query(trusted)).assertions.length,4);
+ assert.deepEqual((await f.service.query(trusted,'independent')).assertions[0]?.evidence_refs,[evidence,other]);
 });
 
 test('new-command evidence is validated after acquiring the transaction lifecycle lock',async()=>{

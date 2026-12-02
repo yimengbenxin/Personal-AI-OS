@@ -38,7 +38,7 @@ class AppLaunch(unittest.IsolatedAsyncioTestCase):
         driver.start_app.side_effect = start
         with patch.object(server, '_errand', lease), patch.object(server, '_shell', shell), \
              patch.object(server, '_driver', AsyncMock(return_value=driver)), \
-             patch.object(server, '_agent', agent), patch.object(server, 'PHONE_PROVIDER', 'mac-android'), \
+             patch.object(server, '_agent', agent), patch.object(server, 'PHONE_PROVIDER', 'mac-resident'), \
              patch.object(server, '_observation', return_value=b'<hierarchy/>'), \
              patch.object(server.asyncio, 'sleep', AsyncMock()):
             result = await server._errand_task('只读查询', 10, None, None, None, '千问', 'thorough')

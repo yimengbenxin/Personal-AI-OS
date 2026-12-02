@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 // Real sherpa-onnx models on macOS-synthesized voices through the interval_v2 ambient lane, for the two rules that close the
 // lane's identity gaps: (1) "依米" said alone and a short request ("关灯", too short to identify alone) are identified together
 // as one turn and verify the owner; the owner's wake word followed by someone else's short request never does. (2) 依米's
@@ -49,7 +50,7 @@ test('real models: a short owner request after a split "依米" verifies as one 
   for(const [n,text] of ['好的，已经帮你把客厅的灯关掉了。','明天北京晴，最高气温二十三度，适合出门。'].entries()){
     const pcm=await say(ASSISTANT,text,24000),reply=learner.utterance('system_tts',24000);
     reply.push(new Int16Array(pcm.buffer.slice(pcm.byteOffset,pcm.byteOffset+pcm.length)));reply.end();
-    for(let i=0;i<500&&((await registry.assistantVoices())[0]?.count??0)<=n;i++)await new Promise(resolve=>setTimeout(resolve,10));
+    await waitForCondition(async()=>!(((await registry.assistantVoices())[0]?.count??0)<=n));
   }
   assert.deepEqual((await registry.assistantVoices()).map(v=>[v.voice,v.count]),[['system_tts',2]]);
   await learner.close();

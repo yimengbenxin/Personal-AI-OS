@@ -1,7 +1,25 @@
+import Combine
 import Foundation
 import XCTest
 
 final class DesktopVoiceStatusTests: XCTestCase {
+    @MainActor
+    func testRepeatedSessionRevisionDoesNotRefreshTheUI() async throws {
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(),
+            storeURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        var changes = 0
+        let observation = model.objectWillChange.sink { changes += 1 }
+        var snapshot = AssistantSessionSnapshot(state: .active(encryptionActive: true), revision: 1,
+            isRestoringPendingStop: false, hasPendingStop: false, pendingStopRecoveryFailed: false)
+        await model.accept(snapshot)
+        let afterFirst = changes
+        snapshot.revision += 1; await model.accept(snapshot)
+        XCTAssertEqual(changes, afterFirst, "A revision alone must not redraw the UI")
+        snapshot.revision += 1; snapshot.media.wakeArmed = true; await model.accept(snapshot)
+        XCTAssertGreaterThan(changes, afterFirst, "A changed media status must redraw the UI")
+        withExtendedLifetime(observation) {}
+    }
+
     @MainActor
     func testMenuUsesAuthoritativeWakeCallAndPlaybackTransitions() async throws {
         let model = try DesktopAppModel(desktop: FakeDesktopControl(),

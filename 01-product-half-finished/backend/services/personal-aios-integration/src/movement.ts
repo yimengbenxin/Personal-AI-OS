@@ -30,7 +30,7 @@ export type RideState={ride_id:string;state:'started'|'ended';at:string;started_
 export type MoveInput=({operation:'ride_state'}&RideState)|({operation:'move_frame'}&MoveFrame)|
   {operation:'nav_state';nav_id:string;state:'arrived'|'cancelled'|'off_route';at:string;position?:{lat:number;lng:number}}|
   {operation:'ride_control';action:'start'|'stop'}|{operation:'nav_control';action:'stop'|'switch'};
-type Moving={ride?:Pick<RideState,'ride_id'|'state'>&Partial<RideState>;ride_mode?:boolean;reported?:string;nav?:NavPlan&{nav_id:string;revision:number;selected?:0|1;prompts:Set<string>;off_route_at?:string;progress?:NavProgress;location_at?:string;off_fixes?:number};
+type Moving={ride?:Pick<RideState,'ride_id'|'state'>&Partial<RideState>;ride_mode?:boolean;ride_request?:{requested_by:'glasses'|'voice'};reported?:string;nav?:NavPlan&{nav_id:string;revision:number;selected?:0|1;prompts:Set<string>;off_route_at?:string;progress?:NavProgress;location_at?:string;off_fixes?:number};
   fix?:CaptureLocation;control?:{operation:'ride_control'|'nav_control';run:()=>Promise<unknown>;settled:Promise<void>;expires_at:number;pending:boolean};frame?:MoveFrame&{hr_alert:boolean};hud_at?:number;alert_at?:number;nav_request?:{nav_id:string;current?:()=>boolean;off_route_revision?:number}};
 
 /** The phone owns measurements; this owner holds only the current sessions, one frame and prompt crossings. */
@@ -55,17 +55,19 @@ export class Movement {
       ...(frame?{at:frame.at,...(ride?.state==='started'&&frame.ride?{metrics:structuredClone(frame.ride)}:{}),...(nav&&frame.nav?{progress:structuredClone(frame.nav)}:{})}:{})};
   }
   async controlRide(principal:string,action:'start'|'stop',requested_by:'glasses'|'voice',active?:()=>boolean) {
-    const state=this.current(principal);state.ride_mode=action==='start';
+    const state=this.current(principal);state.ride_mode=action==='start';delete state.ride_request;
     let phone_status='requested';
     try {await this.requestControl(principal,async current=>{
       check(active?.()!==false,'TERMINAL_TOOL_TIMEOUT',504);
       await this.ports.send(principal,'phone',{operation:'ride_control',action,requested_by},()=>active?.()!==false&&current());
+      // A connected phone may still not act (backgrounded); its ride_state is the only confirmation, so the start is kept for replay.
+      if(action==='start'&&current())state.ride_request={requested_by};
       return {status:'requested',action};
     },true,'ride_control');}
     catch(error){if(!(error instanceof ContractError&&error.code==='PHONE_NOT_CONNECTED'))throw error;
       phone_status=error.code;}
     const displayed=await this.showMovement(principal);
-    return {status:phone_status==='requested'?'requested':displayed===false?'pending':action==='start'?'glasses_started':'glasses_stopped',action,phone_status,phone_recording:'unconfirmed',glasses_status:displayed===false?'not_connected':'shown'};
+    return {status:phone_status==='requested'?'requested':displayed===false?'pending':action==='start'?'glasses_started':'glasses_stopped',action,phone_status,phone_recording:'unconfirmed',glasses_status:displayed===false?'not_connected':'sent'};
   }
   private showMovement(principal:string,fix?:CaptureLocation) {
     const state=this.current(principal),nav=state.nav_request?state.nav:undefined,progress=nav?.progress;
@@ -116,7 +118,11 @@ export class Movement {
   }
   async phoneConnected(principal:string):Promise<void> {
     const state=this.current(principal),request=state.control;
-    if(!request){const nav=state.nav;if(nav&&state.nav_request)await this.ports.send(principal,'phone',this.routeBody(nav),()=>state.nav===nav&&!!state.nav_request);return;}
+    if(!request){
+      const ride=state.ride_request;
+      if(ride&&state.ride?.state!=='started')await this.ports.send(principal,'phone',{operation:'ride_control',action:'start',...ride},()=>state.ride_request===ride);
+      const nav=state.nav;if(nav&&state.nav_request)await this.ports.send(principal,'phone',this.routeBody(nav),()=>state.nav===nav&&!!state.nav_request);return;
+    }
     await request.settled;
     if(state.control!==request)return this.phoneConnected(principal);
     if(!request.pending)return;
@@ -147,7 +153,7 @@ export class Movement {
     const latest=!(previous?.state==='started'&&previous.ride_id!==ride.ride_id&&ride.state==='ended')&&
       !(previous?.ride_id===ride.ride_id&&previous.state==='ended'&&ride.state==='started')&&
       (!knownAt||Date.parse(ride.at)>=Date.parse(knownAt)||previous?.ride_id===ride.ride_id&&(ride.state==='ended'||previous.at===undefined));
-    if(latest){if(previous?.ride_id!==ride.ride_id){delete state.alert_at;delete state.frame;}state.ride=structuredClone(ride);delete state.reported;}
+    if(latest){if(previous?.ride_id!==ride.ride_id){delete state.alert_at;delete state.frame;}state.ride=structuredClone(ride);delete state.reported;if(ride.state==='started')delete state.ride_request;}
     if(latest)state.ride_mode=ride.state==='started';
     const stored=state.ride;
     const report=this.ports.event(principal,`ride:${ride.ride_id}:${ride.state}`,ride.at,{kind:ride.state==='started'?'ride_start':'ride_end',...ride},onDurable);
@@ -164,7 +170,7 @@ export class Movement {
       if(state.ride?.ride_id===frame.ride_id&&state.ride?.state==='ended')return;
       if(state.ride?.ride_id!==frame.ride_id){
         if(state.ride?.at&&Date.parse(frame.at)<Date.parse(state.ride.at))return;
-        state.ride={ride_id:frame.ride_id!,state:'started'};delete state.alert_at;delete state.reported;
+        state.ride={ride_id:frame.ride_id!,state:'started'};delete state.alert_at;delete state.reported;delete state.ride_request;
       }
     }
     const staleNav=frame.nav&&(state.nav&&state.nav.nav_id===frame.nav_id&&(frame.nav.revision<state.nav.revision||frame.nav.revision===state.nav.revision&&state.nav_request?.off_route_revision===state.nav.revision)||

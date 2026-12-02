@@ -7,7 +7,7 @@ final class AndroidRedroidTests: XCTestCase {
     private var root: URL!
     private var device: AndroidVirtualDevice!
     override func setUpWithError() throws {
-        root = URL(fileURLWithPath: "/tmp/yimi-" + UUID().uuidString.prefix(8))
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("yimi-" + UUID().uuidString.prefix(8))
         device = AndroidVirtualDevice(root: root.appendingPathComponent("手机 with spaces"))
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
@@ -116,6 +116,14 @@ final class AndroidRedroidTests: XCTestCase {
         XCTAssertTrue(processes.launched.allSatisfy { !$0.1.isRunning })
         let pending = await host.needsShutdown(); XCTAssertFalse(pending)
     }
+    func testSlowNetworkPreparationCanFinishWithinStartup() async throws {
+        try installed()
+        let processes = FakeAndroidProcesses(); processes.slowNetworkPreparation = true
+        let host = AndroidRedroidHost(device: device, enabled: true, processes: processes)
+        try await host.start()
+        let running = await host.status(); XCTAssertEqual(running.state, .running)
+        try await host.stop()
+    }
     func testSystemdFailureNamesStepAndStopsVM() async throws {
         try installed()
         for enabling in [false, true] {
@@ -158,6 +166,60 @@ final class AndroidRedroidTests: XCTestCase {
         XCTAssertEqual(viewer.environment["ADB_SERVER_SOCKET"], "tcp:127.0.0.1:5039")
         XCTAssertEqual(processes.commands.filter { $0.arguments.first == "start" }.count, 1)
         try await host.stop()
+    }
+    func testRemoteReleasePreservesViewerAndStopsAfterItCloses() async throws {
+        try installed()
+        let stopped = expectation(description: "idle phone stopped"), processes = FakeAndroidProcesses()
+        processes.beforeOutput = { command in
+            if command.arguments == ["stop", "r"] { stopped.fulfill() }
+        }
+        let host = AndroidRedroidHost(device: device, enabled: true, processes: processes, installViewer: {})
+        _ = try await host.acquireRemote()
+        try await host.showPhone()
+        let viewer = try XCTUnwrap(processes.launched.first { $0.0.executable.lastPathComponent == "scrcpy" }?.1)
+        try await host.releaseRemote()
+        XCTAssertTrue(viewer.isRunning)
+        let running = await host.status(); XCTAssertEqual(running.state, .running)
+        viewer.terminate()
+        await fulfillment(of: [stopped], timeout: 3)
+        try await host.stop()
+        let status = await host.status(); XCTAssertEqual(status.state, .stopped)
+    }
+    func testRemoteLeaseStopsAfterReleaseAndOnlyIdlesAfterLoss() async throws {
+        try installed()
+        for mode in ["release", "lost byte", "lost eof"] {
+            let handled = expectation(description: "lease ended"), stopped = expectation(description: "vm stopped"), processes = FakeAndroidProcesses()
+            processes.beforeOutput = { if $0.arguments == ["stop", "r"] { stopped.fulfill() } }
+            let host = AndroidRedroidHost(device: device, enabled: true, processes: processes, idle: .seconds(1))
+            let server = try AndroidControlSocket(directory: root) { action in
+                if action == "acquire" { _ = try await host.acquireRemote() }
+                else if action == "stop" { try await host.releaseRemote(); handled.fulfill() }
+                else { await host.loseRemote(); handled.fulfill() }
+                return try JSONEncoder().encode(await host.status())
+            }
+            let directory = root!
+            _ = try? await Task.detached {
+                try AndroidControlSocket.request("acquire", directory: directory) { _ in
+                    if mode == "lost eof" { throw POSIXError(.ECONNRESET) }
+                    return mode == "release"
+                }
+            }.value
+            await fulfillment(of: [handled], timeout: 3)
+            XCTAssertEqual(processes.commands.contains { $0.arguments == ["stop", "r"] }, mode == "release")
+            await fulfillment(of: [stopped], timeout: 3)
+            let after = await host.status(); XCTAssertEqual(after.state, .stopped)
+            withExtendedLifetime(server) {}
+        }
+    }
+    func testReacquiringAfterLossCancelsTheIdleStop() async throws {
+        try installed()
+        let host = AndroidRedroidHost(device: device, enabled: true, processes: FakeAndroidProcesses(), idle: .milliseconds(300))
+        _ = try await host.acquireRemote()
+        await host.loseRemote()
+        _ = try await host.acquireRemote()
+        try await Task.sleep(for: .milliseconds(800))
+        let status = await host.status(); XCTAssertEqual(status.state, .running)
+        try await host.releaseRemote()
     }
     func testShutdownCancelsFirstEnableAndCleansItsWork() async throws {
         let began = expectation(description: "installation started"), processes = FakeAndroidProcesses()
@@ -332,10 +394,13 @@ final class AndroidRedroidTests: XCTestCase {
         }
     }
     func testControlSocketUsesLiveStateAndExclusiveOwnership() async throws {
-        let host = AndroidRedroidHost(device: device, processes: FakeAndroidProcesses())
+        let processes = FakeAndroidProcesses()
+        let host = AndroidRedroidHost(device: device, enabled: true, processes: processes)
         let server = try AndroidControlSocket(directory: root) { action in
             let value: AndroidHostStatus
-            if action == "start" { value = try await host.requestStart() } else { value = await host.status() }
+            if action == "start" { value = try await host.requestStart() }
+            else if action == "stop" { try await host.stop(); value = await host.status() }
+            else { value = await host.status() }
             return try JSONEncoder().encode(value)
         }
         defer { withExtendedLifetime(server) {} }
@@ -344,6 +409,12 @@ final class AndroidRedroidTests: XCTestCase {
         let response = try await Task.detached { try AndroidControlSocket.request("status", directory: root) }.value
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: response) as? [String: Any])
         XCTAssertEqual(json["state"] as? String, "not_installed")
+        try installed()
+        _ = try await Task.detached { try AndroidControlSocket.request("start", directory: root) }.value
+        try await host.start()
+        let stopped = try await Task.detached { try AndroidControlSocket.request("stop", directory: root) }.value
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: stopped) as? [String: Any])?["state"] as? String, "stopped")
+        XCTAssertTrue(processes.commands.contains { $0.arguments == ["stop", "r"] })
     }
     func testParentExitReapsGuardedProcess() async throws {
         guard let guardian = ProcessInfo.processInfo.environment["YIMI_ANDROID_GUARD"] else { throw XCTSkip("Built app guardian not configured") }
@@ -528,7 +599,7 @@ private final class FakeAndroidProcesses: AndroidProcessRunning, @unchecked Send
     private var children: [(AndroidCommand, FakeAndroidChild)] = []
     private var outputs: [AndroidCommand] = []
     var vm = "Stopped", bootCompleted = "1", serverListening = true
-    var rejectUnits = false, adbResponding = true, installedApps = ""
+    var rejectUnits = false, adbResponding = true, installedApps = "", slowNetworkPreparation = false
     var guardians = 0, appsProvisioned = 0
     var archiveRunner: AndroidProcesses?
     var rejectState = false
@@ -547,6 +618,11 @@ private final class FakeAndroidProcesses: AndroidProcessRunning, @unchecked Send
         await beforeOutput?(command)
         if command.executable.path == "/usr/bin/tar", let archiveRunner { return try await archiveRunner.output(command, timeout: timeout) }
         if command.executable.lastPathComponent == "limactl" {
+            if slowNetworkPreparation && (command.arguments.contains("modprobe") || command.arguments.last == AndroidGuestNetwork.udpRules) {
+                let delay = Duration.seconds(16)
+                try await Task.sleep(for: min(timeout, delay))
+                if timeout < delay { throw AndroidHostError.command("limactl", -15, "") }
+            }
             if command.arguments.first == "list" {
                 if rejectState { throw AndroidHostError.command("limactl", 1, "state fixture failure") }
                 return vm + "\n"

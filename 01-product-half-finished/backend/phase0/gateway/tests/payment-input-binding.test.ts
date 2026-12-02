@@ -22,7 +22,7 @@ test('F1 I5 I15: formal unlock request retains its pre-authorization wear genera
     const body=JSON.parse(Buffer.from(data).toString());packets.push(body);
     if(body.control_id==='pre-lock')refused.resolve();
   };
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal'}]]),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2}}]]),
     on:(event:string,fn:(...args:readonly unknown[])=>void)=>listeners.set(event,fn),off:(event:string)=>listeners.delete(event),
     localParticipant:{publishData:capture,sendText:capture}};
   const ingress=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as never,runtime:runtime as never,

@@ -1,7 +1,7 @@
 import {check} from './contracts.ts';
 import type {ModelSettingsAuthority} from './model-settings.ts';
-import {createQwenVoiceResources,type CallTurnResources,type DashScopeDialect,type QwenVoiceConfiguration} from './voice/qwen-resources.mjs';
-import {callThinkingSoundFits,type CallTurnConfiguration} from './voice/turn-model.mjs';
+import type {TtsSelection} from './tts.ts';
+import {createQwenVoiceResources,type DashScopeDialect,type QwenVoiceConfiguration} from './voice/qwen-resources.mjs';
 
 type VoiceRole='call.qwen'|'voice.frontend'|'reply.tts';
 /** Routes and credentials come from the same effective owner revision. No deployment route argument. */
@@ -15,8 +15,8 @@ export function resolveDashScopeVoice(authority:ModelSettingsAuthority,role:Voic
     handle:resolved.credential_handle!});
   return {revision,model:resolved.model_id!,voice:resolved.parameters.voice!,endpoint:provider.base_url,apiKey,
     region:provider.region as QwenVoiceConfiguration['region'],
-    dialect:options?.dialect as DashScopeDialect|undefined,
-    transcription_model:options?.transcription_model as string|undefined,
+    dialect:resolved.dialect as DashScopeDialect|undefined,
+    transcription_model:resolved.transcription_model,
     sample_rate:options?.sample_rate as number|undefined};
 }
 
@@ -45,18 +45,28 @@ export function createAuthorityVoiceResources(authority:ModelSettingsAuthority,
 }
 
 /** Resolved after TTS acquires its existing serial lock; one route owns the entire utterance. */
-export function authorityTtsSelection(authority:ModelSettingsAuthority,instructions:string,instruction?:string,forCall=false){
-  const revision=authority.read().groups.brain.effective,route=resolveDashScopeVoice(authority,'reply.tts',revision);
+export function authorityTtsSelection(authority:ModelSettingsAuthority,instructions:string,instruction?:string,forCall=false):TtsSelection{
+  const revision=authority.read().groups.brain.effective;
+  const resolved=authority.resolve(authority.environment_id,'owner','reply.tts',revision);
+  check(!resolved.disabled&&
+    ['dashscope_tts','breeze_tts'].includes(resolved.provider?.wire_protocol??'')&&
+    !resolved.ordered_fallbacks.length,'MODEL_SETTINGS_VOICE_ROUTE_UNSUPPORTED',409);
+  if(resolved.provider!.wire_protocol==='breeze_tts'){
+    const options=resolved.parameters.extra_body!;
+    const apiKey=resolved.credential_handle?authority.credential({environment_id:authority.environment_id,
+      profile:'owner',revision,handle:resolved.credential_handle}):undefined;
+    check(resolved.model_id&&resolved.parameters.voice&&options.sample_rate===24000&&
+      (options.transport==='hosted'||options.transport==='vllm_omni')&&
+      (options.transport!=='hosted'||apiKey),'TTS_PROVIDER_NOT_CONFIGURED',409);
+    // A Breeze voice ID belongs to reply.tts, including call readouts; the Qwen call voice is not a Breeze voice.
+    return {generation:revision,configuration:{provider:'breeze',endpoint:resolved.provider!.base_url,
+      transport:options.transport,apiKey},
+      synthesis:{model:resolved.model_id,voice:resolved.parameters.voice,sample_rate:24000,
+        ...(instruction?{instruction}:{})}};
+  }
+  const route=resolveDashScopeVoice(authority,'reply.tts',revision);
   const voice=forCall?resolveDashScopeVoice(authority,'call.qwen',revision).voice:route.voice;
-  return {generation:revision,configuration:{usable:true,provider:'dashscope' as const,model:route.model,
+  return {generation:revision,configuration:{usable:true,provider:'dashscope',model:route.model,
     voice,endpoint:route.endpoint,region:route.region,apiKey:route.apiKey,instructions},
     synthesis:{model:route.model,voice,sample_rate:route.sample_rate!,endpoint:route.endpoint,...(instruction?{instruction}:{})}};
-}
-
-/** Call turns whose thinking sound is read when a call opens: it plays only on the effective call model and voice it fits. */
-export function authorityCallTurns(authority:ModelSettingsAuthority,config:CallTurnConfiguration,
-  score:CallTurnResources['score'],sound:Int16Array):CallTurnResources {
-  return {config,score,get thinking(){
-    const call=authority.resolve(authority.environment_id,'owner','call.qwen',authority.read().groups.brain.effective);
-    return callThinkingSoundFits(config,call.model_id,call.parameters.voice)?sound:undefined;}};
 }

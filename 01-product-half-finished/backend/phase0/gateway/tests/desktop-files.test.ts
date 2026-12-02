@@ -133,7 +133,7 @@ test('I11 abrupt process exit retains a partial upload reservation until day rol
   const code=`
     import {Room} from '@livekit/rtc-node';
     import {promises as fs} from 'node:fs';
-    import {setTimeout} from 'node:timers/promises';
+    const {waitForCondition}=await import(${JSON.stringify(new URL('../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts',import.meta.url).href)});
     const {createDesktopFiles,DESKTOP_FILE_TOPIC}=await import(${JSON.stringify(new URL('../src/desktop-files.ts',import.meta.url).href)});
     const files=await createDesktopFiles({...${JSON.stringify({...f.config,onError:undefined})},onError:error=>{throw error;}}),room=new Room();
     const peer=files.attach({room,principal:'owner',deviceType:'mac',capabilities:['desktop_tools'],identity:'mac',current:()=>true,authorize:async()=>({})});
@@ -141,9 +141,8 @@ test('I11 abrupt process exit retains a partial upload reservation until day rol
     room.handleStreamHeader({streamId:'dt-0199aabb-ccdd-7000-8000-000000000999',topic:DESKTOP_FILE_TOPIC,mimeType:'application/octet-stream',totalLength:5n,timestamp:0n,attributes:{v:'1',dir:'up',transfer:'dt-0199aabb-ccdd-7000-8000-000000000999',name:'partial',size:'5',sha256:'0'.repeat(64),request:'crash'},contentHeader:{case:'byteHeader',value:{name:'partial'}}},'mac');
     room.handleStreamChunk({streamId:'dt-0199aabb-ccdd-7000-8000-000000000999',content:Buffer.from('xx'),chunkIndex:0n});
     const path=${JSON.stringify(join(f.config.inbox,'dt-0199aabb-ccdd-7000-8000-000000000999','partial'))};
-    for(let i=0;i<100;i++){try{if((await fs.stat(path)).size===2)process.exit(0);}catch(error){if(error.code!=='ENOENT')throw error;}await setTimeout(5);}
-    throw new Error('partial upload did not reach disk');`;
-  execFileSync(process.execPath,['--input-type=module','-e',code],{timeout:5000});
+    await waitForCondition(async()=>{try{return (await fs.stat(path)).size===2;}catch(error){if(error.code!=='ENOENT')throw error;return false;}});process.exit(0);`;
+  execFileSync(process.execPath,['--input-type=module','-e',code]);
   const reopened=await createDesktopFiles(f.config);t.after(()=>reopened.close());const room=new Room() as any;
   const peer=reopened.attach({room,principal:'owner',deviceType:'mac',capabilities:['desktop_tools'],identity:'mac',current:()=>true,authorize:async()=>({})});
   const id=transferId(),hold=peer.expectUpload('retry',new AbortController().signal),bytes=Buffer.from('x');

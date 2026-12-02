@@ -54,8 +54,8 @@ class Errands(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(server, "_errand_task", fake):
             res = await server.phone_task(GOAL, app="千问", repeat=True, payment_intent=intent, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
             job_id = res["job_id"]
-            if stop:
-                server._jobs[job_id]["state"] = "stopping"
+            if stop:  # The owner's stop request.
+                server._jobs[job_id].update(state="stopping", owner_stop=True)
             gate.set()
             await server._jobs[job_id]["task"]
         return json.loads((self.spool / f"{job_id}.done.json").read_text())
@@ -72,27 +72,32 @@ class Errands(unittest.IsolatedAsyncioTestCase):
             prompt_path = Path(config.agent.get_fast_agent_system_prompt_path())
             self.assertEqual(prompt_path, executor / "fast_agent_system.jinja2")
             upstream_path = PathResolver.get_project_root() / "config/prompts/fast_agent/system.jinja2"
-            prompt, upstream = prompt_path.read_text(), upstream_path.read_text()
+            prompt = prompt_path.read_text()
+            multi = ("Multiple <invoke> blocks in one <function_calls> block are executed sequentially, in order.\n"
+                     "Emit exactly one <function_calls> block per response. If you need multiple actions, put multiple <invoke> blocks inside that single block.\n")
+            single = "Emit exactly one <function_calls> block containing one <invoke> per response.\n"
             start = prompt.index("{# codebatch-v1:")
             end = prompt.index("- **Before navigating away", start)
-            self.assertEqual(prompt[:start] + prompt[end:], upstream)
             overlay = prompt[start:end]
             self.assertEqual(sum(line.startswith("- ") for line in overlay.splitlines()), 7)
             for screenshot_only, parallel_tools in ((True, True), (False, False)):
                 with self.subTest(screenshot_only=screenshot_only, parallel_tools=parallel_tools):
-                    variables = dict(platform="android", screenshot_only=screenshot_only,
+                    variables = dict(platform="android", screenshot_only=screenshot_only, variables={},
                         parallel_tools=parallel_tools, vision=True, available_tools=["click"],
                         tool_descriptions="TEST_TOOL", available_secrets=["test_secret_id"],
                         output_schema={"description": "TEST_OUTPUT", "required": ["shop"],
                             "properties": {"shop": {"type": "string", "description": "TEST_SHOP"}}})
                     rendered = await PromptLoader.load_prompt(str(prompt_path), variables)
-                    original = await PromptLoader.load_prompt(str(upstream_path), variables)
+                    original = (await PromptLoader.load_prompt(str(upstream_path),
+                        dict(variables, parallel_tools=False))).replace(multi, single)
                     rendered_overlay = PromptLoader.render_template(overlay, variables)
                     self.assertEqual(rendered.replace(rendered_overlay + "\n", "", 1), original)
                     self.assertIn("pending / attempted / changed_unverified / claimed_verified / blocked", rendered)
                     self.assertIn("After the first failed attempt", rendered)
                     self.assertIn("explicit stop conditions", rendered)
                     self.assertIn("current relevant verified readings and unfinished items", rendered)
+                    self.assertIn("Take one action per response", rendered)
+                    self.assertNotIn("Batch multiple tool calls", rendered)
 
     async def test_endings_are_structured(self):
         done = await self.run_job({"success": True, "answer": "已下单"})
@@ -156,6 +161,58 @@ class Errands(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((done['status'], done['error_code'], done['login_app'], done['retryable']),
                                  ('APP_LOGIN_REQUIRED', 'APP_LOGIN_REQUIRED', '淘宝', False))
 
+    async def test_read_task_send_refusal_stops_agent_and_keeps_typed_result(self):
+        for task_type in ("read", "read_app"):
+            with self.subTest(task_type=task_type):
+                job_id = "job-read-send-test"
+                server._jobs[job_id] = {"task_type": task_type}
+                token = server._job_id.set(job_id)
+                swallowed, cancelled = asyncio.Event(), asyncio.Event()
+                inner = SimpleNamespace(screenshot=mock.AsyncMock(return_value=frame((720, 1280))),
+                                        tap=mock.AsyncMock())
+
+                class Handler:
+                    def __init__(self, driver):
+                        self.driver = driver
+
+                    def __await__(self):
+                        async def run():
+                            try:
+                                await self.driver.tap(640, 990)
+                            except server._Refused:
+                                swallowed.set()  # the model may swallow a tool failure
+                            await asyncio.Event().wait()
+                        return run().__await__()
+
+                    async def cancel_run(self):
+                        cancelled.set()
+
+                config = SimpleNamespace(device=SimpleNamespace(), agent=SimpleNamespace())
+                tree = native(viewport=(720, 1280))
+                try:
+                    with mock.patch.object(server, "_load_model"), \
+                         mock.patch.object(server, "_mobile_config", return_value=config), \
+                         mock.patch.object(server, "_bind"), \
+                         mock.patch.object(server, "_write_running"), \
+                         mock.patch.object(server, "MobileAgent", side_effect=lambda **kw: SimpleNamespace(run=lambda: Handler(kw["driver"])), create=True), \
+                         mock.patch.object(server, "_count_steps", new=mock.AsyncMock()), \
+                         mock.patch.object(server, "_screen_signs", new=mock.AsyncMock(return_value=set())), \
+                         mock.patch.object(server, "_signs_after", new=mock.AsyncMock(return_value=set())), \
+                         mock.patch.object(server, "_tree", return_value=tree), \
+                         mock.patch.object(server, "_screen_nodes", return_value=[("发送", 620, 970, 670, 1010)]), \
+                         mock.patch.object(server, "_at_checkout", return_value=False):
+                        result = await asyncio.wait_for(server._run_agent("只读查询", 2, None, "fast", False,
+                            inner, False, None, {}, (None, False)), timeout=2)
+                finally:
+                    server._job_id.reset(token)
+                    server._jobs.pop(job_id)
+                self.assertTrue(swallowed.is_set())
+                self.assertTrue(cancelled.is_set())
+                inner.tap.assert_not_awaited()
+                self.assertEqual((result["status"], result["error_code"], result["success"]),
+                                 ("rejected", "READ_TASK_SEND_BLOCKED", False))
+                self.assertIn("发送类任务", result["answer"])
+
     def test_login_screen_identifies_the_actual_app(self):
         for app in ("千问", "淘宝"):
             root = server.ET.fromstring(f'<hierarchy><node package="{server.APPS[app]}" text="手机号登录"/></hierarchy>')
@@ -198,7 +255,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
         with mock.patch.object(server, "_errand_task", wait):
             server._start(jid, task, "付款测试", "owner")
-            await server.phone_cancel(jid)  # No event-loop yield before cancellation is requested.
+            await server.phone_cancel(job_id=jid, principal_id="owner", owner_stop=True)  # No event-loop yield before cancellation is requested.
         stopped = json.loads((self.spool / f"{jid}.done.json").read_text())
         self.assertEqual((stopped["payment_intent"], stopped["terminal_reason"]), ("pi-owner", "cancelled_by_user"))
 
@@ -210,7 +267,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
             await server._jobs[jid]["task"]
             marker = json.loads((self.spool / f"{jid}.running.json").read_text())
             self.assertEqual(marker["payment_intent"], "pi-owner")
-            server._jobs.clear()  # A new process has only the durable marker.
+            os.close(server._jobs.pop(jid)["lease_fd"])  # A restarted process has only the durable marker.
             server._recover_interrupted()
         done = json.loads((self.spool / f"{jid}.done.json").read_text())
         self.assertEqual(done["payment_intent"], "pi-owner")
@@ -479,7 +536,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_cancel_and_lost_caller_wait_for_cleanup_and_keep_phone_lease(self):
         identity = f'cancel-test-{os.getpid()}'
-        for route in ('agent', 'ride cancellation'):
+        for route, goal in (('agent', GOAL), ('ride cancellation', '核对打车取消和手机租约清理')):
             running, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
             self.addCleanup(release.set)
             calls = []
@@ -510,11 +567,11 @@ class Errands(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(server, '_ensure_cn_identity'), mock.patch.object(server, '_at_checkout', return_value=False), \
                  mock.patch.object(server, '_sleep_later'):
                 lock = server._device_lock_path()
-                jid = (await server.phone_task(GOAL, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
+                jid = (await server.phone_task(goal, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
                 await asyncio.wait_for(running.wait(), 1)
-                first = asyncio.create_task(server.phone_cancel(jid))
+                first = asyncio.create_task(server.phone_cancel(job_id=jid, principal_id="owner"))
                 await asyncio.wait_for(cleaning.wait(), 1)
-                second = asyncio.create_task(server.phone_cancel(jid))
+                second = asyncio.create_task(server.phone_cancel(job_id=jid, principal_id="owner"))
                 await asyncio.sleep(0)
                 self.assertFalse(first.done(), route)
                 self.assertFalse(second.done(), route)
@@ -529,7 +586,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stopped['stopped'], [jid])
                 self.assertEqual(calls, ['cleanup'], route)
                 done = json.loads((self.spool / f'{jid}.done.json').read_text())
-                self.assertEqual((done['success'], done['terminal_reason']), (False, 'cancelled_by_user'))
+                self.assertEqual((done['success'], done['terminal_reason']), (False, 'cancelled_by_agent'))
 
     async def test_observed_windows_produce_indexed_tappable_mobilerun_state_on_usb_and_lan(self):
         from mobilerun.tools.filters.concise_filter import ConciseFilter

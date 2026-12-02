@@ -3,16 +3,17 @@ import {existsSync,lstatSync,readdirSync,readFileSync,unlinkSync,openSync,fsyncS
 import {join} from 'node:path';
 import type {DatabaseSync} from 'node:sqlite';
 import {canonical,ContractError} from './contracts.ts';
-import {inTransaction} from './owner-db.ts';
-import {inheritedRoute,modelRoleKey,validateModelSnapshot,validateModelUrl,validateModelParameters,type ModelProtocol,type ModelProvider,type ModelRole,type ModelRoute,type ModelSnapshot} from './model-settings-contract.ts';
+import {inTransaction} from './memory/owner-db-entry.ts';
+import {inheritedRoute,modelRoleKey,modelTransportScheme,validateModelSnapshot,validateModelUrl,validateModelParameters,type ModelProtocol,type ModelProvider,type ModelRole,type ModelRoute,type ModelSnapshot} from './model-settings-contract.ts';
 import {validateProviderParameters} from './model-settings-parameters.ts';
 import {mergeRevision,splitRevision} from './model-settings-legacy-record.ts';
+import {migrateVoiceSnapshot} from './model-settings-voice-migration.ts';
 
 type Kind='revision'|'draft'|'receipt'|'projection';
 const layout:{immutable_directories:Record<string,string>}=JSON.parse(readFileSync(
   new URL('../../../../../integrations/hermes/personal_aios/model-settings-projection-layout.json',import.meta.url),'utf8'));
 const NEUTRAL_URL={'https:':'https://quarantined.invalid/v1','wss:':'wss://quarantined.invalid/'};
-const providerFields=['id','display_name','wire_protocol','base_url','credential_ref','region','catalog_capability','usage_capability','session_affinity','egress_proxy'];
+const providerFields=['id','display_name','wire_protocol','base_url','credential_ref','region','catalog_capability','usage_capability','session_affinity','egress_proxy','models'];
 const roleFields=['id','profile','provider_ref','model_id','parameters','ordered_fallbacks','inherit_from','disabled','read_only','activation_boundary'];
 // Projection field names that only a credential value uses; key_env names a reference and is checked on its own.
 const credentialName=/^(.*[_-])?(api[_-]?key|apikey|secret|password|passwd|access[_-]?token|auth[_-]?token|token|authorization|private[_-]?key|key[_-]?cmd)$/iu;
@@ -33,7 +34,7 @@ export function neutralizeSnapshot(snapshot:{providers?:unknown;roles?:unknown},
     catch(error){
       const found=failure(error,`/providers/${index}`);violations.push({...found,path:found.path.replace(/^\/providers\/0/u,`/providers/${index}`)});
       // Rebuild from the required facts, then keep each optional field only if it is legal on its own.
-      const protocol=['dashscope_realtime','dashscope_tts'].includes(provider?.wire_protocol)?'wss:':'https:';
+      const protocol=modelTransportScheme(provider?.wire_protocol);
       let neutral={id:provider?.id,display_name:typeof provider?.display_name==='string'?provider.display_name:String(provider?.id),
         wire_protocol:provider?.wire_protocol,base_url:provider?.base_url,credential_ref:provider?.credential_ref??null} as ModelProvider;
       if(!valid(neutral))neutral={...neutral,base_url:provider?.wire_protocol==='local_onnx'?'':NEUTRAL_URL[protocol]};
@@ -104,6 +105,17 @@ export class ModelSettingsIntegrity {
       for(const row of db.prepare(`SELECT ${id} object_id,body FROM ${table}`).all() as {object_id:string|number;body:string}[]){
         if(this.found(kind,String(row.object_id)))continue;
         const body=JSON.parse(row.body),violations:Violation[]=[];
+        if(kind==='draft'&&body.snapshot){
+          const providers=structuredClone(Array.isArray(body.snapshot.providers)?body.snapshot.providers:[]);
+          if(Array.isArray(body.payload?.roles)){
+            for(const provider of Array.isArray(body.payload.providers)?body.payload.providers:[]){
+              const index=providers.findIndex((value:ModelProvider)=>value?.id===provider?.id);
+              if(index<0)providers.push(provider);else providers[index]=provider;
+            }
+            migrateVoiceSnapshot({providers,roles:body.payload.roles});
+          }
+          migrateVoiceSnapshot(body.snapshot);
+        }else if(kind==='receipt')migrateVoiceSnapshot(body);
         for(const holder of kind==='draft'?[body.snapshot,body.payload].filter(Boolean):[body])
           if(holder.providers||holder.roles)Object.assign(holder,check({providers:holder.providers??[],roles:holder.roles??[]},violations,
             {providers:Array.isArray(body.snapshot?.providers)?body.snapshot.providers:[],roles:Array.isArray(body.snapshot?.roles)?body.snapshot.roles:[]}));

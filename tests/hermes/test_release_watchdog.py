@@ -425,3 +425,76 @@ class WatchdogModelDifferenceNotice(unittest.TestCase):
         self.assertIn("executor/executor.thorough", sent[0]["text"])
         self.assertIn("zai-org/GLM-5.3-Flash", sent[0]["text"])
         self.assertEqual(sent[0]["system_event"]["model_differences"], differences)
+
+
+class ReleaseBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def write_contract(release_dir, contract):
+        cloud = release_dir / "deploy/cloud"
+        cloud.mkdir(parents=True, exist_ok=True)
+        (cloud / "release-contract.json").write_text(json.dumps(contract))
+
+    def test_watchdog_rollback_enforces_boundary_transition(self):
+        boundary = {
+            "id": "care-v2",
+            "at": 1,
+            "why": "Care schema requires reconciliation",
+            "blocks_direct_rollback": True,
+            "requires_source_commit": None,
+        }
+        v2_gen0 = {"schema": "paios.release-contract.v2", "generation": 0, "boundaries": []}
+        v2_gen1 = {"schema": "paios.release-contract.v2", "generation": 1, "boundaries": [boundary]}
+        cases = (
+            ("blocked across boundary", v2_gen1, v2_gen0, True),
+            ("allowed on follow-up hotfix", v2_gen1, v2_gen1, False),
+        )
+        for label, cand_contract, prev_contract, blocked in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                cand, prev = root / "releases/cand", root / "releases/prev"
+                for directory, contract in ((cand, cand_contract), (prev, prev_contract)):
+                    (directory / ".release").mkdir(parents=True)
+                    (directory / ".release/env").write_text("")
+                    self.write_contract(directory, contract)
+                os.symlink("releases/cand", root / "current")
+                os.symlink("releases/prev", root / "previous")
+                rel = {**record(), "root": str(root), "candidate_release": str(cand), "previous_release": str(prev)}
+                (root / "release.json").write_text(json.dumps(rel))
+                platform = Platform(root)
+                with (root / "release.lock").open("a") as lock, patch("os.execvpe") as execute:
+                    platform.lock = lock
+                    if blocked:
+                        with self.assertRaisesRegex(RuntimeError, r"^DIRECT_ROLLBACK_REQUIRES_RECONCILIATION$"):
+                            platform.rollback(rel)
+                        execute.assert_not_called()
+                        self.assertEqual((root / "current").resolve(), cand)
+                    else:
+                        platform.rollback(rel)
+                        execute.assert_called_once()
+                        self.assertEqual((root / "current").resolve(), prev)
+
+    def test_release_contract_validates_against_v2_schema(self):
+        import jsonschema
+        schema = json.loads((ROOT / "capability/contracts/release-contract.v2.schema.json").read_text())
+        contract = json.loads((ROOT / "deploy/cloud/release-contract.json").read_text())
+        jsonschema.Draft7Validator.check_schema(schema)
+        jsonschema.validate(contract, schema)
+        with_boundaries = {
+            **contract,
+            "generation": 2,
+            "boundaries": [
+                {"id": "b1", "at": 1, "why": "first", "blocks_direct_rollback": True, "requires_source_commit": "a" * 40},
+                {"id": "b2", "at": 2, "why": "second", "blocks_direct_rollback": False, "requires_source_commit": None},
+            ],
+        }
+        jsonschema.validate(with_boundaries, schema)
+        invalid_cases = (
+            {**contract, "direct_rollback": False},
+            {**contract, "generation": -1},
+            {**contract, "boundaries": [{"id": "b", "at": 0, "why": "bad", "blocks_direct_rollback": True, "requires_source_commit": None}]},
+            {**contract, "boundaries": [{"id": "b", "at": 1, "why": "bad", "blocks_direct_rollback": True, "requires_source_commit": "not-a-sha"}]},
+            {**contract, "boundaries": [{"id": "b", "at": 1, "why": "bad", "blocks_direct_rollback": True, "requires_source_commit": None, "extra": 1}]},
+        )
+        for bad in invalid_cases:
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(bad, schema)

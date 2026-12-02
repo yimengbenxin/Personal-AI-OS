@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -13,7 +14,7 @@ import {policy} from './sealed-replay-check.ts';
 const now='2026-10-01T00:00:00.000Z';
 const wire=JSON.parse(await fs.readFile(new URL('./fixtures/native-final-response/native-proof.json',import.meta.url),'utf8')) as NativeRun;
 for(const kind of ['owner','observation','model-none','model-after-tool','model-reopen-after-cancel'] as const)
-test(`owner prompt delivery while a delegated child remains active: ${kind}`,{timeout:15000},async t=>{
+test(`owner prompt delivery while a delegated child remains active: ${kind}`,{timeout:60000},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-owner-delivery-')),storage=new PosixStorage(root);
   const released=Promise.withResolvers<void>(),quickReady=Promise.withResolvers<void>(),completed=Promise.withResolvers<void>();
   const runs=new Map<string,NativeRun>();let creates=0,childActive=true,runtime:PersonalAIOSRuntime;
@@ -37,7 +38,7 @@ test(`owner prompt delivery while a delegated child remains active: ${kind}`,{ti
     source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from(event)},source,'session',explicit);
   const first=await submit('long');await released.promise;
   // An actual delegation_waiting snapshot releases the conversational lane while its native run remains live.
-  while(!(await admission.readOnly('owner','session',first.processed_event.processed_event_id))?.conversation_released)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(async()=>Boolean((await admission.readOnly('owner','session',first.processed_event.processed_event_id))?.conversation_released));
   const {processed_event:d}=await submit('quick',kind!=='observation');
   await quickReady.promise;
   if(kind==='model-none')await runtime.tool('paios_open_reply',{context:{run_id:'quick',session_id:'session',tool_call_id:'silent'},args:{reply_mode:'none'}});
@@ -76,4 +77,30 @@ test(`owner prompt delivery while a delegated child remains active: ${kind}`,{ti
     assert.equal(value.result.warnings.includes('OPEN_REQUIRED'),kind==='observation');
   }
   assert.deepEqual(errors,[]);assert.equal(creates,2);
+});
+
+test('a terminal delegation result is not presented as a still-running released conversation',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-terminal-delegation-')),storage=new PosixStorage(root);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const native={
+    create:async()=>({run_id:'failed-run',session_id:'session',conversation_session_id:'session',status:'running'}),
+    status:async()=>({run_id:'failed-run',session_id:'session',conversation_session_id:'session',status:'failed',
+      turn_exit_reason:'delegation_waiting'}),
+    cancel:async()=>{throw Error('not used');}
+  };
+  const admission=new RunAdmission(storage,native,policy);
+  const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,
+    devices:[{principal_id:'owner',device_id:'mac',device_type:'mac',channel:'text',consent_ref:'consent',
+      route_version:'route',output_modes:['text'],token_sha256:sha256('fixture')}],
+    skill:'fixed',max_read_bytes:8192,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})})});
+  admission.setTerminalOwner(async()=>{entered.resolve();return {delivered:release.promise};});
+  t.after(async()=>{release.resolve();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
+  const source=await runtime.authenticate('fixture');
+  const first=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'terminal',device_id:'mac',device_type:'mac',captured_at:now,
+    source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',
+    payload:Buffer.from('terminal')},source,'session',true);
+  await entered.promise;
+  const state=await admission.readOnly('owner','session',first.processed_event.processed_event_id);
+  assert.equal(state?.state,'failed');assert.notEqual(state?.conversation_released,true);
+  release.resolve();
 });

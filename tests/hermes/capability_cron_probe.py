@@ -21,7 +21,7 @@ set_hermes_home_override(Path(inputs["home"]))
 sys.path.insert(0, str(Path(inputs["root"])))
 sys.path.insert(0, str(Path(inputs["root"]) / "integrations/hermes"))
 from personal_aios import cron, PersonalAIOSProvider  # noqa: E402
-from yimi_gateway import Gateway  # noqa: E402
+from integrations.hermes.yimi_gateway import Gateway  # noqa: E402
 
 deliveries = []
 gateway = Gateway(inputs['config'])

@@ -6,7 +6,7 @@ agent:
 tool_loop_guardrails:
   hard_stop_enabled: true
 memory:
-  provider: personal_aios
+  provider: personal_aios/memory
   memory_enabled: false
   user_profile_enabled: false
 plugins:

@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -87,7 +88,7 @@ test('an unrelated read does not rescan a bounded original pinned by another rea
     await storage.withSessionRead(`l5:${'f'.repeat(64)}`,async()=>{});await archive.maintenance(1,Date.now(),{budget_ms:30000});
     assert.equal(selected,0,'the other session must not wake the pinned original');
   }finally{release.resolve();assert.equal((await read).message,'read failed');}
-  await archive.maintenance(1,Date.now(),{budget_ms:30000});await assert.rejects(storage.readHot('objects',key),{code:'ENOENT'});
+  await until(async()=>{await archive.maintenance(1,Date.now(),{budget_ms:30000});return !(await storage.listHot('objects')).includes(key);});
 });
 
 test('a failed normal read releases its registration without extending the read clock',async t=>{
@@ -107,7 +108,7 @@ test('a failed normal read releases its registration without extending the read 
   try{await archive.maintenance(1,Date.now());assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),payload);}
   finally{release.resolve();await failed;}
   assert.equal(await storage.lastSessionRead(saved.event.raw_ref),0);
-  await archive.maintenance(1,Date.now());await assert.rejects(storage.readHot('objects',saved.chunk.object_hash),{code:'ENOENT'});
+  await until(async()=>{await archive.maintenance(1,Date.now());return !(await storage.listHot('objects')).includes(saved.chunk.object_hash);});
 });
 
 test('an unknown-clock original gets the same read protection and durable unread clock',async t=>{

@@ -8,7 +8,7 @@ services:
       - /bin/sh
       - -c
       - >-
-        node 01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts migrate --root /var/lib/paios --config /etc/paios/cloud.json
+        node 01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts migrate-offline --root /var/lib/paios --config /etc/paios/cloud.json
         && exec node 01-product-half-finished/backend/phase0/gateway/src/rayneo-persistent-production-entrypoint.ts --execution-owner hermes_text --config /etc/paios/cloud.json
     volumes:
       - ${PAIOS_STAGING_REGRESSION_PRIVATE:?}:/stage-private

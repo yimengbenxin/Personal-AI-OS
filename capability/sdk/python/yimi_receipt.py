@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import re
 from typing import Any
 
 
@@ -80,5 +84,26 @@ def to_mcp_result(body: dict[str, Any], summary: str | None = None) -> dict[str,
         if progress := body["status"].get("progress"):
             parts.append(f'{progress["done"]}/{progress["total"]} {progress["unit"]}')
         summary = " ".join(parts)
-    return {"content": [{"type": "text", "text": " ".join(summary.split())}],
-            "structuredContent": deepcopy(body)}
+    manifests = ([Path('/package/plugin.json')] if Path('/package/plugin.json').is_file()
+                 else (Path(__file__).resolve().parents[2] / 'packages').glob('*/plugin.json'))
+    secrets = []
+    for manifest in manifests:
+        declarations = json.loads(manifest.read_text())['extensions']['ai.yimi.capability']['secrets']
+        for entry in declarations:
+            injected = os.environ.get(entry['name'], '')
+            if injected.startswith('/') and Path(injected).is_file():
+                injected = Path(injected).read_text().strip()
+            if injected:
+                secrets.append(injected)
+    def mask(value):
+        if isinstance(value, str):
+            for secret in sorted(set(secrets), key=len, reverse=True):
+                value = value.replace(secret, '[REDACTED]')
+            return re.sub(r'\bsk-[A-Za-z0-9_-]{8,}\b', '[REDACTED]', value)
+        if isinstance(value, list):
+            return [mask(item) for item in value]
+        if isinstance(value, dict):
+            return {mask(key): mask(item) for key, item in value.items()}
+        return value
+    return mask({"content": [{"type": "text", "text": " ".join(summary.split())}],
+                 "structuredContent": deepcopy(body)})

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence.ts';
+import type { CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import { terminalCapabilities, type TerminalCapability } from '../../../services/personal-aios-integration/src/source-authority.ts';
-import type { createPostgresPool } from '../../../services/platform-data/src/postgres-pool.ts';
+import type { createPostgresPool } from '../../../services/platform-data/src/postgres-pool-entry.ts';
 import type { ActivityAcceptancePort, LeasePolicyDecision, LeasePolicyPort } from '../../../services/realtime-core/src/ports.ts';
 import type { ProductionAuthorityFactoryResult } from '../../../services/realtime-core/src/production-authority-factory.ts';
 import {
@@ -358,7 +358,7 @@ export async function createPairedDeviceAuthority(options: {
 }
 
 /** Device dispatch uses the same enrolled authority ports; no second session, key or permission owner. */
-export async function createPairedTerminalAuthorities(options: {pool:Pool;now?:()=>number;leaseMs?:number;ownerUserId?:string}):
+export async function createPairedTerminalAuthorities(options: {pool:Pool;listenerPool:Pick<Pool,'connect'>;now?:()=>number;leaseMs?:number;ownerUserId?:string}):
   Promise<Omit<DeviceOwnerAuthority,'deviceId'|'readCurrentAuthority'|'readActiveAuthority'> & {readonly terminals:readonly DeviceOwnerAuthority[];register(deviceId:string,refresh?:boolean):Promise<DeviceOwnerAuthority>;forDevice(deviceId:string):DeviceOwnerAuthority;onRevoked(callback:(deviceId:string)=>Promise<void>):()=>void}> {
   const records = await readActivePairedDevices(options.pool);
   const ownerUserId=options.ownerUserId??records[0]?.userId;
@@ -366,7 +366,8 @@ export async function createPairedTerminalAuthorities(options: {pool:Pool;now?:(
   if (records.some(device=>device.userId!==ownerUserId)) fail('PAIRED_DEVICE_OWNER_MISMATCH',503);
   const terminals = await Promise.all(records.map(device => createPairedDeviceAuthority({...options,deviceId:device.deviceId})));
   let bindingReader: CurrentBindingReader | undefined;
-  let listener:import('pg').PoolClient|undefined;
+  const connectListener=()=>options.listenerPool.connect();
+  let listener:Awaited<ReturnType<typeof connectListener>>|undefined;
   let listenerClosed=false,listenerReady=false,retryMs=100;
   let retryTimer:ReturnType<typeof setTimeout>|undefined,reconnecting:Promise<void>|undefined,closing:Promise<void>|undefined;
   const callbacks = new Set<(deviceId:string)=>Promise<void>>();
@@ -400,7 +401,7 @@ export async function createPairedTerminalAuthorities(options: {pool:Pool;now?:(
     });
   };
   const listen=async():Promise<void>=>{
-    const client=await options.pool.connect();
+    const client=await connectListener();
     if(listenerClosed){client.release(true);return;}
     listener=client;
     // Retain an error owner until the discarded client ends, including errors following release(true).
@@ -409,7 +410,7 @@ export async function createPairedTerminalAuthorities(options: {pool:Pool;now?:(
     try{
       await client.query('LISTEN paired_device_revoked');
       const known=[...terminals];
-      const active=await client.query("SELECT device_id::text FROM paired_devices WHERE status = 'active'");
+      const active=await options.pool.query("SELECT device_id::text FROM paired_devices WHERE status = 'active'");
       if(listenerClosed||listener!==client)return;
       const ids=new Set(active.rows.map(row=>String(row.device_id)));
       await Promise.all(known.filter(device=>!ids.has(device.deviceId)).map(device=>revoked(device.deviceId)));

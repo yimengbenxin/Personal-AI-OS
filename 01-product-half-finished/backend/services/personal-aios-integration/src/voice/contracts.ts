@@ -5,6 +5,7 @@ export interface VoiceIdentity {connectionId:string;connectionEpoch:number}
 export type VoiceConversationMode='chat'|'thinking';
 /** The platform voice provider ABI. Call permission and playback owners consume it. */
 export interface VoiceCallFrontend {
+  readonly soundVoice?:{model:string;voice:string};
   connect():Promise<unknown>;appendAudio(base64:string,context?:{source_turn:number}):void|number;appendImage?(jpegBase64:string):void;
   continuous?:boolean;vision?:boolean;instructionsMutable?:boolean;replaceOnModeChange?:boolean;bindDelegation?(id:string,turn:number):void;outputDrained?(turn:number,played:boolean,outputId?:string):void;
   respond(text:string,isCurrent?:()=>boolean,context?:{source_turn?:number;message_id?:string}):Promise<unknown>;

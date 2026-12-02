@@ -1,5 +1,5 @@
 """release.py front-rebind with real release files, env and front records; Docker/Compose is a synthetic boundary
-shaped like a deployed stack (a front created from an old release, seven services in its network namespace)."""
+shaped like a deployed stack (a front created from an old release, eight services in its network namespace)."""
 import base64
 import hashlib
 import json
@@ -20,8 +20,8 @@ import watchdog_platform
 CONFIG = '/etc/nginx/conf.d/default.conf'
 GUARD = '/etc/paios-roaming/paios_roaming_guard.js'
 FRONT_IMAGE = 'sha256:' + 'f' * 64
-NAMESPACE = ('release-watchdog', 'frpc', 'owner-mac-relay', 'owner-mac-visitor', 'gateway', 'hermes', 'livekit')
-STARTED_BY_START = ('gateway', 'hermes', 'livekit', 'owner-mac-relay', 'owner-mac-visitor', 'frpc')
+NAMESPACE = ('release-watchdog', 'task-watchdog', 'frpc', 'owner-mac-relay', 'owner-mac-visitor', 'gateway', 'hermes', 'livekit')
+STARTED_BY_START = ('gateway', 'hermes', 'livekit', 'task-watchdog', 'owner-mac-relay', 'owner-mac-visitor', 'frpc')
 
 
 class Docker:
@@ -169,7 +169,7 @@ def stack(tmp_path, monkeypatch):
     monkeypatch.setattr(release, 'nginx', nginx)
     monkeypatch.setattr(release, 'start', start)
     monkeypatch.setattr(release.release_build, 'image_id', lambda ref: stack.images.get(ref, ref))
-    monkeypatch.setattr(release.release_checks, 'drain', lambda *args: {'passed': 'drain' not in stack.fail})
+    monkeypatch.setattr(release.release_checks, 'drain', lambda *args, **kwargs: {'passed': 'drain' not in stack.fail})
     def postcheck(run, suffix='', expected=None, **options):
         rows = {c['Config']['Labels']['com.docker.compose.service']: c for c in docker.containers.values()}
         ok = all(rows[name]['State']['Running'] and rows[name]['Image'] == image for name, image in expected.items())

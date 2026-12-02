@@ -1,4 +1,4 @@
-import { createRealtimePublicOperationReceipts } from '../../../services/platform-data/src/realtime-public-operation-receipts.ts';
+import { createRealtimePublicOperationReceipts } from '../../../services/platform-data/src/realtime-public-operation-receipts-entry.ts';
 /**
  * Windows/T15 V2-only composition seam.
  *
@@ -13,28 +13,28 @@ import {
   closePostgresPool,
   createPostgresPool,
   type PostgresPoolOptions,
-} from '../../../services/platform-data/src/postgres-pool.ts';
+} from '../../../services/platform-data/src/postgres-pool-entry.ts';
 import type {
   RealtimePublicControlT02OwnerBundle,
   RealtimePublicControlT02HandoffOutputFencePort,
   RealtimePublicControlT02OwnerBundleInput,
-} from '../../../services/platform-data/src/realtime-public-control-t02-owner-bundle.ts';
-import { createRealtimeAuthorityRepository } from '../../../services/platform-data/src/realtime-authority-repository.ts';
+} from '../../../services/platform-data/src/realtime-public-control-t02-entry.ts';
+import { createRealtimeAuthorityRepository } from '../../../services/platform-data/src/realtime-authority-entry.ts';
 import {
   createApplePhysicalCanaryBindingPostgres,
   type ApplePhysicalCanaryBindingPostgresPort,
-} from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
-import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../../../services/platform-data/src/realtime-canonical-device-issuer.ts';
+} from '../../../services/platform-data/src/apple-device-binding-entry.ts';
+import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import {
   createRealtimeExternalEffectCoordinator,
   type RealtimeExternalEffectCoordinatorPort,
   type RealtimeExternalEffectExecutor,
-} from '../../../services/platform-data/src/realtime-external-effect-coordinator.ts';
+} from '../../../services/platform-data/src/realtime-external-effect-entry.ts';
 import {
   createRealtimeCredentialFence,
   type CredentialFencePort,
   type CredentialFenceTuple,
-} from '../../../services/platform-data/src/realtime-credential-fence.ts';
+} from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import {
   createProductionAuthorityFactory,
   type ProductionAuthorityFactoryOptions,

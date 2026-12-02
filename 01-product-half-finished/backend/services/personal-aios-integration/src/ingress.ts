@@ -1,6 +1,6 @@
 import { check, digest, validateProcessed, type ArchivedEvent, type ProcessedEvent, type RawEvent, type TrustedContext,
   type Json } from './contracts.ts';
-import { RawArchive } from './archive.ts';
+import { RawArchive } from './memory/archive-entry.ts';
 
 export class UnifiedIngress {
   private readonly archive: RawArchive;
@@ -35,6 +35,8 @@ export class UnifiedIngress {
       check(gesture === (trusted.submission === 'owner_gesture' || trusted.submission === 'unidentified_gesture'), 'GESTURE_PAYLOAD_INVALID');
       if(parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)&&['errand_result','camera_result'].includes(String(parsed.kind))&&parsed.origin_processed_event_id!==undefined)
         check(trusted.submission==='errand_result','ERRAND_REPLAY_CONFLICT',403);
+      if(parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)&&parsed.kind==='errand_delivery_failed')
+        check(trusted.submission==='errand_result','ERRAND_DELIVERY_SOURCE_REQUIRED',403);
       content = {app_event: parsed};
     } else {
       await this.archive.archive(raw, trusted);
@@ -46,8 +48,9 @@ export class UnifiedIngress {
   /** A server observation retry keeps the first durable capture, including its source and processing identity. */
   async replayApp(archived:ArchivedEvent):Promise<ProcessedEvent> {
     check(archived.media_type==='app_event','APP_REPLAY_REQUIRED');
-    const bytes=await this.archive.read(archived.raw_ref,archived.principal_id,archived.archive_revision);
-    return this.finalize(archived,{app_event:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)) as Json});
+    const record=await this.archive.readRecord(archived.raw_ref,archived.principal_id,archived.archive_revision,{read_purpose:'system'});
+    check(record.kind==='original','STREAM_REQUIRES_RECORD_READ',409);
+    return this.finalize(archived,{app_event:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(record.bytes)) as Json});
   }
   private finalize(archived:ArchivedEvent,content:ProcessedEvent['content']):ProcessedEvent {
     const {attachments, ...source} = archived;

@@ -1,18 +1,24 @@
 {
   "schema": "paios.build-parents.v1",
-  "source_commit": "07846c83538f9a98db397996b651158b3fe3c2e9",
+  "source_commit": {
+    "front": "07846c83538f9a98db397996b651158b3fe3c2e9",
+    "gateway": "07846c83538f9a98db397996b651158b3fe3c2e9",
+    "hermes": "2320466f77d258ff3c6bfb8aa0c17df8159ac48a",
+    "workshop": "07846c83538f9a98db397996b651158b3fe3c2e9",
+    "watchdog": "07846c83538f9a98db397996b651158b3fe3c2e9"
+  },
   "runtime_contract_commit": "64be33f8a9466ddf93df6e68adb086b618b787bf",
   "images": {
     "front": "sha256:f9369081545ef4a304cc56766c98b11159e54d17844a1a196a31f9156d2c3f69",
     "gateway": "sha256:798c331ab8b9f0c05eef639ca1638a864ce817cd964dbad8abaf367f4d34b0e5",
-    "hermes": "sha256:9abaf06d6774151f38f32c6869658f06a3aac72c292215917b81ff0e2e3bba0d",
+    "hermes": "sha256:3a8516ca02bd8ede605421e6bd26c880c721da687e8e06b13448cf07da20d9b8",
     "workshop": "sha256:04bac63e426c26f1fe7f93303a61e9d0749251b3239390e780ef38dbcea324d9",
     "watchdog": "sha256:ceae784b13b6d8856159ecbf2b9ca42253aae6e262b77acf944b0338507af4e8"
   },
   "inputs": {
     "deploy/cloud/Dockerfile.front": "e99e9a5075f483489a6d932a8817f8afb0cf32d1",
     "deploy/cloud/Dockerfile.gateway": "356469bff9a8222672406e0aa221a83fc75e1f0d",
-    "deploy/cloud/Dockerfile.hermes": "cacd6b3d6a8eafac18054283b0835658fc762461",
+    "deploy/cloud/Dockerfile.hermes": "af54e1a535efa1c9310f3d05f915ec2d0e275a42",
     "deploy/cloud/Dockerfile.workshop": "8f69e27432089f71e214b70be6263f5b80f61890",
     "deploy/cloud/Dockerfile.watchdog": "93a6ff8c83f1ae775158fa9ed91dfbba085fbc4b",
     "deploy/cloud/hermes.requirements.lock.txt": "c3c326c1e9ab61a303bcd2d8838dbc3814a5ef8a",
@@ -20,11 +26,13 @@
     "integrations/connectors/phone_executor/requirements.lock.txt": "f13e93aecb0bcd087a1d82381da1aff7054f939c",
     "integrations/connectors/phone_executor/PhoneObservation.java": "96948a4cda2689d234e4bd1ea982706220db7816",
     "01-product-half-finished/backend/phase0/gateway/pnpm-lock.yaml": "271373c1a512e9c289e96fea3515ae49804690af",
-    "01-product-half-finished/backend/phase0/gateway/package.json": "cde045c54131ac2b44d74f5f7f44e2255daba2b0",
+    "01-product-half-finished/backend/phase0/gateway/package.json": "ccee7882294ebdd70d1ef1f8e2db4ede0b12b6e4",
     "01-product-half-finished/backend/services/platform-data/pnpm-lock.yaml": "e46743b95457d8bb87dd45cc92319fc8d65aeb41",
     "01-product-half-finished/backend/services/platform-data/package.json": "5ac823a425c0544142aded743a185502de37c19c",
     "01-product-half-finished/backend/services/qwen-embedded/package-lock.json": "71de7aa149a117efbf1b1368eb7d9a842ccf2ad3",
-    "01-product-half-finished/backend/services/qwen-embedded/package.json": "850dbaecdb1d0ba1fb7092821bf2708f716337d0"
+    "01-product-half-finished/backend/services/qwen-embedded/package.json": "850dbaecdb1d0ba1fb7092821bf2708f716337d0",
+    "capability/packages/flyai/package.json": "507003d5a7f616b4350336d0b83894c03a892b3e",
+    "capability/packages/flyai/package-lock.json": "4591a547262dadb6a1278f8cd117b8a189851eca"
   },
   "integration_lock": "dfb63d4bfae54fe695050ebf32ceea681e2a7980",
   "producer": {
@@ -186,9 +194,11 @@
     }
   },
   "pin_review": {
-    "reviewed_against": "54bfa10a3997fed999ef21d2fbeb6833eda3ea5f",
-    "rule": "A Dockerfile pin stays valid only if every change since the parent was built comes after the layers the parent holds, or is a COPY that build_images.overlay() re-applies on the parent.",
+    "reviewed_against": "2320466f77d258ff3c6bfb8aa0c17df8159ac48a",
+    "rule": "A Dockerfile pin stays valid only if every change since the parent was built comes after the layers the parent holds, or is a COPY that build_images.overlay() re-applies on the parent. Each role records the source commit used to construct its parent; overlay removal uses that same commit.",
     "deploy/cloud/Dockerfile.gateway": "N15 07846c83 -> N16: only COPY lines were added (model-settings route, adopt, migrate, n16-approval, two kws manifests). No FROM, ENV, ADD or RUN line changed, so the parent layers are unchanged. The overlay copies every non-stage COPY and re-runs the install RUN when package locks changed.",
-    "deploy/cloud/Dockerfile.watchdog": "N15 07846c83 -> N16: the one COPY line gained release_model_settings.py. The base image and apk layer are unchanged; the overlay re-applies the COPY."
+    "deploy/cloud/Dockerfile.hermes": "The verified 07846c83 parent was overlaid with all current COPY and native producer inputs, with the official FlyAI npm install RUN executed immediately after the capability COPY. The resulting parent at 2320466f includes the lockfile-bound CLI and the current PYTHONPATH; npm ls and the installed CLI version were verified in an isolated container.",
+    "deploy/cloud/Dockerfile.watchdog": "N15 07846c83 -> N16: the one COPY line gained release_model_settings.py. The base image and apk layer are unchanged; the overlay re-applies the COPY.",
+    "01-product-half-finished/backend/phase0/gateway/package.json": "N15 07846c83 -> 5ef2ed09: only two test scripts were removed; runtime and development dependencies and the lockfile are unchanged."
   }
 }

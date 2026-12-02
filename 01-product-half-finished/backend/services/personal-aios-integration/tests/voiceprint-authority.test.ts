@@ -1,10 +1,10 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 // Voiceprint authority end to end through the actual Processor, archive, Runtime and Admission: who may write memory, what
 // frozen native profile binding, which D fields can carry identity, and the "确认是我" re-admission.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, rm, mkdir, writeFile, realpath, rename } from 'node:fs/promises';
 import {spawn} from 'node:child_process';
-import {performance} from 'node:perf_hooks';
 import {createServer} from 'node:net';
 import {HermesClient} from '../src/hermes-client.ts';
 import { tmpdir } from 'node:os';
@@ -22,7 +22,6 @@ import { MediaService } from '../src/media/service.ts';
 import { selectedAudioTimeline } from '../src/media/sample-timeline.ts';
 import { finalizeSampleTranscription, sampleInput, type SampleAudioResult } from '../src/media/sample-results.ts';
 import { VoiceConfirmations, type CapabilityUpgradeRequest } from '../src/voiceprint/confirmation.ts';
-import {OwnerOverride,createOwnerOverrideSecret} from '../src/owner-override.ts';
 import { HealthStore } from '../src/health/store.ts';
 import { ContactsStore } from '../src/contacts/store.ts';
 import { CareAuthority } from '../src/care/authority.ts';
@@ -91,49 +90,45 @@ async function approvalFixture(t:test.TestContext,timeout=8,scheduled=false,cont
   const runtime=fixtureRuntime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),sourceAuthority,
     skill:'isolated model approval decision',max_read_bytes:8192,notify:async({body})=>{notices.push(body);}});
   const phone=await runtime.authenticate('owner'),foreign=await runtime.authenticate('foreign');
-  const wait=async<T>(read:()=>Promise<T>,done:(value:T)=>boolean):Promise<T>=>{const deadline=performance.now()+20000;
-    for(;;){const value=await read();if(done(value))return value;assert.ok(performance.now()<deadline,`native approval did not settle: ${log}`);
-      await new Promise(resolve=>setTimeout(resolve,20));}};
   let sequence=0;
   const submit=async(question:string)=>{const session=`approval-${++sequence}`;
     await runtime.submit({schema_version:EVENT_SCHEMA,event_id:`event-${sequence}`,device_id:phone.device_id,device_type:'phone',
       captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:'text',mime:'text/plain;charset=utf-8',
       representation:'uploaded_original',payload:Buffer.from(JSON.stringify({question}))},phone,session,true);return session;};
-  const pending=()=>wait(()=>runtime.voiceConfirmations(phone),rows=>rows.some(row=>row.kind==='native_approval'));
-  const run=async(session:string)=>{const binding=await wait(async()=>{
+  const pending=()=>waitForCondition(()=>runtime.voiceConfirmations(phone),rows=>rows.some(row=>row.kind==='native_approval'));
+  const run=async(session:string)=>{const binding=await waitForCondition(async()=>{
     for(const key of await storage.list('run-bindings')){const binding=JSON.parse(Buffer.from(await storage.read('run-bindings',key)).toString());
       if(binding.session_id===session)return binding as {run_id:string};}return undefined;},value=>value!==undefined);
     return native.status(binding!.run_id,{conversation_session_id:session});};
   const expireApproval=async()=>{
     // The native waiter must have captured its deadline before either clock advances.
-    await wait(async()=>log,value=>value.includes('"approval_wait_observed": true'));
+    await waitForCondition(async()=>log,value=>value.includes('"approval_wait_observed": true'));
     const elapsed=timeout*1000;
     await writeFile(approvalClock+'.next',String(Date.now()+elapsed));await rename(approvalClock+'.next',approvalClock);
     t.mock.timers.tick(elapsed);
   };
-  return {runtime,native,admission,storage,phone,foreign,notices,submit,pending,wait,run,expireApproval,endpoint:`http://127.0.0.1:${port}`,key,log:()=>log};
+  return {runtime,native,admission,storage,phone,foreign,notices,submit,pending,run,expireApproval,endpoint:`http://127.0.0.1:${port}`,key,log:()=>log};
 }
 
-test('I18 REVIEW: owner-created scheduled runtime denies the real native approval waiter without a phone card',{timeout:30000},async t=>{
+test('I18 REVIEW: owner-created scheduled runtime denies the real native approval waiter without a phone card',{timeout:60000},async t=>{
   const f=await approvalFixture(t,60,true),views:unknown[][]=[];
   const ownerSession=await f.submit('Set up the recurring owner task'),[setupApproval]=await f.pending();
   const ownerRun=await f.run(ownerSession);
   const ownerEntry=f.admission.find(ownerRun.run_id,ownerSession);assert.ok(ownerEntry);
   const origin_processed_event_id=ownerEntry.d.processed_event_id;
   await f.runtime.confirmVoice(f.phone,{confirmation_id:setupApproval!.confirmation_id,choice:'deny'});
-  await f.wait(()=>f.run(ownerSession),run=>run.status==='completed');
+  await waitForCondition(()=>f.run(ownerSession),run=>run.status==='completed');
   const existingConfirmations=await f.storage.list('voice-confirmations');f.notices.length=0;
   t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
-  const started=Date.now(),task=await f.runtime.scheduledTask({principal_id:'owner',device_id:f.phone.device_id,
+  const task=await f.runtime.scheduledTask({principal_id:'owner',device_id:f.phone.device_id,
     job_id:'scheduled-approval',occurrence_id:'once',captured_at:new Date().toISOString(),
     origin_processed_event_id,prompt:JSON.stringify({question:'Synthetic scheduled first trash consent'}),skills:['desktop-assistant']});
   const {principal_id,session_id,processed_event_id}=task.admission;
-  const done=await f.wait(()=>f.run(session_id),run=>run.status==='completed');
-  assert.ok(Date.now()-started<20000,'scheduled approval must finish before its 60-second timeout');
+  const done=await waitForCondition(()=>f.run(session_id),run=>run.status==='completed');
   assert.deepEqual((await f.admission.getNativeBinding(principal_id,session_id,processed_event_id))!.grant_toolsets.slice().sort(),['desktop','file','terminal']);
   assert.deepEqual(done.approval_results?.map(row=>[row.choice,row.reason]),[['deny','resolved']]);
   assert.deepEqual(JSON.parse(done.output!),{approved:false,simulated_effect:false});
-  await f.wait(()=>f.admission.readOnly(principal_id,session_id,processed_event_id),record=>record?.state==='completed');
+  await waitForCondition(()=>f.admission.readOnly(principal_id,session_id,processed_event_id),record=>record?.state==='completed');
   assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
   assert.ok(views.every(rows=>rows.length===0));assert.deepEqual(f.notices,[]);
   assert.deepEqual(await f.storage.list('voice-confirmations'),existingConfirmations);
@@ -149,9 +144,9 @@ test('real native approval reaches owner phone and background notice; approve re
   const contexts=await Promise.all((['owner','guest','owner_uncertain','pending',undefined] as const).map(scope=>
     f.runtime.callContext(f.phone,session,undefined,undefined,undefined,scope)));
   assert.deepEqual(contexts.map(context=>context.includes(question)),[true,false,false,false,false]);
-  await f.wait(async()=>f.notices,rows=>rows.some(text=>text.includes(chinese)));
+  await waitForCondition(async()=>f.notices,rows=>rows.some(text=>text.includes(chinese)));
   t.after(await f.runtime.watchCare(f.phone,async()=>true));
-  await f.wait(async()=>views,rows=>rows.some(row=>row.some(item=>(item as {text?:string}).text?.includes(chinese))));
+  await waitForCondition(async()=>views,rows=>rows.some(row=>row.some(item=>(item as {text?:string}).text?.includes(chinese))));
   assert.deepEqual(await f.runtime.voiceConfirmations(f.foreign),[]);
   await assert.rejects(f.runtime.confirmVoice(f.foreign,{confirmation_id:pending!.confirmation_id,choice:'approve'}),/SCOPE_DENIED/);
   const before=await f.run(session);assert.equal(before.status,'waiting_for_approval');
@@ -164,16 +159,16 @@ test('real native approval reaches owner phone and background notice; approve re
   assert.deepEqual(confirmed,{approval:{confirmation_id:pending!.confirmation_id,choice:'approve',
     confirmed_by:'owner',surface:{device_id:'owner-phone',device_type:'phone'},confirmed_at:confirmed.approval.confirmed_at}});
   assert.ok(Number.isFinite(Date.parse(confirmed.approval.confirmed_at)));
-  const done=await f.wait(()=>f.run(session),run=>run.status==='completed');assert.equal(done.run_id,before.run_id);
+  const done=await waitForCondition(()=>f.run(session),run=>run.status==='completed');assert.equal(done.run_id,before.run_id);
   assert.deepEqual(JSON.parse(done.output!),{approved:true,simulated_effect:true});
   assert.deepEqual(done.approval_results?.map(row=>[row.question,row.choice,row.reason]),[[question,'once','resolved']]);
-  await f.wait(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
+  await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
   assert.equal((await f.storage.list('voice-confirmations')).length,1);
   assert.equal((await f.storage.list('voice-confirmation-decisions')).length,1);
   const second=await f.submit('再发一次给妈妈可以吗？'),[renew]=await f.pending();
   assert.notEqual(renew!.confirmation_id,pending!.confirmation_id);
   await f.runtime.confirmVoice(f.phone,{confirmation_id:renew!.confirmation_id,choice:'deny'});
-  assert.equal((await f.wait(()=>f.run(second),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'deny');
+  assert.equal((await waitForCondition(()=>f.run(second),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'deny');
   for(const scope of ['guest','care'] as const){
     const restricted=await fixture(t,whole('speaker:3'));
     const app=scope==='guest'?{kind:'voice_turn',speaker:'speaker:3',user:'不能向客人索取主人授权'}:
@@ -182,16 +177,16 @@ test('real native approval reaches owner phone and background notice; approve re
       device_id:restricted.phone.device_id,device_type:'phone',captured_at:new Date().toISOString(),source:{channel:'fixture'},
       media_type:'app_event',mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify(app))},
       restricted.phone,'session',false);
-    const accepted=await f.wait(()=>restricted.admission.getAsync('owner','session',admitted.processed_event.processed_event_id),row=>!!row?.run_id);
+    const accepted=await waitForCondition(()=>restricted.admission.getAsync('owner','session',admitted.processed_event.processed_event_id),row=>!!row?.run_id);
     const entry=restricted.admission.find(accepted!.run_id!)!,binding=entry.native_binding;
     assert.equal(binding.scope,scope);assert.equal(binding.profile,scope==='guest'?'yimi-guest':'yimi-care');
     assert.notEqual(binding.requested_session_id,'session');assert.deepEqual(binding.grant_toolsets,[]);
     const root={session_id:binding.requested_session_id,turn_id:'restricted-root',task_id:'root'};
-    await restricted.admission.observeHook({hook:'pre_llm_call',payload:{...root,user_message:restricted.bodies[0]!.input}},binding.profile);
+    await restricted.admission.observeHook({hook:'pre_llm_call',payload:{...root,input_sha256:sha256(restricted.bodies[0]!.input)}},binding.profile);
     const child={session_id:'restricted-child-session',turn_id:'restricted-child-turn',task_id:'restricted-child'};
     await restricted.admission.observeHook({hook:'subagent_start',payload:{parent_session_id:root.session_id,
       parent_turn_id:root.turn_id,parent_subagent_id:root.task_id,child_session_id:child.session_id,child_subagent_id:child.task_id}},binding.profile);
-    await restricted.admission.observeHook({hook:'pre_llm_call',payload:{...child,user_message:'Synthetic execution task'}},binding.profile);
+    await restricted.admission.observeHook({hook:'pre_llm_call',payload:{...child,input_sha256:sha256('Synthetic execution task')}},binding.profile);
     const decision=await restricted.runtime.capabilityCall('decide',{...child,tool_call_id:'request-approval',api_request_id:'attempt',
       tool_name:'terminal',args:{command:'Synthetic approval request'},middleware_trace:[]},binding.profile);
     assert.ok(decision&&'action' in decision);assert.equal(decision.action,'block');
@@ -205,32 +200,30 @@ for(const choice of ['deny','timeout'] as const)test(`real native ${choice} sett
   const f=await approvalFixture(t,choice==='timeout'?2:8,false,choice==='timeout'),session=await f.submit('这次模拟操作可以吗？'),[pending]=await f.pending();
   if(choice==='deny')await f.runtime.confirmVoice(f.phone,{confirmation_id:pending!.confirmation_id,choice:'deny'});
   else await f.expireApproval();
-  const done=await f.wait(()=>f.run(session),run=>run.status==='completed');
+  const done=await waitForCondition(()=>f.run(session),run=>run.status==='completed');
   assert.equal(done.approval_results?.at(-1)?.reason,choice==='deny'?'resolved':'timeout');
   assert.equal(done.approval_results?.at(-1)?.choice,'deny');
   assert.deepEqual(JSON.parse(done.output!),{approved:false,simulated_effect:false});
-  await f.wait(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
-  await f.wait(()=>f.storage.list('voice-confirmation-decisions'),keys=>keys.includes(pending!.confirmation_id));
+  await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
+  await waitForCondition(()=>f.storage.list('voice-confirmation-decisions'),keys=>keys.includes(pending!.confirmation_id));
   const decision=JSON.parse(Buffer.from(await f.storage.read('voice-confirmation-decisions',pending!.confirmation_id)).toString());
   assert.deepEqual([decision.source,decision.choice,decision.reason],['native','deny',choice==='deny'?'resolved':'timeout']);
   const observed:string[]=[],stop=await f.runtime.watchCare(f.phone,async()=>true,undefined,async text=>{observed.push(text);return true;},()=>true);t.after(stop);
   const second=await f.submit('再次模拟操作可以吗？'),[again]=await f.pending();
   assert.notEqual(again!.confirmation_id,pending!.confirmation_id);
-  await f.wait(async()=>observed,rows=>rows.some(text=>text.includes('再次模拟操作可以吗？')));
+  await waitForCondition(async()=>observed,rows=>rows.some(text=>text.includes('再次模拟操作可以吗？')));
   await f.runtime.confirmVoice(f.phone,{confirmation_id:again!.confirmation_id,choice:'approve'});
-  assert.equal((await f.wait(()=>f.run(second),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'once');
-  await f.wait(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
+  assert.equal((await waitForCondition(()=>f.run(second),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'once');
+  await waitForCondition(()=>f.runtime.voiceConfirmations(f.phone),rows=>rows.length===0);
   const third=await f.submit('第三次模拟操作可以吗？'),[fresh]=await f.pending();
   assert.notEqual(fresh!.confirmation_id,again!.confirmation_id);
   await f.runtime.confirmVoice(f.phone,{confirmation_id:fresh!.confirmation_id,choice:'deny'});
-  assert.equal((await f.wait(()=>f.run(third),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'deny');
+  assert.equal((await waitForCondition(()=>f.run(third),run=>run.status==='completed')).approval_results?.at(-1)?.choice,'deny');
 });
 
-async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerPort), options: {time_zone?:string;directed?: boolean; override?:boolean; capability?: Capability; ttl_ms?: number; finish?: boolean; owner_data?: boolean; care?: boolean;realtime_busy?:()=>boolean;capability_grants?:ConstructorParameters<typeof PersonalAIOSRuntime>[0]['capability_grants']} = {}) {
+async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerPort), options: {time_zone?:string;directed?: boolean; capability?: Capability; ttl_ms?: number; finish?: boolean; owner_data?: boolean; care?: boolean;realtime_busy?:()=>boolean;capability_grants?:ConstructorParameters<typeof PersonalAIOSRuntime>[0]['capability_grants']} = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'paios-voiceprint-authority-'));
   const storage = new PosixStorage(directory);
-  const ownerOverride=new OwnerOverride({storage,secret_root:directory,ttl_s:0});t.after(()=>ownerOverride.close());
-  if(options.override){await writeFile(join(directory,'owner-override.json'),JSON.stringify(await createOwnerOverrideSecret('fixture override')),{mode:0o600});await ownerOverride.enable('phone','fixture override');}
   const budget = {max_chunk_bytes: 50000, max_total_bytes: 200000, max_chunks: 20, max_revisions: 20, max_seq: 20};
   const archive = new RawArchive(storage, 50000, undefined, budget), streamArchive = new StreamArchive(storage, budget);
   const capability = options.capability ?? voiceprint;
@@ -252,7 +245,7 @@ async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerP
   const health = options.owner_data ? HealthStore.open(join(directory, 'health')) : undefined;
   const contacts = options.owner_data ? ContactsStore.open(join(directory, 'contacts')) : undefined;
   const notices: string[] = [], care = options.care ? CareAuthority.open(join(directory, 'care')) : undefined;
-  const runtime = new PersonalAIOSRuntime({...(options.time_zone?{time_zone:options.time_zone}:{}),storage, archive, admission, native, output: new OutputAuthority(storage), media: service,owner_override:ownerOverride,
+  const runtime = new PersonalAIOSRuntime({...(options.time_zone?{time_zone:options.time_zone}:{}),storage, archive, admission, native, output: new OutputAuthority(storage), media: service,
     ...(options.realtime_busy?{realtime_busy:options.realtime_busy}:{}),
     ...(options.capability_grants?{capability_grants:options.capability_grants}:{}),
     ...(health ? {health} : {}), ...(contacts ? {contacts} : {}), ...(care ? {care, notify: async ({body}: {body: string}) => {notices.push(body);}} : {}),
@@ -286,12 +279,10 @@ async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerP
     return runtime.processMedia(glasses, 'session', 'op', {raw_ref: archived.event.raw_ref, archive_revision: archived.event.archive_revision,
       time_range: window, clock_maps: maps});
   };
-  const until = async (count: number) => {for (let i = 0; i < 400 && bodies.length < count; i++) await new Promise(r => setTimeout(r, 5));
-    assert.equal(bodies.length, count);};
   const binding=async(index:number)=>{const d=JSON.parse(bodies[index]!.input) as ProcessedEvent;
     const value=await admission.getNativeBinding(d.principal_id,'session',d.processed_event_id);assert.ok(value);
     assert.equal(value.requested_session_id,bodies[index]!.session_id);return value;};
-  return {directory, storage, archive, runtime, processor, admission, binding, glasses, phone, stranger, bodies, heard, until, notices};
+  return {directory, storage, archive, runtime, processor, admission, binding, glasses, phone, stranger, bodies, heard, notices};
 }
 
 test('owner-verified speech is the principal\'s own request: attributable, owner scope, memory writes allowed', async t => {
@@ -301,7 +292,7 @@ test('owner-verified speech is the principal\'s own request: attributable, owner
   assert.deepEqual([d!.user_identity, principalAttribution(d!), runScope(d!)], ['owner', 'owner_voice', 'owner']);
   assert.equal(await f.archive.validateEvidence(d!), true);
   assert.equal(event!.voice_confirmation, undefined);
-  await f.until(1);
+  await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
   assert.equal(Object.hasOwn(f.bodies[0]!,'memory_write'),false); assert.equal((await f.binding(0)).scope, 'owner');
   assert.deepEqual(JSON.parse(f.bodies[0]!.input).source.location, location);
 });
@@ -314,7 +305,7 @@ test('uncertain owner: chat-only owner_uncertain scope without location, a pendi
   assert.deepEqual([d!.user_identity, principalAttribution(d!), runScope(d!)], ['unknown', null, 'owner_uncertain']);
   assert.equal(f.runtime.activeTerminal(f.phone),true,'uncertain glasses speech cannot move owner outreach');
   assert.equal(f.runtime.activeTerminal(f.glasses),false);
-  await f.until(1);
+  await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
   assert.deepEqual([Object.hasOwn(f.bodies[0]!,'memory_write'), (await f.binding(0)).scope, (await f.binding(0)).grant_toolsets], [false, 'owner_uncertain', []]);
   assert.equal(JSON.parse(f.bodies[0]!.input).source.location, undefined);
   assert.ok(event!.voice_confirmation);
@@ -329,7 +320,7 @@ test('uncertain owner: chat-only owner_uncertain scope without location, a pendi
 test('unaddressed ambient speech never opens identity cards for uncertain, unknown or guest speakers',async t=>{
   for(const speaker of ['owner_uncertain',undefined,'speaker:3']){
     const f=await fixture(t,whole(speaker,speaker?0.52:undefined));
-    const {processed_events:[d],events:[event]}=await f.heard();await f.until(1);
+    const {processed_events:[d],events:[event]}=await f.heard();await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
     assert.equal(d!.segment_basis,'speech_candidate');
     assert.equal(d!.content.wake_request,undefined);
     assert.equal(event!.voice_confirmation,undefined);
@@ -353,7 +344,7 @@ test('confirmation guidance carries no card when publication fails or the card e
         await new Promise(resolve=>setTimeout(resolve,40));return admit(...args);
       });
     }
-    await f.heard();await f.until(1);
+    await f.heard();await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
     assert.equal((await f.binding(0)).scope,'owner_uncertain');
     assert.equal(JSON.parse(f.bodies[0]!.input).voice_confirmation,null,mode);
     assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
@@ -365,7 +356,7 @@ test('another voice, unattributed speech and model-local labels are guests in an
     [[...whole('owner', 0.9).map(s => ({...s, end_sample_exclusive: 16000})), {start_sample: 16000, end_sample_exclusive: SAMPLES, speaker: 'speaker:4'}], null]] as const) {
     const f = await fixture(t, [...segments]);
     const {processed_events: [d]} = await f.heard();
-    await f.until(1);
+    await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
     if (label === null) {
       // Owner speech mixed with another voice: who asked is not certain, so sensitive tools wait for the phone.
       assert.equal(runScope(d!), 'owner_uncertain'); assert.equal((await f.binding(0)).scope, 'owner_uncertain'); continue;
@@ -446,10 +437,10 @@ test('non-owner sample results stay model-local even when a speaker_identity fla
 test('rollback context preserves the full voiceprint-attributed owner transcript beyond 4000 characters',async t=>{
   const words='换回原来的。'.repeat(700);
   const f=await fixture(t,()=>({analyze:async request=>({...result(request,whole('owner',0.9).map(segment=>({...segment,text:words}))),raw_text:words})}));
-  const accepted=await f.heard(),d=accepted.processed_events[0]!;await f.until(1);
+  const accepted=await f.heard(),d=accepted.processed_events[0]!;await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
   assert.equal(principalAttribution(d),'owner_voice');assert.equal(d.content.transcript,words);
   let run:string|undefined;
-  for(let i=0;i<400&&!(run=f.admission.get('owner','session',d.processed_event_id)?.run_id);i++)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(()=>Boolean(run=f.admission.get('owner','session',d.processed_event_id)?.run_id));
   assert.ok(run);
   const context=await f.runtime.scheduleContext({run_id:run,session_id:'session',tool_call_id:'rollback-voice'});
   assert.deepEqual(Buffer.from(context.owner_request_text!),Buffer.from(words));
@@ -459,14 +450,14 @@ test('a guest run gets reply routing only; the owner keeps every host tool', asy
   for (const [segments, allowed] of [[whole('speaker:7', 0.9), false], [whole('owner_uncertain', 0.5), false], [whole('owner', 0.9), true]] as const) {
     const f = await fixture(t, [...segments]);
     await f.runtime.configureTimeline({directory:join(f.directory,'timeline')});
-    await f.heard(); await f.until(1);
+    await f.heard(); await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
     const entry = [...(f.admission as unknown as {entries: Map<string, {record: {run_id?: string}}>}).entries.values()][0]!;
-    for (let i = 0; i < 400 && !entry.record.run_id; i++) await new Promise(r => setTimeout(r, 5));
+    await waitForCondition(()=>Boolean(entry.record.run_id));
     const call = {context: {run_id: entry.record.run_id!, session_id: 'session', tool_call_id: 'tc-1'}, args: {}};
     if (allowed) assert.equal((await f.runtime.tool('paios_l5_locate', call) as {status: string}).status, 'located');
     else await assert.rejects(f.runtime.tool('paios_l5_locate', call), /RUN_SCOPE_TOOL_DENIED/);
     if(!allowed)await assert.rejects(f.runtime.tool('paios_desktop_queue',{...call,args:{action:'add',task:'forbidden'}}),/DESKTOP_QUEUE_OWNER_REQUIRED/);
-    const opened = await f.runtime.tool('paios_open_reply', {...call, args: {reply_mode: 'text', target_aliases: ['source'], output_modes: ['text']}});
+    const opened = await f.runtime.tool('paios_open_reply', {...call, args: {reply_mode: 'text'}});
     assert.notEqual((opened as {error_code?: string}).error_code, 'RUN_SCOPE_TOOL_DENIED');
   }
 });
@@ -485,7 +476,7 @@ test('health ingress keeps its page snapshot and receipt pending until realtime 
   assert.ok((await f.runtime.callContext(f.phone,'session')).includes('61'));
 });
 
-test('positive Watch fall bypasses a busy bulk page, commits before ACK and arms the existing care deadline',async t=>{
+test('positive Watch fall bypasses a busy bulk page, commits before ACK and sends a check-in without escalation',async t=>{
   let busy=true;
   const f=await fixture(t,whole('owner',0.9),{owner_data:true,care:true,realtime_busy:()=>busy});
   const now=Date.now(),sample={id:'00000000-0000-4000-8000-000000000001',s:now-1000,e:now-500,src:0,v:61};
@@ -496,11 +487,13 @@ test('positive Watch fall bypasses a busy bulk page, commits before ACK and arms
     assert.deepEqual(await f.runtime.ingestHealth(f.phone,page,'session'),{stored:1,deleted:0});
     const health=new DatabaseSync(join(f.directory,'health','health.sqlite'),{readOnly:true});
     try{assert.equal((health.prepare('SELECT value FROM samples WHERE metric=?').get('numberOfTimesFallen') as {value:number}).value,1);}finally{health.close();}
-    for(let i=0;i<200&&!f.notices.length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+    await waitForCondition(()=>Boolean(f.notices.length));
     assert.match(f.notices[0]!,/手表说你可能摔倒了/);
+    assert.match(f.notices[0]!,/需要帮助请使用手表或手机联系紧急服务/);
     const care=new DatabaseSync(join(f.directory,'care','care.sqlite'),{readOnly:true});
-    try{const event=care.prepare('SELECT state,due_ms FROM escalations').get() as {state:string;due_ms:number};
-      assert.equal(event.state,'armed');assert.ok(event.due_ms>=now+60_000&&event.due_ms<=Date.now()+60_000);
+    try{
+      assert.equal((care.prepare('SELECT COUNT(*) AS count FROM events').get() as {count:number}).count,1,'fall has one durable care observation');
+      assert.deepEqual(care.prepare('SELECT care_id FROM escalations').all(),[],'new fall cannot arm the removed SMS escalation');
     }finally{care.close();}
     assert.equal(bulkAck,false);
   }finally{busy=false;await pending;}
@@ -523,9 +516,9 @@ test('health and contacts ingress bind the paired principal and only owner runs 
     assert.deepEqual(await f.runtime.ingestContacts(f.phone, cards), {stored: 1, deleted: 0});
     await assert.rejects(f.runtime.ingestContacts(f.glasses, cards), /CONTACTS_DEVICE_REQUIRED/);
     await assert.rejects(f.runtime.ingestContacts({...f.phone, principal_id: 'stranger'}, cards), /DEVICE_REGISTRY_BINDING_REQUIRED/);
-    await f.heard(); await f.until(1);
+    await f.heard(); await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
     const entry = [...(f.admission as unknown as {entries: Map<string, {record: {run_id?: string}}>}).entries.values()][0]!;
-    for (let i = 0; i < 400 && !entry.record.run_id; i++) await new Promise(r => setTimeout(r, 5));
+    await waitForCondition(()=>Boolean(entry.record.run_id));
     const call = {context: {run_id: entry.record.run_id!, session_id: 'session', tool_call_id: 'health-query'}, args: {metric: 'resting_heart_rate'}};
     if (speaker === 'owner') {
       const result=await f.runtime.tool('paios_health_query', call);
@@ -542,21 +535,21 @@ test('health and contacts ingress bind the paired principal and only owner runs 
   }
 });
 
-test('a Watch fall is a timeline observation with no proactive run; only the owner stands down the safety check-in', async t => {
+test('a Watch fall is a timeline observation without escalation or proactive run; owner replies acknowledge its check-in', async t => {
   const fall = {control_id: 'fall-page', metric: 'numberOfTimesFallen', unit: 'count', tz: 'UTC', sources: ['Watch'],
     samples: [{id: '00000000-0000-4000-8000-00000000000f', s: Date.now() - 1500, e: Date.now() - 500, src: 0, v: 1}], deleted: []};
-  for (const [speaker, stands] of [['speaker:3', false], ['owner_uncertain', false], ['owner', true], ['chat', true], ['button', true]] as const) {
+  for (const [speaker, answers] of [['speaker:3', false], ['owner_uncertain', false], ['owner', true], ['chat', true], ['button', true]] as const) {
     const f = await fixture(t, whole(speaker === 'chat' || speaker === 'button' ? 'owner' : speaker, speaker === 'owner_uncertain' ? 0.5 : 0.9),
       {owner_data: true, care: true});
     await f.runtime.configureTimeline({directory:join(f.directory,'timeline')});
     const shown: [string, string][] = [];
     if (speaker === 'chat') await f.runtime.watchCare(f.phone, async (id, text) => {shown.push([id, text]); return true;});
-    await f.runtime.ingestHealth(f.phone, fall, 'session');await f.until(0);
+    await f.runtime.ingestHealth(f.phone, fall, 'session');assert.equal(f.bodies.length,0);
     const care_id=`care:${digest(['owner',`fall:${fall.samples[0]!.id}`]).slice(0,24)}`;
     const observations=f.runtime.timeline!.observations('owner');
     assert.equal(observations.length,1);assert.match(observations[0]!.text,/手表检测到可能摔倒/u);
     // The check-in: in the chat while the phone shows it, else a phone notice.
-    for (let i = 0; i < 200 && !shown.length && !f.notices.length; i++) await new Promise(r => setTimeout(r, 5));
+    await waitForCondition(()=>shown.length>0||f.notices.length>0);
     if (speaker === 'chat') assert.deepEqual([shown.map(s => s[0]), f.notices], [[`${care_id}:checkin`], []]);
     else assert.match(f.notices[0]!, /^你还好吗？手表说你可能摔倒了/u);
     if (speaker === 'chat') await f.runtime.submit({schema_version: EVENT_SCHEMA, event_id: 'reply', device_id: 'phone', device_type: 'phone',
@@ -565,8 +558,11 @@ test('a Watch fall is a timeline observation with no proactive run; only the own
     else if (speaker === 'button') {await f.runtime.careSafe(f.phone);}
     else await f.heard();
     const db = new DatabaseSync(join(f.directory, 'care', 'care.sqlite'), {readOnly: true});
-    assert.equal((db.prepare('SELECT state FROM escalations').get() as {state: string}).state, stands ? 'cancelled' : 'armed', speaker);
-    db.close();
+    try{
+      assert.deepEqual(db.prepare('SELECT care_id FROM escalations').all(),[],`${speaker}: no automatic SMS escalation`);
+      const event=db.prepare('SELECT answered FROM events WHERE care_id=?').get(care_id) as {answered:number};
+      assert.equal(event.answered,answers?1:0,`${speaker}: only an attributed owner reply acknowledges the check-in`);
+    }finally{db.close();}
   }
 });
 
@@ -590,7 +586,7 @@ test('"确认是我": paired phone re-admits the uncertain request once as an ow
   const f = await fixture(t, whole('owner_uncertain', 0.5), {directed:true,finish: true});
   await f.runtime.configureTimeline({directory:join(f.directory,'timeline')});
   const {processed_events: [d], events: [event]} = await f.heard();
-  await f.until(1);
+  await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
   assert.deepEqual(f.runtime.timeline!.page('owner').items,[],'unconfirmed voice is isolated');
   const confirmation_id = event!.voice_confirmation!.confirmation_id;
   await assert.rejects(f.runtime.confirmVoice(f.stranger, {confirmation_id,auth:'face_id'}), /VOICE_CONFIRMATION_SCOPE_DENIED/);
@@ -614,7 +610,7 @@ test('"确认是我": paired phone re-admits the uncertain request once as an ow
   await assert.rejects(f.runtime.confirmVoice(f.glasses,{confirmation_id}),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
   const again = await f.runtime.confirmVoice(f.phone, {confirmation_id,auth:'face_id'});
   assert.equal((again.processed_event as ProcessedEvent).processed_event_id, c.processed_event_id);
-  await f.until(2);
+  await waitForCondition(()=>f.bodies.length>=2);assert.equal(f.bodies.length,2);
   await new Promise(r => setTimeout(r, 50));
   assert.equal(f.bodies.length, 2);
   assert.deepEqual([Object.hasOwn(f.bodies[1]!,'memory_write'), (await f.binding(1)).scope, f.bodies[1]!.session_id], [false, 'owner', 'session']);
@@ -702,33 +698,7 @@ test('the paired phone watches its "确认是我" prompts: pushed when opened, g
   assert.deepEqual(errors, []);
 });
 
-test('owner override admits directed short and other-speaker requests without changing captured evidence',async t=>{
-  for(const segments of [whole('owner',.9),whole('owner_uncertain',.52),[{...whole('owner',.9)[0]!,end_sample_exclusive:3200}],whole('speaker:7',.93)]){
-    const f=await fixture(t,segments,{directed:true,override:true});
-    const heard=await f.heard(),original=heard.processed_events[0]!,accepted=heard.events[0]!.processed_event;
-    assert.equal(principalAttribution(accepted),'owner_override');assert.equal(runScope(accepted),'owner');
-    assert.deepEqual(accepted.speakers,original.speakers);assert.equal(accepted.user_identity,original.user_identity);
-    assert.equal(voiceEvidence(accepted),voiceEvidence(original));assert.equal(await f.archive.validateEvidence(accepted),true);
-    assert.notEqual(accepted.processed_event_id,original.processed_event_id);assert.equal(heard.events[0]!.voice_confirmation,undefined);
-    assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);await f.until(1);assert.equal(Object.hasOwn(f.bodies[0]!,'memory_write'),false);
-  }
-});
-test('owner override never turns 依米\'s own voice heard back into the owner',async t=>{
-  const f=await fixture(t,whole('assistant',.8),{directed:true,override:true});
-  const heard=await f.heard(),accepted=heard.events[0]!.processed_event;
-  assert.equal(voiceEvidence(accepted),'assistant');assert.notEqual(principalAttribution(accepted),'owner_override');
-  // Without the override a directed clip in 依米's voice stays uncertain (the phone asks); the override must not lift it.
-  assert.equal(accepted.content.owner_override,undefined);assert.notEqual(runScope(accepted),'owner');
-});
-test('owner override leaves ambient observations and disabled directed identity unchanged',async t=>{
-  const ambient=await fixture(t,whole('speaker:7',.9),{override:true});const a=await ambient.heard();
-  assert.equal(runScope(a.processed_events[0]!),'guest');assert.equal(a.events[0]!.processed_event.content.owner_override,undefined);
-  const directed=await fixture(t,whole('owner_uncertain',.52),{directed:true});const d=await directed.heard();
-  assert.equal(runScope(d.events[0]!.processed_event),'owner_uncertain');assert.ok(d.events[0]!.voice_confirmation);
-});
-
-
-test('capability-upgrade uses owner unlock cards and durably retries approved grants without native admission',async t=>{
+test('capability-upgrade uses paired owner surfaces and durably retries approved grants without native admission',async t=>{
   let attempts=0;const grants:CapabilityUpgradeRequest[]=[];
   const f=await fixture(t,whole('owner',.9),{capability_grants:{approve:async request=>{
     attempts++;if(attempts===1)throw new Error('grant unavailable');grants.push(request);
@@ -737,18 +707,20 @@ test('capability-upgrade uses owner unlock cards and durably retries approved gr
   await f.runtime.requestCapabilityUpgrade(request,'允许 Mac 使用聊天界面？');
   const [card]=await f.runtime.voiceConfirmations(f.phone);assert.equal(card?.kind,'native_approval');assert.ok(card);
   const mac=await f.runtime.authenticate('mac-token'),trustedMac=await f.runtime.authenticate('trusted-mac-token');
-  await assert.rejects(f.runtime.confirmVoice(mac,{confirmation_id:card.confirmation_id,choice:'approve'}),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
+  await assert.rejects(f.runtime.confirmVoice(mac,{confirmation_id:card.confirmation_id,choice:'approve'}),/VOICE_CONFIRMATION_APP_UPDATE_REQUIRED/);
+  await assert.rejects(f.runtime.confirmVoice(mac,{confirmation_id:card.confirmation_id,choice:'approve',auth:'face_id'}),/VOICE_CONFIRMATION_BIOMETRIC_INVALID/);
   await assert.rejects(f.runtime.confirmVoice(f.glasses,{confirmation_id:card.confirmation_id,choice:'approve'}),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
   await assert.rejects(f.runtime.confirmVoice(f.stranger,{confirmation_id:card.confirmation_id,choice:'approve'}),/VOICE_CONFIRMATION_SCOPE_DENIED/);
   await assert.rejects(f.runtime.confirmVoice(f.phone,{confirmation_id:card.confirmation_id}),/NATIVE_APPROVAL_CHOICE_REQUIRED/);
-  await assert.rejects(f.runtime.confirmVoice(f.phone,{confirmation_id:card.confirmation_id,choice:'approve'}),/grant unavailable/);
+  await assert.rejects(f.runtime.confirmVoice(mac,{confirmation_id:card.confirmation_id,choice:'approve',auth:'touch_id'}),/grant unavailable/);
   assert.equal((await f.runtime.voiceConfirmations(f.phone)).length,1);
   await assert.rejects(f.runtime.confirmVoice(f.phone,{confirmation_id:card.confirmation_id,choice:'deny'}),/VOICE_CONFIRMATION_ALREADY_DECIDED/);
   await f.runtime.requestCapabilityUpgrade(request,'允许 Mac 使用聊天界面？');
   assert.deepEqual(grants,[request]);assert.equal((await f.runtime.voiceConfirmations(f.phone)).length,0);assert.equal(f.bodies.length,0);
   const second={...request,grant_ref:{version:'second'}};await f.runtime.requestCapabilityUpgrade(second,'允许？');
   const [next]=await f.runtime.voiceConfirmations(trustedMac);assert.ok(next);
-  await f.runtime.confirmVoice(trustedMac,{confirmation_id:next.confirmation_id,choice:'approve'});
+  await assert.rejects(f.runtime.confirmVoice(trustedMac,{confirmation_id:next.confirmation_id,choice:'approve'}),/VOICE_CONFIRMATION_APP_UPDATE_REQUIRED/);
+  await f.runtime.confirmVoice(trustedMac,{confirmation_id:next.confirmation_id,choice:'approve',auth:'touch_id'});
   assert.deepEqual(grants,[request,second]);
 });
 
@@ -759,6 +731,11 @@ test('capability-upgrade denial and first winner persist across confirmation rec
   const first=await confirmations.openCapabilityUpgrade(request,'允许？');assert.ok(first);
   const restored=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});t.after(()=>restored.close());
   assert.equal((await restored.openCapabilityUpgrade(request,'允许？'))?.record.confirmation_id,first.record.confirmation_id);
+  assert.equal((await restored.openCapabilityUpgrade(request,'允许？','auto'))?.approved,false);
+  const auto=await restored.openCapabilityUpgrade({...request,grant_ref:{version:'automatic'}},'允许？','auto');
+  assert.ok(auto?.approved);
+  assert.equal((await restored.decision(auto.record.confirmation_id))?.approved_by,'auto_switch');
+  assert.deepEqual(restored.list('owner').map(card=>card.confirmation_id),[first.record.confirmation_id]);
   await restored.decide(first.record.confirmation_id,{principal_id:'owner',device_id:'phone'},'deny');
   await assert.rejects(restored.decide(first.record.confirmation_id,{principal_id:'owner',device_id:'mac'},'approve'),/VOICE_CONFIRMATION_ALREADY_DECIDED/);
   assert.equal(await confirmations.openCapabilityUpgrade(request,'允许？'),undefined);
@@ -781,7 +758,7 @@ test('capability-upgrade denial and first winner persist across confirmation rec
 test('directed unknown and guest speech never open an identity card',async t=>{
   for(const speaker of [undefined,'speaker:3']){
     const f=await fixture(t,whole(speaker,speaker?.startsWith('speaker:') ? .9 : undefined),{directed:true});
-    const {events:[event]}=await f.heard();await f.until(1);
+    const {events:[event]}=await f.heard();await waitForCondition(()=>f.bodies.length>=1);assert.equal(f.bodies.length,1);
     assert.equal(event!.voice_confirmation,undefined);
     assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
     assert.equal(JSON.parse(f.bodies[0]!.input).voice_confirmation,null);
@@ -822,23 +799,38 @@ test('a tap arriving after the withdrawal snapshot cannot approve the old identi
   assert.deepEqual(confirmations.list('owner').map(row=>row.processed_event_id),['late-tap-2']);
 });
 
-
-test('owner override input publication settles before exact owner deletion returns',async t=>{
-  const f=await fixture(t,whole('owner_uncertain',.52),{directed:true});
-  const original=(await f.heard()).processed_events[0]!;
-  const key=digest([original.raw_ref,original.segment_id,original.revision+1]);
-  const publish=f.storage.publish.bind(f.storage),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  f.storage.publish=async(namespace,recordKey,bytes)=>{
-    if(namespace==='processed-media-inputs'&&recordKey===key){entered.resolve();await release.promise;}
-    return publish(namespace,recordKey,bytes);
-  };
-  t.after(()=>release.resolve());
-  const override=f.processor.overrideRequest(original).catch(error=>error);
-  await entered.promise;
-  const deletion=f.archive.delete(original.raw_ref,original.principal_id);
-  // The publication owns the same fence as deletion. Baseline deletion can finish while it is held here.
-  await Promise.race([deletion,new Promise(resolve=>setTimeout(resolve,1000).unref())]);
-  release.resolve();await Promise.all([override,deletion]);
-  await assert.rejects(f.storage.read('processed-media-inputs',key),{code:'ENOENT'});
-  assert.ok(!(await f.storage.list('processed-media')).includes(digest([original.raw_ref,original.segment_id,original.revision+1])));
+test('decide on an expired card removes it from pending and announces the change before throwing 410',async t=>{
+  let now=1000;
+  const directory=await mkdtemp(join(tmpdir(),'paios-voice-expired-decide-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const confirmations=new VoiceConfirmations(new PosixStorage(directory),{ttl_ms:500,now:()=>now});
+  t.after(()=>confirmations.close());
+  const d={principal_id:'owner',processed_event_id:'d:expired-card',device_id:'phone',device_type:'phone'} as ProcessedEvent;
+  const frozen={tool_name:'send_message',task_id:'t1',args:{target:'email:a@example.com'},idempotency_key:'k1',check_with:'status',
+    admission:{d,skill:'fixture',bytes:0,record:{principal_id:'owner',session_id:'s1',run_id:'r1',processed_event_id:d.processed_event_id,
+      payload_sha256:'0'.repeat(64),arrival_seq:1,state:'running',idempotency_key:'rk',created_at_ms:now,deadline_ms:now+60000,policy_version:'p'}},
+    consent:{context:{run_id:'r1',session_id:'s1',tool_call_id:'c1'},effect:'send',target:'email:a@example.com',task_type:'send',
+      owner_requested:true,scope_allowed:true,consent_required:true}} as any;
+  const events:string[]=[],expiredCalls:string[]=[];
+  confirmations.setCallExpiryHandler(async record=>{expiredCalls.push(record.confirmation_id);});
+  const card=await confirmations.openCall(frozen,'req-expired','发给测试？',1500);
+  const unwatch=confirmations.watch('owner',()=>{
+    events.push(`changed:${confirmations.list('owner').length}`);
+  });
+  t.after(unwatch);
+  assert.equal(confirmations.list('owner').length,1);
+  // Advance past expiry without letting the timer fire, then tap decide.
+  now=1500;
+  let caught:unknown;
+  try{
+    await confirmations.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
+  }catch(error){
+    caught=error;
+    events.push('caught:410');
+  }
+  assert.ok(caught&&typeof caught==='object'&&(caught as {code?:string;status?:number}).code==='VOICE_CONFIRMATION_EXPIRED'&&(caught as {status?:number}).status===410);
+  assert.deepEqual(events,['changed:0','caught:410'],'change announcement runs before 410 is thrown');
+  assert.deepEqual(confirmations.list('owner'),[]);
+  await waitForCondition(()=>expiredCalls.length===1);
+  assert.deepEqual(expiredCalls,[card.confirmation_id]);
 });

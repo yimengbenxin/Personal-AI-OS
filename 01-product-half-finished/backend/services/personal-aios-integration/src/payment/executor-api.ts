@@ -40,6 +40,7 @@ export async function handlePaymentExecutor(request:IncomingMessage,response:Ser
     const result=operation==='amount-changed'?await authority.amountChanged(payment,input):operation==='tap'?await authority.tap(payment,input):
       operation==='result'?await authority.result(payment,input):operation==='abort'?await authority.abort(payment,input):await authority.orderCancel(payment,input);
     send(response,200,result);
-  }catch(error){send(response,error instanceof ContractError?error.status:500,{error_code:error instanceof ContractError?error.code:'PAYMENT_EXECUTOR_INTERNAL_ERROR'});}
+  }catch(error){const code=error instanceof ContractError?error.code:'PAYMENT_EXECUTOR_INTERNAL_ERROR';
+    send(response,error instanceof ContractError?error.status:500,{error_code:code,...(code==='PAYMENT_CHECKPOINT_CONFLICT'?{message:'付款请求冲突，需要重新发起'}:{})});}
   return true;
 }

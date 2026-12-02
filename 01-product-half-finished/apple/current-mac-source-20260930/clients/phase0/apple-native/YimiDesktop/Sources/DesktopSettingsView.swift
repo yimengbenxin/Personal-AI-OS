@@ -1,9 +1,6 @@
 import AppKit
-import AVFoundation
 import KeyboardShortcuts
-import ServiceManagement
 import SwiftUI
-import UserNotifications
 import DesktopKit
 
 enum DesktopSettingsPane: String, CaseIterable, Identifiable {
@@ -13,18 +10,47 @@ enum DesktopSettingsPane: String, CaseIterable, Identifiable {
 }
 
 struct DesktopSettingsView: View {
-    @ObservedObject var model: DesktopAppModel
+    let model: DesktopAppModel
     var renderingPane: DesktopSettingsPane? = nil
     var renderingAndroidStatus = AndroidHostStatus(state: .stopped)
     var renderingAndroidEnabled = true
     @AppStorage("desktop.settingsPane") private var savedPane = DesktopSettingsPane.general.rawValue
+    private var pane: DesktopSettingsPane { renderingPane ?? DesktopSettingsPane(rawValue: savedPane) ?? .general }
+    var body: some View {
+        DesktopSettingsContent(model: model, pane: pane, savedPane: $savedPane,
+            renderingAndroidStatus: renderingAndroidStatus, renderingAndroidEnabled: renderingAndroidEnabled)
+        .tint(Yimi.klein).foregroundStyle(Yimi.ink)
+        .frame(minWidth: 580, minHeight: 430).navigationTitle(pane.rawValue)
+        .toolbar {
+            ToolbarItemGroup(placement: .principal) {
+                ForEach(DesktopSettingsPane.allCases) { tab in
+                    Button { savedPane = tab.rawValue } label: {
+                        VStack(spacing: 3) { Image(systemName: tab.symbol); Text(tab.rawValue).font(.caption) }
+                            .padding(5).background(pane == tab ? Yimi.tint : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(.plain).accessibilityIdentifier("settings." + String(describing: tab)).accessibilityAddTraits(pane == tab ? .isSelected : [])
+                }
+            }
+        }
+    }
+}
+
+private struct DesktopSettingsContent: View {
+    @ObservedObject var model: DesktopAppModel
+    @ObservedObject private var systemPermissions: DesktopPermissions
+    @ObservedObject private var loginItem: DesktopLoginItem
+    let pane: DesktopSettingsPane
+    @Binding var savedPane: String
+    let renderingAndroidStatus: AndroidHostStatus
+    let renderingAndroidEnabled: Bool
     @AppStorage("desktop.showMenuBar") private var showMenuBar = true
-    @State private var loginEnabled = false
-    @State private var notifications = "用到时再问"
     @State private var confirmUnpair = false
     @Environment(\.openWindow) private var openWindow
     @Environment(\.desktopRendering) private var rendering
-    private var pane: DesktopSettingsPane { renderingPane ?? DesktopSettingsPane(rawValue: savedPane) ?? .general }
+    init(model: DesktopAppModel, pane: DesktopSettingsPane, savedPane: Binding<String>,
+         renderingAndroidStatus: AndroidHostStatus, renderingAndroidEnabled: Bool) {
+        self.model = model; systemPermissions = model.permissions; loginItem = model.loginItem; self.pane = pane; _savedPane = savedPane
+        self.renderingAndroidStatus = renderingAndroidStatus; self.renderingAndroidEnabled = renderingAndroidEnabled
+    }
     var body: some View {
         Group {
             if rendering {
@@ -37,21 +63,10 @@ struct DesktopSettingsView: View {
             } else if pane == .devices {
                 ScrollView { settingsContent.padding(.horizontal, 24).padding(.top, 23).padding(.bottom, 30) }.background(Yimi.paper)
             } else { Form { settingsContent }.formStyle(.grouped) }
-        }.tint(Yimi.klein).foregroundStyle(Yimi.ink)
-        .frame(minWidth: 580, minHeight: 430).navigationTitle(pane.rawValue)
-        .toolbar {
-            ToolbarItemGroup(placement: .principal) {
-                ForEach(DesktopSettingsPane.allCases) { tab in
-                    Button { savedPane = tab.rawValue } label: {
-                        VStack(spacing: 3) { Image(systemName: tab.symbol); Text(tab.rawValue).font(.caption) }
-                            .padding(5).background(pane == tab ? Yimi.tint : .clear, in: RoundedRectangle(cornerRadius: 6))
-                    }.buttonStyle(.plain).accessibilityIdentifier("settings." + String(describing: tab)).accessibilityAddTraits(pane == tab ? .isSelected : [])
-                }
-            }
         }
-        .task { guard !rendering else { return }; await refreshPermissions(); await model.refreshFolders() }
+        .task { guard !rendering else { return }; loginItem.refresh(); await model.refreshFolders() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard !rendering else { return }; Task { await refreshPermissions() }
+            guard !rendering else { return }; loginItem.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: .desktopShowFolders)) { _ in if !rendering { savedPane = DesktopSettingsPane.folders.rawValue } }
         .alert("解除这台电脑的配对？", isPresented: $confirmUnpair) {
@@ -63,7 +78,8 @@ struct DesktopSettingsView: View {
             switch pane {
             case .general: general
             case .appearance: DesktopAppearanceView(model: model)
-            case .modelSettings: DesktopModelSettingsView(model: model.modelSettings, onPublishKey: { await model.publishModelSettingsKey() })
+            case .modelSettings: DesktopModelSettingsView(model: model.modelSettings,
+                onPublishKey: { await model.publishModelSettingsKey(replacing: $0) })
             case .permissions: permissions
             case .folders: folders
             case .devices: devices
@@ -75,10 +91,8 @@ struct DesktopSettingsView: View {
     private var general: some View {
         Group {
             Section {
-                DesktopCheckbox(title: "登录时打开依米", isOn: Binding(get: { loginEnabled }, set: { value in
-                    do { if value { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }; loginEnabled = SMAppService.mainApp.status == .enabled; model.error = nil }
-                    catch { model.error = DesktopUserFacingError.message(error) }
-                }))
+                DesktopCheckbox(title: "登录时打开依米", isOn: Binding(get: { loginItem.enabled }, set: { loginItem.setEnabled($0) }))
+                if let message = loginItem.message { Text(message).foregroundStyle(Yimi.danger).textSelection(.enabled) }
                 DesktopCheckbox(title: "在菜单栏显示依米", isOn: $showMenuBar)
                 Text("关掉后，可从 Dock 或聚焦搜索打开依米。").font(.caption).foregroundStyle(Yimi.ink2)
             }
@@ -99,9 +113,9 @@ struct DesktopSettingsView: View {
             permission("文件夹", detail: "文件工具可用的文件夹", status: model.folders.isEmpty ? "尚未选择" : "已选择 \(model.folders.count) 个") {
                 savedPane = DesktopSettingsPane.folders.rawValue
             }
-            permission("麦克风", detail: "语音唤醒、按住说话、通话和熟悉你的声音时使用", status: rendering ? "用到时再问" : captureStatus(.audio)) { openPrivacy("Privacy_Microphone") }
-            permission("摄像头", detail: "视频通话时传送你的画面", status: rendering ? "用到时再问" : captureStatus(.video)) { openPrivacy("Privacy_Camera") }
-            permission("通知", detail: "最终文字回复、手机确认提醒", status: notifications) { openPrivacy("Privacy_Notifications") }
+            permission("麦克风", detail: "语音唤醒、按住说话、通话和熟悉你的声音时使用", status: rendering ? "用到时再问" : systemPermissions.status.microphone) { openPrivacy("Privacy_Microphone") }
+            permission("摄像头", detail: "视频通话时传送你的画面", status: rendering ? "用到时再问" : systemPermissions.status.camera) { openPrivacy("Privacy_Camera") }
+            permission("通知", detail: "最终文字回复、确认提醒", status: systemPermissions.status.notifications) { openPrivacy("Privacy_Notifications") }
             Text("这里显示这台 Mac 上麦克风、摄像头和通知的授权状态。操作其他 App 或查看屏幕，还受系统设置里的“自动化”和“屏幕录制”权限限制。文件打不开时，可在系统设置中为依米开启“完全磁盘访问”。").font(.caption).foregroundStyle(Yimi.ink2)
         }
     }
@@ -151,7 +165,7 @@ struct DesktopSettingsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Yimi.hair, lineWidth: 1))
             }
             VStack(alignment: .leading, spacing: 8) {
-                deviceHeading("其他设备 · 在手机上管理")
+                deviceHeading("其他终端 · 在手机上管理")
                 VStack(spacing: 0) {
                     ForEach(model.terminals.filter { !$0.isSelf }) { terminal in
                         HStack {
@@ -161,7 +175,7 @@ struct DesktopSettingsView: View {
                     }
                 }.background(Yimi.surface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Yimi.hair, lineWidth: 1))
-                Text("这里只能解除这台 Mac 的配对。管理其他设备，请在手机上打开“设备”。")
+                Text("这里仅能解除这台 Mac 的配对。管理其他设备，请在手机上打开“设备”。")
                     .font(.system(size: 11)).foregroundStyle(Yimi.ink2).padding(.horizontal, 10)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -171,8 +185,6 @@ struct DesktopSettingsView: View {
     }
     private var privacy: some View {
         Section {
-            LabeledContent("移到废纸篓前先确认") { Button("重新询问") { operation { try await model.desktop.resetTrashConsent() } } }
-            Text("文件工具下次把文件移到废纸篓前，会在手机上重新问你；这项不限制账户操作。").font(.caption).foregroundStyle(Yimi.ink2)
             LabeledContent("文件操作记录", value: "保留 365 天")
             Button("查看活动") { openWindow(id: "activity") }
             Text("文件操作记录保存文件名、数量和结果。账户操作另记执行过的命令，不记命令输出；可在活动页打开“命令记录”查看。").font(.caption).foregroundStyle(Yimi.ink2)
@@ -183,14 +195,6 @@ struct DesktopSettingsView: View {
     }
     private func permission(_ name: String, detail: String, status: String, action: @escaping () -> Void) -> some View {
         HStack { VStack(alignment: .leading) { Text(name); Text(detail).font(.caption).foregroundStyle(Yimi.ink2) }; Spacer(); Text(status).font(.callout); Button(name == "文件夹" ? "管理…" : "系统设置…", action: action) }
-    }
-    private func captureStatus(_ type: AVMediaType) -> String {
-        switch AVCaptureDevice.authorizationStatus(for: type) { case .authorized: "已允许"; case .denied, .restricted: "未允许"; default: "用到时再问" }
-    }
-    private func refreshPermissions() async {
-        loginEnabled = SMAppService.mainApp.status == .enabled
-        let settings = await UNUserNotificationCenter.current().notificationSettings()
-        notifications = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional ? "已允许" : settings.authorizationStatus == .notDetermined ? "用到时再问" : "未允许"
     }
     private func openPrivacy(_ anchor: String) { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + anchor) { NSWorkspace.shared.open(url) } }
     private func chooseFolder() {

@@ -1,14 +1,19 @@
-import { link, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, DeliveryStageError, digest, utc, isIdentifier, id as identifier } from '../../../services/personal-aios-integration/src/contracts.ts';
 import spoolContract from '../../../../../integrations/contracts/errand-spool.v1.json' with {type:'json'};
-import type { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
+import type { PosixStorage } from '../../../services/personal-aios-integration/src/memory/storage-entry.ts';
+import { ActivityJournal } from '../../../services/personal-aios-integration/src/activity-journal-entry.ts';
 import type { Notify } from './bark-notifier.ts';
+import { admitReceipt } from '../../../services/personal-aios-integration/src/capability/receipt.ts';
+import { statusText } from '../../../services/personal-aios-integration/src/capability/activity-entry.ts';
 
-import type {ErrandResult,ErrandProgress} from '../../../services/personal-aios-integration/src/runtime.ts';
-export type {ErrandResult,ErrandProgress} from '../../../services/personal-aios-integration/src/runtime.ts';
+import type {ErrandResult,ErrandProgress,ErrandProgressObservation} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
+import type {WatchdogSnapshot} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
+export type {ErrandResult,ErrandProgress} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
+type ProgressSnapshot = {running:ErrandProgress[];observations:ErrandProgressObservation[]};
 const TERMINAL_REASONS = spoolContract.terminal_reasons;
 const {pending, notified, delivered, quarantined, delivery_failed} = spoolContract.states;
 const suffix = (state: string) => `.${state}.json`;
@@ -28,8 +33,8 @@ export function parseErrandProgress(value: unknown): ErrandProgress & {principal
       !count(r.step, 0) || !count(r.max_steps, 1)) throw new Error('ERRAND_PROGRESS_INVALID');
   const principal_id = (raw as Record<string,unknown>).principal_id; identifier(principal_id);
   utc(r.started_at);
-  return {principal_id:principal_id as string,job_id: r.job_id, title: r.title, app: r.app, state: r.state!, started_at: r.started_at, step: r.step!, max_steps: r.max_steps!,
-    ...(r.capability_receipt!==undefined?{capability_receipt:r.capability_receipt}:{})};
+  // The display contract and internal receipt observations are produced separately.
+  return {principal_id:principal_id as string,job_id: r.job_id, title: r.title, app: r.app, state: r.state!, started_at: r.started_at, step: r.step!, max_steps: r.max_steps!};
 }
 
 export function parseErrandResult(value: unknown): ErrandResult {
@@ -58,11 +63,14 @@ export function parseErrandResult(value: unknown): ErrandResult {
         Object.keys(r.evidence_ref).length !== 2 || r.evidence_ref.tool !== 'phone_status' || r.evidence_ref.job_id !== r.job_id)) ||
       (r.payment_intent !== undefined && (typeof r.payment_intent !== 'string' || !PAYMENT_INTENT.test(r.payment_intent))) ||
       (r.terminal_reason !== undefined && !TERMINAL_REASONS.includes(r.terminal_reason)) ||
+      (r.interruption_reason !== undefined && (r.interruption_reason !== 'executor_restart' || r.terminal_reason !== 'interrupted')) ||
+      (r.watchdog_indexed !== undefined && r.watchdog_indexed !== true) ||
       (r.retryable !== undefined && typeof r.retryable !== 'boolean')) throw new Error('ERRAND_RESULT_INVALID');
   const principal_id = (raw as Record<string,unknown>).principal_id; identifier(principal_id);
   if (r.origin_processed_event_id !== undefined) identifier(r.origin_processed_event_id);
   utc(r.finished_at);
   return {principal_id:principal_id as string,job_id: r.job_id, task: r.task, success: r.success, answer: r.answer, finished_at: r.finished_at,
+    ...(r.watchdog_indexed?{watchdog_indexed:true}:{}),...(r.interruption_reason?{interruption_reason:r.interruption_reason}:{}),
     ...(r.capability_receipt!==undefined?{capability_receipt:r.capability_receipt}:{}),
     ...(findings !== undefined ? {partial_findings:{...findings,verified:[...findings.verified],not_verified:[...findings.not_verified]}} : {}),
     ...(r.app ? {app: r.app} : {}), ...(r.tier ? {tier: r.tier} : {}),
@@ -80,8 +88,10 @@ export function parseErrandResult(value: unknown): ErrandResult {
 export function errandNotice(result: ErrandResult) {
   const payment=result.payment_intent !== undefined || result.payment_reconciliation !== undefined ||
     ['【已付款】','【付款结果不明】','【可能已付款】'].some(prefix=>result.answer.startsWith(prefix));
-  const title = result.answer.startsWith('【已付款】') ? '依米：已付款' :
-    result.answer.startsWith('【付款结果不明】') ? '依米：付款结果不明，请核对' : result.answer.startsWith('【可能已付款】') ? '依米：可能已付款，请核对订单' : result.success ? '依米：办好了' : '依米：没办成';
+  // The job's receipt is its only status, as for every other consumer; the prefixes above only keep amounts off the lock screen.
+  const receipt=admitReceipt(result.capability_receipt),state=receipt.status.state;
+  const title = receipt.effects.some(effect=>effect.kind==='spend'&&effect.verification==='verified') ? '依米：已付款' :
+    payment && state==='unknown' ? '依米：付款结果不明，请核对' : `依米：${statusText[state][1].slice(0,-1)}`;
   return {title, body: payment ? '解锁依米查看金额和收款方。' : result.answer.slice(0, 300)};
 }
 
@@ -92,21 +102,22 @@ export function errandNotice(result: ErrandResult) {
  *  the next connection. Report failures keep their cause until the main agent accepts a failure observation, then
  *  are quarantined. A malformed record is quarantined without guessing its owner. */
 export function createErrandSpool(dir: string, onError: (error: unknown) => void,
-  options: {originStorage?:Pick<PosixStorage,'hotKeys'|'read'>;intervalMs?: number; notify?: Notify;deliver?:(result:ErrandResult)=>Promise<boolean|'pending'|'absorbed'>;
-    failed?:(result:ErrandResult,error_code:string,failed_at:string,cause?:{stage:string;reason:string})=>Promise<boolean>;progress?:(principal:string,running:ErrandProgress[])=>Promise<void>} = {}) {
+  options: {originStorage?:PosixStorage;intervalMs?: number; notify?: Notify;deliver?:(result:ErrandResult)=>Promise<boolean|'pending'|'absorbed'>;
+    failed?:(result:ErrandResult,error_code:string,failed_at:string,cause?:{stage:string;reason:string})=>Promise<boolean>;progress?:(principal:string,running:ErrandProgress[],observations:ProgressSnapshot['observations'])=>Promise<void>} = {}) {
   // One callback in flight plus one replaceable snapshot per principal. Never retain a chain of sweeps.
-  const publications = new Map<string,{busy:boolean;latest?:ErrandProgress[];work?:Promise<void>}>();
+  const publications = new Map<string,{busy:boolean;latest?:ProgressSnapshot;work?:Promise<void>}>();
+  let originJournal:ActivityJournal|undefined;
   let principals = new Set<string>(), closed = false;
-  const publish = (principal:string, running:ErrandProgress[]) => {
+  const publish = (principal:string, snapshot:ProgressSnapshot) => {
     if(closed || !options.progress)return;
     let state=publications.get(principal);
     if(!state){state={busy:false};publications.set(principal,state);}
-    state.latest=running;
+    state.latest=snapshot;
     if(state.busy)return;
     state.busy=true;
     const drain=async()=>{
-      let sending:ErrandProgress[]|undefined;
-      try {while(!closed&&state.latest){sending=state.latest;delete state.latest;await options.progress!(principal,sending);}}
+      let sending:ProgressSnapshot|undefined;
+      try {while(!closed&&state.latest){sending=state.latest;delete state.latest;await options.progress!(principal,sending.running,sending.observations);}}
       catch(error){if(sending)state.latest??=sending;onError(error);}
       finally{state.busy=false;if(!state.latest)publications.delete(principal);}
     };
@@ -127,7 +138,7 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
   };
   const scan = async (): Promise<void> => {
     try {
-      const all = await readdir(dir).catch(() => [] as string[]);
+      const all = await readdir(dir);
       await report(all);
       const names = all.filter(name => [pending,notified,delivered,delivery_failed].some(state=>name.endsWith(suffix(state)))).sort();
       const reportFailures=Date.now()>=failureAfter;
@@ -144,18 +155,17 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
         try {raw=JSON.parse(await readFile(path,'utf8'));}
         catch(error){await quarantine(error);continue;}
         if(raw && raw.principal_id === undefined && raw.job_id === name.slice(0,-state.length) && options.originStorage) {
-          const owners = new Set<string>();
+          let owners:string[];
           try {
-            for await(const key of options.originStorage.hotKeys('errand-origins')) {
-              const binding=JSON.parse(Buffer.from(await options.originStorage.read('errand-origins',key)).toString('utf8'));
-              if(binding.job_id!==raw.job_id)continue;
-              identifier(binding.principal_id);identifier(binding.origin_processed_event_id);
-              if(key!==digest({principal_id:binding.principal_id,job_id:binding.job_id}))throw new Error('ERRAND_ORIGIN_BINDING_INVALID');
-              owners.add(binding.principal_id);
+            if(!originJournal){
+              const journal=new ActivityJournal({directory:join(options.originStorage.root,'activity-journal'),storage:options.originStorage});
+              try{await journal.work.importOrigins(options.originStorage);}catch(error){journal.close();throw error;}
+              originJournal=journal;
             }
+            owners=originJournal.work.principals(raw.job_id as string);
           }catch(error){onError(error);continue;}
-          if(owners.size===1) {
-            const recovered={...raw,principal_id:[...owners][0]};
+          if(owners.length===1) {
+            const recovered={...raw,principal_id:owners[0]};
             try {parseErrandResult(recovered);}catch(error){await quarantine(error);continue;}
             // Keep the exact preimage and its source name. Repeating after a crash preserves the original link.
             await link(path,`${path}.principal-recovery`).catch(error=>{if(error.code!=='EEXIST')throw error;});
@@ -190,7 +200,7 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
         try {
           const delivery=await options.deliver?.(result);
           if (delivery==='absorbed') {
-            // The self-check that owns this result reports it; record that no separate report was due.
+            // Its owner (a self-check, or the live sub-agent that dispatched the job) reports it; record that no separate report was due.
             const temporary=`${path}.${randomUUID()}.tmp`;
             await writeFile(temporary,JSON.stringify({...raw,report_absorbed:true}),{mode:0o600});
             await rename(temporary,path);
@@ -227,20 +237,52 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
   // Running errands, oldest first; pushed when the set changes and to every newly attached connection (a snapshot,
   // so a reconnect never shows stale progress). A marker that is mid-rewrite or malformed is skipped this sweep.
   const report = async (names: string[]) => {
-    const grouped = new Map<string,ErrandProgress[]>();
+    const grouped = new Map<string,ProgressSnapshot>();
     for (const name of names.filter(name => name.endsWith('.running.json')).sort()) {
       try {
-        const {principal_id,...progress}=parseErrandProgress(JSON.parse(await readFile(join(dir, name), 'utf8')));
-        const running=grouped.get(principal_id)??[];running.push(progress);grouped.set(principal_id,running);
+        const raw=JSON.parse(await readFile(join(dir, name), 'utf8'));
+        const {principal_id,...progress}=parseErrandProgress(raw);
+        const snapshot=grouped.get(principal_id)??{running:[],observations:[]};snapshot.running.push(progress);
+        if(raw.capability_receipt!==undefined)snapshot.observations.push({job_id:progress.job_id,capability_receipt:raw.capability_receipt});
+        grouped.set(principal_id,snapshot);
       } catch { /* incomplete or unowned markers never reach a terminal */ }
     }
     for(const principal of new Set([...principals,...grouped.keys(),...publications.keys()])) {
-      const running=grouped.get(principal)??[];
-      running.sort((a,b)=>a.started_at.localeCompare(b.started_at));publish(principal,running);
+      const snapshot=grouped.get(principal)??{running:[],observations:[]};
+      snapshot.running.sort((a,b)=>a.started_at.localeCompare(b.started_at));publish(principal,snapshot);
     }
     principals=new Set(grouped.keys());
   };
   return {
+    async watchdogSnapshot(signal:AbortSignal):Promise<NonNullable<WatchdogSnapshot['phone']>> {
+      const active=join(dir,'active'),jobs:NonNullable<WatchdogSnapshot['phone']>['jobs']=[];
+      for(const name of await readdir(active)){
+        signal.throwIfAborted();
+        if(!name.endsWith('.running.json')||!RUNNING_JOB.test(name.slice(0,-'.running.json'.length)))throw Error('ERRAND_ACTIVE_INDEX_INVALID');
+        const path=join(active,name);let raw:Record<string,unknown>;
+        try{raw=JSON.parse(await readFile(path,{encoding:'utf8',signal}));}
+        catch(error){
+          if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+          try{await lstat(path);}catch(missing){if((missing as NodeJS.ErrnoException).code==='ENOENT')continue;throw missing;}
+          throw error;
+        }
+        const progress=parseErrandProgress(raw);
+        if(name!==`${progress.job_id}.running.json`)throw Error('ERRAND_ACTIVE_BINDING_INVALID');
+        let finished=false;
+        for(const state of [pending,notified,delivered,delivery_failed,quarantined]){
+          try{
+            const terminal=parseErrandResult(JSON.parse(await readFile(join(dir,`${progress.job_id}${suffix(state)}`),{encoding:'utf8',signal})));
+            if(terminal.job_id!==progress.job_id||terminal.principal_id!==progress.principal_id)throw Error('ERRAND_ACTIVE_BINDING_INVALID');
+            finished=true;break;
+          }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+        }
+        if(finished)continue;
+        if(raw.deadline_at!==undefined)utc(raw.deadline_at);
+        jobs.push({principal_id:progress.principal_id,job_id:progress.job_id,status:progress.state,
+          at_ms:Date.parse(progress.started_at),...(typeof raw.deadline_at==='string'?{deadline_at_ms:Date.parse(raw.deadline_at)}:{})});
+      }
+      return {observed_at_ms:Date.now(),jobs};
+    },
     async cancel(job_id: string): Promise<boolean> {
       if (!RUNNING_JOB.test(job_id) || !(await readdir(dir).catch(() => [] as string[])).includes(`${job_id}.running.json`)) return false;
       await writeFile(join(dir, `${job_id}.cancel`), JSON.stringify({job_id, requested_at: new Date().toISOString()}), {mode: 0o600});
@@ -286,6 +328,7 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
       if (timer) clearInterval(timer);
 
       await sweeping;
+      originJournal?.close();originJournal=undefined;
     },
     sweep,
     async refresh():Promise<void> {

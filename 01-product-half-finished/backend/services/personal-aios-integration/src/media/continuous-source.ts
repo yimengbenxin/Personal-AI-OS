@@ -1,4 +1,4 @@
-import {publishRawRecord,withRawPublication} from '../stream-archive.ts';
+import {publishRawRecord,withRawPublication} from '../memory/stream-entry.ts';
 import {emitRuntimeEvent} from '../self-events.ts';
 import {setTimeout as delay} from 'node:timers/promises';
 import {MediaCancelledWithoutEffectError} from './processing.ts';
@@ -6,9 +6,9 @@ import {AudioConsumptionUnknownError} from './audio-consumption.ts';
 import {randomUUID} from 'node:crypto';
 import {canonical,ContractError,check,digest,sha256} from '../contracts.ts';
 import type {ArchivedEvent,ProcessedEvent,TimeRange} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
-import type {RawArchive} from '../archive.ts';
-import type {TrackChunk} from '../stream-archive.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
+import type {RawArchive} from '../memory/archive-entry.ts';
+import type {TrackChunk} from '../memory/stream-entry.ts';
 import {mappedRange,type ClockMap} from './align.ts';
 import type {VadStream,VadStreamFactory,VadProgress} from './silero-stream.ts';
 import {NATIVE_WINDOW_SAMPLES} from '../voiceprint/contracts.ts';

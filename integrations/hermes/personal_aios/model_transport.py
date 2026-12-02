@@ -52,6 +52,20 @@ def projected_config(config, path):
         validate_agent_route_contexts({'model': repair, 'fallback_providers': repair.get('fallback_providers', [])})
     result = copy.deepcopy({key: value for key, value in config.items() if key not in TRANSPORT_FIELDS})
     result.update(copy.deepcopy(projection['config']))
+    if 'request_overrides' in result['model']:
+        for provider in result.get('providers', {}).values():
+            provider.pop('extra_body', None)
+        fallbacks = list(result['fallback_providers'])
+        for role in ('delegation', 'cron'):
+            fallbacks.extend(result.get(role, {}).get('fallback_providers', []))
+        fallbacks.extend(result.get('workshop', {}).get('repair', {}).get('fallback_providers', []))
+        for fallback in fallbacks:
+            fallback.setdefault('request_overrides', {})
+    if 'agent' in result:
+        result['agent'].pop('reasoning_effort', None)
+        result['agent'].pop('reasoning_overrides', None)
+    if result.get('delegation', {}).get('backend'):
+        result['delegation']['backend'] = 'default'
     result['model_settings'] = {key: projection[key] for key in ('environment_id', 'profile', 'revision', 'group')}
     result['secrets'] = {'environment': 'profile', 'personal_aios': {
         'enabled': projection['configured'], 'projection': str(Path(path).resolve())}}

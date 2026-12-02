@@ -2,9 +2,9 @@ import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
 import {lstatSync,readFileSync} from 'node:fs';
 import type {DatabaseSync} from 'node:sqlite';
 import {check} from './contracts.ts';
-import {inTransaction} from './owner-db.ts';
+import {inTransaction} from './memory/owner-db-entry.ts';
 
-export interface SealedModelKey {ref:string;version:number;nonce:string;tag:string;ciphertext:string;last4:string;updated_at:string}
+export interface SealedModelKey {ref:string;version:number;nonce:string;tag:string;ciphertext:string;last4:string;updated_at:string;test_status?:'passed'|'failed';tested_at?:string}
 export function loadModelMasterKey(path:string):Buffer {
   const stat=lstatSync(path);
   check(stat.isFile()&&!stat.isSymbolicLink()&&(stat.mode&0o777)===0o600&&stat.uid===process.getuid?.(),'MODEL_VAULT_MASTER_PERMISSIONS',503);
@@ -22,6 +22,8 @@ export class ModelVault {
     db.exec(`PRAGMA secure_delete=ON;CREATE TABLE IF NOT EXISTS model_credentials(
       ref TEXT PRIMARY KEY,version INTEGER NOT NULL,nonce TEXT NOT NULL,tag TEXT NOT NULL,ciphertext TEXT NOT NULL,
       last4 TEXT NOT NULL,updated_at TEXT NOT NULL,test_status TEXT NOT NULL DEFAULT 'untested') STRICT;`);
+    if(!db.prepare("PRAGMA table_info(model_credentials)").all().some(column=>column.name==='tested_at'))
+      db.exec('ALTER TABLE model_credentials ADD COLUMN tested_at TEXT');
     // Seed once before any expired draft can be deleted. Allocation history has no ciphertext or snapshot.
     if(!db.prepare("SELECT 1 FROM meta WHERE key='credential_versions_initialized'").get())inTransaction(db,()=>{
       db.exec(`CREATE TABLE model_credential_versions(ref TEXT PRIMARY KEY,version INTEGER NOT NULL) STRICT;
@@ -45,9 +47,10 @@ export class ModelVault {
   }
   save(value:SealedModelKey):void {
     check(value.version>(this.version(value.ref)??0),'MODEL_SETTINGS_KEY_CONFLICT',409);
-    this.db.prepare(`INSERT INTO model_credentials(ref,version,nonce,tag,ciphertext,last4,updated_at) VALUES(?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO model_credentials(ref,version,nonce,tag,ciphertext,last4,updated_at,test_status,tested_at) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(ref) DO UPDATE SET version=excluded.version,nonce=excluded.nonce,tag=excluded.tag,ciphertext=excluded.ciphertext,
-      last4=excluded.last4,updated_at=excluded.updated_at,test_status='untested'`).run(value.ref,value.version,value.nonce,value.tag,value.ciphertext,value.last4,value.updated_at);
+      last4=excluded.last4,updated_at=excluded.updated_at,test_status=excluded.test_status,tested_at=excluded.tested_at`)
+      .run(value.ref,value.version,value.nonce,value.tag,value.ciphertext,value.last4,value.updated_at,value.test_status??'untested',value.tested_at??null);
   }
   reveal(ref:string,version:number,staged?:SealedModelKey):string {
     const value=staged??this.db.prepare('SELECT * FROM model_credentials WHERE ref=?').get(ref) as unknown as SealedModelKey|undefined;
@@ -57,9 +60,9 @@ export class ModelVault {
     return Buffer.concat([cipher.update(Buffer.from(value.ciphertext,'base64')),cipher.final()]).toString('utf8');
   }
   projection(ref:string,staged?:SealedModelKey) {
-    const value=staged??this.db.prepare('SELECT last4,updated_at,test_status FROM model_credentials WHERE ref=?').get(ref) as {last4:string;updated_at:string;test_status:string}|undefined;
-    return {configured:!!value,last4:value?.last4??null,updated_at:value?.updated_at??null,test_status:('test_status' in (value??{})?(value as {test_status:string}).test_status:'untested')};
+    const value=(staged??this.db.prepare('SELECT last4,updated_at,test_status,tested_at FROM model_credentials WHERE ref=?').get(ref)) as {last4:string;updated_at:string;test_status?:string;tested_at?:string|null}|undefined;
+    return {configured:!!value,last4:value?.last4??null,updated_at:value?.updated_at??null,test_status:value?.test_status??'untested',...(value?.tested_at?{tested_at:value.tested_at}:{})};
   }
-  untested(ref:string):void {this.db.prepare("UPDATE model_credentials SET test_status='untested' WHERE ref=?").run(ref);}
-  tested(ref:string,version:number,status:'passed'|'failed'):void {this.db.prepare('UPDATE model_credentials SET test_status=? WHERE ref=? AND version=?').run(status,ref,version);}
+  untested(ref:string):void {this.db.prepare("UPDATE model_credentials SET test_status='untested',tested_at=NULL WHERE ref=?").run(ref);}
+  tested(ref:string,version:number,status:'passed'|'failed'):void {this.db.prepare('UPDATE model_credentials SET test_status=?,tested_at=? WHERE ref=? AND version=?').run(status,new Date(this.now()).toISOString(),ref,version);}
 }

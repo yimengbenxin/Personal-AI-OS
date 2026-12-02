@@ -12,24 +12,100 @@ from staging_snapshot_stack import call_idle
 
 HERMES_PYTHON = '/opt/hermes/.venv/bin/python'
 
+CAPABILITIES = '''
+import json, os, sys, yaml
+from pathlib import Path
+from runpy import run_path
+from capability.sdk.python import yimi_receipt
+from integrations.hermes.yimi_gateway import Gateway
+root=Path('/opt/paios/capability/packages'); home=Path(os.environ['HERMES_HOME'])
+scoped=run_path('/opt/paios/hermes-init.py')['SCOPED_PROFILES']
+provider=yaml.safe_load(Path('/opt/paios/hermes-product-config.yaml').read_text())['memory']['provider']
+packages={}
+for name in json.loads(sys.argv[1]):
+ if name != 'yimi':
+  extension=json.loads((root/name/'plugin.json').read_text())['extensions']['ai.yimi.capability']
+  packages[name]=(extension['runtime']['server'], extension['tools'])
+profiles={}
+for profile, path in (('default',home),('yimi-build',home/'profiles/yimi-build')):
+ config=yaml.safe_load((path/'config.yaml').read_text()); plugin=config['plugins']
+ settings=plugin['entries']['yimi-gateway']['settings']; selected=set(config['personal_aios']['capability_tools'])
+ catalog=set(Gateway(settings).rpc('catalog')['tools']); available=selected & catalog
+ servers=config['mcp_servers']; toolsets=config['platform_toolsets']['api_server']
+ required=packages if profile=='default' else {'ts-delivery':packages['ts-delivery']}
+ profiles[profile]={'plugin':{'personal_aios','yimi-gateway'} <= set(plugin['enabled']),
+  'memory':config['memory']['provider']==provider, 'identity':settings['profile']==profile,
+  'registry':config['personal_aios']['capability_registry'] is True and 'platform_ts' in servers and 'platform_ts' in toolsets
+   and 'mcp__platform_ts__paios_capability_registry' in available,
+  'packages':{name:all('mcp__'+server+'__'+tool in available for tool in tools) and
+   (server in servers and server in toolsets or 'yimi_shared' in toolsets and
+    any(arg.startswith(server+'=') for arg in servers.get('yimi_shared',{}).get('args',[])))
+              for name,(server,tools) in required.items()}}
+children={}
+for profile in scoped:
+ if profile=='yimi-build': continue
+ config=yaml.safe_load((home/'profiles'/profile/'config.yaml').read_text()); plugin=config['plugins']
+ children[profile]={'plugin':{'personal_aios','yimi-gateway'} <= set(plugin['enabled']),
+  'memory':config['memory']['provider']==provider, 'identity':plugin['entries']['yimi-gateway']['settings']['profile']==profile}
+passed=os.environ['HERMES_DASHBOARD']=='0' and all(
+ row['plugin'] and row['memory'] and row['identity'] and row['registry'] and all(row['packages'].values())
+ for row in profiles.values()) and all(all(row.values()) for row in children.values())
+print(json.dumps({'passed':passed,'dashboard_disabled':os.environ['HERMES_DASHBOARD']=='0','profiles':profiles,'children':children}))
+'''
+
+
+def capabilities(run, required, suffix=''):
+    out = run(['exec', '-T', '--user', '10000', '--workdir', '/tmp',
+               'hermes' + suffix, HERMES_PYTHON, '-c', CAPABILITIES, json.dumps(required)],
+              capture_output=True, text=True)
+    return json.loads(out.stdout)
+
+TASK_WATCHDOG = '''
+import {readFileSync,existsSync,accessSync,constants} from 'node:fs';
+const token=readFileSync('/run/task-watchdog/token','utf8').trim();
+const root='http://127.0.0.1:'+process.env.PAIOS_INTEGRATION_PORT;
+const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+const paths=['/internal/admission/background-fence','/internal/hermes/gateway/lifecycle',
+ '/internal/payment/executor/checkpoints','/internal/voiceprint/owner','/v1/events/d:1/cancel?session_id=s'];
+const snapshot=await fetch(root+'/internal/watchdog/snapshot',{headers,signal:AbortSignal.timeout(20000)});
+const denied=await Promise.all(paths.map(async path=>(await fetch(root+path,
+ {method:'POST',headers,body:'{}',signal:AbortSignal.timeout(20000)})).status));
+let data_writable=true;try{accessSync('/var/lib/paios',constants.W_OK);}catch{data_writable=false;}
+const processStatus=readFileSync('/proc/1/status','utf8');
+console.log(JSON.stringify({uid:Number(processStatus.match(/^Uid:\\s*(\\d+)/m)[1]),caps:processStatus.match(/^CapEff:\\s*(\\S+)/m)[1],
+ docker_socket:existsSync('/var/run/docker.sock'),internal_key:existsSync('/run/secrets/hermes-internal.key'),
+ data_writable,snapshot:snapshot.status,denied}));
+'''
+
+
+def task_watchdog(run, suffix=''):
+    # The service identity must perform the access check itself.
+    result = run(['run', '--rm', '--no-deps', '-T', '--pull', 'never', '--entrypoint', 'node',
+                  'task-watchdog' + suffix, '--input-type=module', '-e', TASK_WATCHDOG],
+                 capture_output=True, text=True)
+    probe = json.loads(result.stdout)
+    probe['passed'] = (probe['uid'] == 10002 and int(probe['caps'], 16) == 0 and not probe['docker_socket']
+                       and not probe['internal_key'] and not probe['data_writable'] and probe['snapshot'] == 200
+                       and all(status == 401 for status in probe['denied']))
+    return probe
+
 # Expiring leases and active runs are in-flight work a restart would cut. Persisted process completions survive a
 # restart and are delivered afterwards, so they never block a switch.
 NATIVE_DRAIN = '''
-import json, os, shutil, sqlite3, tempfile, time, urllib.request
+import json, os, sqlite3, time, urllib.request
 from pathlib import Path
 home=Path(os.environ['HERMES_HOME']); source=home/'state.db'
-with tempfile.TemporaryDirectory() as tmp:
- copied=Path(tmp)/'state.db'; shutil.copyfile(source,copied)
- for tail in ('-wal','-shm'):
-  if Path(str(source)+tail).exists(): shutil.copyfile(str(source)+tail,str(copied)+tail)
- with sqlite3.connect(copied) as db:
-  counts={t:db.execute('SELECT COUNT(*) FROM '+t+' WHERE expires_at > ?',(time.time(),)).fetchone()[0] for t in ('session_turn_leases','compression_locks')}
+with sqlite3.connect(source.as_uri()+'?mode=ro',uri=True) as db:
+ db.execute('BEGIN')
+ counts={t:db.execute('SELECT COUNT(*) FROM '+t+' WHERE expires_at > ?',(time.time(),)).fetchone()[0] for t in ('session_turn_leases','compression_locks')}
 request=urllib.request.Request('http://127.0.0.1:'+os.environ['PAIOS_HERMES_PORT']+'/health/detailed',headers={'Authorization':'Bearer '+Path('/run/secrets/hermes-api.key').read_text().strip()})
 with urllib.request.urlopen(request,timeout=10) as r: q=json.load(r)['readiness']['checks']['background_queues']
 counts.update({k:q[k] for k in ('active_api_runs','active_delegations')})
 print(json.dumps(counts))
 '''
-ERRANDS = "import json; from pathlib import Path; print(json.dumps({'running_errands':len(list(Path('/var/lib/paios/state/errands').glob('*.running.json')))}))"
+ERRANDS = ("import json; from pathlib import Path; files=list(Path('/var/lib/paios/state/errands').iterdir()); "
+           "print(json.dumps({'running_errands':sum(p.name.endswith('.running.json') for p in files), "
+           "'pending_errands':sum(p.name.endswith('.request.json') for p in files)}))")
 # The gateway's own system-notice endpoint on its loopback listener, with the key it already holds (no new channel).
 NOTICE = ("import json,os,sys,urllib.request; from pathlib import Path; "
           "r=urllib.request.Request('http://127.0.0.1:'+os.environ['PAIOS_INTEGRATION_PORT']+'/internal/hermes/scheduled-delivery',"
@@ -40,7 +116,8 @@ FAULTS = re.compile(r'HERMES_HTTP_401|out of memory|\bpanic\b|Unhandled|L5_.*EXH
 
 
 def inside(run, service, interpreter, code):
-    return json.loads(run(['exec', '-T', service, interpreter, '-c', code], capture_output=True, text=True).stdout)
+    return json.loads(run(['exec', '-T', '--user', '10000', '--workdir', '/tmp', service, interpreter, '-c', code],
+                          capture_output=True, text=True).stdout)
 
 
 def containers(run):

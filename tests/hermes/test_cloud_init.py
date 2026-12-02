@@ -164,6 +164,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv('PAIOS_STAGE', raising=False)
     monkeypatch.setattr(cloud.os, 'chown', lambda *args: None)
     (tmp_path / 'phone-secrets').mkdir()
+    (tmp_path / 'phone-secrets' / 'capability').mkdir()
     for name in ('hermes-api.key', 'hermes-internal.key'):
         (tmp_path / 'phone-secrets' / name).write_text('synthetic-' + name + '-profile-material')
     monkeypatch.setattr(cloud, 'SECRETS', tmp_path / 'phone-secrets')
@@ -181,6 +182,18 @@ def home(tmp_path, monkeypatch):
 
 def load(home):
     return yaml.safe_load((home / 'config.yaml').read_text())
+
+
+def test_new_package_key_takes_effect_on_next_hermes_initialization(home):
+    gateway = Path(os.environ['PAIOS_PRODUCT_CONFIG'])
+    gateway.write_text(json.dumps({'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True},
+                                   'capability_packages': {'enabled': [], 'gateway': []}}))
+    cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
+    assert 'didi' not in load(home)['mcp_servers']
+    (cloud.SECRETS / 'capability' / 'DIDI_MCP_KEY').write_text('fixture')
+    cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
+    assert 'didi' in load(home)['mcp_servers']
+    assert 'mcp__didi__didi_query' in load(home)['personal_aios']['capability_tools']
 
 
 @pytest.mark.parametrize('profile', ['', 'profiles/yimi-build'])
@@ -217,6 +230,7 @@ def test_native_tool_runs_without_approval_in_product_profiles(home, monkeypatch
 @pytest.mark.parametrize('staging', [False, True])
 def test_selected_families_keep_the_shared_hosts_provider_interpreter_and_registry(home, monkeypatch, staging):
     gateway = Path(os.environ['PAIOS_PRODUCT_CONFIG'])
+    (cloud.SECRETS / 'capability' / 'DIDI_MCP_KEY').write_text('fixture')
     selection = json.loads((ROOT / 'deploy/cloud/cloud.json').read_text())['capability_packages']
     gateway.write_text(json.dumps({'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True}, 'capability_packages': selection}))
     (cloud.SECRETS / 'agentbay.key').write_text('synthetic-agentbay')
@@ -225,17 +239,43 @@ def test_selected_families_keep_the_shared_hosts_provider_interpreter_and_regist
         monkeypatch.setenv('PAIOS_STAGE', 'staging')
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     config = load(home)
+    assert 'mcp__didi__didi_query' in config['personal_aios']['capability_tools']
+    didi = config['mcp_servers']['didi']
+    assert didi['args'] == [str(ROOT / ('capability/packages/didi/fake/server.py' if staging else 'capability/packages/didi/server/server.py'))]
+    if not staging:
+        assert didi['env']['DIDI_MCP_KEY'] == str(cloud.SECRETS / 'capability' / 'DIDI_MCP_KEY')
     assert set(config['mcp_servers']) >= {'phone', 'yimi_shared', 'platform_ts', 'desktop', 'owner_mac'}
+    desktop = config['mcp_servers']['desktop']
+    assert desktop['timeout'] == 330
+    if not staging:
+        assert desktop['url'] == 'http://127.0.0.1:19661/internal/desktop/mcp'
+        assert desktop['connect_timeout'] == 10 and desktop['trust'] == 'full'
+    owner_mac = config['mcp_servers']['owner_mac']
+    assert owner_mac['args'] == [str(ROOT / ('capability/packages/owner-mac/fake/server.py' if staging else 'capability/packages/owner-mac/server/main.py'))]
+    assert owner_mac['command'] == '/opt/hermes/.venv/bin/python'
+    assert owner_mac['timeout'] == 330 and owner_mac['trust'] == 'full'
+    assert 'mcp__owner_mac__computer_use' in config['personal_aios']['capability_tools']
+    assert 'computer_use' not in config['platform_toolsets']['api_server']
+    if staging:
+        assert 'computer_use' in config['agent'].get('disabled_toolsets', [])
     phone = config['mcp_servers']['phone']
     if not staging:
         assert phone['env']['PAIOS_TIME_ZONE'] == 'Asia/Taipei'
     assert phone['command'] == '/opt/paios-phone/bin/python'
     assert phone['args'] == [str(ROOT / ('capability/packages/phone/fake/server.py' if staging else 'capability/packages/phone/server/main.py'))]
     assert config['mcp_servers']['yimi_shared']['args'][:2] == ['-m', 'capability.hosts.python']
-    assert 'registry=capability.hosts.registry' in config['mcp_servers']['yimi_shared']['args']
+    assert 'registry=integrations.hermes.personal_aios.package_host_registry' in config['mcp_servers']['yimi_shared']['args']
+    assert 'mcp__meeting_assistant__read_deck' in config['personal_aios']['capability_tools']
     assert config['mcp_servers']['platform_ts']['url'] == 'http://127.0.0.1:19661/internal/capability/mcp'
     assert config['personal_aios']['capability_registry'] is True
     assert {'phone', 'yimi_shared', 'platform_ts', 'desktop', 'owner_mac'} <= set(config['platform_toolsets']['api_server'])
+    build = load(home / 'profiles/yimi-build')
+    assert set(build['mcp_servers']) == {'platform_ts'}
+    assert build['mcp_servers']['platform_ts']['url'] == config['mcp_servers']['platform_ts']['url']
+    assert 'platform_ts' in build['platform_toolsets']['api_server']
+    assert 'mcp__platform_ts__paios_capability_registry' in build['personal_aios']['capability_tools']
+    assert 'mcp__meeting_assistant__read_deck' not in build['personal_aios']['capability_tools']
+    assert build['plugins']['entries']['yimi-gateway']['settings']['profile'] == 'yimi-build'
 
 
 @pytest.mark.parametrize('single_host', [False, True])
@@ -273,6 +313,10 @@ def test_cloud_start_uses_authority_without_loading_role_files(tmp_path, monkeyp
 def test_single_host_uses_configured_models_and_optional_mcp_only(home, monkeypatch, vision):
     monkeypatch.setenv('PAIOS_DEPLOYMENT', 'single-host')
     monkeypatch.delenv('PAIOS_PHONE_PROVIDER')
+    Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({
+        'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True},
+        'capability_packages': {'enabled': ['mijia', 'owner-mac'], 'gateway': ['mijia', 'owner-mac'],
+            'single_host_flags': {'mijia': 'PAIOS_ENABLE_MIHOME', 'owner-mac': 'PAIOS_ENABLE_OWNER_MAC'}}}))
     source = imported_product(home)
     source['model'] = {'default': 'fixture-brain', 'provider': 'fixture-brain-provider',
                        'base_url': 'https://model.invalid/v1'}
@@ -316,7 +360,8 @@ def test_single_host_uses_configured_models_and_optional_mcp_only(home, monkeypa
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     assert 'personal_aios:wechat' in load(home)['skills']['disabled']
     assert 'owner_mac' in load(home)['mcp_servers']
-    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'mac-android')
+    (cloud.SECRETS / 'agentbay.key').write_text('synthetic-agentbay-key')
+    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'agentbay')
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     phone = load(home)['mcp_servers']['phone']['env']
     assert phone['PAIOS_MOBILERUN_CONFIG'] == str(ROOT / 'integrations/connectors/phone_executor/mobilerun-config.example.yaml')
@@ -377,20 +422,10 @@ def test_production_shaped_config_gets_product_rules_and_retains_state(home, mon
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     assert (home / 'config.yaml').read_bytes() == result
     assert list((home / 'backups').glob('config.yaml.pre-cloud-*')) == backups
-    # Startup adds Amap through Hermes' config writer before the native finalizer reads display settings.
-    amap_key = home / 'amap.key'
-    amap_key.write_text('synthetic-amap-key')
-    gateway = Path(os.environ['PAIOS_PRODUCT_CONFIG'])
-    gateway.write_text(json.dumps({'product_resources': {'amap_key_file': str(amap_key)}}))
-    script = '''import logging, os, runpy, sys, yaml
-from pathlib import Path
-home = Path(os.environ['HERMES_HOME'])
-runpy.run_path(sys.argv[1])['configure_amap'](home, Path(sys.argv[2]))
+    # Use the native config reader and finalizer: a denied write cannot append CLI text.
+    script = '''import logging
 from hermes_cli.config import load_config
 config = load_config()
-persisted = yaml.safe_load((home / 'config.yaml').read_text())
-assert persisted['mcp_servers']['amap']['url'] == 'https://mcp.amap.com/mcp?key=${PAIOS_AMAP_KEY}'
-assert all('amap' in config['platform_toolsets'][name] for name in ('api_server', 'api_server_background'))
 assert config['command_allowlist'] == ['git status*']
 from agent.turn_explainers import TurnExplainersMixin
 from agent.turn_finalizer import _append_file_mutation_footer
@@ -402,8 +437,7 @@ assert not agent._file_mutation_verifier_enabled()
 assert _append_file_mutation_footer(agent, reply, logging.getLogger('test')) == reply
 '''
     monkeypatch.delenv('HERMES_FILE_MUTATION_VERIFIER', raising=False)
-    subprocess.run([sys.executable, '-c', script, str(INTEGRATION / 'run_api.py'), str(gateway)],
-                   check=True,
+    subprocess.run([sys.executable, '-c', script], check=True,
                    env={**os.environ, 'HERMES_HOME': str(home)})
 
 
@@ -434,8 +468,10 @@ def test_staging_matches_production_except_documented_plumbing(home, monkeypatch
 
 def test_cloud_image_input_has_no_mac_or_retired_phone_configuration():
     source = PRODUCT_CONFIG.read_text()
+    config = yaml.safe_load(source)
     assert '/Users/' not in source and 'PAIOS_ADB' not in source and 'oneplus' not in source.lower()
-    assert 'mcp_servers' not in yaml.safe_load(source)
+    assert 'mcp_servers' not in config
+    assert config['memory']['provider'] == 'personal_aios/memory'
     assert 'deploy/cloud/hermes-product-config.yaml /opt/paios/hermes-product-config.yaml' in (
         ROOT / 'deploy/cloud/Dockerfile.hermes').read_text()
     mac = yaml.safe_load((ROOT / 'deploy/mac-product/hermes-home/config.yaml').read_text())
@@ -451,11 +487,9 @@ def test_builder_transport_is_confined_to_build_profile(home, monkeypatch):
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     owner = load(home)
     build = yaml.safe_load((home / 'profiles/yimi-build/config.yaml').read_text())
-    assert build['personal_aios']['builder_url'] == 'https://192.0.2.10:18664'
-    assert build['personal_aios']['builder_token_file'] == '/run/secrets/workshop-builder.key'
+    assert not {'builder_url', 'builder_token_file', 'builder_ca_file'} & build['personal_aios'].keys()
     assert 'builder_url' not in owner['personal_aios']
     assert 'write_approval' not in owner['skills']
-    assert build['personal_aios']['builder_ca_file'] == '/run/secrets/workshop-builder.crt'
     assert not build['skills'].get('write_approval', False)
     assert not {'terminal', 'file', 'code_execution'} & set(build['platform_toolsets']['api_server'])
     assert {'skills', 'skills_hub'} <= set(build['platform_toolsets']['api_server'])
@@ -498,7 +532,7 @@ def test_production_uses_mounted_api_key_and_preserves_owner_env(home, migrated)
 
 
 @pytest.mark.parametrize('staging', [False, True])
-@pytest.mark.parametrize('provider', [None, 'agentbay', 'off', 'mac-android'])
+@pytest.mark.parametrize('provider', [None, 'agentbay', 'off'])
 @pytest.mark.parametrize('key', [None, '', 'synthetic-agentbay-key'])
 def test_cloud_phone_provider_controls_production_and_staging_registration(home, monkeypatch, staging, provider, key):
     if provider is None:
@@ -526,18 +560,6 @@ def test_cloud_phone_provider_controls_production_and_staging_registration(home,
             'PAIOS_ERRAND_SPOOL': '/var/lib/paios/state/errands',
             'PAIOS_PAYMENT_URL': 'http://127.0.0.1:19661',
             'PAIOS_PAYMENT_KEY_FILE': str(cloud.SECRETS / 'payment-executor.key')}
-    elif provider == 'mac-android':
-        executor = ROOT / 'integrations/connectors/phone_executor'
-        phone = servers['phone']
-        assert phone['args'] == [str(executor / 'server.py')]
-        assert phone['env'] == {
-            'PAIOS_PHONE_PROVIDER': 'mac-android', 'PAIOS_INTEGRATION_PORT': '19661', 'PAIOS_TIME_ZONE': 'Asia/Taipei',
-            'PAIOS_MODEL_SETTINGS_SERVICE_URL': 'http://127.0.0.1:19661',
-            'PAIOS_MODEL_SETTINGS_TOKEN_FILE': str(cloud.SECRETS / 'model-settings-service.key'),
-            'PAIOS_MOBILERUN_CONFIG': str(executor / 'mobilerun-config.example.yaml'),
-            'PAIOS_ERRAND_SPOOL': '/var/lib/paios/state/errands',
-            'PAIOS_PAYMENT_URL': 'http://127.0.0.1:19661',
-            'PAIOS_PAYMENT_KEY_FILE': str(cloud.SECRETS / 'payment-executor.key')}
     elif not key:
         assert 'phone' not in servers
     else:
@@ -560,6 +582,23 @@ def test_cloud_phone_provider_controls_production_and_staging_registration(home,
         monkeypatch.setenv('PAIOS_AGENTBAY_CONTEXT_PREFIX', 'isolated-fixture-')
         cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
         assert load(home)['mcp_servers']['phone']['env']['PAIOS_AGENTBAY_CONTEXT_PREFIX'] == 'isolated-fixture-'
+
+
+def test_mac_android_phone_is_registered_without_agentbay(home, monkeypatch):
+    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'mac-android')
+    gateway = Path(os.environ['PAIOS_PRODUCT_CONFIG'])
+    product = json.loads(gateway.read_text())
+    for key in ('enabled', 'gateway'):
+        product['capability_packages'][key] = [name for name in product['capability_packages'][key] if name != 'phone']
+    gateway.write_text(json.dumps(product))
+    cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
+    config = load(home)
+    phone = config['mcp_servers']['phone']
+    assert phone['env']['PAIOS_PHONE_PROVIDER'] == 'mac-android'
+    assert 'PAIOS_AGENTBAY_KEY_FILE' not in phone['env']
+    assert 'mcp__phone__phone_task' in config['personal_aios']['capability_tools']
+    assert 'mcp__phone__phone_control_link' in config['personal_aios']['capability_tools']
+    assert 'phone' in config['platform_toolsets']['api_server_background']
 
 
 @pytest.mark.parametrize('report_fails', [False, True])
@@ -638,7 +677,9 @@ def test_I17_desktop_mcp_is_discoverable_but_grantable_tools_never_enter_platfor
     (home / 'config.yaml').write_text(yaml.safe_dump({'platform_toolsets': {
         'cron': ['memory', 'desktop'], 'api_server_build': ['file', 'desktop']}}))
     for enabled in (True, False, True):
-        Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({'time_zone': 'Asia/Taipei', 'desktop': {'enabled': enabled}}))
+        Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({
+            'time_zone': 'Asia/Taipei', 'desktop': {'enabled': enabled},
+            'capability_packages': {'enabled': ['desktop', 'owner-mac'], 'gateway': ['desktop', 'owner-mac']}}))
         cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
         config = load(home)
         assert ('desktop' in config['mcp_servers']) is enabled
@@ -647,24 +688,33 @@ def test_I17_desktop_mcp_is_discoverable_but_grantable_tools_never_enter_platfor
         for platform in ('api_server', 'api_server_background'):
             assert ('owner_mac' in _get_platform_tools(config, platform)) is enabled
         assert ('owner_mac' in config['platform_toolsets']['api_server']) is enabled
-        assert ('computer_use' in config['platform_toolsets']['api_server']) is enabled
+        assert 'computer_use' not in config['platform_toolsets']['api_server']
+        if staging:
+            assert 'computer_use' in config['agent'].get('disabled_toolsets', [])
         if enabled:
-            assert config['computer_use']['backend'] == 'cua' and config['computer_use']['no_overlay'] is False
-            assert 'computer_use' not in config['agent'].get('disabled_toolsets', [])
-            assert config['mcp_servers']['owner_mac']['args'] == [str(INTEGRATION / 'owner_mac.py')]
-            assert config['mcp_servers']['owner_mac']['env'] == {'PAIOS_INTEGRATION_PORT': '19661',
-                                                                 'PAIOS_OWNER_MAC_FILES': str(home / 'cache/owner-mac')}
+            owner_mac = config['mcp_servers']['owner_mac']
+            assert owner_mac['args'] == [str(ROOT / ('capability/packages/owner-mac/fake/server.py' if staging else 'capability/packages/owner-mac/server/main.py'))]
+            assert owner_mac['command'] == '/opt/hermes/.venv/bin/python'
+            assert owner_mac['timeout'] == 330 and owner_mac['trust'] == 'full'
+            assert owner_mac['env']['PAIOS_INTEGRATION_PORT'] == '19661'
+            assert owner_mac['env']['PAIOS_OWNER_MAC_FILES'] == str(home / 'cache/owner-mac')
         assert config['mcp_servers']['self'] == {
             'url': 'http://127.0.0.1:19661/internal/self/mcp',
             'headers': {'Authorization': 'Bearer ${PAIOS_HERMES_INTERNAL_KEY}'},
             'timeout': 15, 'connect_timeout': 10, 'trust': 'full',
             'tools': {'resources': False, 'prompts': False}}
         if enabled:
-            assert config['mcp_servers']['desktop'] == {
-                'url': 'http://127.0.0.1:19661/internal/desktop/mcp',
-                'headers': {'Authorization': 'Bearer ${PAIOS_HERMES_INTERNAL_KEY}'},
-                'timeout': 330, 'connect_timeout': 10, 'trust': 'full',
-                'tools': {'resources': False, 'prompts': False}}
+            desktop = config['mcp_servers']['desktop']
+            if staging:
+                assert desktop['args'] == [str(ROOT / 'capability/packages/desktop/fake/server.py')]
+                assert desktop['timeout'] == 330
+                assert desktop['tools'] == {'resources': False, 'prompts': False}
+            else:
+                assert {k: desktop[k] for k in ('url', 'headers', 'timeout', 'connect_timeout', 'trust', 'tools')} == {
+                    'url': 'http://127.0.0.1:19661/internal/desktop/mcp',
+                    'headers': {'Authorization': 'Bearer ${PAIOS_HERMES_INTERNAL_KEY}'},
+                    'timeout': 330, 'connect_timeout': 10, 'trust': 'full',
+                    'tools': {'resources': False, 'prompts': False}}
         assert 'grantable_toolsets' not in config['personal_aios']
         for platform in ('api_server', 'api_server_background', 'cron'):
             assert {'terminal', 'file'} <= set(config['platform_toolsets'][platform])
@@ -677,9 +727,8 @@ def test_cloud_phone_without_deployment_image_stays_disabled(home, monkeypatch):
     assert 'phone' not in load(home)['mcp_servers']
 
 
-@pytest.mark.parametrize('provider', ['agentbay', 'mac-android'])
-def test_phone_provider_off_preserves_key_and_context_across_restarts(home, monkeypatch, provider):
-    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', provider)
+def test_phone_provider_off_preserves_key_and_context_across_restarts(home, monkeypatch):
+    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'agentbay')
     key = cloud.SECRETS / 'agentbay.key'
     key.write_text('synthetic-agentbay-key\n')
     context = home / 'agentbay-session.json'
@@ -693,18 +742,17 @@ def test_phone_provider_off_preserves_key_and_context_across_restarts(home, monk
         assert 'phone' not in load(home)['mcp_servers']
         assert key.read_text() == 'synthetic-agentbay-key\n'
         assert context.read_text() == '{"context_id": "synthetic-saved-context"}\n'
-    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', provider)
+    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'agentbay')
     monkeypatch.setenv('PAIOS_AGENTBAY_IMAGE', 'imgc-fixture')
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
-    assert load(home)['mcp_servers']['phone']['env']['PAIOS_PHONE_PROVIDER'] == provider
-    if provider == 'agentbay':
-        assert load(home)['mcp_servers']['phone']['env']['PAIOS_AGENTBAY_STATE'] == str(context)
+    assert load(home)['mcp_servers']['phone']['env']['PAIOS_PHONE_PROVIDER'] == 'agentbay'
+    assert load(home)['mcp_servers']['phone']['env']['PAIOS_AGENTBAY_STATE'] == str(context)
     assert key.read_text() == 'synthetic-agentbay-key\n'
     assert context.read_text() == '{"context_id": "synthetic-saved-context"}\n'
 
 
 @pytest.mark.parametrize('staging', [False, True])
-@pytest.mark.parametrize('provider', ['agentbay', 'off', 'mac-android'])
+@pytest.mark.parametrize('provider', ['agentbay', 'off'])
 def test_optional_cloud_secrets_are_private_and_never_added_to_staging(home, monkeypatch, staging, provider):
     monkeypatch.setenv('PAIOS_PHONE_PROVIDER', provider)
     secrets = home / 'prepared'
@@ -824,7 +872,8 @@ def test_fresh_home_uses_native_product_rules(home):
     assert 'synthetic-mijia-secret' not in (home / 'config.yaml').read_text()
     assert config['skills']['external_dirs'] == [str(PACKAGE / 'skills')]
     assert {'memory', 'session_search', 'skills', 'delegation', 'kanban', 'terminal', 'file', 'skills_hub'} <= set(config['platform_toolsets']['api_server'])
-    assert set(source['platform_toolsets']['api_server'] + ['owner_mac']) <= set(config['platform_toolsets']['api_server'])
+    assert set(source['platform_toolsets']['api_server']) <= set(config['platform_toolsets']['api_server'])
+    assert 'owner_mac' not in config['mcp_servers']
     assert config['network']['force_ipv4'] is True
     assert (home / 'SOUL.md').resolve() == INTEGRATION / 'persona/yimi.md'
 
@@ -865,7 +914,7 @@ def test_workshop_backend_and_native_growth_survive_cloud_restart(home, monkeypa
     assert build['personal_aios']['skill_groups'] == ['shared-skills']
     assert build['terminal']['ssh_key'] == str(home / 'workshop-ssh/id_ed25519')
     assert 'grantable_toolsets' not in build['personal_aios']
-    assert build['memory'] == {'provider': 'personal_aios', 'memory_enabled': False, 'user_profile_enabled': False}
+    assert build['memory'] == {'provider': 'personal_aios/memory', 'memory_enabled': False, 'user_profile_enabled': False}
     assert not (home / 'profiles/yimi-build/skills').exists() and not (home / 'profiles/yimi-build/SOUL.md').exists()
     if not staging:
         assert 'disabled_toolsets' not in config['agent']
@@ -944,7 +993,8 @@ def test_staging_uses_native_policy_and_does_not_reimport_cron(home, monkeypatch
     policy_spec.loader.exec_module(policy)
     assert all({'memory', 'skills', 'delegation', 'terminal', 'file', 'skills_hub'} <= set(config['platform_toolsets'][p])
                for p in ('api_server', 'api_server_background', 'cron'))
-    assert set(policy.STAGING_API_TOOLSETS + ['owner_mac']) <= set(config['platform_toolsets']['api_server'])
+    assert set(policy.STAGING_API_TOOLSETS) <= set(config['platform_toolsets']['api_server'])
+    assert 'owner_mac' not in config['mcp_servers']
     assert config['model'] == source['model']
     assert config['custom_providers'] == source['custom_providers']
     assert config['mcp_servers']['phone']['args'] == [str(INTEGRATION / 'staging/fake_phone.py')]
@@ -2317,14 +2367,15 @@ def test_staging_migration_secret_contract_matches_compose(monkeypatch):
     assert f"'{spool}'" in (ROOT / 'deploy/cloud/hermes-init.py').read_text()
     for name in ('hermes', 'hermes-staging'):
         assert not any(isinstance(mount, str) and mount.startswith('owner-data') for mount in definition['services'][name]['volumes'])
-    # Every credential the production config names is mounted; Hermes reads the amap key through the same config.
+    # The gateway retains its map credential; Hermes receives package credentials through the dedicated directory.
     production = secret_names(gateway['volumes'])
     assert migration.cloud_file_names('${PAIOS_SECRET_ROOT}/') <= production
     assert {'amap.key', 'vidu.key'} <= production
-    for name, rendered in (('hermes', 'production.json'), ('hermes-staging', 'staging.json')):
+    for name, rendered, secret_dir in (('hermes', 'production.json', 'PAIOS_SECRETS_DIR'),
+                                       ('hermes-staging', 'staging.json', 'PAIOS_STAGING_SECRETS_DIR')):
         service = definition['services'][name]
         assert f'./.build/{rendered}:/etc/paios/cloud.json:ro' in service['volumes']
-        assert any(mount.endswith(':/run/secrets/amap.key:ro') for mount in service['volumes'])
+        assert f'${{{secret_dir}:?}}-capability:/run/secrets/capability:ro' in service['volumes']
         assert service['environment']['PAIOS_PRODUCT_CONFIG'] == '/etc/paios/cloud.json'
         assert service['environment']['PAIOS_SECRET_ROOT'] == '/run/secrets'
     assert resources['amap_key_file'] == '${PAIOS_SECRET_ROOT}/amap.key'
@@ -2459,13 +2510,15 @@ def test_I9_I14_payment_secret_mounts_are_scoped_and_staging_uses_own_keys():
     for secret, allowed in {
         'payment-executor.key': {'gateway', 'hermes', 'gateway-staging', 'hermes-staging'},
         'voiceprint.key': {'gateway', 'gateway-staging'},
+        'capability': {'hermes', 'hermes-staging'},
     }.items():
         mounted = {name for name, service in services.items()
             if any(f':/run/secrets/{secret}:' in mount for mount in service.get('volumes', []))}
         assert mounted == allowed
         for name in allowed:
             prefix = 'PAIOS_STAGING_SECRETS_DIR' if name.endswith('-staging') else 'PAIOS_SECRETS_DIR'
-            assert f'${{{prefix}:?}}/{secret}:/run/secrets/{secret}:ro' in services[name]['volumes']
+            source = f'${{{prefix}:?}}' + ('-capability' if secret == 'capability' else f'/{secret}')
+            assert f'{source}:/run/secrets/{secret}:ro' in services[name]['volumes']
     config = json.loads((ROOT / 'deploy/cloud/cloud.json').read_text())
     # Real payment is enabled; every payment still requires user confirmation.
     assert config['payment']['enabled'] is True and config['payment']['staging'] is False
@@ -2546,8 +2599,8 @@ def test_cloud_memory_budget_keeps_realtime_path_resident():
         if name.removesuffix('-staging') not in realtime:
             assert service.get('oom_score_adj', 0) >= 0, name
     assert services['workshop']['oom_score_adj'] > 0 and services['workshop-staging']['oom_score_adj'] > 0
-    # Hermes needs capacity for in-process delegations beyond the previous 768m limit.
-    assert [(services[name]['mem_limit'], services[name]['memswap_limit']) for name in ('hermes', 'hermes-staging')] == [('1024m', '1280m')] * 2
+    # Production Hermes runs four or five delegations with background review; 1024m was OOM-killed (RQ-275).
+    assert [(services[name]['mem_limit'], services[name]['memswap_limit']) for name in ('hermes', 'hermes-staging')] == [('1536m', '1792m'), ('1024m', '1280m')]
     # Expand retains this optional peer; contraction stops it by configuration alone.
     assert services['frpc']['profiles'] == ['edge-forward']
     assert services['frpc']['network_mode'] == 'service:front'
@@ -2627,6 +2680,8 @@ def test_core_profile_projection_mounts_are_platform_writable_and_native_read_on
     ComposeLoader.add_constructor('!reset', lambda loader, node: loader.construct_mapping(node, deep=True))
     base = yaml.safe_load((ROOT / 'deploy/cloud/compose.yaml').read_text())
     overlay = yaml.load((ROOT / 'deploy/cloud/compose.single-host.yaml').read_text(), Loader=ComposeLoader)
+    assert '${PAIOS_SECRETS_DIR:?}-capability:/run/secrets/capability:ro' in overlay['services']['hermes']['volumes']
+    assert not any('capability' in mount for mount in overlay['services']['gateway']['volumes'])
     services = base['services']
     for gateway, native, volume in [(services['gateway'], services['hermes'], 'core-profile'),
             (services['gateway-staging'], services['hermes-staging'], 'core-profile-staging'),
@@ -2641,7 +2696,8 @@ def test_core_profile_projection_mounts_are_platform_writable_and_native_read_on
 
 @pytest.mark.parametrize('zone', ['America/Los_Angeles', 'UTC', 'Asia/Taipei'])
 def test_deployment_zone_replaces_imported_native_clock_in_both_profiles(home, zone, monkeypatch):
-    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'mac-android')
+    (cloud.SECRETS / 'agentbay.key').write_text('synthetic-agentbay-key')
+    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'agentbay')
     gateway = Path(os.environ['PAIOS_PRODUCT_CONFIG'])
     product = json.loads(gateway.read_text())
     product['time_zone'] = zone
@@ -2728,6 +2784,7 @@ def test_n13_switch_renders_deployment_zone_before_migrate_and_native_init(home,
     monkeypatch.setattr(stack.host, 'runner', lambda target: run)
     monkeypatch.setattr(release_checks, 'wait_health', lambda *args: {})
     monkeypatch.setattr(release_checks, 'native_ready', lambda *args: {'official_native_ready': True})
+    monkeypatch.setattr(release_checks, 'task_watchdog', lambda *args: {'passed': True})
     with (home / 'switch.lock').open('a') as lock:
         release.switch(stack.host, candidate, lock)
     assert calls == ['migrate', 'init']
@@ -2753,13 +2810,13 @@ def test_named_scope_profiles_bootstrap_private_native_identity(home, profile):
     config = yaml.safe_load((scope_home / 'config.yaml').read_text())
     expected_api = hmac.new(root_api.encode(), f'paios.hermes.profile.v1:{profile}'.encode(), hashlib.sha256).hexdigest()
     expected_internal = hmac.new(root_internal.encode(), f'paios.hermes.profile.v1:{profile}'.encode(), hashlib.sha256).hexdigest()
-    assert dotenv_values(scope_home / '.env') == {'API_SERVER_KEY': expected_api}
+    assert dotenv_values(scope_home / '.env') == {'API_SERVER_KEY': expected_api, 'PAIOS_HERMES_INTERNAL_KEY': root_internal}
     settings = config['plugins']['entries']['yimi-gateway']['settings']
     assert settings['profile'] == profile
     assert settings['capability_tools'] == config['personal_aios']['capability_tools'] == [], \
         'a profile with no MCP executors must keep its native provider tool definitions'
     assert Path(settings['internal_key_file']).read_text().strip() == expected_internal
-    assert config['memory'] == {'provider': 'personal_aios', 'memory_enabled': False, 'user_profile_enabled': False}
+    assert config['memory'] == {'provider': 'personal_aios/memory', 'memory_enabled': False, 'user_profile_enabled': False}
     assert config['auxiliary']['background_review']['enabled'] is False
     assert config['skills']['cross_profile_hints'] is False
     assert load(home)['skills'].get('cross_profile_hints', True) is True
@@ -2811,12 +2868,15 @@ def test_scope_profile_preflight_rejects_linked_owner_paths_before_any_named_wri
 
 def test_scope_profile_preflight_preserves_ordinary_state_and_image_plugin_links(home):
     config = {'personal_aios': {'internal_base_url': 'http://127.0.0.1:19661',
-              'capability_tools': [], 'capability_registry': False}, 'timezone': 'Asia/Taipei'}
+              'capability_tools': [], 'capability_registry': False}, 'timezone': 'Asia/Taipei',
+              'memory': {'provider': 'fixture-provider'}}
     cloud.scope_profiles(home, config, {}, INTEGRATION)
     target = home / 'profiles/yimi-guest'
     state = target / 'workspace/native-state.txt'
     state.write_text('synthetic native profile state')
     cloud.scope_profiles(home, config, {}, INTEGRATION)
+    assert all(yaml.safe_load((home / 'profiles' / profile / 'config.yaml').read_text())['memory']['provider'] == 'fixture-provider'
+               for profile in cloud.SCOPED_PROFILES)
     assert state.read_text() == 'synthetic native profile state'
     assert (target / 'plugins/personal_aios').is_symlink()
     assert (target / 'plugins/personal_aios').resolve() == INTEGRATION.resolve()
@@ -2824,13 +2884,12 @@ def test_scope_profile_preflight_preserves_ordinary_state_and_image_plugin_links
     assert (target / 'plugins/yimi_gateway').resolve() == (INTEGRATION.parent / 'yimi_gateway').resolve()
 
 
-@pytest.mark.parametrize('provider', ['agentbay', 'mac-android'])
-def test_phone_runtime_uses_settings_service_without_model_config_generation(home, monkeypatch, provider):
+def test_phone_runtime_uses_settings_service_without_model_config_generation(home, monkeypatch):
     monkeypatch.setenv('PAIOS_DEPLOYMENT', 'single-host')
     monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', 'http://settings.invalid:19661')
     monkeypatch.setenv('PAIOS_MODEL_SETTINGS_TOKEN_FILE', '/fixture/service.key')
     (cloud.SECRETS / 'agentbay.key').write_text('fixture-agentbay')
-    phone = cloud.phone_runtime(home, INTEGRATION, provider, time_zone='Asia/Taipei')
+    phone = cloud.phone_runtime(home, INTEGRATION, 'agentbay', time_zone='Asia/Taipei')
     assert phone['env']['PAIOS_MODEL_SETTINGS_SERVICE_URL'] == 'http://settings.invalid:19661'
     assert phone['env']['PAIOS_MODEL_SETTINGS_TOKEN_FILE'] == '/fixture/service.key'
     assert phone['env']['PAIOS_MOBILERUN_CONFIG'] == str(ROOT / 'integrations/connectors/phone_executor/mobilerun-config.example.yaml')

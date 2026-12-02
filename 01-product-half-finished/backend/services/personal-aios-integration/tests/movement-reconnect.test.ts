@@ -27,7 +27,10 @@ test('runtime capable phone attach executes the latest unexpired glasses request
   const start=async()=>assert.equal((await runtime.move(glasses,{operation:'ride_control',action:'start'}) as {status:string}).status,'pending');
   await start();now=50;await start();
   const noMovement=await runtime.watchCare(phone,async()=>true);assert.equal(sent.length,0);noMovement();
-  let detach=await attach();assert.deepEqual(sent,[{operation:'ride_control',action:'start',requested_by:'glasses'}]);detach();
+  let detach=await attach();assert.deepEqual(sent,[{operation:'ride_control',action:'start',requested_by:'glasses'}]);
+  // Delivery alone is not confirmation (RQ-283): the phone's ride_state ends the replay.
+  await runtime.move(phone,{operation:'ride_state',ride_id:crypto.randomUUID(),state:'started',at:new Date(now).toISOString(),started_by:'glasses'});
+  assert.equal(sent.pop()!.operation,'ride_feedback');detach();
   detach=await attach();assert.equal(sent.length,1);detach();
   await start();now+=100;detach=await attach();assert.equal(sent.length,1);detach();
   for(const operation of ['ride_control','nav_control'] as const){

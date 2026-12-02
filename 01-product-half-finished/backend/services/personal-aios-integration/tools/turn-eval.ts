@@ -1,5 +1,5 @@
-import {RawArchive} from '../src/archive.ts';
-import {PosixStorage} from '../src/storage.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
 import {loadHostConfiguration} from '../src/host-configuration.ts';
 import {acquireProcessLock,type ProcessLockRelease} from '../src/process-lock.ts';
 import {isLegacyOriginal,type TurnAudioReference} from '../src/voice/turn-collection.ts';
@@ -9,9 +9,8 @@ import {readFile,readdir,writeFile,rename,lstat} from 'node:fs/promises';
 import {resolve,dirname,extname,relative,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {performance} from 'node:perf_hooks';
-import {createHash} from 'node:crypto';
 import {check,sha256,type RawEvent,type TrustedContext} from '../src/contracts.ts';
-import {openTurnModel,THINKING_MAX_BYTES} from '../src/voice/turn-model.mjs';
+import {openTurnModel} from '../src/voice/turn-model.mjs';
 import type {ModelFile} from '../src/voiceprint/engine.ts';
 
 export interface TurnSample {audio:string|TurnAudioReference[];finished:boolean;label:string}
@@ -95,45 +94,6 @@ export async function evaluateTurns(modelFile:ModelFile,samples:TurnSample[],thr
     accuracy:rows.filter(row=>row.correct).length/rows.length,
     false_finished:rows.filter(row=>!row.finished&&row.predicted_finished).length,
     missed_finished:rows.filter(row=>row.finished&&!row.predicted_finished).length,classes,rows};
-}
-
-/** Explicit admin regeneration only. Evaluation never imports or opens a voice transport. */
-export async function renderThinking(configPath:string,output:string) {
-  const {createFrontRealtimeSession}=await import(new URL('../../qwen-embedded/server/src/voice/embedded-realtime-session.mjs',import.meta.url).href);
-  const {WebSocket}=await import(new URL('../../qwen-embedded/server/src/voice/node-websocket.mjs',import.meta.url).href);
-  const source=resolve(configPath),config=JSON.parse(await readFile(source,'utf8')),front=config.voice_frontend,call=front.call;
-  const model=call?.model ?? front.model,voice=call?.voice ?? front.voice,dialect=call?.dialect ?? front.dialect ?? 'nested-audio';
-  const apiKey=(await readFile(front.key_file,'utf8')).trim(),chunks:Buffer[]=[];
-  let resolveDone!:()=>void,rejectDone!:(error:Error)=>void;
-  const done=new Promise<void>((resolve,reject)=>{resolveDone=resolve;rejectDone=reject;});
-  const timer=setTimeout(()=>rejectDone(new Error('THINKING_RENDER_TIMEOUT')),45000);
-  // A drawn-out thinking hum ("emmm"), never a short 嗯, only covers a reply still silent 2 s after user speech stops.
-  // A prompt comparison: a prompt naming 嗯———— gave 0.3-1.0 s; the spelled-out emmm gives about 1.2 s of closed-mouth hum.
-  const instructions='你只生成声音素材，不聊天、不搜索、不调用工具。只发出一个拖得很长的闭口鼻音 emmmmmmm，就像人被问到问题时一边思考一边发出的“嗯~~~~”，持续约两秒，语调平稳略微下滑，结尾渐弱。不说任何字词。',text='emmmmmmmmmm~~~~';
-  const session=createFrontRealtimeSession({provider:front.provider,model,voice,dialect,region:front.region,endpoint:front.endpoint,
-    transcription_model:call?.transcription_model ?? front.transcription_model,apiKey,WebSocket,
-    instructions,expressive:call?.expressive!==false,speechOnly:true,manualTurns:true,
-    onEvent:(event:{type:string;delta?:string})=>{
-      if(['response.audio.delta','response.output_audio.delta'].includes(event.type)&&typeof event.delta==='string')chunks.push(Buffer.from(event.delta,'base64'));
-      if(event.type==='response.done')resolveDone();
-      if(event.type==='error')rejectDone(new Error('THINKING_RENDER_PROVIDER_ERROR'));
-    },onError:()=>rejectDone(new Error('THINKING_RENDER_TRANSPORT_ERROR'))});
-  try {
-    await session.connect();void session.greet(text,instructions).catch(rejectDone);await done;
-    const generated=Buffer.concat(chunks);check(generated.length>0,'THINKING_RENDER_EMPTY');
-    const pcm=Buffer.from(generated.subarray(0,Math.min(generated.length,THINKING_MAX_BYTES))),fadeSamples=Math.min(4800,pcm.length/2);
-    for(let n=0;n<fadeSamples;n++) {
-      const offset=pcm.length-2*fadeSamples+2*n;
-      pcm.writeInt16LE(Math.round(pcm.readInt16LE(offset)*(fadeSamples-1-n)/fadeSamples),offset);
-    }
-    const path=resolve(dirname(output),`thinking-hum-${model}-${voice}.pcm`);
-    await writeFile(path,pcm);
-    const asset={schema:'paios.thinking-asset.v1',path,sha256:createHash('sha256').update(pcm).digest('hex'),
-      bytes:pcm.length,duration_ms:pcm.length/48,model,voice,dialect,format:'PCM16LE',sample_rate:24000,channels:1,
-      source,rendered_at:new Date().toISOString(),render:{speechOnly:true,manualTurns:true,expressive:call?.expressive!==false,
-        text,instructions,generated_duration_ms:generated.length/48,truncated:generated.length>pcm.length,fade_out_ms:fadeSamples/24}};
-    await writeFile(output,JSON.stringify(asset,null,2)+'\n');return asset;
-  } finally {clearTimeout(timer);session.close();await session.join();}
 }
 
 async function publishLegacyIndex(root:string,path:string,event:import('../src/contracts.ts').ArchivedEvent) {
@@ -257,14 +217,13 @@ export async function migrateLegacyOriginals(root:string,archive:RawArchive,mani
 }
 
 // Offline: --config config.json --input manifest.json|directory --output evaluation.json.
-// Explicit provider render: --render-thinking config.json --output asset-manifest.json.
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
   const args=new Map<string,string>();
   for(let index=2;index<process.argv.length;index+=2)args.set(process.argv[index]!,process.argv[index+1]!);
   let disk:PosixStorage|undefined,archive:RawArchive|undefined,release:ProcessLockRelease|undefined;
   const configure=async(path:string)=>{
     const config=await loadHostConfiguration(path) as {storage_root:string;max_event_bytes:number;lock_file:string;
-      archive_tiering?:{cold:import('../src/cold-storage.ts').ColdConfig;min_free_bytes?:number};
+      archive_tiering?:{cold:import('../src/memory/cold-entry.ts').ColdConfig;min_free_bytes?:number};
       voice_frontend?:{call?:{turn_manager?:{model:ModelFile;threshold?:number}}}};
     if(args.has('--migrate-legacy')||args.has('--restore-archive')){
       check(typeof config.lock_file==='string'&&config.lock_file.length>0,'LEGACY_IMPORT_PROCESS_LOCK_REQUIRED');release=await acquireProcessLock(config.lock_file);}
@@ -282,9 +241,6 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
     const deletionDisk=new PosixStorage(deletionRoot,{read_only:true}),deletions=new RawArchive(deletionDisk,1);
     try{console.log(JSON.stringify(await archive!.restoreSnapshot(deletions)));}
     finally{await deletions.close();await deletionDisk.close();}
-  } else if(args.has('--render-thinking')) {
-    const asset=await renderThinking(args.get('--render-thinking')!,resolve(args.get('--output')!));
-    console.log(JSON.stringify({path:asset.path,bytes:asset.bytes,duration_ms:asset.duration_ms,model:asset.model,voice:asset.voice,sha256:asset.sha256}));
   } else if(args.has('--migrate-legacy')) {
     check(args.has('--config')&&args.has('--provenance'),'LEGACY_IMPORT_CONFIG_REQUIRED');
     await configure(args.get('--config')!);

@@ -29,7 +29,7 @@ export type SpeakerNames=(label:string|null)=>{speaker:string;speaker_ref?:strin
  *  `follows`: a follow-up's replied request D; `speaker_carrier`: its window opens with that request or a bare wake (UTC, until
  *  `end_ms`), which identifies a short follow-up together with its own words (from `request_start_ms`). */
 export interface WakeTurn<H> {
-  wake:JournalEntry;parts:JournalEntry[];window:{start_ms:number;end_ms:number};request_start_ms:number;last:ProcessedEvent;host:H;follows?:string;voice_session_id?:string;voice_continuation?:true;
+  wake:JournalEntry;parts:JournalEntry[];window:{start_ms:number;end_ms:number};request_start_ms:number;last:ProcessedEvent;host:H;follows?:string;voice_session_id?:string;voice_continuation?:true;call_owned?:true;
   speaker_carrier?:{end_ms:number;request_start_ms:number};
 }
 /** The replied request's speech (UTC) on its stream. */
@@ -148,7 +148,7 @@ export class AmbientLane<H> {
     if(start_ms<window.from_ms||start_ms>=window.until_ms)return false;
     window.heard({device_id:e.device_id,device_type:d.device_type,raw_ref:e.raw_ref,archive_revision:e.archive_revision,
       start_ms,end_ms,captured_at:iso(start_ms),processed_event_id:e.processed_event_id,transcript:e.text,
-      text:e.text,speaker:e.speaker});
+      text:e.text,speaker:e.speaker,...(d.source.microphone_id?{microphone_id:d.source.microphone_id}:{})});
     return true;
   }
   /** Journal one continuous D; returns the turns its utterances closed. */
@@ -276,7 +276,9 @@ export class AmbientLane<H> {
   private ready(turn:OpenTurn<H>):WakeTurn<H> {
     const carrier=turn.carrier&&turn.end_ms-turn.carrier.start_ms<=TURN_WINDOW_MAX_MS&&turn.carrier.end_ms<=turn.start_ms!?turn.carrier:undefined;
     const start=carrier?carrier.start_ms:turn.end_ms-turn.wake.start_ms<=this.journal.policy.turn_max_ms?turn.wake.start_ms:turn.start_ms!;
-    return {wake:turn.wake,parts:turn.parts,window:{start_ms:start,end_ms:turn.end_ms},request_start_ms:turn.start_ms!,last:turn.last!,host:turn.host,
+    const window={start_ms:start,end_ms:turn.end_ms};
+    return {wake:turn.wake,parts:turn.parts,window,request_start_ms:turn.start_ms!,last:turn.last!,host:turn.host,
+      ...(turn.voice_session_id&&this.heard?.(turn.last!.principal_id,turn.last!.device_id,window)?{call_owned:true as const}:{}),
       ...(turn.follows?{follows:turn.follows}:{}),...(turn.voice_session_id?{voice_session_id:turn.voice_session_id}:{}),...(turn.voice_continuation?{voice_continuation:true}:{}),...(carrier?{speaker_carrier:{end_ms:carrier.end_ms,request_start_ms:turn.start_ms!}}:{})};
   }
   private joins(turn:OpenTurn<H>,e:JournalEntry):boolean {

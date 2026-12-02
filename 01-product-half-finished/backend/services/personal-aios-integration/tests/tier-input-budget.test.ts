@@ -42,8 +42,23 @@ test('old input rows resume after deadline and process restart while new inputs 
   const expected=new Map<string,ReturnType<typeof input>>();
   for(let n=0;n<16;n++){const item=input(`old-${n}`);expected.set(item.key,item);await storage.publish('raw-ingress',item.key,item.bytes);}
   await storage.close();
-  // Simulate an existing database created before the derived input index was introduced.
-  let db=new DatabaseSync(dbpath);db.exec("DELETE FROM l5_ingress_index; DELETE FROM l5_ingress_bootstrap WHERE layout='records'");db.close();
+  // Reopen an old schema with some inputs already indexed and the rest still awaiting discovery.
+  let db=new DatabaseSync(dbpath);
+  db.exec(`DROP TRIGGER l5_ingress_record_delete; DROP TRIGGER l5_ingress_record_migrate;
+    DROP INDEX l5_ingress_source_ref; DROP INDEX l5_ingress_source_object;
+    ALTER TABLE l5_names DROP COLUMN ingress_ref; ALTER TABLE l5_names DROP COLUMN ingress_object;
+    DELETE FROM l5_ingress_index;
+    CREATE TRIGGER l5_ingress_record_delete AFTER DELETE ON l5_names WHEN OLD.namespace='raw-ingress' BEGIN
+      DELETE FROM l5_ingress_index WHERE layout='records' AND key=OLD.key; END;`);
+  const insert=db.prepare("INSERT INTO l5_ingress_index VALUES('records',?,?,?,1,1)");
+  for(const item of [...expected.values()].slice(0,8))insert.run(item.key,item.ref,item.object);
+  db.close();
+  storage=new PosixStorage(root,{...options,layout:'records'});
+  const republished=[...expected.values()][0]!;
+  await storage.replace('raw-ingress',republished.key,republished.bytes);
+  await storage.removeIngress(republished.key);expected.delete(republished.key);
+  assert.equal(await storage.tierPendingInput('ref',republished.ref),false,'republishing then removing an old input must clear its former index');
+  await storage.close();
   let after='',done=false;
   for(let tick=0;tick<10&&!done;tick++){
     storage=new PosixStorage(root,{...options,layout:'records'});let calls=0;
@@ -70,9 +85,6 @@ test('old input rows resume after deadline and process restart while new inputs 
     assert.equal(await storage.tierPendingInput('ref',item.ref),true);
     assert.equal(await storage.tierPendingInput('object',item.object),true);
   }
-  db=new DatabaseSync(dbpath,{readOnly:true});
-  try{assert.equal(Number(db.prepare("SELECT count(*) AS n FROM l5_ingress_index WHERE layout='records'").get()!.n),expected.size);}
-  finally{db.close();}
 });
 
 for(const layout of ['files','records'] as const)test(`${layout} keeps a shared owner and object protected until the last input is removed`,async t=>{

@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ts-model-settings",
   "version": "1.0.0",
-  "description": "读取脱敏设置及准备待主人签名的草案",
+  "description": "读取脱敏设置并处理主人的模型设置请求",
   "extensions": {
     "ai.yimi.capability": {
       "schema": "yimi.capability.v1",
@@ -40,7 +40,7 @@
           "task_type": "platform:model_settings_read"
         },
         "paios_model_settings_draft": {
-          "effect": "workspace",
+          "effect": "self_change",
           "retry": "forbidden",
           "check_with": "paios_model_settings_read",
           "context_inject": [

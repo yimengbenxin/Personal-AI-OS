@@ -25,7 +25,11 @@ import Combine
         let host = host
         control = try AndroidControlSocket(directory: device.root) { action in
             let status: AndroidHostStatus
-            if action == "start" { status = try await host.requestStart() } else { status = await host.status() }
+            if action == "start" { status = try await host.startForLogin() }
+            else if action == "acquire" { status = try await host.acquireRemote() }
+            else if action == "stop" { try await host.releaseRemote(); status = await host.status() }
+            else if action == "lost" { await host.loseRemote(); status = await host.status() }
+            else { status = await host.status() }
             return try JSONEncoder().encode(status)
         }
     }

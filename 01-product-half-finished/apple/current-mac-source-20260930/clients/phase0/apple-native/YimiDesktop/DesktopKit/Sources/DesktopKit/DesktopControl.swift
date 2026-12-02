@@ -27,7 +27,6 @@ public protocol DesktopControl: AnyObject, Sendable {
     func pauseState() async -> PauseState
 
     /// C6.4–C6.5.
-    func resetTrashConsent() async throws
     func audit(before: Date?, limit: Int) async throws -> [AuditEntry]
     func undo(_ entry: AuditEntry.ID) async throws
 

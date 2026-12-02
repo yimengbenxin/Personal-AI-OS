@@ -9,13 +9,15 @@ import {acquireProcessLock} from '../src/process-lock.ts';
 const lockModule = new URL('../src/process-lock.ts', import.meta.url).href;
 // One independent OS process per contender: the race the audit describes is between processes, not promises.
 const contender = `
+const {waitForCondition} = await import(${JSON.stringify(new URL('./native-run-stream-fixture.ts', import.meta.url).href)});
+const {existsSync} = await import('node:fs');
 const {acquireProcessLock} = await import(${JSON.stringify(lockModule)});
 const {promises: fs} = await import('node:fs');
 const [path, mode, holdMs, rounds, marker] = process.argv.slice(1);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, Number(ms)));
 if (mode === 'once') {
   // Start barrier: every contender is loaded before any of them races.
-  console.log('ready'); while (!(await fs.stat(marker).catch(() => undefined))) await sleep(2);
+  console.log('ready'); await waitForCondition(() => existsSync(marker));
   try { const release = await acquireProcessLock(path); console.log('locked'); await sleep(holdMs); await release(); }
   catch (error) { console.log(error.message); }
 } else if (mode === 'hold') {
@@ -24,8 +26,8 @@ if (mode === 'once') {
   let owned = 0;
   for (let i = 0; i < Number(rounds); i++) {
     let release;
-    while (!release) { try { release = await acquireProcessLock(path); } catch (error) {
-      if (error.message !== 'PERSONAL_AIOS_ALREADY_RUNNING' && error.message !== 'RUNTIME_LOCK_CONTENTION') throw error; await sleep(1); } }
+    await waitForCondition(async () => { try { release = await acquireProcessLock(path); return true; } catch (error) {
+      if (error.message !== 'PERSONAL_AIOS_ALREADY_RUNNING' && error.message !== 'RUNTIME_LOCK_CONTENTION') throw error; return false; } });
     // A second simultaneous owner would find the marker already present.
     await fs.writeFile(marker, String(process.pid), {flag: 'wx'});
     await sleep(holdMs); await fs.unlink(marker); await release(); owned++;

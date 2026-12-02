@@ -68,8 +68,10 @@ class Stack:
             self.compose += ['--project-name', settings['compose_project']]
         if settings.get('parity_compose'):
             self.compose += ['-f', settings['parity_compose']]
+        if settings.get('isolation_compose'):
+            self.compose += ['-f', settings['isolation_compose']]
         # Restore compares staging with the production services and volumes it must never share, so it reads both.
-        profiles = ['--profile', 'production'] if stage else []
+        profiles = ['--profile', 'production', '--profile', 'task-watchdog-setup'] if stage else []
         self.definition = json.loads(self.run(profiles + ['config', '--format', 'json'], capture_output=True, text=True).stdout)
         self.gateway = self.definition['services']['gateway' + self.suffix]
         self.image = settings.get('helper_image', self.gateway['image'])
@@ -104,11 +106,13 @@ class Stack:
     def volume(self, name):
         return self.volumes[name + self.suffix]['name']
 
-    def tools(self, args, work, mounts=(), network='none', image=None, entrypoint=None):
+    def tools(self, args, work, mounts=(), network='none', image=None, entrypoint=None, output=None):
         name = 'paios-snapshot-' + uuid4().hex
         command = ['docker', 'run', '--name', name, '--rm', '--read-only', '--network', network, '--user', '0:0',
                    '--memory', '512m', '--memory-swap', '512m', '--cpus', '1', '-e', 'TMPDIR=/work',
                    '-v', str(TOOLS) + ':/opt/paios/deploy/cloud:ro', '-v', str(work) + ':/work']
+        if self.settings.get('isolation_compose'):
+            command += ['--log-driver', 'none']
         for source, target in mounts:
             command += ['-v', str(source) + ':' + target]
         for key, value in self.gateway['environment'].items():
@@ -116,7 +120,7 @@ class Stack:
         if entrypoint:
             command += ['--entrypoint', entrypoint]
         try:
-            subprocess.run(command + [image or self.image] + args, check=True)
+            subprocess.run(command + [image or self.image] + args, check=True, stdout=output)
         except BaseException:
             # Killing a Docker client does not stop its container. Clean up this one task container on interruption.
             subprocess.run(['docker', 'rm', '--force', name], capture_output=True)
@@ -137,7 +141,7 @@ def scan(root):
    if entry.is_dir(follow_symlinks=False):
     if name not in OMIT and (raw or not (name in {'objects','stream-revisions','manifests','quarantine-manifests','session-finals','visual-memory'} or name in RAW_CONSUMER_STORES or name.startswith(RAW_CONSUMER_PREFIXES))): scan(entry.path)
    elif entry.is_file(follow_symlinks=False): size+=entry.stat(follow_symlinks=False).st_size; files+=1
-for root in ('/source/home','/source/owner','/source/errands'): scan(root)
+for root in ('/source/home','/source/owner','/source/errands','/source/profile'): scan(root)
 cold=pathlib.Path('/source/owner/central-storage/cold.sqlite')
 if raw and cold.exists():
  with tempfile.TemporaryDirectory(dir='/work') as temporary:
@@ -160,7 +164,7 @@ pathlib.Path('/work/capacity.json').write_text(json.dumps({'files':files,'bytes'
 """
         self.tools(['python3', '-c', script, 'raw' if raw else 'structural'], work,
                    [(self.volume('hermes-home'), '/source/home:ro'), (self.volume('owner-data'), '/source/owner:ro'),
-                    (self.volume('errands'), '/source/errands:ro')])
+                    (self.volume('errands'), '/source/errands:ro'), (self.volume('core-profile'), '/source/profile:ro')])
         estimate = json.loads((work / 'capacity.json').read_text())
         pg = self.definition['services']['postgres']
         command = pg['command']

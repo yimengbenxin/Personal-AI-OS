@@ -23,7 +23,7 @@ const paired=()=>({device_id:DEVICE,user_id:USER,device_class:'iphone',paired_at
 
 test('fresh owner starts with zero devices; restart loads the real pairing and enforces the same owner',async()=>{
   const db=database();
-  const empty=await createPairedTerminalAuthorities({pool:db.pool as never,ownerUserId:USER});
+  const empty=await createPairedTerminalAuthorities({pool:db.pool as never,listenerPool:db.pool as never,ownerUserId:USER});
   assert.deepEqual(empty.terminals,[]);assert.equal(empty.readiness.isReady(),true);
   assert.equal(empty.readiness.current().bound,false);assert.equal(empty.readiness.current().closed,false);
   assert.equal(await empty.bearer.resolve({tokenSha256:'unknown',operation:'bootstrap'}),undefined);
@@ -33,10 +33,10 @@ test('fresh owner starts with zero devices; restart loads the real pairing and e
   assert.equal(empty.readiness.isReady(),false);assert.equal(empty.bearer.isReady(),false);
   assert.throws(()=>empty.readiness.assertReady(),/PAIRED_DEVICE_AUTHORITY_NOT_READY/);
   db.rows.push(paired());
-  const restored=await createPairedTerminalAuthorities({pool:db.pool as never,ownerUserId:USER});
+  const restored=await createPairedTerminalAuthorities({pool:db.pool as never,listenerPool:db.pool as never,ownerUserId:USER});
   assert.equal(restored.terminals.length,1);assert.equal(restored.forDevice(DEVICE).readCurrentAuthority().userId,USER);
   await restored.close();assert.equal(db.releases(),2);
-  await assert.rejects(createPairedTerminalAuthorities({pool:db.pool as never,ownerUserId:'other'}),/PAIRED_DEVICE_OWNER_MISMATCH/);
+  await assert.rejects(createPairedTerminalAuthorities({pool:db.pool as never,listenerPool:db.pool as never,ownerUserId:'other'}),/PAIRED_DEVICE_OWNER_MISMATCH/);
 });
 
 function resources(root:string){
@@ -57,7 +57,7 @@ test('one real host assembly serves before pairing and is reused by the terminal
     await new Promise<void>(resolve=>host.assembly.server.listen(0,'127.0.0.1',resolve));
     const address=host.assembly.server.address();assert.ok(address&&typeof address==='object');
     const response=await fetch(`http://127.0.0.1:${address.port}/health`);assert.equal(response.status,200);
-    db.rows.push(paired());devices=await createPairedTerminalAuthorities({pool:db.pool as never,ownerUserId:USER});
+    db.rows.push(paired());devices=await createPairedTerminalAuthorities({pool:db.pool as never,listenerPool:db.pool as never,ownerUserId:USER});
     terminal=await createPersistentPublicExecutionOwner({executionOwner:'hermes_text',central,sharedExecution:host,
       deviceId:DEVICE,t03:devices.forDevice(DEVICE),readCurrentBinding:async()=>undefined,
       participant:{roomPort:{on(){},off(){}}} as never,onError:error=>errors.push(error)});

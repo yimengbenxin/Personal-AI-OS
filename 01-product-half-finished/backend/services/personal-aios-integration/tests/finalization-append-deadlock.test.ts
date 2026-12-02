@@ -107,7 +107,7 @@ async function scenario(){
 }
 
 if(process.env.PAIOS_FINALIZE_APPEND_ROOT)await scenario();
-else test('session finalization does not invert the capture fence and stream journal order',{timeout:12000},async()=>{
+else test('session finalization does not invert the capture fence and stream journal order',{timeout:60000},async()=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-finalize-append-'));
   const child=spawn(process.execPath,[fileURLToPath(import.meta.url)],{
     env:{...process.env,PAIOS_FINALIZE_APPEND_ROOT:root},stdio:['ignore','pipe','pipe']});

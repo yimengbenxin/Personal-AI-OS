@@ -1,6 +1,7 @@
 """Faults and process death at both real symlink writes must never restart the captured old release."""
 import argparse
 import json
+import multiprocessing
 import os
 
 import pytest
@@ -68,6 +69,18 @@ def switch_again(stack):
     release.cmd_switch(host, args)
 
 
+def crash_switch(tmp_path, pointer, after_rename):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        stack = Stack(tmp_path, monkeypatch, existing=True)
+        if pointer:
+            fail_pointer(monkeypatch, pointer, after_rename, crash=True)
+        else:
+            monkeypatch.setattr(release, 'start', lambda *args: os._exit(88))
+        with stack.host.locked() as lock:
+            release.switch(stack.host, stack.root / 'releases/cand', lock)
+    os._exit(89)
+
+
 @pytest.mark.parametrize('after_rename', [False, True])
 @pytest.mark.parametrize('hold', [False, True])
 def test_persistent_pointer_failure_stops_then_a_fresh_entry_resumes_forward(tmp_path, monkeypatch, after_rename, hold):
@@ -92,14 +105,10 @@ def test_persistent_pointer_failure_stops_then_a_fresh_entry_resumes_forward(tmp
 @pytest.mark.parametrize('after_rename', [False, True])
 def test_process_death_resumes_the_same_generation_on_a_fresh_locked_entry(tmp_path, monkeypatch, pointer, after_rename):
     stack = Stack(tmp_path, monkeypatch)
-    pid = os.fork()
-    if pid == 0:
-        fail_pointer(monkeypatch, pointer, after_rename, crash=True)
-        with stack.host.locked() as lock:
-            release.switch(stack.host, stack.root / 'releases/cand', lock)
-        os._exit(89)
-    _, status = os.waitpid(pid, 0)
-    assert os.waitstatus_to_exitcode(status) == 88
+    process = multiprocessing.get_context('spawn').Process(target=crash_switch, args=(tmp_path, pointer, after_rename))
+    process.start()
+    process.join()
+    assert process.exitcode == 88
     intent = json.loads((stack.root / '.release-pointers.json').read_text())
     switch_again(stack)
     done = json.loads((stack.root / '.release-pointers.json').read_text())
@@ -207,14 +216,10 @@ def test_recovery_service_failure_stops_with_a_typed_reason_and_keeps_its_intent
 
 def test_process_death_after_pointer_completion_still_resumes_candidate_startup(tmp_path, monkeypatch):
     stack = Stack(tmp_path, monkeypatch)
-    pid = os.fork()
-    if pid == 0:
-        monkeypatch.setattr(release, 'start', lambda *args: os._exit(88))
-        with stack.host.locked() as lock:
-            release.switch(stack.host, stack.root / 'releases/cand', lock)
-        os._exit(89)
-    _, status = os.waitpid(pid, 0)
-    assert os.waitstatus_to_exitcode(status) == 88
+    process = multiprocessing.get_context('spawn').Process(target=crash_switch, args=(tmp_path, None, False))
+    process.start()
+    process.join()
+    assert process.exitcode == 88
     intent = json.loads((stack.root / '.release-pointers.json').read_text())
     assert intent['state'] == 'services' and stack.pointers() == ('cand', 'old')
     switch_again(stack)

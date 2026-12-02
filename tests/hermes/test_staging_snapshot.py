@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -18,7 +19,146 @@ import staging_snapshot as snapshot
 import staging_snapshot_data as data
 import staging_snapshot_restore as restore
 import staging_snapshot_transfer as transport
+import release_checks
 from staging_snapshot_stack import IDLE_PROBE, Stack, call_idle
+
+
+@pytest.mark.skipif(not shutil.which('docker'), reason='Docker Compose is required')
+def test_rehearsal_compose_is_private_and_has_no_host_ports_or_docker_socket(tmp_path):
+    overlay = TOOLS / 'staging/compose.isolated.yaml'
+    sources = (TOOLS / 'compose.yaml', TOOLS / 'compose.archive.yaml', overlay)
+    required = set(re.findall(r'\$\{([A-Z][A-Z0-9_]*):\?', '\n'.join(p.read_text() for p in sources)))
+    env = {'PATH': os.environ['PATH'], 'DOCKER_CONFIG': str(tmp_path / 'docker')}
+    env.update({key: 'alpine:3.22' if key.endswith('_IMAGE') else str(tmp_path)
+                if key.endswith(('_DIR', '_ROOT')) else 'example.invalid' for key in required})
+    env.update(PAIOS_REHEARSAL_ROOT=str(tmp_path), PAIOS_PUBLIC_HOST='example.invalid', PAIOS_PROJECT='n17-test')
+    result = subprocess.run(['docker', 'compose', '-p', 'n17-test', '-f', str(sources[0]), '-f', str(overlay),
+                             '--profile', 'staging', '--profile', 'task-watchdog-setup', 'config', '--format', 'json'], env=env,
+                            capture_output=True, text=True, check=True)
+    definition = json.loads(result.stdout)
+    stage = {name: service for name, service in definition['services'].items()
+             if 'staging' in service.get('profiles', []) or name == 'task-watchdog-token-staging'}
+    assert {'gateway-staging', 'hermes-staging', 'front-staging', 'workshop-staging'} <= stage.keys()
+    assert not stage['gateway-staging']['environment']['PAIOS_OWNER_MAC_ROOT']
+    for service in stage.values():
+        assert not service.get('ports') and service.get('network_mode') != 'host'
+        assert service['read_only'] and service['logging']['driver'] == 'none' and int(service['shm_size']) == 16 * 1024 ** 2
+        assert all(mount.get('source') != '/var/run/docker.sock' for mount in service.get('volumes', []))
+    assert any(mount['target'] == '/etc/ssh/ssh_config' and mount['source'] == str(tmp_path / 'ssh_config')
+               for mount in stage['hermes-staging']['volumes'])
+    for name in ('default', 'workshop-staging'):
+        network = definition['networks'][name]
+        assert network['internal'] and not network.get('enable_ipv6')
+        assert network['driver_opts']['com.docker.network.bridge.gateway_mode_ipv4'] == 'isolated'
+    for service in stage.values():
+        for mount in service.get('volumes', []):
+            if mount['type'] == 'volume':
+                options = definition['volumes'][mount['source']]['driver_opts']
+                assert options['type'] == 'none' and options['o'] == 'bind'
+                expected = tmp_path / '..' / 'models' if mount['source'] == 'models' else tmp_path / 'volumes' / mount['source']
+                assert Path(options['device']) == expected
+                if mount['source'] == 'models':
+                    assert mount['read_only']
+
+
+def test_rehearsal_rejects_host_socket_and_preserves_input_snapshot(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    cloud = repo / 'deploy/cloud'
+    cloud.mkdir(parents=True)
+    (cloud / 'compose.yaml').write_text('services: {}\n')
+    real_run = subprocess.run
+    real_run(['git', 'init', '-q', str(repo)], check=True)
+    real_run(['git', '-C', str(repo), 'add', 'deploy/cloud/compose.yaml'], check=True)
+    real_run(['git', '-C', str(repo), '-c', 'user.name=fixture', '-c', 'user.email=n17-fixture.invalid',
+              'commit', '-qm', 'fixture'], check=True)
+    regression = cloud / 'staging/regression.py'
+    envelope = tmp_path / 'snapshot-20261018T080000Z.age'
+    envelope.write_bytes(b'synthetic snapshot')
+    settings = {'compose': str(cloud / 'compose.yaml'), 'env_file': str(tmp_path / 'env'),
+                'evidence': str(tmp_path / 'evidence'), 'staging_secrets': str(tmp_path / 'secrets'),
+                'identity_file': str(tmp_path / 'identity'),
+                'regression_command': [sys.executable, str(regression), '--settings', str(tmp_path / 'settings.json'),
+                                       '--config', str(tmp_path / 'regression.json')]}
+    calls, filesystem, image_volumes, free_blocks = [], ['ext4'], ['null'], [10 ** 10]
+    monkeypatch.setattr(restore.subprocess, 'run', lambda args, **kwargs: real_run(args, **kwargs) if args[0] == 'git' else
+                        SimpleNamespace(stdout=filesystem[0] if args[0] == 'findmnt' else image_volumes[0]))
+    monkeypatch.setattr(restore.os, 'statvfs', lambda _: SimpleNamespace(f_blocks=1024, f_frsize=4096,
+                                                                        f_bavail=free_blocks[0]))
+    mounts = [{'type': 'bind', 'source': '/var/run/docker.sock'}]
+    class Fixture:
+        def __init__(self, settings, stage=False):
+            self.definition = {'networks': {}, 'volumes': {}, 'services': {'gateway-staging': {'profiles': ['staging'],
+                'image': 'fixture', 'read_only': True, 'shm_size': 16 * 1024 ** 2, 'logging': {'driver': 'none'},
+                'network_mode': 'service:front-staging', 'volumes': mounts}}}
+            self.definition['services']['hermes-staging'] = {
+                'profiles': ['staging'], 'image': 'fixture', 'read_only': True, 'shm_size': 16 * 1024 ** 2,
+                'logging': {'driver': 'none'}, 'network_mode': 'service:front-staging', 'volumes': []}
+            if mounts and mounts[0]['type'] == 'volume':
+                name = 'model-settings-authority-staging'
+                self.definition['volumes'][name] = {'name': settings['compose_project'] + '_' + name,
+                    'driver_opts': restore.rehearsal_volume(Path(os.environ['PAIOS_REHEARSAL_ROOT']), name)}
+            self.image = 'fixture'
+        def run(self, args):
+            calls.append(args)
+        def tools(self, args, work, mounts=(), image=None, entrypoint=None, output=None):
+            output.write(b'# isolated fixture\n')
+    monkeypatch.setattr(restore, 'Stack', Fixture)
+    with pytest.raises(ValueError, match='workspace must be on a tmpfs'):
+        restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    filesystem[0] = 'tmpfs'
+    with pytest.raises(ValueError, match='outside the task directory'):
+        restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    assert envelope.read_bytes() == b'synthetic snapshot'
+    assert calls == []
+    assert not list(tmp_path.glob('n17-rehearsal-*'))
+    mounts.clear()
+    image_volumes[0] = '{"/unbounded":{}}'
+    with pytest.raises(ValueError, match='unbounded volume'):
+        restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    image_volumes[0] = 'null'
+    free_blocks[0] = 0
+    with pytest.raises(ValueError, match='60 GiB packaging reserve'):
+        restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    free_blocks[0] = 10 ** 10
+    authority = tmp_path / 'model-authority'
+    authority.mkdir()
+    (authority / 'fixture.db').write_text('synthetic authority')
+    mounts.append({'type': 'volume', 'source': 'model-settings-authority-staging', 'target': '/authority'})
+    monkeypatch.setattr(restore.os, 'chown', lambda *args: None)
+    def fail(stack, settings):
+        seeded = Path(os.environ['PAIOS_REHEARSAL_ROOT']) / 'volumes/model-settings-authority-staging/fixture.db'
+        assert seeded.read_text() == 'synthetic authority'
+        evidence = Path(settings['evidence'])
+        evidence.mkdir(parents=True)
+        (evidence / 'receipt.json').write_text('{}')
+        raise ValueError('fixture failure')
+    monkeypatch.setattr(restore, 'preflight', fail)
+    for _ in range(2):
+        with pytest.raises(ValueError, match='fixture failure'):
+            restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    assert envelope.read_bytes() == b'synthetic snapshot'
+    assert calls == [['down', '--volumes', '--remove-orphans']] * 2
+    assert len(list((tmp_path / 'evidence').glob('*/receipt.json'))) == 2
+    assert not list(tmp_path.glob('n17-rehearsal-*'))
+    def successful_restore(settings, snapshot, replace, rehearsal):
+        evidence = Path(settings['evidence']); evidence.mkdir(parents=True)
+        (evidence / (snapshot.stem + '.json')).write_text(json.dumps({
+            'candidate_images': {role: 'fixture-' + role for role in ('front', 'gateway', 'hermes', 'workshop')}}))
+    monkeypatch.setattr(restore, 'restore', successful_restore)
+    monkeypatch.setattr(restore, '__file__', str(cloud / 'staging_snapshot_restore.py'))
+    restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    proofs = list((tmp_path / 'evidence').glob('*/capability-rehearsal.json'))
+    proof = json.loads(proofs[0].read_text())
+    commit = real_run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+    assert proof['passed'] and proof['candidate_commit'] == commit and len(proof['candidate_images']) == 4
+    (cloud / 'compose.yaml').write_text('services: {changed: {}}\n')
+    with pytest.raises(ValueError, match='REHEARSAL_SOURCE_DIRTY'):
+        restore.rehearse(settings, tmp_path / 'settings.json', envelope)
+    assert len(list((tmp_path / 'evidence').glob('*/capability-rehearsal.json'))) == 1
+    (cloud / 'compose.yaml').write_text('services: {}\n')
+    (cloud / 'untracked.py').write_text('fixture')
+    with pytest.raises(ValueError, match='REHEARSAL_SOURCE_DIRTY'):
+        restore.rehearse(settings, tmp_path / 'settings.json', envelope)
 
 
 @pytest.fixture(autouse=True)
@@ -113,12 +253,17 @@ def test_auxiliary_keeps_projected_sessions_without_copying_historical_index(tmp
         (source / name).write_text('all historical sessions')
     for name in ('session-finals', 'session-ends'):
         (source / name).mkdir(); (source / name / 'historical').write_text('excluded')
+    (source / 'storage-budget.json').write_text('{"verdict":"red"}')
     (target / 'session-records.sqlite').write_text('selected canonical sessions')
     (source / 'consumer-state').mkdir(); (source / 'consumer-state/recent').write_text('keep')
     data.copy_auxiliary(source, target)
     assert (target / 'session-records.sqlite').read_text() == 'selected canonical sessions'
     assert not (target / 'session-ends').exists()
+    assert not (target / 'storage-budget.json').exists()
     assert (target / 'consumer-state/recent').read_text() == 'keep'
+    (source / 'unrecognized.json').write_text('{}')
+    with pytest.raises(ValueError, match='Unrecognized auxiliary storage file'):
+        data.copy_auxiliary(source, target)
 
 
 def test_structural_cut_omits_only_raw_consumer_records(tmp_path):
@@ -363,7 +508,7 @@ def test_daytime_capture_is_explicit_and_keeps_its_stop_budget(tmp_path, monkeyp
 
 
 def test_structural_cut_omits_raw_l5_day_or_night_and_declares_window_zero(tmp_path, monkeypatch):
-    tools, l5, sealed = [], [], []
+    tools, l5, sealed, events = [], [], [], []
     config = tmp_path / 'cloud.json'; config.write_text('{}')
     class Fixture:
         def __init__(self, settings):
@@ -375,6 +520,8 @@ def test_structural_cut_omits_raw_l5_day_or_night_and_declares_window_zero(tmp_p
         def maintenance(self, held=None):
             return nullcontext()
         def run(self, args, **kwargs):
+            if args[0] == 'start':
+                events.append('start')
             return SimpleNamespace(stdout='gateway\nhermes\n' if '--services' in args else 'id')
         def counts(self):
             return {'public.fixture': 1}
@@ -398,7 +545,8 @@ def test_structural_cut_omits_raw_l5_day_or_night_and_declares_window_zero(tmp_p
     monkeypatch.setattr(snapshot.signal, 'alarm', lambda seconds: None)
     monkeypatch.setattr(snapshot.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(stdout='{"Status":"exited","ExitCode":0}'))
     monkeypatch.setattr(snapshot, 'encrypt', encrypt)
-    monkeypatch.setattr(snapshot, 'transfer', lambda *args: None)
+    monkeypatch.setattr(release_checks, 'wait_health', lambda run: events.append('health'))
+    monkeypatch.setattr(snapshot, 'transfer', lambda *args: events.append('transfer'))
     settings = {'spool': str(tmp_path / 'spool'), 'scratch': str(tmp_path / 'scratch'), 'recipient_file': 'unused', 'destination': 'unused'}
     snapshot.capture(settings, daytime=True, raw=False)
     # The timer takes the same structural cut inside the night window while folding stays off (10-23).
@@ -407,18 +555,37 @@ def test_structural_cut_omits_raw_l5_day_or_night_and_declares_window_zero(tmp_p
     assert l5 == []
     assert tools.count(['python3', '/opt/paios/deploy/cloud/staging_snapshot_data.py', 'auxiliary', '--omit-raw']) == 2
     assert [manifest['window_hours'] for manifest in sealed] == [0, 0]
+    assert events == ['start', 'health', 'transfer'] * 2
+    def unavailable(run):
+        events.append('health')
+        raise RuntimeError('GATEWAY_HEALTH_TIMEOUT')
+    monkeypatch.setattr(release_checks, 'wait_health', unavailable)
+    with pytest.raises(RuntimeError, match='GATEWAY_HEALTH_TIMEOUT'):
+        snapshot.capture({**settings, 'spool': str(tmp_path / 'failed-spool')}, daytime=True, raw=False)
+    assert events[-2:] == ['start', 'health']
 
 
-@pytest.mark.parametrize('window, verified, replace', [(48, 1, False), (0, 0, False), (24, None, False),
-                                                     (48, 2, True), (0, 0, True)])
-def test_restore_verifies_raw_l5_only_when_the_cut_carries_it(tmp_path, monkeypatch, window, verified, replace):
-    l5, events = [], []
+@pytest.mark.parametrize('window, verified, replace, smoke, report_passed, consistency, rehearsal', [
+    (48, 1, False, False, True, 'all-application-writers-stopped', False),
+    (0, 0, False, False, True, 'all-application-writers-stopped', False),
+    (24, None, False, False, True, 'all-application-writers-stopped', False),
+    (48, 2, True, False, True, 'all-application-writers-stopped', False),
+    (0, 0, True, False, True, 'all-application-writers-stopped', False),
+    (48, 2, True, True, True, 'all-application-writers-stopped', False),
+    (48, 2, True, False, False, 'all-application-writers-stopped', False),
+    (0, None, False, False, True, 'online-read-only-unfrozen', False),
+    (0, 0, True, True, True, 'online-read-only-unfrozen', True),
+    (0, 0, True, False, True, 'online-read-only-unfrozen', True)])
+def test_restore_verifies_raw_l5_only_when_the_cut_carries_it(tmp_path, monkeypatch, window, verified, replace, smoke, report_passed, consistency, rehearsal):
+    l5, events, fail_start = [], [], []
     projection = {group: {'environment_id': 'staging-fixture', 'profile': profile, 'revision': 1,
                          'group': group, 'configured': True} for group, profile in [('brain', 'owner'), ('build', 'workshop')]}
     class Fixture:
         def __init__(self, settings, stage=False):
             self.definition = {'services': {name+'-staging': {'image': 'fixture-image', 'profiles': ['staging']}
                 for name in ('gateway', 'hermes', 'postgres', 'front', 'livekit', 'workshop')}}
+            self.definition['services']['task-watchdog-staging'] = {'image': 'fixture-image', 'profiles': ['staging']}
+            self.volumes = {name + '-staging': {} for name in (*restore.TARGETS, 'core-profile')}
         def maintenance(self, held=None):
             return nullcontext()
         def tools(self, args, *rest, **kwargs):
@@ -429,40 +596,99 @@ def test_restore_verifies_raw_l5_only_when_the_cut_carries_it(tmp_path, monkeypa
         def volume(self, name):
             return 'staging_' + name
         def run(self, args, **kwargs):
+            if args[0] == 'run' and 'task-watchdog-token-staging' in args:
+                events.append('monitor-token-created')
             if args[0] == 'up' and 'gateway-staging' in args:
                 assert 'hermes-staging' in args
+                assert 'task-watchdog-staging' in args
                 assert '--wait' in args
                 events.append('models-started')
+                if fail_start:
+                    raise subprocess.CalledProcessError(1, args)
             return SimpleNamespace(stdout='')
         def pg(self, *args):
             pass
         def counts(self):
-            return {}
+            return {'fixture.table': 1} if rehearsal else {}
     def decrypt(snapshot_path, identity, destination):
         (Path(destination) / 'manifest.json').write_text(json.dumps({
-            'schema': 'paios.staging-snapshot.v1', 'window_hours': window, 'consistency': 'all-application-writers-stopped',
+            'schema': 'paios.staging-snapshot.v1', 'window_hours': window, 'consistency': consistency,
             'as_of': datetime.now(timezone.utc).isoformat(), 'postgres_rows': {}}))
         (Path(destination) / 'postgres.dump').write_bytes(b'synthetic-dump')
+        if consistency == 'all-application-writers-stopped' or rehearsal:
+            (Path(destination) / 'data/core-profile').mkdir(parents=True)
     def command(args, **kwargs):
-        if args == ['fixture-regression']:
+        if args in (['fixture-regression'], ['fixture-regression', '--smoke']):
             events.append('regression')
+            receipt = Path(kwargs['env']['PAIOS_SNAPSHOT_RECEIPT']).with_suffix('.regression.json')
+            receipt.write_text(json.dumps({'passed': report_passed and '--smoke' not in args,
+                                           'smoke_passed': report_passed and '--smoke' in args}))
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(restore, 'Stack', Fixture)
     monkeypatch.setattr(restore, 'preflight', lambda stack, settings: projection)
     monkeypatch.setattr(restore, 'decrypt', decrypt)
+    monkeypatch.setattr(restore, 'task_watchdog', lambda *args: {'passed': True})
+    monkeypatch.setattr(restore, 'capabilities', lambda *args: {'passed': True}, raising=False)
     monkeypatch.setattr(restore.subprocess, 'run', command)
     monkeypatch.setattr(restore, 'retain', lambda *args, **kwargs: None)
     envelope = tmp_path / 'snapshot-20261018T080000Z.age'; envelope.write_bytes(b'age')
     settings = {'evidence': str(tmp_path / 'evidence'), 'scratch': str(tmp_path), 'identity_file': 'unused',
                 'model_settings_projection': 'synthetic-owner.json', 'model_settings_build_projection': 'synthetic-workshop.json',
-                'regression_command': ['fixture-regression'], 'accepted': str(tmp_path), 'incoming': str(tmp_path)}
-    if replace:
-        restore.restore(settings, envelope, True)
-        assert events == ['projection-installed', 'models-started', 'regression']
+                'regression_command': ['fixture-regression'], 'accepted': str(tmp_path / 'accepted'), 'incoming': str(tmp_path)}
+    if replace and not report_passed:
+        with pytest.raises(ValueError, match='regression did not pass'):
+            restore.restore(settings, envelope, True, smoke=smoke)
+        assert envelope.exists() and not (tmp_path / 'accepted').exists()
+    elif replace:
+        restore.restore(settings, envelope, True, smoke=smoke, **({'rehearsal': True} if rehearsal else {}))
+        assert events == ['projection-installed', 'monitor-token-created', 'models-started', 'regression']
+        if smoke:
+            receipt = json.loads((tmp_path / 'evidence' / (envelope.stem + '.json')).read_text())
+            assert receipt['smoke_passed'] and not receipt['regression_passed']
+            assert receipt['postgres_source_counts_verified'] is not rehearsal
+            assert receipt['core_profile_included']
+            assert envelope.exists() and not (tmp_path / 'accepted').exists()
+        elif rehearsal:
+            receipt = json.loads((tmp_path / 'evidence' / (envelope.stem + '.json')).read_text())
+            assert receipt['rehearsal_regression_passed'] and not receipt['regression_passed']
+            assert receipt['capabilities']['passed']
+            assert not receipt['postgres_source_counts_verified']
+            assert envelope.exists() and not (tmp_path / 'accepted').exists()
+            monkeypatch.setattr(restore, 'capabilities', lambda *args: {'passed': False})
+            with pytest.raises(ValueError, match='CAPABILITY_REGISTRATION_CHECK_FAILED'):
+                restore.restore(settings, envelope, True, rehearsal=True)
+            monkeypatch.setattr(restore, 'capabilities', lambda *args: {'passed': True})
+            fail_start.append(True)
+            events.clear()
+            with pytest.raises(ValueError, match='REHEARSAL_START_FAILED'):
+                restore.restore(settings, envelope, True, rehearsal=True)
+            assert 'regression' in events
+            receipt = json.loads((tmp_path / 'evidence' / (envelope.stem + '.json')).read_text())
+            assert not receipt['start']['passed'] and not receipt['regression_passed']
     else:
         with pytest.raises(ValueError, match='Unsupported' if verified is None else 'staging volumes exist'):
             restore.restore(settings, envelope, False)
     assert len(l5) == (verified or 0)
+
+
+@pytest.mark.parametrize('consistency,smoke,rehearsal', [('online-read-only-unfrozen', True, True),
+    ('all-application-writers-stopped', False, False)])
+def test_qualifying_snapshot_requires_mounted_core_profile(tmp_path, monkeypatch, consistency, smoke, rehearsal):
+    class Fixture:
+        def __init__(self, *args, **kwargs): pass
+        def maintenance(self, held=None): return nullcontext()
+    def decrypt(snapshot_path, identity, destination):
+        (Path(destination) / 'manifest.json').write_text(json.dumps({
+            'schema': 'paios.staging-snapshot.v1', 'window_hours': 0,
+            'consistency': consistency, 'as_of': datetime.now(timezone.utc).isoformat()}))
+    monkeypatch.setattr(restore, 'Stack', Fixture)
+    monkeypatch.setattr(restore, 'preflight', lambda *args: {})
+    monkeypatch.setattr(restore, 'decrypt', decrypt)
+    envelope = tmp_path / 'snapshot-20261018T080000Z.age'
+    envelope.write_bytes(b'synthetic')
+    settings = {'evidence': str(tmp_path / 'evidence'), 'scratch': str(tmp_path), 'identity_file': 'unused'}
+    with pytest.raises(ValueError, match='core profile'):
+        restore.restore(settings, envelope, False, smoke=smoke, rehearsal=rehearsal)
 
 def test_transfer_cap_is_explicit(tmp_path, monkeypatch):
     seen = []
@@ -499,7 +725,8 @@ def test_restore_rejects_cross_name_production_volume_alias(tmp_path, target):
                                    'profiles': ['staging'], 'environment': {'PAIOS_STAGE': 'staging'}} for name in names}
     stack = object.__new__(Stack); stack.suffix = '-staging'
     stack.definition = {'services': services}
-    stack.volumes = {key: {'name': 'project_' + key} for name in (*restore.TARGETS, *restore.PRESERVED) for key in (name, name + '-staging')}
+    stack.volumes = {key: {'name': 'project_' + key} for name in (*restore.TARGETS, 'core-profile', *restore.PRESERVED)
+                     for key in (name, name + '-staging')}
     stack.config_mount = lambda: str(config)
     stack.volumes[target + '-staging']['name'] = stack.volumes['hermes-home']['name']
     with pytest.raises(ValueError, match='every production volume'):
@@ -546,8 +773,9 @@ def test_restore_stack_reads_the_production_services_it_must_not_share(tmp_path,
     settings = {'compose': str(tmp_path / 'compose.yaml'), 'env_file': str(env), 'compose_project': 'paios-n-stg'}
     Stack(settings, stage=True)
     Stack(settings)
-    assert calls[0][calls[0].index('config') - 2:calls[0].index('config')] == ['--profile', 'production']
-    assert calls[0].count('--profile') == 2 and 'staging' in calls[0]
+    assert calls[0][calls[0].index('config') - 4:calls[0].index('config')] == [
+        '--profile', 'production', '--profile', 'task-watchdog-setup']
+    assert calls[0].count('--profile') == 3 and 'staging' in calls[0]
     assert calls[1].count('--profile') == 1 and 'production' in calls[1]
 
 
@@ -609,11 +837,12 @@ def test_capacity_preflight_bounds_bytes_inodes_and_estimated_downtime(tmp_path,
 
 @pytest.mark.parametrize('raw', [True, False])
 def test_capacity_helper_streams_sources_and_budgets_cold_bytes(tmp_path, monkeypatch, raw):
-    roots = {name: tmp_path / name for name in ('home', 'owner', 'errands')}
+    roots = {name: tmp_path / name for name in ('home', 'owner', 'errands', 'profile')}
     for root in roots.values():
         root.mkdir()
     (roots['home'] / 'MEMORY.md').write_bytes(b'abc')
     (roots['errands'] / 'note').write_bytes(b'four')
+    (roots['profile'] / 'memory').write_bytes(b'profile')
     cold = roots['owner'] / 'central-storage/cold.sqlite'
     cold.parent.mkdir()
     with sqlite3.connect(cold) as db:
@@ -642,7 +871,7 @@ def test_capacity_helper_streams_sources_and_budgets_cold_bytes(tmp_path, monkey
     monkeypatch.setattr(snapshot.os, 'statvfs', lambda path: SimpleNamespace(f_bavail=1 << 40, f_frsize=1, f_favail=10000))
     stack.preflight(work, work, 1800, raw)
     estimate = json.loads((work / 'capacity.json').read_text())
-    assert estimate == {'files': 10 if raw else 4, 'bytes': cold.stat().st_size + sessions.stat().st_size + 7 + (16 if raw else 0)}
+    assert estimate == {'files': 11 if raw else 5, 'bytes': cold.stat().st_size + sessions.stat().st_size + 14 + (16 if raw else 0)}
 
 
 @pytest.mark.parametrize('builder_url', ['', 'https://builder.invalid'])

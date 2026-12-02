@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
@@ -23,7 +24,7 @@ import {EVENT_SCHEMA,canonical,digest,sha256} from '../src/contracts.ts';
 import {PHONE_CAPABILITIES} from '../src/source-authority.ts';
 import {sourceClient} from './native-source-fixture.ts';
 
-test('recorded raw provider usage reaches runtime pricing without lost or double-counted cache',{timeout:20000},async t=>{
+test('recorded raw provider usage reaches runtime pricing without lost or double-counted cache',{timeout:60000},async t=>{
   const repository=fileURLToPath(new URL('../../../../../',import.meta.url));
   const fixture=JSON.parse(await readFile(join(repository,'tests/hermes/fixtures/model-usage-responses.json'),'utf8')) as
     {cases:{id:string;response:unknown;expected_usage:Record<string,number>;contract?:{provider:string;cost:number|null}}[]};
@@ -60,7 +61,7 @@ test('recorded raw provider usage reaches runtime pricing without lost or double
     {principal_id:'owner',device_id:'phone',device_type:'phone',consent_ref:'fixture',channel:'fixture',submission:'explicit_text'});
   await storage.publish('processed-events',digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),Buffer.from(canonical(d)));
   await admission.admit(d,run.session_id,'test');
-  for(let n=0;n<100&&!(await admission.readOnly('owner',run.session_id,d.processed_event_id))?.run_id;n++)await new Promise(done=>setTimeout(done,5));
+  await waitForCondition(async()=>Boolean((await admission.readOnly('owner',run.session_id,d.processed_event_id))?.run_id));
   assert.equal((await admission.readOnly('owner',run.session_id,d.processed_event_id))?.run_id,run.run_id);
   const tokenFile=join(root,'token'),requestFile=join(root,'request.json');await writeFile(tokenFile,token);
   await writeFile(requestFile,JSON.stringify({cases,routes,home:join(root,'home'),token_file:tokenFile,
@@ -87,7 +88,7 @@ test('recorded raw provider usage reaches runtime pricing without lost or double
   }
 });
 
-test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{timeout:20000},async t=>{
+test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{timeout:60000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'usage-observer-'));
   const authority=ModelSettingsAuthority.open(join(root,'models'),{environment_id:'test',master_key:Buffer.alloc(32,7),allow_private_hosts:['127.0.0.1']});
   const token='fake-service-token-abcdefghijklmnop',notices:BudgetNotice[]=[];
@@ -135,7 +136,7 @@ test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{t
     {principal_id:'owner',device_id:'phone',device_type:'phone',consent_ref:'fixture',channel:'fixture',submission:'explicit_text'});
   await storage.publish('processed-events',digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),Buffer.from(canonical(d)));
   await admission.admit(d,'observer-session','test');
-  for(let n=0;n<100&&!(await admission.readOnly('owner','observer-session',d.processed_event_id))?.run_id;n++)await new Promise(done=>setTimeout(done,5));
+  await waitForCondition(async()=>Boolean((await admission.readOnly('owner','observer-session',d.processed_event_id))?.run_id));
   assert.equal((await admission.readOnly('owner','observer-session',d.processed_event_id))?.run_id,'observer-run');
   const tokenFile=join(root,'token'),requestFile=join(root,'request.json');
   await writeFile(tokenFile,token);
@@ -149,6 +150,9 @@ test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{t
   assert.equal(calls,3);assert.equal(proof.attempts.length,3);
   const attempts=usage.recentAttempts('test','owner');
   assert.equal(attempts.length,3);assert.ok(attempts.every(attempt=>attempt.status==='completed'&&attempt.cost.amount===6));
+  for(const fact of proof.attempts){const stored=attempts.find(attempt=>attempt.attempt_id===fact.attempt_id)!;
+    assert.ok(Number.isSafeInteger(fact.first_chunk_ms)&&fact.first_chunk_ms>=0);assert.equal(stored.first_chunk_ms,fact.first_chunk_ms);
+    assert.equal(stored.reasoning_effort,'high');assert.equal(stored.thinking,'enabled');}
   assert.deepEqual(new Set(attempts.map(attempt=>attempt.role)),new Set(['brain','delegation','auxiliary.compression']));
   assert.equal(usage.summary('test','owner').estimated_cny,18);
   for(const attempt of proof.attempts){

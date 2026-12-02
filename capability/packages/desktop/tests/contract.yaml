@@ -441,8 +441,37 @@
         }
       },
       "expect": {
-        "state": "partial",
-        "retry": "forbidden"
+        "state": "succeeded",
+        "retry": "forbidden",
+        "unknowns": [
+          "truncated"
+        ]
+      }
+    },
+    {
+      "id": "list_directory-truncated",
+      "tool": "list_directory",
+      "args": {
+        "path": "/Granted"
+      },
+      "raw": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"text\": \"[FILE] report.txt\", \"truncated\": true}"
+          }
+        ],
+        "structuredContent": {
+          "content": "[FILE] report.txt",
+          "truncated": true
+        }
+      },
+      "expect": {
+        "state": "succeeded",
+        "retry": "forbidden",
+        "unknowns": [
+          "truncated"
+        ]
       }
     },
     {

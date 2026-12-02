@@ -40,7 +40,7 @@ class PartialFindings(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_failure_and_cancel_deliver_verified_partial_findings(self):
         for ending, reason in (("timeout", "timed_out"), ("failed", "failed"),
-                               ("error", "failed"), ("cancel", "cancelled_by_user"), ("success", "completed")):
+                               ("error", "failed"), ("cancel", "cancelled_by_agent"), ("success", "completed")):
             with self.subTest(ending=ending):
                 observed = asyncio.Event()
 
@@ -89,6 +89,8 @@ class PartialFindings(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(terminal["terminal_reason"], reason)
                 if ending == "success":
                     self.assertNotIn("partial_findings", terminal)
+                    # A successful job keeps the same verified findings; its receipt content is built from them.
+                    self.assertEqual(terminal["trace"]["findings"]["verified"], ["示例店甲：屏幕参考价格 68–98 元，双人份。"])
                     continue
                 findings = terminal["partial_findings"]
                 self.assertEqual(findings["verified"], ["示例店甲：屏幕参考价格 68–98 元，双人份。"])
@@ -119,6 +121,24 @@ class PartialFindings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal["terminal_reason"], "interrupted")
         self.assertIn("68–98", terminal["partial_findings"]["verified"][0])
         self.assertIn("部分结果", terminal["answer"])
+
+    async def test_three_shop_prices_and_unknown_fees_survive_status_after_restart(self):
+        trace = StepTrace()
+        trace.event(FastAgentResponseEvent(thought="""<add_memory>
+[claimed_verified] 店甲：68 元。
+[claimed_verified] 店乙：88 元。
+[claimed_verified] 店丙：128 元。
+[pending] 三家配送费未读取。
+</add_memory>"""))
+        jid = "job-abcdef123456"
+        Path(self.folder.name, f"{jid}.running.json").write_text(json.dumps({
+            "job_id": jid, "principal_id": "owner", "task": "查三家价格", "state": "running",
+            "tier": "fast", "trace": trace.snapshot()}))
+        server._recover_interrupted()
+        status = await server.phone_status(principal_id="owner", job_id=jid)
+        findings = status["jobs"][0]["partial_findings"]
+        self.assertEqual(findings["verified"], ["店甲：68 元。", "店乙：88 元。", "店丙：128 元。"])
+        self.assertEqual(findings["not_verified"], ["[pending] 三家配送费未读取。"])
 
     async def test_latest_empty_screen_clears_old_text_without_losing_the_ledger(self):
         trace = StepTrace()

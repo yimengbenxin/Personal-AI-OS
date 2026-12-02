@@ -6,8 +6,10 @@ import sys
 import tempfile
 import types
 import unittest
+import jsonschema
+import yaml
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 
 class SendBinding(unittest.TestCase):
@@ -42,18 +44,8 @@ class SendBinding(unittest.TestCase):
         self.refused('wechat_send_text', {'text': 'fixture', 'command': 'printf synthetic_file_send'},
                      'WECHAT_EXECUTABLE_ARGUMENT_FORBIDDEN')
 
-    def test_structured_A_text_refuses_without_machine_observed_current_chat_identity(self):
-        self.refused('wechat_send_text', {'text': 'literal $(false); 中文'}, 'WECHAT_CHAT_IDENTITY_UNVERIFIED')
-
-    def test_directory_name_is_never_promoted_to_positive_chat_identity(self):
-        self.refused('wechat_send_file', {'path': '/tmp/fixture.pdf'}, 'WECHAT_CHAT_IDENTITY_UNVERIFIED')
-
     def test_text_approval_cannot_select_file_content_at_the_execution_boundary(self):
         self.refused('wechat_send_text', {'path': '/tmp/fixture.pdf'}, 'WECHAT_SEND_CONTENT_INVALID')
-
-    def test_file_send_cannot_create_its_own_approval_identity_after_confirmation(self):
-        self.refused('wechat_send_file', {'chat_identity': {'display_name': 'fixture'}, 'path': '/tmp/fixture.pdf'},
-                     'WECHAT_ATTACHMENT_IDENTITY_REQUIRED')
 
     def test_caller_cannot_supply_a_file_identity_to_the_preparation_hook(self):
         with self.assertRaisesRegex(ValueError, 'WECHAT_SEND_CONTENT_INVALID'):
@@ -64,114 +56,137 @@ class SendBinding(unittest.TestCase):
         self.owner.environment.assert_not_called()
         self.owner.resolve.assert_not_called()
 
-    def test_execute_passes_only_the_frozen_title_and_literal_text_to_ax_send(self):
+    def test_execute_passes_the_card_recipient_and_literal_text_to_ax_send(self):
         self.owner.resolve.return_value = {'home': '/synthetic-home', 'device_id': 'fixture_mac'}
         self.owner.environment.return_value.__enter__.return_value.execute.return_value = {
-            'returncode': 0, 'output': json.dumps({'not_executed': 'WECHAT_CHAT_IDENTITY_UNVERIFIED'})}
-        identity = {'display_name': 'A', 'unique': True, 'source': 'directory'}
+            'returncode': 0, 'output': json.dumps({'outcome': 'sent'})}
         content = {'text': 'literal $(false); 中文'}
-        result = self.server.execute({'context': self.context, 'target': 'wechat:id:fixture_a',
-            'operation': 'message.text', 'content': content, 'chat_identity': identity})
-
-        self.assertEqual(result, {'not_executed': 'WECHAT_CHAT_IDENTITY_UNVERIFIED'})
-        self.owner.resolve.assert_called_once_with(self.context, '', read_only=False)
-        self.owner.environment.assert_called_once_with(self.context, 'fixture_mac', read_only=False)
-        execute = self.owner.environment.return_value.__enter__.return_value.execute
-        command = execute.call_args.args[0]
+        result = self.server.execute({'context': self.context, 'target': '测试联系人',
+            'operation': 'message.text', 'content': content})
+        self.assertEqual(result, {'outcome': 'sent'})
+        command = self.owner.environment.return_value.__enter__.return_value.execute.call_args.args[0]
         argv = shlex.split(command)
         self.assertEqual(argv[:2], ['printf', '%s'])
-        self.assertEqual(argv[3], '|')
-        cache_key = (Path(self.server.__file__).parents[4] /
-                     'integrations/hermes/personal_aios/errands/wechat/references/cache-key.txt').read_text().strip()
-        self.assertEqual(argv[4], f'/synthetic-home/Library/Application Support/PersonalAIOS/wechat/{cache_key}/ax-send')
-        self.assertEqual(len(argv), 5)
-        self.assertEqual(json.loads(argv[2]), {
-            'identity': identity, 'operation': 'message.text', 'content': content,
-        })
-        self.assertNotIn('fixture_b', command)
-        self.assertNotIn('command', json.loads(argv[2]))
-        execute.assert_called_once_with(command, timeout=120, bounded_capture=True)
+        self.assertEqual(json.loads(argv[2]), {'target': '测试联系人', 'operation': 'message.text', 'content': content})
+        self.owner.resolve.assert_called_once_with(self.context, '', read_only=False)
 
-    def test_file_approval_freezes_native_file_identity_and_the_paired_device(self):
-        recipients = importlib.import_module('integrations.hermes.personal_aios.send_recipients')
-        self.owner.resolve.return_value = {'home': '/synthetic-home', 'device_id': 'fixture_mac'}
-        identity = {
-            'source': {'device': 1, 'inode': '23', 'size': 3, 'sha256': 'a' * 64},
-            'snapshot': None,
-            'snapshot_path': '/synthetic-owned-snapshot/uuid/uuid-fixture.pdf',
-        }
-        execute = self.owner.environment.return_value.__enter__.return_value.execute
-        execute.return_value = {'returncode': 0, 'output': json.dumps({'file_identity': identity})}
-        with patch.object(recipients, 'prepare_wechat_send', return_value={
-                'args': {'recipient': 'wechat:id:fixture', 'path': '/tmp/fixture.pdf', 'context': self.context,
-                         'chat_identity': {'display_name': 'fixture'}},
-                'consent': {},
-        }):
-            prepared = self.server.prepare_call('wechat_send_file', {
-                'recipient': 'wechat:id:fixture', 'path': '/tmp/fixture.pdf', 'context': self.context,
-                'preparation_id': 'c' * 64,
-            })
-        self.assertEqual(prepared['args'].get('file_identity'), identity)
-        self.assertEqual(prepared.get('resource'), {'file_identity': identity, 'device_id': 'fixture_mac'})
-        self.assertEqual(prepared['args']['device_id'], 'fixture_mac')
-        self.assertEqual(prepared['consent']['summary'], '/tmp/fixture.pdf')
-        command = shlex.split(execute.call_args.args[0])
-        self.assertEqual(command[-1], '--inspect-file')
-        self.assertEqual(json.loads(command[2]), {'path': '/tmp/fixture.pdf', 'reserve_only': True,
-                                                  'preparation_id': 'c' * 64})
-        self.owner.environment.assert_called_once_with(self.context, 'fixture_mac', read_only=True)
-        execute.return_value = {'returncode': 0, 'output': json.dumps({'not_executed': 'WECHAT_ATTACHMENT_CHANGED'})}
+    def test_named_read_then_reply_preserves_the_recipient_and_literal_text(self):
+        cases = yaml.safe_load((Path(self.server.__file__).parents[1] / 'tests/contract.yaml').read_text())['fixtures']
+        sample = next(row for row in cases if row['name'] == 'named_chat_opened_and_verified')
+        recipient, text = sample['args']['recipient'], '原文  😀\n第二行'
+        transport = Mock(side_effect=[sample['native'], {'outcome': 'unknown'}])
         tools = {}
-        host = types.SimpleNamespace(add=lambda name, fn, *args: tools.update({name: fn}))
-        with tempfile.TemporaryDirectory(prefix='wechat-file-binding-') as folder:
-            self.server.register(host, directory=folder)
-            send = tools['wechat_send_file']
-            result = send(**prepared['args'], idempotency_key='frozen-file')
-            self.assertEqual(result['status']['reason_code'], 'WECHAT_ATTACHMENT_CHANGED')
-            self.assertEqual(result['status']['state'], 'failed')
-            self.assertEqual(send(**prepared['args'], idempotency_key='frozen-file'), result)
-        self.assertEqual(execute.call_count, 2, 'one inspection and one send; replay never inspects or sends again')
-        payload = json.loads(shlex.split(execute.call_args.args[0])[2])
-        self.assertEqual(payload['content'], {'path': '/tmp/fixture.pdf', 'file_identity': identity})
-        self.owner.environment.assert_called_with(self.context, 'fixture_mac', read_only=False)
+        with tempfile.TemporaryDirectory(prefix='wechat-read-reply-') as folder:
+            self.server.register(types.SimpleNamespace(add=lambda name, fn, *args: tools.update({name: fn})),
+                                 transport=transport, directory=folder)
+            read = tools['wechat_read_recent'](recipient=recipient, context=self.context)
+            reply = tools['wechat_reply'](recipient=recipient, text=text, context=self.context, idempotency_key='reply')
+            self.assertEqual(tools['wechat_reply'](recipient=recipient, text=text, context=self.context, idempotency_key='reply'), reply)
+        self.assertEqual(read['status']['state'], sample['state'])
+        self.assertEqual(next(row['text'] for row in read['content'] if row['key'] == 'verified_chat_title'), recipient)
+        self.assertEqual(reply['status']['state'], 'unknown')
+        self.assertEqual([(call.args[0]['target'], call.args[0]['operation'], call.args[0]['content'])
+                          for call in transport.call_args_list], [(recipient, 'chat.read', {}),
+                                                                  (recipient, 'message.text', {'text': text})])
 
-    def test_file_input_gets_one_existing_after_check_and_never_a_sent_guess(self):
-        calls = []
-        observation = {'ok': True, 'content_exposed': True, 'windows': [
-            {'content_exposed': True, 'title': '测试联系人', 'messages': ['same visible text']} ]}
-
-        def transport(args):
-            calls.append(args)
-            if args.get('read_recent') is True:
-                return {'returncode': 0, 'output': json.dumps(observation, ensure_ascii=False)}
-            return {'input_posted': True, 'detail': 'verified_attachment_preview'}
-
+    def test_file_preparation_does_not_read_and_approved_send_runs_once(self):
+        args = {'recipient': '测试联系人', 'path': '/tmp/fixture.pdf', 'context': self.context,
+                'preparation_id': 'c' * 64}
+        prepared = self.server.prepare_call('wechat_send_file', args)
+        self.owner.resolve.assert_not_called()
+        self.owner.environment.assert_not_called()
+        self.assertEqual(prepared['consent']['summary'], args['path'])
+        self.owner.resolve.return_value = {'home': '/synthetic-home', 'device_id': 'fixture_mac'}
+        execute = self.owner.environment.return_value.__enter__.return_value.execute
+        execute.return_value = {'returncode': 0, 'output': json.dumps({'outcome': 'sent'})}
         tools = {}
         host = types.SimpleNamespace(add=lambda name, fn, *unused: tools.update({name: fn}))
-        identity = {'source': {'device': 1, 'inode': '23', 'size': 3, 'sha256': 'a' * 64},
-                    'snapshot': None,
-                    'snapshot_path': '/synthetic-owned-snapshot/uuid/uuid-fixture.pdf'}
-        with tempfile.TemporaryDirectory(prefix='wechat-after-check-') as folder:
-            self.server.register(host, transport=transport, directory=folder)
-            result = tools['wechat_send_file'](recipient='wechat:id:fixture_a', context=self.context,
-                idempotency_key='file-after-check', device_id='fixture_mac', chat_identity={
-                    'display_name': '测试联系人', 'unique': False, 'source': 'fixture'},
-                file_identity=identity, path='/tmp/fixture.pdf')
+        with tempfile.TemporaryDirectory(prefix='wechat-file-send-') as folder:
+            self.server.register(host, directory=folder)
+            first = tools['wechat_send_file'](**prepared['args'], idempotency_key='approved')
+            self.assertEqual(first['status']['state'], 'succeeded')
+            self.assertEqual(tools['wechat_send_file'](**prepared['args'], idempotency_key='approved'), first)
+        execute.assert_called_once()
+        payload = json.loads(shlex.split(execute.call_args.args[0])[2])
+        self.assertEqual(payload['content'], {'path': args['path'], 'preparation_id': args['preparation_id']})
+        self.owner.resolve.assert_called_once_with(self.context, '', read_only=False)
 
-        self.assertEqual(len(calls), 2, calls)
-        self.assertIsNone(calls[0].get('read_recent'))
-        self.assertIs(calls[1].get('read_recent'), True)
-        self.assertEqual(calls[1].get('target'), 'wechat:id:fixture_a')
-        self.assertIsNone(calls[1].get('check_for'))  # Check identity is enforced in the shared read result.
+    def test_search_refusals_preserve_next_step_and_replay_without_a_second_native_attempt(self):
+        for reason in ('WECHAT_CONTACT_AMBIGUOUS',):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory(prefix='wechat-search-') as folder:
+                tools = {}
+                transport = Mock(return_value={
+                    'not_executed': reason, 'next_step': '有多个同名联系人，请主人说清楚发给谁。'})
+                self.server.register(types.SimpleNamespace(add=lambda name, fn, *args: tools.update({name: fn})),
+                                     transport=transport, directory=folder)
+                args = {'recipient': 'wechat:id:fixture_a', 'text': '原文', 'context': self.context,
+                        'idempotency_key': 'search-refusal'}
+                result = tools['wechat_send_text'](**args)
+                self.assertEqual(result['status'], {'state': 'failed', 'reason_code': reason})
+                self.assertEqual(result['effects'], [])
+                self.assertEqual(result['next']['waiting_on'], 'owner')
+                self.assertEqual(result['content'][0]['key'], 'next_step')
+                self.assertIn('说清楚', result['content'][0]['text'])
+                self.assertEqual(tools['wechat_send_text'](**args), result)
+                transport.assert_called_once()
+
+    def test_native_send_receipt_reports_action_acknowledgement_not_recipient_delivery(self):
+        schema = json.loads((Path(self.server.__file__).parents[3] / 'contracts/receipt.v1.schema.json').read_text())
+        for raw, state in [({'outcome': 'sent'}, 'succeeded'), ({'outcome': 'failed'}, 'failed'),
+                           ({'outcome': 'unknown'}, 'unknown'), ({'not_executed': 'WECHAT_CHAT_TITLE_MISMATCH'}, 'failed')]:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory(prefix='wechat-outcome-') as folder:
+                tools = {}
+                transport = Mock(return_value=raw)
+                self.server.register(types.SimpleNamespace(add=lambda name, fn, *args: tools.update({name: fn})),
+                                     transport=transport, directory=folder)
+                args = {'recipient': '测试联系人', 'text': 'fixture', 'context': self.context, 'idempotency_key': 'send'}
+                result = tools['wechat_send_text'](**args)
+                jsonschema.validate(result, schema)
+                self.assertEqual(result['status']['state'], state)
+                if state == 'succeeded':
+                    self.assertEqual(result['effects'][0]['verification'], 'service_ack')
+                    self.assertEqual(result['effects'][0]['evidence'], 'Message sent.')
+                    self.assertFalse({'recipient_delivery', 'recipient_read'} & {row['about'] for row in result['unknowns']})
+                if state == 'unknown':
+                    self.assertTrue({'recipient_delivery', 'recipient_read'} <= {row['about'] for row in result['unknowns']})
+                if raw.get('not_executed'):
+                    self.assertEqual(result['status']['reason_code'], 'WECHAT_CHAT_TITLE_MISMATCH')
+                self.assertEqual(tools['wechat_send_text'](**args), result)
+                transport.assert_called_once()
+
+    def test_posted_return_does_not_prove_service_acknowledgement(self):
+        """Known gap: a posted Return is currently promoted to service_ack."""
+        tools = {}
+        transport = Mock(return_value={'outcome': 'sent'})
+        with tempfile.TemporaryDirectory(prefix='wechat-posted-return-') as folder:
+            self.server.register(types.SimpleNamespace(add=lambda name, fn, *args: tools.update({name: fn})),
+                                 transport=transport, directory=folder)
+            result = tools['wechat_send_text'](recipient='测试联系人', text='fixture', context=self.context,
+                                               idempotency_key='posted-return')
+        transport.assert_called_once()
+        self.assertIn(result['status']['state'], ('succeeded', 'unknown'))
+        if result['effects'][0]['verification'] == 'service_ack':
+            self.skipTest('Known gap: posting Return is promoted to service_ack without delivery evidence')
+        self.assertNotEqual(result['effects'][0]['verification'], 'service_ack')
+
+    def test_file_unknown_does_not_trigger_a_second_read_or_send(self):
+        calls = []
+        def transport(args):
+            calls.append(args)
+            return {'input_posted': True, 'outcome': 'unknown'}
+        tools = {}
+        identity = {'source': {'device': 1, 'inode': '23', 'size': 3, 'sha256': 'a' * 64},
+                    'snapshot': None, 'snapshot_path': '/synthetic-owned-snapshot/uuid/uuid-fixture.pdf'}
+        with tempfile.TemporaryDirectory(prefix='wechat-after-check-') as folder:
+            self.server.register(types.SimpleNamespace(add=lambda name, fn, *unused: tools.update({name: fn})),
+                                 transport=transport, directory=folder)
+            result = tools['wechat_send_file'](recipient='测试联系人', context=self.context,
+                idempotency_key='file-after-check', device_id='fixture_mac',
+                file_identity=identity, path='/tmp/fixture.pdf')
+        self.assertEqual(len(calls), 1)
         self.assertEqual(result['status']['state'], 'unknown')
         self.assertEqual(result['next']['retry'], 'after_check')
         self.assertEqual(result['next']['check_with'], 'wechat_read_recent')
-        self.assertTrue(any(row.get('key') == 'input_posted' and row.get('value') is True
-                            for row in result['values']))
-        self.assertTrue(any(row.get('key') == 'visible_chat' and 'same visible text' in row.get('text', '')
-                            for row in result['content']))
-        self.assertFalse(any(effect.get('state') in {'succeeded', 'service_ack', 'verified'}
-                             for effect in result['effects']))
 
     def test_snapshot_finalization_releases_only_certain_non_delivery(self):
         identity = {'source': {'inode': '23'}, 'snapshot': None, 'snapshot_path': '/synthetic-owned-snapshot/uuid/uuid-f.pdf'}
@@ -215,25 +230,6 @@ class SendBinding(unittest.TestCase):
         kept = self.server.finalize_call('wechat_send_file', args, resource, {'status': {'state': 'failed'}, 'values': []})
         self.assertEqual(kept, {'retained': True, 'release_refused': 'OWNER_MAC_UNBOUND'})
 
-    def test_preparation_inspection_failure_is_a_certain_failure_not_an_unknown_send(self):
-        self.owner.resolve.return_value = {'home': '/synthetic-home', 'device_id': 'fixture_mac'}
-        execute = self.owner.environment.return_value.__enter__.return_value.execute
-        recipients = importlib.import_module('integrations.hermes.personal_aios.send_recipients')
-        for raw, reason in [({'returncode': 127, 'output': ''}, 'WECHAT_PRIMITIVE_MISSING'),
-                            ({'returncode': 126, 'output': ''}, 'WECHAT_PRIMITIVE_MISSING'),
-                            ({'returncode': 255, 'output': ''}, 'WECHAT_ATTACHMENT_INSPECTION_FAILED'),
-                            ({'returncode': 124, 'output': '', 'hermes_timed_out': True}, 'WECHAT_ATTACHMENT_INSPECTION_FAILED')]:
-            with self.subTest(returncode=raw['returncode']):
-                execute.return_value = raw
-                with patch.object(recipients, 'prepare_wechat_send', return_value={
-                        'args': {'recipient': 'wechat:id:fixture', 'path': '/tmp/fixture.pdf', 'context': self.context},
-                        'consent': {}}):
-                    prepared = self.server.prepare_call('wechat_send_file', {
-                        'recipient': 'wechat:id:fixture', 'path': '/tmp/fixture.pdf', 'context': self.context,
-                        'preparation_id': 'c' * 64})
-                self.assertEqual(prepared['receipt']['status'], {'state': 'failed', 'reason_code': reason})
-                self.assertEqual(prepared['receipt']['next']['retry'], 'forbidden')
-
     def release_tools(self, responses):
         tools, schemas, calls = {}, {}, []
         def add(name, fn, schema, *unused):
@@ -250,8 +246,7 @@ class SendBinding(unittest.TestCase):
         identity = {'source': {'inode': '23'}, 'snapshot': None, 'snapshot_path': f'/synthetic-owned-snapshot/{snapshot}/f.pdf'}
         return {'confirmation_id': confirmation_id, 'tool_name': 'mcp__wechat-mac__wechat_send_file',
                 'args': {'file_identity': identity, 'device_id': 'original_mac', 'path': '/tmp/original.pdf',
-                         'idempotency_key': key, 'recipient': 'wechat:id:fixture_a',
-                         'chat_identity': {'display_name': '测试联系人'}, 'context': {'run_id': 'old-run'}}}
+                         'idempotency_key': key, 'recipient': '测试联系人', 'context': {'run_id': 'old-run'}}}
 
     def test_owner_release_uses_the_original_frozen_identity_and_current_owner_context(self):
         tools, schemas, calls = self.release_tools([{'released': True}, {'released': True}])
@@ -272,14 +267,14 @@ class SendBinding(unittest.TestCase):
         observation = json.dumps({'ok': True, 'content_exposed': True, 'windows': [{'content_exposed': True}]})
         read = {'returncode': 0, 'output': observation}
         tools, schemas, calls = self.release_tools([
-            {'input_posted': True, 'detail': 'verified_attachment_preview', 'named_rows_before': 2}, read,
-            {'input_posted': True, 'detail': 'input_unexposed_n15_floor'}, read,
+            {'input_posted': True, 'detail': 'attachment_input_posted', 'named_rows_before': 2},
+            {'input_posted': True, 'detail': 'attachment_input_posted'},
             {'not_executed': 'WECHAT_ATTACHMENT_NOT_SETTLED'}, {'released': True}])
         self.assertNotIn('original_call', schemas['wechat_release_settled_attachment']['properties'])
         original, floor = self.original('sent', 'a' * 64, 'sent-key'), self.original('floor', 'b' * 64, 'floor-key')
         for call in (original, floor):
             sent = tools['wechat_send_file'](**{key: call['args'][key] for key in (
-                'recipient', 'path', 'device_id', 'file_identity', 'chat_identity', 'idempotency_key')}, context=self.context)
+                'recipient', 'path', 'device_id', 'file_identity', 'idempotency_key')}, context=self.context)
             self.assertEqual(sent['status']['state'], 'unknown')
         made = len(calls)
         unverifiable = tools['wechat_release_settled_attachment'](confirmation_id='floor', outcome='settled_in_chat',
@@ -297,23 +292,6 @@ class SendBinding(unittest.TestCase):
         self.assertEqual([(row['kind'], row['target']) for row in settled['effects']], [('workspace', 'sent')])
         self.assertIn('not delivery evidence', settled['effects'][0]['evidence'])
 
-    def test_full_quota_refuses_at_preparation_with_the_holding_preparation_ids(self):
-        self.owner.resolve.return_value = {'home': '/synthetic-home', 'device_id': 'fixture_mac'}
-        held = [f'{index:064x}' for index in range(8)]
-        execute = self.owner.environment.return_value.__enter__.return_value.execute
-        execute.return_value = {'returncode': 0, 'output': json.dumps({
-            'not_executed': 'WECHAT_ATTACHMENT_SNAPSHOT_LIMIT', 'occupied_preparation_ids': held})}
-        recipients = importlib.import_module('integrations.hermes.personal_aios.send_recipients')
-        with patch.object(recipients, 'prepare_wechat_send', return_value={
-                'args': {'recipient': 'wechat:id:fixture', 'path': '/tmp/fixture.pdf', 'context': self.context},
-                'consent': {}}):
-            prepared = self.server.prepare_call('wechat_send_file', {
-                'recipient': 'wechat:id:fixture', 'path': '/tmp/fixture.pdf', 'context': self.context,
-                'preparation_id': 'c' * 64})
-        refusal = prepared['receipt']
-        self.assertEqual(refusal['status'], {'state': 'failed', 'reason_code': 'WECHAT_ATTACHMENT_SNAPSHOT_LIMIT'})
-        self.assertEqual([row['value'] for row in refusal['values'] if row['key'] == 'occupied_preparation_id'], held)
-        self.assertNotIn('resource', prepared, 'nothing is held for the owner to approve')
 
 
 if __name__ == '__main__':

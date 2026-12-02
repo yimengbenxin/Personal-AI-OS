@@ -1,3 +1,4 @@
+import {sha256} from '../src/contracts.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -27,30 +28,30 @@ test('first memory policy lookup binds the exact reserved input before native ac
 
 test('public lineage distinguishes a native child from the conversation without tool arguments',async t=>{
   const {hooks}=await fixture(t);await hooks.reserve('a','session','input');
-  await hooks.event(event('pre_llm_call',{...ids,user_message:'input'}));
-  assert.deepEqual(await hooks.lineage(ids,true),{owner:'a',is_child:false});
+  await hooks.event(event('pre_llm_call',{...ids,input_sha256:sha256('input')}));
+  assert.deepEqual(await hooks.lineage(ids,true),{owner:'a',is_child:false,child_id:null,lineage:[]});
   await hooks.event(event('subagent_start',{parent_session_id:'session',parent_turn_id:'turn',
     parent_subagent_id:'',child_session_id:'child-session',child_subagent_id:'child'}));
   const child={session_id:'child-session',turn_id:'child-turn',task_id:'child'};
-  await hooks.event(event('pre_llm_call',{...child,user_message:'goal'}));
-  assert.deepEqual(await hooks.lineage(child,true),{owner:'a',is_child:true});
+  await hooks.event(event('pre_llm_call',{...child,input_sha256:sha256('goal')}));
+  assert.deepEqual(await hooks.lineage(child,true),{owner:'a',is_child:true,child_id:'child',lineage:['child']});
   await assert.rejects(hooks.lineage({...child,task_id:'forged'},true),/BINDING_REQUIRED/);
 });
 
 test('historical receipt context never reopens a finished public turn for dispatch',async t=>{
   const {hooks}=await fixture(t);await hooks.reserve('a','session','input');
-  await hooks.event(event('pre_llm_call',{...ids,user_message:'input'}));
+  await hooks.event(event('pre_llm_call',{...ids,input_sha256:sha256('input')}));
   await hooks.event(event('on_session_end',ids));
-  assert.deepEqual(await hooks.lineage(ids),{owner:'a',is_child:false});
+  assert.deepEqual(await hooks.lineage(ids),{owner:'a',is_child:false,child_id:null,lineage:[]});
   await assert.rejects(hooks.lineage(ids,true),/TURN_ENDED/);
 });
 
 test('authenticated profile partitions reservations even when all public identifiers match',async t=>{
   const {hooks,storage}=await fixture(t),other=new AdmissionHooks(storage,'profile-b');
   await hooks.reserve('a','session','input');await other.reserve('b','session','input');
-  await hooks.event(event('pre_llm_call',{...ids,user_message:'input'}));
-  await other.event(event('pre_llm_call',{...ids,user_message:'input'}));
+  await hooks.event(event('pre_llm_call',{...ids,input_sha256:sha256('input')}));
+  await other.event(event('pre_llm_call',{...ids,input_sha256:sha256('input')}));
   assert.equal(await hooks.prefetch('session','input'),'a');
   assert.equal(await other.prefetch('session','input'),'b');
-  assert.deepEqual(await other.lineage(ids,true),{owner:'b',is_child:false});
+  assert.deepEqual(await other.lineage(ids,true),{owner:'b',is_child:false,child_id:null,lineage:[]});
 });

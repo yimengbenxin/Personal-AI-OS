@@ -6,11 +6,19 @@ const source={principal_id:'owner',device_id:'mac'} as RegisteredDevice;
 function fixture(count=64){
   const providers=[{id:'api',display_name:'API',wire_protocol:'chat_completions',base_url:'https://example.test',credential_ref:'key'}];
   const roles=Array.from({length:count},(_,i)=>({id:`role-${i}`,profile:'owner',provider_ref:'api',model_id:'model',parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}));
-  const snapshot={providers,roles},versions={key:1};let desired=1,local_models:object[]|undefined;
-  const authority={read:()=>({environment_id:'test',desired,groups:{},...snapshot,...(local_models?{local_models}:{}),credentials:{key:{configured:true,last4:'1234',updated_at:'now',test_status:'passed'}}}),
+  const snapshot={providers,roles},versions={key:1};let desired=1,effective=0,local_models:object[]|undefined;
+  const authority={read:()=>({environment_id:'test',desired,groups:effective?{brain:{effective}}:{},...snapshot,...(local_models?{local_models}:{}),credentials:{key:{configured:true,last4:'1234',updated_at:'now',test_status:'passed'}}}),
     notices:()=>[],readRevision:(revision:number)=>({revision,snapshot,versions}),getDraft:()=>({draft_id:'frozen',action:'commit',payload:{expected_revision:1,providers,roles,change_summary:'summary'},revision:2,snapshot,versions,sealed_key:{ciphertext:'never-return'}})};
-  return {authority:authority as never,roles,setDesired:(value:number)=>{desired=value;},setLocal:(value:object[])=>{local_models=value;}};
+  return {authority:authority as never,roles,setDesired:(value:number)=>{desired=value;},setEffective:(value:number)=>{effective=value;},setLocal:(value:object[])=>{local_models=value;}};
 }
+test('status reports the effective call route and the configured live route takes precedence',()=>{
+  const f=fixture(2);f.setEffective(1);
+  Object.assign(f.roles[0]!,{id:'call.qwen',model_id:'qwen-live',parameters:{voice:'qwen-voice'}});
+  Object.assign(f.roles[1]!,{id:'call.voice',model_id:'gpt-live-1',parameters:{voice:'marin'},disabled:true});
+  assert.deepEqual(modelSettingsState(f.authority).call,{provider_ref:'api',provider_name:'API',model_id:'qwen-live',voice:'qwen-voice'});
+  Object.assign(f.roles[1]!,{disabled:false});
+  assert.deepEqual(modelSettingsPage(f.authority,source).call,{provider_ref:'api',provider_name:'API',model_id:'gpt-live-1',voice:'marin'});
+});
 test('64 roles reassemble from bounded pages pinned to one revision despite desired changing',()=>{
   const f=fixture(),items:unknown[]=[];let offset=0;
   for(;;){const page=modelSettingsPage(f.authority,source,{revision:1,offset});

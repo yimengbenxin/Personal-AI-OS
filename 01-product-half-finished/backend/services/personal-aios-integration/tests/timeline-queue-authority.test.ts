@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -38,7 +39,6 @@ async function fixture(t:test.TestContext,withPayment=false){
   const queueRow=(queue_id:string)=>{const db=new DatabaseSync(join(root,'timeline/timeline.sqlite'),{readOnly:true});try{return {...db.prepare('SELECT admitted_device_id,state FROM desktop_queue WHERE queue_id=?').get(queue_id)};}finally{db.close();}};
   return {storage,runtime,sourceAuthority,reopen,created,revoked,routes,raw,interrupt,queueRow,get admission(){return admission;}};
 }
-async function until(fn:()=>boolean){const deadline=Date.now()+3000;while(!fn()){assert.ok(Date.now()<deadline,'native create did not settle');await new Promise(resolve=>setTimeout(resolve,5));}}
 
 test('queue recovery never admits revoked or unavailable persisted source under a replacement Mac',async t=>{
   const f=await fixture(t),{old,row}=await f.interrupt(),runtime=await f.reopen();

@@ -30,7 +30,7 @@ async function verifyFinal(storage:StoragePort,final:FinalSession,checkpoint:()=
 }
 
 /** Session end is an acquisition fact. Detection/analysis outcomes are retained, never inferred successful. */
-export async function finalizeSession(storage:StoragePort,streams:StreamArchive,rawRef:string,endedBy:string,fold=true,options:{checkpoint?:()=>Promise<void>;idle_before?:number;unread_before?:number}={}):Promise<FinalSession|null> {
+export async function finalizeSession(storage:StoragePort,streams:StreamArchive,rawRef:string,endedBy:string,fold=true,options:{checkpoint?:()=>Promise<void>;unread_before?:number}={}):Promise<FinalSession|null> {
   const checkpoint=options.checkpoint??(async()=>{});
   check(storage.publishFinal&&storage.readFinal&&storage.removeOriginals&&storage.publishObjectStream&&storage.readObjectRange,'SESSION_FINAL_STORAGE_REQUIRED',503);
   check(/^l5:[a-f0-9]{64}$/u.test(rawRef)&&endedBy.length>0,'SESSION_FINAL_IDENTITY');
@@ -58,10 +58,6 @@ export async function finalizeSession(storage:StoragePort,streams:StreamArchive,
       const head=prepared;if(!head&&!pending.length)return null;
       if(head)try{await storage.read('stream-revisions',digest([rawRef,head.revision+1]));return 'advanced' as const;}catch(error){if(!missing(error))throw error;}
       const revision=head?streamManifestRevision(head):null,key=rawRef.slice(3);
-      if(options.idle_before!==undefined){
-        let ended=false;try{await storage.read('session-ends',key);ended=true;}catch(error){if(!missing(error))throw error;}
-        if(!ended&&(!head||pending.length||head.chunks.some(chunk=>Date.parse(chunk.received_at)>options.idle_before!)))return null;
-      }
       const proposed={schema:'paios.session.end.v1',raw_ref:rawRef,revision,ended_by:endedBy,...(pending.length?{pending}:{})};
       const end=JSON.parse(Buffer.from(await storage.publish('session-ends',key,encode(proposed))).toString()) as typeof proposed;
       check(end.raw_ref===rawRef&&(end.revision===revision||end.pending?.length),'SESSION_END_REVISION_CONFLICT',409);

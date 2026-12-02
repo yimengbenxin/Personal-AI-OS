@@ -1,17 +1,17 @@
 import {
   createRealtimeCredentialFence,
   type CredentialFencePort,
-} from '../../../services/platform-data/src/realtime-credential-fence.ts';
+} from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import {
   createRealtimeExternalEffectCoordinator,
   type RealtimeExternalEffectCoordinatorPort,
-} from '../../../services/platform-data/src/realtime-external-effect-coordinator.ts';
+} from '../../../services/platform-data/src/realtime-external-effect-entry.ts';
 import {
   createRealtimePublicControlT04OwnerWriter,
-} from '../../../services/platform-data/src/realtime-public-control-t04-owner-writer.ts';
+} from '../../../services/platform-data/src/realtime-public-control-t04-entry.ts';
 import type {
   RealtimePublicControlT02OwnerBundle,
-} from '../../../services/platform-data/src/realtime-public-control-t02-owner-bundle.ts';
+} from '../../../services/platform-data/src/realtime-public-control-t02-entry.ts';
 import {
   createRealtimePublicControlExternalEffectExecutor,
   type RealtimeExternalEffectBindingResolver,
@@ -64,11 +64,11 @@ import type {
 } from './realtime-public-control-runtime.ts';
 import type {
   ApplePhysicalCanaryBindingPostgresPort,
-} from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
+} from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import {
   createApplePhysicalCanaryBindingPostgres,
-} from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
-import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../../../services/platform-data/src/realtime-canonical-device-issuer.ts';
+} from '../../../services/platform-data/src/apple-device-binding-entry.ts';
+import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 
 type JsonRecord = Record<string, unknown>;
 type Pool = Parameters<typeof createRealtimeCredentialFence>[0];
@@ -93,7 +93,7 @@ export interface PersistentRayneoPublicControlOwnerInputs {
   }>;
   readonly applePhysicalBinding: ApplePhysicalCanaryBindingPostgresPort;
   readonly watchBinding?: NonNullable<RealtimePublicControlPgCompositionOptions['watchBinding']>;
-  readonly watchCredentials?: import('../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts').AppleCompanionBindingPostgresPort;
+  readonly watchCredentials?: import('../../../services/platform-data/src/apple-device-binding-entry.ts').AppleCompanionBindingPostgresPort;
 }
 
 export interface PersistentOwnerInputsT04Options {

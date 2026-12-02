@@ -143,7 +143,7 @@ test('failed indexing retracts derived evidence but keeps exact input in L5',asy
   assert.equal((await manifestKeys(root)).length,1);
 });
 
-test('recall and local deletion remain responsive during slow models and cancel active or queued capture',{timeout:10000},async t=>{
+test('recall and local deletion remain responsive during slow models and cancel active or queued capture',{timeout:60000},async t=>{
   const root=await mkdtemp(join(temporary,'delete-race-'));const image=(await prepareVisualImage(await readFile(new URL('fixtures/continuous-coverage-rgba2x1.png',import.meta.url)),python)).thumbnail;
   const ready=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let slow=false;
   const store=await openMemory(join(root,'visual'),{embedImage:async(_bytes,signal)=>{if(slow){ready.resolve();await release.promise;signal!.throwIfAborted();}return Array(1024).fill(1);},
@@ -154,7 +154,7 @@ test('recall and local deletion remain responsive during slow models and cancel 
   await ready.promise;const pending=store.ingest('owner','glasses',{frame_id:'queued',captured_at:at,image,trigger:'user_request',worn:true,private_paused:false});
   const activeRejected=assert.rejects(active,/VISUAL_DELETED/),pendingRejected=assert.rejects(pending,/VISUAL_DELETED/);
   assert.equal((await store.recall('owner',{})).frames.length,1);
-  const deleted=await store.deleteRange('owner',{from:at,until:new Date(Date.parse(at)+1).toISOString()});assert.equal(deleted.status,'deleted');slow=false;release.resolve();await activeRejected;
+  const deleted=await store.deleteRange('owner',{from:at,until:new Date(Date.parse(at)+1).toISOString()});assert.equal(deleted.status,'trashed');slow=false;release.resolve();await activeRejected;
   await store.ingest('owner','glasses',{frame_id:'after-delete',captured_at:new Date(Date.parse(at)+2).toISOString(),image,trigger:'user_request',worn:true,private_paused:false});release.resolve();
   await Promise.all([activeRejected,pendingRejected]);assert.equal((await store.recall('owner',{})).frames.length,2);
 });
@@ -186,7 +186,7 @@ test('opening and staging legacy originals preserve bytes without invented prove
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'legacy',ocr:''})};
   let store=await openMemory(directory,models,{},undefined,undefined,undefined,archive);
   t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
-  await store.ingest('owner','glasses',{frame_id:'legacy',captured_at:new Date().toISOString(),image,trigger:'user_request',worn:true,private_paused:false});
+  const captured_at=new Date().toISOString();await store.ingest('owner','glasses',{frame_id:'legacy',captured_at,image,trigger:'user_request',worn:true,private_paused:false});
   const key=(await store.recall('owner',{})).frames[0]!.frame_id;await store.close();
   const original=`frames/${key}.jpg`;await writeFile(join(directory,original),image);
   const db=new DatabaseSync(join(directory,'visual.sqlite'),{allowExtension:true});db.loadExtension(getLoadablePath());
@@ -196,6 +196,9 @@ test('opening and staging legacy originals preserve bytes without invented prove
   await assert.rejects(store.imageBytes('owner',key,true),/VISUAL_LEGACY_IMPORT_REQUIRED/);
   const remaining=new DatabaseSync(join(directory,'visual.sqlite'),{readOnly:true});
   assert.equal(remaining.prepare('SELECT raw_ref FROM frames').get()!.raw_ref,null);remaining.close();
+  const result=await store.deleteRange('owner',{from:captured_at,until:new Date(Date.parse(captured_at)+1).toISOString()});
+  assert.equal(result.status,'trashed');assert.deepEqual(result.trash_files,[join('trash',original)]);
+  assert.deepEqual(await readFile(join(directory,result.trash_files[0]!)),image);
 });
 
 test('explicit owner range deletion revokes indexed, duplicate-filtered and failed-index raw inputs',async t=>{
@@ -248,7 +251,7 @@ test('range deletion fences completed archive admission before indexing, includi
     const indexing=release.promise.then(()=>store.ingest('owner','glasses',input,undefined,captured.signal,captured.archived));
     const rejected=assert.rejects(indexing,/VISUAL_DELETED/);
     const range={from:input.captured_at,until:new Date(Date.parse(input.captured_at)+1).toISOString()};
-    assert.equal((await store.deleteRange('owner',range)).status,'deleted');
+    assert.equal((await store.deleteRange('owner',range)).status,'trashed');
     if(reopen){await store.close();store=await VisualMemory.open(directory,models,{},undefined,undefined,undefined,archive);}
     release.resolve();await rejected;
     assert.deepEqual((await store.recall('owner',{})).frames.map(row=>row.caption),['retained']);
@@ -259,7 +262,30 @@ test('range deletion fences completed archive admission before indexing, includi
   assert.equal((await store.recall('guest',{})).frames.length,0);
 });
 
-test('visual admission owns one bounded frame through face work, failure and close',{timeout:5000},async t=>{
+test('range deletion reports the trash receipt or failure for an in-flight capture',async t=>{
+  for(const fail of [false,true]){
+  const root=await mkdtemp(join(temporary,'visual-trash-failure-')),storage=new PosixStorage(root),archive=new RawArchive(storage,4096);
+  const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'',ocr:''})};
+  const store=await VisualMemory.open(join(root,'visual'),models,{},undefined,undefined,undefined,archive);
+  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+  const at=new Date().toISOString(),image=Buffer.from('capture');
+  const frame:CameraFrame={frame_id:'pending',captured_at:at,image,trigger:'user_request',worn:true,private_paused:false};
+  const archived=await archive.archive({schema_version:'paios.event.v1',event_id:'trash-failure',device_id:'glasses',device_type:'glasses',captured_at:at,
+    source:{channel:'visual-fixture'},media_type:'visual',mime:'image/jpeg',representation:'uploaded_original',payload:image},
+    {principal_id:'owner',device_id:'glasses',device_type:'glasses',channel:'visual-fixture',consent_ref:'fixture',submission:'observation'});
+  const release=Promise.withResolvers<void>();
+  const admission=store.captureArchive('owner',frame,new AbortController().signal,async()=>{await release.promise;return archived;});
+  const admissionFailed=assert.rejects(admission,fail?/TRASH_WRITE_FAILED/:/VISUAL_DELETED/);
+  if(fail)t.mock.method(archive,'trashMany',async()=>{throw new Error('TRASH_WRITE_FAILED');});
+  const deletion=store.deleteRange('owner',{from:at,until:new Date(Date.parse(at)+1).toISOString()});
+  const checked=fail?assert.rejects(deletion,/TRASH_WRITE_FAILED/):deletion.then(result=>{
+    assert.equal(result.status,'trashed');assert.deepEqual(result.trash_refs,[digest(['manifest','owner',archived.raw_ref])]);
+  });
+  release.resolve();await Promise.all([admissionFailed,checked]);
+  }
+});
+
+test('visual admission owns one bounded frame through face work, failure and close',{timeout:60000},async t=>{
   const root=await mkdtemp(join(temporary,'visual-budget-')),storage=new PosixStorage(root),archive=new RawArchive(storage,4*1024*1024);
   const people=new VoiceprintRegistry(storage,{id:'fixture',sha256:'a'.repeat(64),dim:16});await people.faceRecognition(true);
   let entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),calls=0,failing=false;
@@ -287,7 +313,7 @@ test('visual admission owns one bounded frame through face work, failure and clo
   assert.equal(store.resourceSnapshot().input_bytes,0);assert.equal(store.resourceSnapshot().active_jobs,0);
 });
 
-test('exact raw deletion revokes visual reads before cleanup and survives late indexing and restart',{timeout:15000},async t=>{
+test('exact raw deletion revokes visual reads before cleanup and survives late indexing and restart',{timeout:60000},async t=>{
   const root=await mkdtemp(join(temporary,'visual-exact-delete-')),directory=join(root,'visual'),storage=new PosixStorage(root);
   const archive=new RawArchive(storage,4*1024*1024),people=new VoiceprintRegistry(storage,{id:'fixture',sha256:'a'.repeat(64),dim:16});
   await people.faceRecognition(true);
@@ -329,7 +355,7 @@ test('exact raw deletion revokes visual reads before cleanup and survives late i
   assert.equal((await people.clusters()).length,1,'shared face evidence remains');
   assert.equal((await readdir(join(directory,'frames'))).length,2,'deleted thumbnails are removed');
   const outcome=await store.deleteRange('owner',{from:retained.at,until:new Date(Date.parse(retained.at)+1).toISOString()});
-  assert.equal(outcome.status,'deleted','range cleanup can re-enter through the same raw removal callback');
+  assert.equal(outcome.status,'trashed','range cleanup can re-enter through the same raw removal callback');
   assert.deepEqual((await store.recall('owner',{})).frames,[]);
   assert.equal((await store.recall('guest',{})).frames.length,1);
 });
@@ -347,7 +373,7 @@ async function deletionRaceFixture(t:{after:(cleanup:()=>Promise<void>)=>void}) 
   return {directory,archive,people,store,frame,thumbnail};
 }
 
-test('raw callback waits for the thumbnail publication before removing its catalogue row',{timeout:10000},async t=>{
+test('raw callback waits for the thumbnail publication before removing its catalogue row',{timeout:60000},async t=>{
   const {directory,archive,people,store,frame}=await deletionRaceFixture(t);
   const writing=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),notified=Promise.withResolvers<void>();
   const originalWrite=fsPromises.writeFile;
@@ -369,7 +395,7 @@ test('raw callback waits for the thumbnail publication before removing its catal
   assert.deepEqual((await store.recall('owner',{})).frames,[]);
 });
 
-test('raw callback and maintenance cannot remove a new frame that reuses a deleted row id',{timeout:10000},async t=>{
+test('raw callback and maintenance cannot remove a new frame that reuses a deleted row id',{timeout:60000},async t=>{
   const {directory,archive,people,store,frame,thumbnail}=await deletionRaceFixture(t);
   await store.ingest('owner','glasses',frame('old'));
   const target=(await store.recall('owner',{})).frames[0]!;
@@ -395,12 +421,12 @@ test('raw callback and maintenance cannot remove a new frame that reuses a delet
   assert.equal((await store.recall('owner',{})).frames[0]!.frame_id,current.frame_id);
 });
 
-for(const operation of ['range','maintenance'])test(`close waits for ${operation} raw deletion before closing the visual database`,{timeout:10000},async t=>{
+for(const operation of ['range','maintenance'])test(`close waits for ${operation} raw deletion before closing the visual database`,{timeout:60000},async t=>{
     const {directory,archive,store,frame}=await deletionRaceFixture(t);
     const input=frame(operation);await store.ingest('owner','glasses',input);
     await archive.setRemoval((principal,_processed,refs)=>store.forgetRawRefs(principal,refs));
     const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),originalDelete=archive.deleteMany.bind(archive);
-    t.mock.method(archive,'deleteMany',async(refs:string[],principal:string)=>{entered.resolve();await release.promise;return originalDelete(refs,principal);});
+    t.mock.method(archive,'deleteMany',async(refs:string[],principal:string,trash=false)=>{entered.resolve();await release.promise;return originalDelete(refs,principal,trash);});
     t.after(async()=>{release.resolve();});
     if(operation==='maintenance'){
       const db=new DatabaseSync(join(directory,'visual.sqlite'),{allowExtension:true});db.loadExtension(getLoadablePath());

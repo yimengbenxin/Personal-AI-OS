@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
@@ -21,7 +22,7 @@ const fork=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT;
 // Same convention as the standing-watch test: an exported fork without its own venv names the interpreter explicitly.
 const python=process.env.PAIOS_NATIVE_TEST_PYTHON??(fork&&join(fork,'.venv/bin/python'));
 for(const staging of [false,true])test(`actual cron lineage chain, ${staging?'staging':'production'}`,
-  {skip:!fork||!python||!existsSync(python)?'native patched source and venv required':false,timeout:30000},async t=>{
+  {skip:!fork||!python||!existsSync(python)?'native patched source and venv required':false,timeout:60000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'cron-lineage-')),storage=new PosixStorage(join(root,'storage'));
   const bodies:any[]=[],nativeRuns=new Map<string,any>();let deliveryPhase=false;
   const native=new HermesClient('http://127.0.0.1:1','synthetic-lineage-key-abcdefghijklmnop',10000,1048576,'/fixture',async(input,init)=>{
@@ -57,8 +58,6 @@ for(const staging of [false,true])test(`actual cron lineage chain, ${staging?'st
   const key=join(root,'internal.key');await writeFile(key,internal,{mode:0o600});
   const config={internal_base_url:`http://127.0.0.1:${address.port}`,internal_key_file:key,capability_tools:runtime.capabilityGateway.catalog().tools};
   t.after(async()=>{await runtime.close();await rm(root,{recursive:true,force:true});});
-  const until=async(check:()=>boolean)=>{const limit=Date.now()+5000;while(!check()){
-    assert.ok(Date.now()<limit,'native run not admitted');await new Promise(r=>setTimeout(r,5));}};
   const phone=await runtime.authenticate('text');
   async function context(id:string,explicit:boolean){
     const accepted=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:id,device_id:'phone',device_type:'phone',

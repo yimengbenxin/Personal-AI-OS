@@ -11,5 +11,5 @@ class PlatformPort(Protocol):
 class UnwiredPlatform:
     def invoke(self, tool, arguments):
         return unknown(status={'reason_code': 'MEETING_ADAPTER_NOT_WIRED'},
-                       unknowns=[unknown_fact(arguments['target_id'], 'Live platform adapter is not wired.')],
+                       unknowns=[unknown_fact(arguments.get('target_id', 'presentation-discovery'), 'Live platform adapter is not wired.')],
                        next={'retry': 'after_check', 'check_with': 'edit_status', 'waiting_on': 'external', 'waiting_detail': 'device'})

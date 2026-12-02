@@ -74,7 +74,6 @@
   "release_commit": "9fc05c700310fd0d7c6aeec4d919c9177c0bb7cd",
   "authority_nodes_include_release_extensions": true,
   "extra_extensions": [
-    "owner-override-message.v1.json",
     "call-avatar.v1.json",
     "appearance-message.v1.json",
     "model-settings.v2.json"

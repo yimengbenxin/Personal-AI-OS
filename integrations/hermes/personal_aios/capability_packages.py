@@ -9,11 +9,8 @@ _LOCK = threading.RLock()
 
 
 def request(path, body):
-    from hermes_constants import get_hermes_home
     from .workshop import builder_request
-    import yaml
-    service = yaml.safe_load((get_hermes_home() / 'workshop/config.yaml').read_text())['personal_aios']
-    return builder_request(path, body, service)
+    return builder_request(path, body)
 
 
 def paths():

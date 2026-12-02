@@ -162,6 +162,7 @@ def test_sync_uses_exact_images_config_snapshot_and_reapplies_staging_boundaries
 
 
 def test_builder_waits_for_the_host_parity_receipt_and_surfaces_failure(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'integrations/hermes'))
     import personal_aios.release_preflight as preflight
     host = SimpleNamespace(config={'requests': str(tmp_path)}, locked=lambda **kwargs: nullcontext(None))
     events = []

@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
@@ -366,9 +367,9 @@ test('same-room production factory shares provider with typed text and two disti
   const participant = { identity: 'iphone-identity', attributes: {} };
   const publication = (track: object) => ({ kind: TrackKind.KIND_AUDIO, source: TrackSource.SOURCE_MICROPHONE, track });
   h.emit(RoomEvent.TrackSubscribed, {}, publication({}), participant);
-  for (let index = 0; index < 20 && h.completeCalls.length < 1; index += 1) await settle();
+  await waitForCondition(() => h.completeCalls.length >= 1);
   h.emit(RoomEvent.TrackSubscribed, {}, publication({}), participant);
-  for (let index = 0; index < 20 && h.completeCalls.length < 2; index += 1) await settle();
+  await waitForCondition(() => h.completeCalls.length >= 2);
   assert.equal(h.calls.length, 1);
   assert.equal(h.completeCalls.length, 2);
   assert.equal(memoryWrites.length, 0);

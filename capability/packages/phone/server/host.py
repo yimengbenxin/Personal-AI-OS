@@ -10,12 +10,13 @@ from typing import Literal
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "integrations/connectors/phone_executor"))
 import server as executor
-from capability.packages.phone.server import payment, receipts
+from capability.packages.phone.server import payment, receipts, routes
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult
 
 MANIFEST = json.loads(Path(__file__).resolve().parents[1].joinpath("plugin.json").read_text())["extensions"]["ai.yimi.capability"]
 executor._receipt_stamp = receipts.stamp
+executor._route_factory = lambda job, data: routes.RouteSession(data, executor.APPS[job["app"]], job["task_type"])
 executor._payment_check = lambda task: payment.check_order(executor, task)
 executor._before_phone_operation = lambda job: payment.before_operation(executor, job)
 mcp = FastMCP("phone", lifespan=executor._lifespan)
@@ -28,10 +29,8 @@ def output(body):
 def snapshot(raw, job_id=None):
     if "jobs" in raw:
         return receipts.project(raw, job_id=None, revision=1)
-    if raw.get("capability_receipt"):
-        return raw["capability_receipt"]
-    return receipts.project(raw, job_id=job_id or raw.get("job_id"),
-                            revision=raw.get("receipt_revision", 1))
+    return raw.get("capability_receipt") or receipts.project(raw, job_id=job_id or raw.get("job_id"),
+                                                             revision=raw.get("receipt_revision", 1))
 
 
 async def invoke(name, args):
@@ -59,9 +58,17 @@ async def invoke(name, args):
         if name == "phone_cancel":
             # The legacy stop wire has no principal. Narrow its targets before calling it.
             targets = [jid for jid, job in executor._jobs.items() if job["principal_id"] == principal and
-                       (args.get("job_id") == jid or args.get("job_id") is None and job["state"] in {"running", "stopping"})]
+                       (args.get("job_id") == jid or args.get("job_id") is None and job["state"] in {"waiting", "running", "stopping"})]
+            if args.get("job_id") and not targets:
+                jobs = executor.job_status(executor.SPOOL, executor._jobs, principal, job_id=args["job_id"])["jobs"]
+                if jobs:
+                    return output(snapshot(jobs[0], args["job_id"]))
+                body = receipts.receipt("unknown", unknowns=[receipts.unknown_fact("outcome", "尚未找到指定任务的可核验回执")],
+                    next={"retry": "allowed", "check_with": "phone_check", "waiting_on": "none"})
+                body["jobs"], body["values"] = [], []
+                return output(body)
             for jid in targets:
-                await executor.phone_cancel(jid)
+                await executor.phone_cancel(job_id=jid, principal_id=principal, owner_stop=args["owner_stop"])
             if len(targets) == 1:
                 jid = targets[0]
                 raw = executor._jobs.get(jid)
@@ -84,10 +91,8 @@ async def invoke(name, args):
         raw = await payment.status_check(executor, owner, args) if name == "phone_check" else await getattr(executor, name)(**args)
         jid = raw.get("job_id")
         if jid in executor._jobs:
-            executor._jobs[jid]["effect_kind"] = declared if kind is not None else MANIFEST["tools"][name]["effect"]
-            if kind is not None:
-                executor._jobs[jid]["task_type"] = task_type
-                executor._write_running(jid, force=True)
+            if raw.get("status") == "started":
+                executor._jobs[jid]["effect_kind"] = declared if kind is not None else MANIFEST["tools"][name]["effect"]
             return output(snapshot(executor._jobs[jid], jid))
         if jid or "jobs" in raw or name in {"phone_status", "phone_control_link"}:
             status = raw if "jobs" in raw else await executor.phone_status(principal_id=principal, job_id=jid)
@@ -109,19 +114,20 @@ async def invoke(name, args):
         if executor.SPOOL and raw.get("answer"):
             raw["observed_content"] = [{"key": "诊断", "text": raw["answer"], "provenance": "observed"}]
         return output(snapshot(raw))
-    except (FileNotFoundError, PermissionError):
-        return output(receipts.receipt("unknown", status={"reason_code": "PHONE_LOCAL_RESOURCE_UNAVAILABLE"},
-            unknowns=[receipts.unknown_fact("outcome", "执行器本地配置或资源不可用，尚未核实执行结果")],
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError):
+            if str(exc) not in {"ERRAND_RUNNING_UNRESOLVED", "ERRAND_TERMINAL_UNREADABLE"}:
+                return output(receipts.receipt("failed", status={"reason_code": "PHONE_INPUT_INVALID"},
+                    next={"retry": "forbidden", "check_with": "phone_status", "waiting_on": "none"}))
+            reason, detail = str(exc), "原任务记录尚不能核验"
+        elif isinstance(exc, (FileNotFoundError, PermissionError)):
+            reason, detail = "PHONE_LOCAL_RESOURCE_UNAVAILABLE", "执行器本地配置或资源不可用，尚未核实执行结果"
+        else:
+            reason, detail = "PHONE_DISCONNECTED", "连接中断，不能证明操作失败"
+        return output(receipts.receipt("unknown", status={"reason_code": reason},
+            unknowns=[receipts.unknown_fact("outcome", detail)],
             next={"retry": "allowed" if name == "phone_status" else "after_check",
                   "check_with": "phone_status" if name == "phone_status" else "phone_check", "waiting_on": "none"}))
-    except (TimeoutError, ConnectionError, OSError):
-        return output(receipts.receipt("unknown", status={"reason_code": "PHONE_DISCONNECTED"},
-            unknowns=[receipts.unknown_fact("outcome", "连接中断，不能证明操作失败")],
-            next={"retry": "allowed" if name == "phone_status" else "after_check",
-                  "check_with": "phone_status" if name == "phone_status" else "phone_check", "waiting_on": "none"}))
-    except ValueError:
-        return output(receipts.receipt("failed", status={"reason_code": "PHONE_INPUT_INVALID"},
-            next={"retry": "forbidden", "check_with": "phone_status", "waiting_on": "none"}))
 
 
 @mcp.tool()
@@ -187,6 +193,7 @@ async def phone_close(principal_id: str, owner_requested: bool = False, job_id: 
 
 
 @mcp.tool()
-async def phone_cancel(principal_id: str, job_id: str | None = None, owner_requested: bool = False) -> CallToolResult:
+async def phone_cancel(principal_id: str, job_id: str | None = None, owner_requested: bool = False,
+                       owner_stop: bool = False) -> CallToolResult:
     """停止本人的任务，已经发生的影响不因此撤销。"""
     return await invoke("phone_cancel", {k: v for k, v in locals().items() if k != "owner_requested"})

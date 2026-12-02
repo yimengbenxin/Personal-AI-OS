@@ -95,7 +95,8 @@
         "phone_unlock",
         "settings",
         "approval",
-        "voiceprint_forget"
+        "voiceprint_forget",
+        "mac_payment_publish_key"
       ]
     },
     "approval_kind": {
@@ -464,6 +465,96 @@
         "methods"
       ]
     },
+    "external_checkout_card": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "external_checkout"
+        },
+        "action": {
+          "const": "open_link"
+        },
+        "merchant": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "order_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "amount": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/fen"
+            },
+            "unit": {
+              "const": "fen"
+            }
+          },
+          "required": [
+            "value",
+            "unit"
+          ]
+        },
+        "payment_url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 2048,
+          "pattern": "^https?://[!-~]+$(?![\\s\\S])"
+        },
+        "qr_url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 2048,
+          "pattern": "^https?://[!-~]+$(?![\\s\\S])"
+        },
+        "quote_receipt_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "payment_status": {
+          "type": "string",
+          "enum": [
+            "unpaid",
+            "paid",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "action",
+        "merchant",
+        "order_id",
+        "amount",
+        "quote_receipt_ref",
+        "payment_status"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "payment_url": {}
+          },
+          "required": [
+            "payment_url"
+          ]
+        },
+        {
+          "properties": {
+            "qr_url": {}
+          },
+          "required": [
+            "qr_url"
+          ]
+        }
+      ]
+    },
     "approval": {
       "type": "object",
       "additionalProperties": false,
@@ -679,7 +770,32 @@
     }
   },
   "inputs": {
+    "payment_contract_version": {
+      "$comment": "Version 2 supports external checkout; version 3 supports paired Mac payment keys. Absent means legacy version 1.",
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "operation": {
+            "const": "payment_contract_version"
+          },
+          "version": {
+            "type": "integer",
+            "enum": [
+              2,
+              3
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "version"
+        ]
+      },
+      "error": "PAYMENT_CONTRACT_VERSION_INVALID"
+    },
     "payment_decide": {
+      "$comment": "Pay requires a card-bound signature from the paired iPhone user key after biometric authentication or the paired Mac Touch ID payment key. Legacy iPhone device-key signatures are not accepted.",
       "definition": {
         "type": "object",
         "additionalProperties": false,
@@ -892,6 +1008,7 @@
       "error": "FORMAL_PAYMENT_INPUT_INVALID"
     },
     "payment_settings_set": {
+      "description": "每笔付款均需主人确认；启用自动付款返回 PAYMENT_CONFIRMATION_REQUIRED。",
       "definition": {
         "type": "object",
         "additionalProperties": false,
@@ -1162,6 +1279,56 @@
         ]
       },
       "error": "FORMAL_PAYMENT_INPUT_INVALID"
+    },
+    "payment_mac_get": {
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "operation": {
+            "const": "payment_mac_get"
+          },
+          "request_id": {
+            "$ref": "#/$defs/cid"
+          }
+        },
+        "required": [
+          "operation",
+          "request_id"
+        ]
+      },
+      "error": "FORMAL_PAYMENT_INPUT_INVALID"
+    },
+    "payment_mac_publish_key": {
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "operation": {
+            "const": "payment_mac_publish_key"
+          },
+          "control_id": {
+            "$ref": "#/$defs/cid"
+          },
+          "public_x963_b64": {
+            "$ref": "#/$defs/b64"
+          },
+          "statement_b64": {
+            "$ref": "#/$defs/b64"
+          },
+          "signature_b64": {
+            "$ref": "#/$defs/b64"
+          }
+        },
+        "required": [
+          "operation",
+          "control_id",
+          "public_x963_b64",
+          "statement_b64",
+          "signature_b64"
+        ]
+      },
+      "error": "FORMAL_PAYMENT_INPUT_INVALID"
     }
   },
   "outputs": {
@@ -1181,7 +1348,14 @@
         "cards": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/card"
+            "oneOf": [
+              {
+                "$ref": "#/$defs/card"
+              },
+              {
+                "$ref": "#/$defs/external_checkout_card"
+              }
+            ]
           },
           "maxItems": 2
         },
@@ -1664,6 +1838,12 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "server_public_key_b64": {
+          "$ref": "#/$defs/b64"
+        },
+        "algorithm": {
+          "const": "X25519-HKDF-SHA256-HMAC-SHA256"
         }
       },
       "required": [
@@ -1712,6 +1892,9 @@
         },
         "state": {
           "$ref": "#/$defs/pstate"
+        },
+        "confirmation_surface": {
+          "const": "mac"
         }
       },
       "required": [
@@ -1887,9 +2070,46 @@
         "timeline"
       ],
       "$comment": "complete timeline events paged by immutable audit event sequence, newest page first and each page chronological. Echo next_seq as before_seq to reach older events; no history is discarded. Short continuation name preserves existing field caps within 12288 bytes."
+    },
+    "payment_mac_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "paios.central.text-envelope.v1"
+        },
+        "operation": {
+          "const": "payment_mac_state"
+        },
+        "session_id": {
+          "$ref": "#/$defs/cid"
+        },
+        "request_id": {
+          "$ref": "#/$defs/cid"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_version",
+        "operation",
+        "session_id",
+        "enabled"
+      ]
     }
   },
   "examples": {
+    "payment_contract_version": [
+      {
+        "operation": "payment_contract_version",
+        "version": 2
+      },
+      {
+        "operation": "payment_contract_version",
+        "version": 3
+      }
+    ],
     "payment_decide": [
       {
         "operation": "payment_decide",
@@ -1931,6 +2151,11 @@
         "operation": "payment_challenge_get",
         "request_id": "req-1",
         "purpose": "voiceprint_forget"
+      },
+      {
+        "operation": "payment_challenge_get",
+        "request_id": "mac-request",
+        "purpose": "mac_payment_publish_key"
       }
     ],
     "payment_keys_register": [
@@ -3546,6 +3771,17 @@
         "purpose": "settings",
         "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "expires_in_ms": 120000
+      },
+      {
+        "schema_version": "paios.central.text-envelope.v1",
+        "session_id": "session-1",
+        "operation": "payment_challenge",
+        "request_id": "mac-challenge",
+        "purpose": "mac_payment_publish_key",
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expires_in_ms": 60000,
+        "server_public_key_b64": "AQ==",
+        "algorithm": "X25519-HKDF-SHA256-HMAC-SHA256"
       }
     ],
     "payment_receipt": [
@@ -3623,6 +3859,35 @@
           }
         ],
         "next_seq": 41
+      }
+    ],
+    "payment_mac_get": [
+      {
+        "operation": "payment_mac_get",
+        "request_id": "mac-state"
+      }
+    ],
+    "payment_mac_publish_key": [
+      {
+        "operation": "payment_mac_publish_key",
+        "control_id": "mac-publish",
+        "public_x963_b64": "BA==",
+        "statement_b64": "e30=",
+        "signature_b64": "AQ=="
+      }
+    ],
+    "payment_mac_state": [
+      {
+        "schema_version": "paios.central.text-envelope.v1",
+        "session_id": "session-1",
+        "operation": "payment_mac_state",
+        "enabled": false
+      },
+      {
+        "schema_version": "paios.central.text-envelope.v1",
+        "session_id": "session-1",
+        "operation": "payment_mac_state",
+        "enabled": true
       }
     ]
   }

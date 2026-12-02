@@ -4,6 +4,7 @@ public struct WakePcmFrame: Sendable, Equatable {
     public let sequence: Int
     public let capturedAtMs: Double
     public let samples: [Int16]
+    public let microphoneID: String?
     public var littleEndianData: Data {
         samples.withUnsafeBufferPointer { source in
             let words = source.map { $0.littleEndian }
@@ -50,7 +51,7 @@ public final class WakePcmBuffer: @unchecked Sendable {
             nextSequence = 0
             pending = ring.map { frame in
                 defer { nextSequence += 1 }
-                return WakePcmFrame(sequence: nextSequence, capturedAtMs: frame.capturedAtMs, samples: frame.samples)
+                return WakePcmFrame(sequence: nextSequence, capturedAtMs: frame.capturedAtMs, samples: frame.samples, microphoneID: frame.microphoneID)
             }
             ring.removeAll()
         }
@@ -76,7 +77,7 @@ public final class WakePcmBuffer: @unchecked Sendable {
         }
         callback?(code)
     }
-    public func append(samples: [Int16], capturedAtMs: Double) {
+    public func append(samples: [Int16], capturedAtMs: Double, microphoneID: String? = nil) {
         guard !samples.isEmpty else { return }
         var callback: (@Sendable () -> Void)?
         var failure: (@Sendable (String) -> Void)?
@@ -89,7 +90,7 @@ public final class WakePcmBuffer: @unchecked Sendable {
             for start in stride(from: 0, to: samples.count, by: 1600) {
                 let end = min(start + 1600, samples.count)
                 let frame = WakePcmFrame(sequence: nextSequence,
-                    capturedAtMs: capturedAtMs + Double(start) / 16, samples: Array(samples[start..<end]))
+                    capturedAtMs: capturedAtMs + Double(start) / 16, samples: Array(samples[start..<end]), microphoneID: microphoneID)
                 if token != nil { pending.append(frame); nextSequence += 1 }
                 else { ring.append(frame) }
             }
@@ -100,7 +101,7 @@ public final class WakePcmBuffer: @unchecked Sendable {
                     if first.samples.count <= excess { excess -= first.samples.count }
                     else {
                         ring.insert(WakePcmFrame(sequence: 0, capturedAtMs: first.capturedAtMs + Double(excess) / 16,
-                            samples: Array(first.samples.dropFirst(excess))), at: 0)
+                            samples: Array(first.samples.dropFirst(excess)), microphoneID: first.microphoneID), at: 0)
                         excess = 0
                     }
                 }

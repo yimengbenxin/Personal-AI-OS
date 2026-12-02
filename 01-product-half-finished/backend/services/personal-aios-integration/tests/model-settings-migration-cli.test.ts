@@ -36,6 +36,11 @@ function productionBaseline():ModelSnapshot {
   const workshopVision=snapshot.roles.find(role=>role.profile==='workshop'&&role.id==='auxiliary.vision')!;
   Object.assign(workshopVision,{provider_ref:'opencode-paios',model_id:'glm-5.3-flash',parameters:{max_output_tokens:8192}});
   snapshot.roles.find(role=>role.profile==='executor'&&role.id==='executor.thorough')!.model_id='stale-readonly-mirror-fixture';
+  for(const role of snapshot.roles.filter(role=>role.inherit_from)){
+    const root=snapshot.roles.find(parent=>parent.profile===role.profile&&parent.id===role.inherit_from)!;
+    role.provider_ref=root.provider_ref!;role.model_id=root.model_id!;
+    role.ordered_fallbacks=structuredClone(root.ordered_fallbacks);delete role.inherit_from;
+  }
   return snapshot;
 }
 

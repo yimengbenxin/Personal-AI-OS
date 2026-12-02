@@ -6,6 +6,7 @@ import MCP
 actor ToolHost {
     private let transport: DesktopTransport
     private let tools: [Value]
+    private let presentationChoices: @Sendable () async throws -> Value
     private let call: @Sendable (Value, String, [String: Value]) async throws -> Value
     private let reset: @Sendable (ToolHost) async -> Void
     private let readiness: @Sendable (Bool) async -> Void
@@ -17,10 +18,11 @@ actor ToolHost {
     private(set) var droppedResponses = 0
     init(transport: DesktopTransport, tools: [Value],
          call: @escaping @Sendable (Value, String, [String: Value]) async throws -> Value,
+         presentationChoices: @escaping @Sendable () async throws -> Value = { [] },
          phonePause: @escaping @Sendable (Bool) async -> Void,
          readiness: @escaping @Sendable (Bool) async -> Void = { _ in },
          reset: @escaping @Sendable (ToolHost) async -> Void = { _ in }) {
-        self.transport = transport; self.tools = tools; self.call = call; self.phonePause = phonePause; self.readiness = readiness; self.reset = reset
+        self.transport = transport; self.tools = tools; self.presentationChoices = presentationChoices; self.call = call; self.phonePause = phonePause; self.readiness = readiness; self.reset = reset
     }
     func start() {
         guard receiver == nil else { return }
@@ -56,8 +58,8 @@ actor ToolHost {
         if paused { cancelCalls() }
         try await send(["method": .string("notifications/paios/state"), "params": .object(["paused": .bool(paused)])])
     }
-    func consent(related: Value, message: String) async throws -> Bool {
-        guard names[related] == "trash" else { throw ToolFailure("GUARD_CONSENT_DENIED", "只有移到废纸篓需要首次确认") }
+    func consent(related: Value, message: String, execution: Value? = nil) async throws -> Bool {
+        guard names[related] == "presentation_apply_text", execution != nil else { throw ToolFailure("GUARD_CONSENT_DENIED", "只能核验演示文稿执行授权") }
         let id = Value.string("consent-" + UUID().uuidString)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -69,7 +71,7 @@ actor ToolHost {
                         try await send(["id": id, "method": .string("elicitation/create"), "params": .object([
                             "message": .string(String(message.prefix(200))),
                             "requestedSchema": .object(["type": .string("object"), "properties": .object([:])]),
-                            "_meta": .object(["paios/relatedRequestId": related])])])
+                            "_meta": .object(["paios/relatedRequestId": related].merging(execution.map { ["paios/presentationExecution": $0] } ?? [:]) { _, new in new })])])
                     } catch { finishApproval(id, error: error) }
                 }
             }
@@ -115,7 +117,28 @@ actor ToolHost {
                 "capabilities": .object(["tools": .object(["listChanged": .bool(false)])]),
                 "serverInfo": .object(["name": .string("paios-desktop"), "version": .string("1")])]))
         case "ping": try await result(id, .object([:]))
-        case "tools/list": try await result(id, .object(["tools": .array(tools)]))
+        case "tools/list":
+            if params["_meta"]?.objectValue?["ai.yimi.presentation.discover"] == true {
+                guard calls[id] == nil else { try await rpcError(id, -32600, "Duplicate request id"); return }
+                guard calls.count < 4 else { try await rpcError(id, -32000, "DESKTOP_BUSY"); return }
+                let token = UUID()
+                calls[id] = (token, Task {
+                    defer { if calls[id]?.0 == token { calls[id] = nil } }
+                    guard !Task.isCancelled, current() else { return }
+                    let choices: Value
+                    do { choices = try await presentationChoices() }
+                    catch {
+                        guard !Task.isCancelled, current() else { return }
+                        let code = (error as? ToolFailure)?.code ?? "PRESENTATION_DISCOVERY_FAILED"
+                        do { try await rpcError(id, -32000, code) }
+                        catch { guard !Task.isCancelled, current() else { return }; await stop() }
+                        return
+                    }
+                    guard !Task.isCancelled, current() else { return }
+                    do { try await result(id, .object(["tools": .array(tools), "_meta": ["ai.yimi.presentation.choices": choices]])) }
+                    catch { guard !Task.isCancelled, current() else { return }; await stop() }
+                })
+            } else { try await result(id, .object(["tools": .array(tools)])) }
         case "tools/call":
             guard let name = params["name"]?.stringValue, let args = params["arguments"]?.objectValue,
                   tools.contains(where: { $0.objectValue?["name"] == .string(name) }) else { try await rpcError(id, -32602, "Unknown tool or invalid arguments"); return }

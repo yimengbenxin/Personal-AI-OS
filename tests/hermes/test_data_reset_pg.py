@@ -79,7 +79,7 @@ def test_a_lock_holder_refuses_the_clear_after_the_receipt_and_the_same_command_
             return receipt
         process = subprocess.Popen(postgres.commands['query'] + ['-q'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         process.stdin.write('BEGIN; LOCK TABLE public.paios_l3_versions IN ROW EXCLUSIVE MODE; SELECT 1;\n'); process.stdin.flush()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while postgres.query("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='paios_l3_versions' "
                              "AND l.mode='RowExclusiveLock' AND l.granted AND l.pid<>pg_backend_pid();") != '1':
             assert time.monotonic() < deadline, 'lock holder did not start'

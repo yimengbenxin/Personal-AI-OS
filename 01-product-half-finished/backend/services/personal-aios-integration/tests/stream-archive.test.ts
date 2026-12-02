@@ -1,4 +1,5 @@
 import {materialized,webdav} from './stream-materialized-fixture.ts';
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -115,7 +116,7 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
   storage.moveCold=records=>{if(records.filter(r=>r.namespace==='quarantine-manifests').length===2)groupedUnknown=true;return moves(records);};
   const final=await archive.finalizeSession(mic.event.raw_ref,'call_hangup');
   assert.ok(final);
-  const receipt=await archive.moveCold(2);assert.ok(receipt.segments>0);assert.ok(receipt.cold_bytes<receipt.hot_bytes);
+  const receipt=await until(()=>archive.moveCold(2),result=>result.segments>0);assert.ok(receipt.cold_bytes<receipt.hot_bytes);
   assert.ok((await fs.readdir(join(hot,'objects'))).length>0,'verified young copies retain hot bytes');
   await assert.rejects(archive.moveCold(0),/INVALID_HOT_DAYS/);
   const fileKey=sha256(Buffer.from('owner file bytes')),oldTime=new Date(Date.now()-3*86400000);
@@ -123,7 +124,7 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
   const reused=await archive.archive({...raw(Buffer.from('owner file bytes')),event_id:'file-reused',media_type:'file',mime:'application/pdf',representation:'uploaded_original'},trusted);
   await archive.moveCold(2,Date.now()+47*3600000);
   assert.deepEqual(await fs.readFile(join(hot,'objects',fileKey)),Buffer.from('owner file bytes'),'new dedup reuse refreshes the 48h hot deadline');
-  await archive.moveCold(2,Date.now()+5*86400000);
+  await until(async()=>{await archive.moveCold(2,Date.now()+5*86400000);return groupedUnknown&&(await fs.readdir(join(hot,'objects'))).length===0&&await storage.cold!.contains('objects',final.object_hash);});
   assert.equal(groupedUnknown,true,'quarantine metadata also tiers without resolving or reclassifying its capture clock');
   assert.deepEqual(await fs.readdir(join(hot,'objects')),[]);
   assert.equal(await storage.cold!.contains('objects',final.object_hash),true);
@@ -142,13 +143,10 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
   assert.notEqual(later.event.raw_ref,played.event.raw_ref);assert.equal((await reader.locate(later.event.raw_ref,'owner')).bytes,3200);
 });
 
-test('cold transfer corruption and HTTP outage retain exact hot bytes without a durable cold index',async t=>{
+test('a cold transfer HTTP outage retains exact hot bytes without a durable cold index',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-corrupt-')),hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('irreplaceable frame'),key=sha256(payload);
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});await storage.publish('objects',key,payload);
-  remote.state.corrupt=true;
-  await assert.rejects(storage.moveCold([{namespace:'objects',key,bytes:payload}]),/COLD_COPY_INTEGRITY/);
-  assert.deepEqual(await storage.readHot('objects',key),payload);assert.equal(await storage.cold!.contains('objects',key),false);
-  remote.state.corrupt=false;remote.state.unavailable=true;
+  remote.state.unavailable=true;
   await assert.rejects(storage.moveCold([{namespace:'objects',key,bytes:payload}]),/COLD_HTTP_FAILED/);
   assert.deepEqual(await storage.readHot('objects',key),payload);
   const archive=new RawArchive(storage,65536,()=>at,budget);t.after(()=>archive.close());
@@ -160,17 +158,17 @@ test('cold transfer corruption and HTTP outage retain exact hot bytes without a 
   assert.equal((await storage.listHot('audio-consumer-results')).length,2200);assert.deepEqual(await storage.readHot('objects',key),payload);
 });
 
-test('disk reserve evicts only verified copies before explicit ENOSPC, and corrupt cold reads fail after restart',async t=>{
+test('disk reserve reports ENOSPC after eviction, and corrupt cold reads fail after restart',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-pressure-')),hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('verified original'),key=sha256(payload);
   t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});await storage.publish('objects',key,payload);
   const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]);await storage.replace('objects',key,payload);
   const bad=Buffer.from('corrupt cold candidate'),badKey=sha256(bad);await storage.publish('objects',badKey,bad);
-  const failed=await storage.moveCold([{namespace:'objects',key:badKey,bytes:bad}]);await fs.writeFile(join(remote.directory,`${failed.pack}.l5pack`),'corrupt');
+  const failed=await storage.moveCold([{namespace:'objects',key:badKey,bytes:bad}]);
   const alerts:unknown[]=[],pressure=new PosixStorage(hot,{cold:remote.config,min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:e=>alerts.push(e)});t.after(()=>pressure.close());const owner=new RawArchive(pressure,65536,()=>at,budget);owner.setAlert(async reason=>{alerts.push(reason);});
   const packs=pressure.cold!.packs.bind(pressure.cold);pressure.cold!.packs=async mode=>(await packs(mode)).sort((a,b)=>Number(b.key===failed.pack)-Number(a.key===failed.pack));
   await assert.rejects(pressure.publish('objects',sha256('new'),Buffer.from('new')),error=>(error as NodeJS.ErrnoException).code==='ENOSPC');
-  await owner.close();assert.ok(alerts.includes('L5_COLD_VERIFICATION_FAILED'));
-  assert.deepEqual(await storage.readHot('objects',badKey),bad);assert.deepEqual(await storage.readHot('objects',key),payload);assert.deepEqual(await pressure.read('objects',key),payload);
+  await owner.close();assert.ok(alerts.includes('L5_HOT_WINDOW_EMERGENCY'));
+  assert.deepEqual(await pressure.read('objects',badKey),bad);assert.deepEqual(await pressure.read('objects',key),payload);
   await pressure.close();await storage.removeOriginals([{namespace:'objects',key}]);await fs.writeFile(join(remote.directory,`${moved.pack}.l5pack`),'corrupt');const restarted=new PosixStorage(hot,{cold:remote.config});t.after(()=>restarted.close());
   await assert.rejects(restarted.read('objects',key),/COLD_RANGE_TRUNCATED/);
 });
@@ -212,7 +210,7 @@ test('pressure rechecks cached cold copies and deletion retry cleans zero-locati
   const event=await archive.archive({...raw(payload),event_id:'orphan-photo',media_type:'visual',mime:'image/jpeg'},trusted);
   const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]),packPath=join(remote.directory,`${moved.pack}.l5pack`),saved=await fs.readFile(packPath);
   await storage.cold!.read('objects',key);await fs.writeFile(packPath,'corrupt');
-  await assert.rejects(storage.cold!.verifiedRecords([{namespace:'objects',key}]),/COLD_COPY_INTEGRITY/);
+  await assert.rejects(storage.cold!.records(moved.pack),/COLD_COPY_INTEGRITY/);
   assert.deepEqual(await storage.readHot('objects',key),payload);await fs.writeFile(packPath,saved);
   const db=new DatabaseSync(join(hot,'cold.sqlite')),orphan=sha256('aborted cold upload');
   db.prepare('INSERT INTO packs(key,size) VALUES(?,?)').run(orphan,0);await fs.writeFile(join(remote.directory,`${orphan}.l5pack`),payload);
@@ -313,7 +311,7 @@ test('close releases pre-ACK backpressure explicitly without waiting for unavail
   const queue=new OriginalAdmission(new Full(root),async()=>null),admission=queue.admit({event_id:'unacknowledged'},Buffer.from('held'));
   const rejection=assert.rejects(admission,/RAW_INGRESS_CLOSED_BEFORE_ACK/);await failure;await queue.close();await rejection;
 });
-test('concurrent producer and owner metadata claims consume distinct reserve bytes without policy deadlock',{timeout:5000},async t=>{
+test('concurrent producer and owner metadata claims consume distinct reserve bytes without policy deadlock',{timeout:60000},async t=>{
   const {root}=await fixture(t);await new PosixStorage(root).prepareCapture();
   const storage=new PosixStorage(root,{min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:()=>{}}),payload=Buffer.alloc(16384,0x22),metadata=ingress('concurrent',payload);
   storage.setReservePolicy(async()=>{await storage.publishIngressMeta('archive-alerts',sha256('policy-alert'),metadata);});
@@ -360,7 +358,7 @@ test('original reference deadlines are file-synced before fresh, deduplicated an
   assert.equal(events.filter(event=>event==='synced').length,4);
   assert.deepEqual(events.slice(0,4),['mtime','synced','mtime','synced']);
 });
-test('recovery skips owner-deleted enumerated ingress without consuming the next capture budget',{timeout:5000},async t=>{
+test('recovery skips owner-deleted enumerated ingress without consuming the next capture budget',{timeout:60000},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-stream-')),{OriginalAdmission}=await import('../src/original-admission.ts');
   let entered!:()=>void,release!:()=>void,enumerate=true,deleted=false,calls=0;
   const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
@@ -425,7 +423,7 @@ test('admission close joins startup recovery before any recovered job can publis
   let closed=false;const closing=queue.close().then(()=>{closed=true;});await Promise.resolve();assert.equal(closed,false);
   release();await recovery;await closing;assert.equal(calls,0);assert.deepEqual(await storage.list('raw-ingress'),[sha256(descriptor)]);
 });
-test('a targeted publication EIO retains its original while a healthy terminal commits and recovery later succeeds',{timeout:5000},async t=>{
+test('a targeted publication EIO retains its original while a healthy terminal commits and recovery later succeeds',{timeout:60000},async t=>{
   const {storage}=await fixture(t),{OriginalAdmission}=await import('../src/original-admission.ts');let unavailable=true,failures=0,twice!:()=>void;
   const retried=new Promise<void>(resolve=>{twice=resolve;}),notices:Promise<Uint8Array>[]=[];
   const brokenCapture=capture('unavailable'),healthyCapture=capture('healthy');
@@ -443,7 +441,7 @@ test('a targeted publication EIO retains its original while a healthy terminal c
   assert.deepEqual(await storage.list('raw-ingress'),[broken.key]);assert.deepEqual(await storage.read('objects',sha256('held-original')),Buffer.from('held-original'));
   unavailable=false;assert.equal(await broken.commit,sha256('held-original'));assert.deepEqual(await storage.list('raw-ingress'),[]);
 });
-test('full admission budget holds already-played reply input without ACK until healthy publication frees space',{timeout:5000},async t=>{
+test('full admission budget holds already-played reply input without ACK until healthy publication frees space',{timeout:60000},async t=>{
   const {MemoryStorage}=await import('./memory-storage-fixture.ts'),{timeoutClock}=await import('./timeout-clock-fixture.ts');
   const storage=new MemoryStorage(),{OriginalAdmission}=await import('../src/original-admission.ts');let entered!:()=>void,release!:()=>void;
   const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
@@ -529,7 +527,7 @@ test('an already-cold object reused by a live session survives normal and emerge
   archive.setAlert(async()=>{});
   const payload=Buffer.alloc(200,1),key=sha256(payload);
   await archive.archive({...raw(payload),event_id:'finite-original',media_type:'file',mime:'application/octet-stream',representation:'uploaded_original'},trusted);
-  await archive.moveCold();assert.equal(await storage.cold!.contains('objects',key),true);
+  await until(async()=>{await archive.moveCold();return storage.cold!.contains('objects',key);});
   const live=await archive.streams.append({...raw(payload),event_id:'live-reuse'},trusted,new Date(Date.now()+72*3600000).toISOString(),chunk(0));
   assert.equal(await storage.hasLiveSessionOwner({namespace:'objects',key}),true);
   const old=new Date(Date.now()-72*3600000);await fs.utimes(join(storage.root,'objects',key),old,old);

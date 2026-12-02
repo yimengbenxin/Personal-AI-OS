@@ -5,26 +5,35 @@ struct YimiActivityCard: View {
     let activity: ActivityPresentation
     var collapsed = false
     var wide = false
+    var clockActive = true
     @State private var expanded = false
 
     var body: some View {
-        TimelineView(.periodic(from: activity.arrivedAt, by: 1)) { context in
-            if collapsed {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button { expanded.toggle() } label: {
-                        Text("已完成 · 用时 \(ActivityPresentation.duration(activity.card.elapsed_ms))")
-                            .font(.caption).foregroundStyle(Yimi.ink2)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    }.buttonStyle(.plain).accessibilityIdentifier("yimi.activity.collapsed")
-                        .accessibilityValue(expanded ? "已展开" : "已收起")
-                    if expanded { card(at: context.date) }
-                }
+        Group {
+            if clockActive && activity.card.state == .running {
+                TimelineView(.periodic(from: activity.arrivedAt, by: 1)) { context in content(at: context.date) }
             } else {
-                card(at: context.date)
+                content(at: Date())
             }
         }
         .onChange(of: collapsed) { _, completed in
             if completed { expanded = false }
+        }
+    }
+
+    @ViewBuilder private func content(at now: Date) -> some View {
+        if collapsed {
+            VStack(alignment: .leading, spacing: 6) {
+                Button { expanded.toggle() } label: {
+                    Text("已完成 · 用时 \(ActivityPresentation.duration(activity.card.elapsed_ms))")
+                        .font(.caption).foregroundStyle(Yimi.ink2)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }.buttonStyle(.plain).accessibilityIdentifier("yimi.activity.collapsed#\(activity.processedEventID)#\(activity.id)")
+                    .accessibilityValue(expanded ? "已展开" : "已收起")
+                if expanded { card(at: now) }
+            }
+        } else {
+            card(at: now)
         }
     }
 
@@ -88,7 +97,7 @@ struct YimiActivityCard: View {
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityLabel(at: now))
-            .accessibilityIdentifier("yimi.activity.card")
+            .accessibilityIdentifier("yimi.activity.card#\(activity.processedEventID)#\(activity.id)")
             if activity.card.items.count > 2 && !wide {
                 Divider().overlay(Yimi.hair).padding(.top, 12)
                 Button {
@@ -156,23 +165,28 @@ struct YimiActivityCard: View {
 struct YimiActivityPill: View {
     let activity: ActivityPresentation
     var body: some View {
-        TimelineView(.periodic(from: activity.arrivedAt, by: 1)) { context in
-            let slow = activity.slowSeconds(at: context.date) != nil
-            let failed = activity.card.state == .failed || activity.card.state == .partial
-            HStack(spacing: 8) {
-                Image(systemName: failed ? "exclamationmark.triangle" : activity.card.state == .succeeded ? "checkmark" : activity.card.state == .cancelled ? "xmark.circle" : "clock")
-                    .foregroundStyle(failed ? Yimi.activityFailure : slow ? Yimi.activitySlow : Yimi.activityAccent)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: (slow ? "这一步较慢 · " : "") + activity.pill)
-                        .font(.caption).lineLimit(2)
-                    Text("用时 \(ActivityPresentation.duration(activity.elapsed(at: context.date)))")
-                        .font(.caption2).monospacedDigit()
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .foregroundStyle(Yimi.ink2).padding(12)
-            .background(Yimi.paper, in: RoundedRectangle(cornerRadius: 12))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(activity.accessibilityLabel(at: context.date))
+        Group {
+            if activity.card.state == .running {
+                TimelineView(.periodic(from: activity.arrivedAt, by: 1)) { context in content(at: context.date) }
+            } else { content(at: Date()) }
         }
+    }
+    private func content(at now: Date) -> some View {
+        let slow = activity.slowSeconds(at: now) != nil
+        let failed = activity.card.state == .failed || activity.card.state == .partial
+        return HStack(spacing: 8) {
+            Image(systemName: failed ? "exclamationmark.triangle" : activity.card.state == .succeeded ? "checkmark" : activity.card.state == .cancelled ? "xmark.circle" : "clock")
+                .foregroundStyle(failed ? Yimi.activityFailure : slow ? Yimi.activitySlow : Yimi.activityAccent)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: (slow ? "这一步较慢 · " : "") + activity.pill)
+                    .font(.caption).lineLimit(2)
+                Text("用时 \(ActivityPresentation.duration(activity.elapsed(at: now)))")
+                    .font(.caption2).monospacedDigit()
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(Yimi.ink2).padding(12)
+        .background(Yimi.paper, in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(activity.accessibilityLabel(at: now))
     }
 }

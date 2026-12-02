@@ -48,7 +48,7 @@ fixtures:
     input: {success: false, error_code: PHONE_DISCONNECTED}
     state: unknown
   - id: login
-    input: {success: false, error_code: APP_LOGIN_REQUIRED}
+    input: {success: false, error_code: APP_LOGIN_REQUIRED, phone_started_at: '2026-11-01T00:00:00Z', task_type: send_message}
     state: waiting
   - id: denied_in_package
     input: {success: false, status: rejected, error_code: EFFECT_CLASSIFICATION_REQUIRED}
@@ -57,7 +57,7 @@ fixtures:
     input: {success: false, status: unavailable}
     state: failed
   - id: cancelled
-    input: {success: false, terminal_reason: cancelled_by_user}
+    input: {success: false, terminal_reason: cancelled_by_user, phone_started_at: '2026-11-01T00:00:00Z', task_type: send_message}
     state: cancelled
   - id: unknown_payment
     input: {success: false, payment_outcome: unknown, payment_intent: pi-fixture}

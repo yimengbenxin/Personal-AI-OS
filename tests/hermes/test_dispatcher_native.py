@@ -11,7 +11,6 @@ import pytest
 
 from agent.tool_call_budget import ToolCallBudget, claim_tool_call, inject_milestones
 from gateway.platforms.api_run_amendment import amend
-from gateway.platforms.api_run_delegation import RunDelegation
 from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -53,7 +52,6 @@ def test_task_tool_invocations_are_atomic_across_nested_tree():
     assert sorted(n for a in agents for n in getattr(a, '_tool_call_milestones', [])) == []
     all_milestones = ''.join(m['content'] for m in messages)
     assert all(str(n) in all_milestones for n in (5, 10, 15, 20, 25, 30))
-
 
 
 @pytest.mark.parametrize('background', [False, True])
@@ -109,36 +107,26 @@ def test_independent_delegate_tasks_have_fresh_budgets_and_nested_work_shares_th
         reset_hermes_home_override(token)
 
 
-def test_completion_uses_native_registry_and_resumes_same_run(tmp_path):
-    from tools import async_delegation as native
-    token = set_hermes_home_override(tmp_path)
-    release = threading.Event()
-    agent = SimpleNamespace(_interrupt_requested=False)
-    states, synthesized = [], []
-    bridge = RunDelegation(agent, states.append)
+def test_targeted_stop_uses_original_session_after_parent_rebuild(monkeypatch):
+    from tools import delegate_tool as delegate
+    from tools import delegate_tool_registry as registry
+
+    target, sibling = object(), object()
+    registry._register_subagent({'subagent_id': 'target', 'owner_agent_session_id': 'parent-session', 'agent': target})
+    registry._register_subagent({'subagent_id': 'sibling', 'owner_agent_session_id': 'parent-session', 'agent': sibling})
+    interrupted = []
+    monkeypatch.setattr(registry, 'request_hard_interrupt', lambda agent, reason: interrupted.append(agent) or True)
     try:
-        handle = native.dispatch_async_delegation_batch(
-            goals=['bounded synthetic work'], context=None, toolsets=None, role='leaf', model=None,
-            session_key='native-run', parent_session_id='session', max_async_children=2,
-            runner=lambda: (release.wait(5) and {'results': [{'task_index': 0, 'status': 'completed', 'summary': 'worker-evidence'}]}),
-            completion_callback=agent._native_delegate_completion)
-        assert handle['status'] == 'dispatched'
-        assert bridge._live()[0]['delegation_id'] == handle['delegation_id']
-        release.set()
-        def synthesize(text, history):
-            synthesized.append((text, history))
-            return {'final_response': 'verified result', 'messages': history}
-        result = bridge.resume({'final_response': 'working', 'messages': []}, synthesize)
-        assert result['final_response'] == 'verified result'
-        assert states[0] is True and states[-1] is False
-        assert len(synthesized) == 1 and 'worker-evidence' in synthesized[0][0]
-        assert not bridge._live()
-        with native._DB_LOCK, native._transaction() as db:
-            row = db.execute('SELECT delivery_state FROM async_delegations WHERE delegation_id=?', (handle['delegation_id'],)).fetchone()
-        assert row[0] == 'pending'  # An in-memory-only consumer cannot acknowledge durable ingestion.
+        owner = SimpleNamespace(session_id='parent-session')
+        result = json.loads(delegate.delegate_task(action='stop', subagent_id='target', parent_agent=owner))
+        assert result['status'] == 'interrupt_requested'
+        assert interrupted == [target]
+        foreign = SimpleNamespace(session_id='other-session')
+        assert 'No live subagent' in delegate.delegate_task(action='stop', subagent_id='sibling', parent_agent=foreign)
+        assert interrupted == [target]
     finally:
-        release.set()
-        reset_hermes_home_override(token)
+        registry._unregister_subagent('target')
+        registry._unregister_subagent('sibling')
 
 
 def test_amendment_receipt_survives_restart_and_pending_never_replays(tmp_path):
@@ -220,45 +208,6 @@ async def test_approval_waiting_amendment_preserves_approval_and_exact_run_child
         reset_hermes_home_override(token)
 
 
-def test_session_busy_completion_retries_same_run_and_acknowledges_ingestion_once(tmp_path):
-    from hermes_state import SessionDB
-    from tools import async_delegation as native
-    token = set_hermes_home_override(tmp_path)
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owner', source='api_server')
-    budget = ToolCallBudget(10,2)
-    budget.consume()
-    agent = SimpleNamespace(session_id='owner', _session_db=db, _interrupt_requested=False, tool_call_budget=budget)
-    bridge = RunDelegation(agent, lambda waiting: None)
-    try:
-        handle = native.dispatch_async_delegation_batch(
-            goals=['bounded completion'], context=None, toolsets=None, role='leaf', model=None,
-            session_key='busy-run', parent_session_id='owner', max_async_children=2,
-            runner=lambda: {'results':[{'task_index':0,'status':'completed','summary':'preserve this result'}]},
-            completion_callback=agent._native_delegate_completion)
-        attempts = []
-        def resume(text, history):
-            attempts.append(text)
-            assert agent.tool_call_budget is budget and budget.used == 1
-            assert db._read_one('SELECT delivery_state FROM async_delegations WHERE delegation_id=?',
-                                (handle['delegation_id'],))[0] == 'pending'
-            if len(attempts) == 1:
-                assert db.get_messages('owner') == []
-                return {'failed':True, 'completed':False, 'failure_reason':'session_busy', 'messages':history}
-            assert len(attempts) == 2
-            db.append_message('owner', 'system', text)
-            return {'completed':True, 'final_response':'same-run result delivered', 'messages':history}
-        result = bridge.resume({'messages':[]}, resume)
-        assert result['completed'] is True and result['final_response'] == 'same-run result delivered'
-        assert len(attempts) == 2 and attempts[0] == attempts[1]
-        assert len(db.get_messages('owner')) == 1
-        assert db._read_one('SELECT delivery_state FROM async_delegations WHERE delegation_id=?',
-                            (handle['delegation_id'],))[0] == 'delivered'
-    finally:
-        db.close()
-        reset_hermes_home_override(token)
-
-
 def test_api_history_reload_holds_the_native_lease_even_without_waiting(tmp_path):
     from agent.turn_facade_lease import admit_durable_turn_lease
     from hermes_state import SessionDB
@@ -287,70 +236,3 @@ def test_api_history_reload_holds_the_native_lease_even_without_waiting(tmp_path
         if admission and admission.lease:
             admission.lease.release()
         db.close()
-
-
-def test_completion_resumes_before_sibling_finishes_and_reports_each_current_ack():
-    agent = SimpleNamespace(_interrupt_requested=False)
-    snapshots = []
-    bridge = RunDelegation(agent, lambda waiting: snapshots.append(bridge.current_result['final_response']) if waiting else None)
-    sibling_live = [True]
-    bridge._live = lambda: [{'delegation_id': 'sibling'}] if sibling_live[0] else []
-    bridge.results.put({'type':'async_delegation', 'delegation_id':'quick', 'status':'completed', 'summary':'owner link ready'})
-    calls = []
-    def resume(text, history):
-        calls.append(text)
-        if len(calls) == 1:
-            assert sibling_live[0] and 'owner link ready' in text
-            bridge.results.put({'type':'async_delegation', 'delegation_id':'sibling', 'status':'completed', 'summary':'sibling evidence'})
-            sibling_live[0] = False
-            return {'final_response':'second ack', 'messages':[]}
-        assert 'sibling evidence' in text
-        return {'final_response':'all complete', 'messages':[]}
-    result = bridge.resume({'final_response':'first ack', 'messages':[]}, resume)
-    assert snapshots == ['first ack', 'second ack']
-    assert result['final_response'] == 'all complete'
-
-
-def test_native_short_completion_is_delivered_while_long_sibling_is_live(tmp_path):
-    from tools import async_delegation as native
-    token = set_hermes_home_override(tmp_path)
-    release = threading.Event()
-    bridge = RunDelegation(SimpleNamespace(_interrupt_requested=False), lambda waiting: None)
-    common = dict(context=None, toolsets=None, role='leaf', model=None, session_key='siblings',
-                  parent_session_id='owner', max_async_children=3, completion_callback=bridge.callback)
-    try:
-        long = native.dispatch_async_delegation_batch(goals=['long'], runner=lambda:
-            (release.wait(5) and {'results':[{'summary':'long evidence'}]}), **common)
-        native.dispatch_async_delegation_batch(goals=['short'], runner=lambda:
-            {'results':[{'summary':'https://example.test/owner-step'}]}, **common)
-        summaries = []
-        def resume(text, history):
-            summaries.append(text)
-            if len(summaries) == 1:
-                assert 'https://example.test/owner-step' in text
-                assert any(r['delegation_id'] == long['delegation_id'] for r in bridge._live())
-                release.set()
-            return {'final_response':'stage received', 'messages':[]}
-        bridge.resume({'messages':[]}, resume)
-        assert len(summaries) == 2 and 'long evidence' in summaries[-1]
-    finally:
-        release.set()
-        reset_hermes_home_override(token)
-
-
-def test_native_cancel_interrupts_waiting_children_without_resuming_model(tmp_path):
-    from tools import async_delegation as native
-    token = set_hermes_home_override(tmp_path)
-    release = threading.Event()
-    agent = SimpleNamespace(_interrupt_requested=True)
-    bridge = RunDelegation(agent, lambda waiting: None)
-    try:
-        native.dispatch_async_delegation_batch(goals=['cancel me'], context=None, toolsets=None, role='leaf',
-            model=None, session_key='cancel', parent_session_id='owner', max_async_children=2,
-            runner=lambda: (release.wait(5) and {'results':[{'summary':'interrupted'}]}),
-            interrupt_fn=release.set, completion_callback=bridge.callback)
-        result = bridge.resume({'messages':[]}, lambda text, history: pytest.fail('cancel resumed model'))
-        assert result['interrupted'] is True and release.is_set()
-    finally:
-        release.set()
-        reset_hermes_home_override(token)

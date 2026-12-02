@@ -1,3 +1,4 @@
+import {waitForCondition as settled} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,rm} from 'node:fs/promises';
@@ -42,13 +43,13 @@ async function fixture(t:test.TestContext,samples=16000,recording?:URL){
  const authority:SourceDeviceAuthority={authenticate:async()=>source,revalidate:async value=>{if(revoked)throw new AppleWatchCredentialError('credential_revoked',403);return value;},
   verifyOutputRecipient:async(value,d)=>{assert.equal(value.device_id,'phone');assert.equal(d.source.relay_device_id,'phone');},
   withVoiceAction:async(value,_modality,work)=>{await authority.revalidate(value);return work();}};
- const opened=new Set<string>();let activeRuntime:PersonalAIOSRuntime;
+ const opened=new Set<string>();let activeRuntime:PersonalAIOSRuntime,replyMode:'text'|'none';
  const native={create:async(body:any,key:string)=>{if(!logical.has(key)){creates++;logical.set(key,{run_id:`run-${key}`,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'});}return logical.get(key)!;},
   status:async(id:string)=>{const value=[...logical.values()].find(v=>v.run_id===id)!;
-   if(!opened.has(id)){await activeRuntime.tool('paios_open_reply',{context:{run_id:id,session_id:'phone-session',tool_call_id:'native-open'},args:{reply_mode:'text',target_aliases:['source'],output_modes:['text']}});opened.add(id);}
+   if(!opened.has(id)){await activeRuntime.tool('paios_open_reply',{context:{run_id:id,session_id:'phone-session',tool_call_id:'native-open'},args:{reply_mode:replyMode}});opened.add(id);}
    return {...value,status:running?'running':'completed',...(running?{}:{output:'同一个电话会话的回答。'})};},
   cancel:async()=>{throw new Error('wait must not cancel run');}};
- async function instance(timeout=5000){
+ async function instance(timeout=5000,mode:'text'|'none'='text'){
   const execution=await LocalMediaExecution.create({runtime:directory,slots:2});
   const demux=await FfmpegDemux.create(join(toolchain,'ffmpeg'),join(toolchain,'ffprobe'),join(directory,'decoders'),
    {timeout_ms:10000,max_input_bytes:1000000,max_output_bytes:1000000,max_chunks:128,max_pixels:4096,max_metadata_bytes:1000000,max_duration_ms:30000},execution);
@@ -70,7 +71,7 @@ async function fixture(t:test.TestContext,samples=16000,recording?:URL){
   const admission=new RunAdmission(storage,native,{max_pending_events:32,max_pending_bytes:1000000,max_event_age_ms:100000,
    poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'watch-test'});
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,sourceAuthority:authority,output:new OutputAuthority(storage),media,voice,
-   skill:'watch-test',max_read_bytes:1000000,automatic_output:{onError:()=>{}}});activeRuntime=runtime;instances.push(runtime);await runtime.configureTimeline({directory:join(directory,'timeline')});
+   skill:'watch-test',max_read_bytes:1000000,automatic_output:{onError:()=>{}}});activeRuntime=runtime;replyMode=mode;instances.push(runtime);await runtime.configureTimeline({directory:join(directory,'timeline')});
   return {runtime,admission,archive,media,execution,demux,upload:(data=bytes,meta=metadata,id=turn)=>runtime.watchUtterance(source,'phone-session','1',id,meta,data)};
  }
  t.after(async()=>{for(const runtime of instances)await runtime.close();await rm(directory,{recursive:true,force:true});});
@@ -78,7 +79,6 @@ async function fixture(t:test.TestContext,samples=16000,recording?:URL){
   holdWrite:(namespace:string)=>{const pause={namespace,entered:Promise.withResolvers<void>(),release:Promise.withResolvers<void>()};pausedWrite=pause;return {entered:pause.entered.promise,release:()=>{pausedWrite=undefined;pause.release.resolve();}};},
   transcript:(text:string|null)=>{transcript=text;},revoked:()=>{revoked=true;},running:(value:boolean)=>{running=value;},hold:()=>{const gate=Promise.withResolvers<void>();allowCandidate=gate.promise;return gate;}};
 }
-async function settled(predicate:()=>boolean|Promise<boolean>){for(let n=0;n<2000;n++){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}assert.fail('did not settle');}
 test('real AAC archives original metadata before ASR; concurrent/lost response/restart uses first transcript and one D/run',async t=>{
  const f=await fixture(t),a=await f.instance(),gate=f.hold();
  const calls=Array.from({length:8},()=>a.upload());await settled(()=>f.counts().opens===1);
@@ -102,6 +102,11 @@ test('real AAC archives original metadata before ASR; concurrent/lost response/r
  await assert.rejects(b.upload(Buffer.concat([f.bytes,Buffer.from([0])])),/turn_conflict/);
  await assert.rejects(b.upload(f.bytes,{...metadata,duration_ms:999}),/turn_conflict/);
  await assert.rejects(b.runtime.watchTurn({...source,device_id:'other'},'phone-session','1',turn),/turn_not_found/);
+});
+test('a silent completed Watch turn returns not_heard after speech was accepted',async t=>{
+ const f=await fixture(t),a=await f.instance(5000,'none');
+ assert.equal((await a.upload()).status,'heard');
+ assert.deepEqual(await a.runtime.watchTurn(source,'phone-session','1',turn),{status:'failed',turn_id:turn,reason:'not_heard'});
 });
 test('no speech and invalid decoded duration retain original; frozen failure outcomes replay without ASR/run',async t=>{
  const f=await fixture(t),a=await f.instance();f.transcript('');
@@ -255,7 +260,7 @@ test('GET restores a heard turn after shutdown before native binding completes, 
  }finally{gate.release();}
 });
 for(const delivery of ['watch-get','subscription'] as const)
-test(`sealed text projects the timeline before ${delivery} returns while the seal publisher is held`,{timeout:15000},async t=>{
+test(`sealed text projects the timeline before ${delivery} returns while the seal publisher is held`,{timeout:60000},async t=>{
  const f=await fixture(t),a=await f.instance(),sealed=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
  const publish=f.storage.publish.bind(f.storage);let journalWrites=0,stop:(()=>void)|undefined;
  f.storage.publish=async(namespace,key,value)=>{

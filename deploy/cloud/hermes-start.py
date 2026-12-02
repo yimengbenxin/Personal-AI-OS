@@ -30,5 +30,5 @@ if Path('/run/secrets/tavily.key').exists():
     tavily_key = Path('/run/secrets/tavily.key').read_text().strip()
     if tavily_key:
         os.environ['TAVILY_API_KEY'] = tavily_key
-os.environ.update(API_SERVER_HOST='127.0.0.1', API_SERVER_PORT=os.environ['PAIOS_HERMES_PORT'], PYTHONPATH='/opt/hermes:/opt/paios')
+os.environ.update(API_SERVER_HOST='127.0.0.1', API_SERVER_PORT=os.environ['PAIOS_HERMES_PORT'])
 os.execv('/opt/hermes/.venv/bin/python', ['python', '/opt/paios/integrations/hermes/personal_aios/run_api.py'])

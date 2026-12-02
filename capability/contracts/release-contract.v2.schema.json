@@ -1,0 +1,134 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:paios:release-contract:2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "generation",
+    "boundaries"
+  ],
+  "properties": {
+    "schema": {
+      "const": "paios.release-contract.v2"
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "boundaries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "at",
+          "why",
+          "blocks_direct_rollback",
+          "requires_source_commit"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "why": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "blocks_direct_rollback": {
+            "type": "boolean"
+          },
+          "requires_source_commit": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "forward_only": {
+      "type": "boolean"
+    },
+    "task_watchdog": {
+      "enum": [
+        "required",
+        "optional"
+      ]
+    },
+    "required_capability_packages": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "coordinated_apps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "clients"
+      ],
+      "properties": {
+        "contract_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "clients": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "store_backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relative_path",
+        "schema",
+        "target_schema"
+      ],
+      "properties": {
+        "relative_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "schema": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_schema": {
+          "type": "string",
+          "minLength": 1
+        },
+        "migration_schemas": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

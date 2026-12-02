@@ -1,6 +1,6 @@
 import {isAbsolute} from 'node:path';
 import {check} from '../contracts.ts';
-import type {StreamBudget} from '../stream-archive.ts';
+import type {StreamBudget} from '../memory/stream-entry.ts';
 import type {AlignConfig} from './align.ts';
 import type {ProcessingConfig} from './processing.ts';
 import {parseLocalSpeechConfig, type LocalSpeechConfig} from '../voiceprint/engine.ts';

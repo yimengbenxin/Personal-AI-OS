@@ -8,7 +8,6 @@ import shutil
 import threading
 from uuid import uuid4
 from pathlib import Path
-from string import Template
 from contextlib import contextmanager
 
 
@@ -189,7 +188,7 @@ def mirror_front_turn(db, body):
             d.get("user_identity") != d["principal_id"] or d.get("origin") != "device_observation" or
             d.get("media_type") != "app_event" or
             any(not isinstance(turn.get(k), str) for k in ("user", "assistant")) or
-            not (turn["user"].strip() or turn["assistant"].strip())):
+            not (turn["user"].strip() or turn["assistant"].strip() or turn.get("assistant_heard") == "unknown")):
         raise web.HTTPBadRequest(text="invalid owner front turn input")
     from gateway.session import _is_path_unsafe
     if _is_path_unsafe(body["session_id"]):
@@ -225,38 +224,6 @@ def mirror_front_turn(db, body):
         raise web.HTTPConflict(text="native conversation is busy") from exc
 
 
-def configure_amap(home, product_config):
-    """Bind the optional product resource to native MCP config; the key lives only in this process."""
-    import yaml
-    from hermes_cli.config import save_config
-    config = yaml.safe_load((home / 'config.yaml').read_text())
-    resources = json.loads(product_config.read_text())['product_resources'] if product_config else {}
-    key_file = Template(resources.get('amap_key_file', '')).substitute(os.environ)
-    key = Path(key_file).read_text().strip() if key_file and Path(key_file).is_file() else ''
-    os.environ.pop('PAIOS_AMAP_KEY', None)
-    entry = None
-    if key:
-        from agent.redact import register_vault_redaction_value
-        register_vault_redaction_value(key)
-        os.environ['PAIOS_AMAP_KEY'] = key
-        entry = {'url': 'https://mcp.amap.com/mcp?key=${PAIOS_AMAP_KEY}',
-                 'tools': {'resources': False, 'prompts': False}}
-    servers = config.get('mcp_servers', {})
-    previous = servers.pop('amap', None)
-    if entry:
-        servers['amap'] = entry
-    # Only an explicit api_server toolset list needs the entry; without one Hermes keeps its own defaults.
-    changed = previous != entry
-    for platform in ('api_server', 'api_server_background'):
-        toolsets = config.get('platform_toolsets', {}).get(platform)
-        if toolsets is not None and ('amap' in toolsets) != bool(key):
-            toolsets.append('amap') if key else toolsets.remove('amap')
-            changed = True
-    if changed:
-        config['mcp_servers'] = servers
-        save_config(config)
-
-
 async def serve():
     home = os.environ.get("HERMES_HOME", "").strip()
     if not home or not Path(home).is_absolute():
@@ -275,8 +242,6 @@ async def serve():
         for cache in (Path(home) / 'cache/vision', Path(home) / 'temp_vision_images'):
             if cache.exists():
                 shutil.rmtree(cache)
-        product_config = os.environ.get('PAIOS_PRODUCT_CONFIG')
-        configure_amap(Path(home), Path(product_config) if product_config else None)
         await _serve_native_api()
 
 
@@ -289,10 +254,16 @@ async def _serve_native_api():
     logging.getLogger("tools.vision_tools").disabled = True
     logging.getLogger("openai").setLevel(logging.WARNING)
     logging.getLogger("agent.auxiliary_client").setLevel(logging.WARNING)
-    from hermes_cli.plugins import discover_plugins
+    from hermes_cli.config import load_config
+    if load_config()['memory']['provider'] != 'personal_aios/memory':
+        raise RuntimeError('Personal-AIOS requires memory.provider: personal_aios/memory')
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager
     discover_plugins()
+    if not any(plugin['name'] == 'personal_aios' and plugin['enabled'] and not plugin['error']
+               for plugin in get_plugin_manager().list_plugins()):
+        raise RuntimeError('Personal-AIOS general plugin did not load')
     from plugins.memory import load_memory_provider
-    if load_memory_provider("personal_aios") is None:
+    if load_memory_provider("personal_aios/memory") is None:
         raise RuntimeError("Personal-AIOS memory provider is not installed")
     from gateway.config import Platform, load_gateway_config
     from gateway.platforms.api_server import APIServerAdapter
@@ -355,7 +326,7 @@ async def _serve_native_api():
             fact = await request.json()
             allowed = {'run_id', 'session_id', 'request_id', 'role', 'attempt_id', 'environment', 'profile', 'revision',
                 'provider_id', 'model_id', 'base_url', 'captured_at', 'input_tokens', 'output_tokens', 'cost', 'status', 'original_usage',
-                'provider_usage', 'fallback_reason'}
+                'provider_usage', 'fallback_reason', 'first_chunk_ms', 'reasoning_effort', 'thinking'}
             if not isinstance(fact, dict) or set(fact) - allowed or len(json.dumps(fact)) > 16384:
                 raise web.HTTPBadRequest(text='MODEL_USAGE_FIELDS_INVALID')
             run_id = fact.get('run_id')
@@ -385,9 +356,15 @@ async def _serve_native_api():
                 ("POST", "/v1/paios/capability/{operation}", self.capability_operation),
                 ("POST", "/api/model-settings/usage", self.journal_model_usage),
                 ("POST", "/v1/paios/vision", tracked(self.analyze_frame)),
+                ("POST", "/v1/paios/child-export", self.export_child),
                 ("POST", "/v1/paios/call-intent", tracked(self.classify_call)),
+                ("POST", "/v1/paios/auxiliary", tracked(self.auxiliary)),
                 ("POST", "/v1/paios/front-search", tracked(self.search_front)),
                 ("POST", "/v1/paios/front-turn", self.mirror_front)]
+
+        from jsonschema import Draft202012Validator as _Validator
+        _contract = json.loads((Path(__file__).resolve().parents[3] / 'capability/contracts/child-export.v1.schema.json').read_text())
+        _child_request = _Validator({**_contract, 'oneOf': [{'$ref': '#/$defs/exportRequest'}, {'$ref': '#/$defs/observeRequest'}]})
 
         async def activity_session_state(self, request):
             denied = self._check_auth(request)
@@ -395,6 +372,50 @@ async def _serve_native_api():
                 return denied
             db = await self._ensure_session_db_async()
             return web.json_response({'session': await asyncio.to_thread(activity_session_state, db, request.match_info['session_id'])})
+
+        async def export_child(self, request):
+            denied = self._check_auth(request)
+            if denied is not None:
+                return denied
+            body, error = await self._read_json_body(request)
+            if error is not None:
+                return error
+            if not self._child_request.is_valid(body):
+                raise web.HTTPBadRequest(text='invalid child export')
+            observe = 'cursor' not in body
+            from integrations.hermes.personal_aios import internal_loopback, internal_request
+            from urllib.error import HTTPError
+            config = load_config()['personal_aios']
+            if not internal_loopback(config['internal_base_url']):
+                raise web.HTTPServiceUnavailable(text='child export authority unavailable')
+            try:
+                permit = await asyncio.to_thread(internal_request, config['internal_base_url'], config['internal_key_file'],
+                    '/internal/hermes/gateway/' + (config.get('profile') or 'default') + '/tool-context',
+                    {'child_export': body['grant']}, {}, 5, 4096)
+            except HTTPError as exc:
+                if exc.code >= 500:
+                    raise web.HTTPServiceUnavailable(text='child export authority unavailable') from exc
+                raise web.HTTPForbidden(text='child export authority denied') from exc
+            except (OSError, ValueError) as exc:
+                raise web.HTTPServiceUnavailable(text='child export authority unavailable') from exc
+            if (not isinstance(permit, dict) or set(permit) != {'session_id', 'child_id'} or
+                    any(not isinstance(permit[k], str) or not permit[k] for k in permit)):
+                raise web.HTTPServiceUnavailable(text='invalid child export authority')
+            db = await self._ensure_session_db_async()
+            if observe:
+                import sqlite3
+                from tools.delegate_tool import list_active_subagents
+                try:
+                    if db is None:
+                        return web.json_response({'state': 'native_unavailable'})
+                    active = any(row['subagent_id'] == permit['child_id'] for row in list_active_subagents())
+                    session = await asyncio.to_thread(db.get_session, permit['session_id'])
+                    result = {'state': 'ok', 'active': active, 'session': 'present' if session is not None else 'missing'}
+                except (OSError, sqlite3.Error):
+                    result = {'state': 'native_unavailable'}
+            else:
+                result = await asyncio.to_thread(export_child_page, db, permit['session_id'], body['cursor'], int(body['budget']))
+            return web.Response(body=json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode(), content_type='application/json')
 
         async def capability_operation(self, request):
             denied = self._check_auth(request)
@@ -405,7 +426,14 @@ async def _serve_native_api():
             else:
                 from integrations.hermes.personal_aios.capability_runtime import operation
             body = await request.json()
-            return web.json_response(await asyncio.to_thread(operation, request.match_info['operation'], body))
+            try:
+                result = await asyncio.to_thread(operation, request.match_info['operation'], body)
+            except ValueError as error:
+                code = str(error)
+                if code not in {'SEND_RECIPIENT_UNRESOLVED', 'SEND_RECIPIENT_AMBIGUOUS'}:
+                    raise
+                return web.json_response({'error': {'code': code}}, status=409)
+            return web.json_response(result)
 
         def _set_run_status(self, run_id, status, **fields):
             previous = self._run_statuses.get(run_id, {}).get("status")
@@ -449,6 +477,16 @@ async def _serve_native_api():
             body = await request.json()
             with auxiliary_execution(self, body, 'call.intent'):
                 return web.json_response(await classify_call_intent(body["text"]))
+
+        async def auxiliary(self, request):
+            denied = self._check_auth(request)
+            if denied is not None:
+                return denied
+            from agent.auxiliary_client import async_call_llm
+            body = await request.json()
+            with auxiliary_execution(self, body, 'call.intent'):
+                response = await async_call_llm(task='call_intent', messages=body['messages'], timeout=20)
+            return web.json_response({'text': response.choices[0].message.content})
         async def analyze_frame(self, request):
             denied = self._check_auth(request)
             if denied is not None:
@@ -483,6 +521,97 @@ async def _serve_native_api():
         PersonalAIOSAPIServer, check_api_server_requirements))
     if not await start_gateway(gateway_config):
         raise SystemExit(1)
+
+
+def export_child_page(db, session_id, cursor, budget):
+    """Read the admitted child transcript in insertion order, including inactive segments."""
+    import base64
+    import sqlite3
+    from datetime import datetime, timezone
+    from tools.tool_result_storage import extract_persisted_path, get_spillover_dir, _safe_result_filename
+
+    try:
+        if db is None:
+            return {'state': 'native_unavailable'}
+        session = db.get_session(session_id)
+        if session is None:
+            return {'state': 'missing'}
+        chain = db.get_compression_chain(session_id)
+        root = session if chain[0] == session_id else db.get_session(chain[0])
+        tip = root if chain[-1] == chain[0] else db.get_session(chain[-1])
+        if root is None or tip is None:
+            return {'state': 'native_unavailable'}
+        if tip['ended_at'] is None:
+            return {'state': 'active'}
+        started_at = datetime.fromtimestamp(root['started_at'], timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        segment, after_id = (cursor['segment'], cursor['after_id']) if cursor else (0, None)
+        segment = int(segment)
+        after_id = min(int(after_id), 2**63 - 1) if after_id is not None else None
+        if segment >= len(chain):
+            return {'state': 'native_unavailable'}
+        result = {'state': 'ok', 'started_at': started_at, 'messages': [], 'attachments': [], 'next': None}
+        encode = lambda: json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode()
+        def visit(value, part=None):
+            if isinstance(value, list):
+                for index, item in enumerate(value):
+                    visit(item, index)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    visit(item, part)
+            elif isinstance(value, str):
+                if '[Truncated: tool response was ' in value and 'Full output could not be saved' in value:
+                    raise FileNotFoundError('discarded native output')
+                path = extract_persisted_path(value)
+                if not path:
+                    return
+                call = row.get('tool_call_id')
+                allowed = {_safe_result_filename(call)} if call else set()
+                if call and part is not None:
+                    allowed.add(_safe_result_filename(f'{call}_part{part}'))
+                name = Path(path.replace('\\', '/')).name
+                if name not in allowed:
+                    raise FileNotFoundError('unbound native output')
+                if any(item['path'] == path for item in result['attachments']):
+                    return
+                file = get_spillover_dir() / name
+                size = file.stat().st_size
+                attachment = {'path': path, 'data_base64': ''}
+                result['attachments'].append(attachment)
+                if len(encode()) + 4 * ((size + 2) // 3) > budget:
+                    raise OverflowError('native output exceeds budget')
+                with file.open('rb') as output:
+                    attachment['data_base64'] = base64.b64encode(output.read(size)).decode('ascii')
+        while segment < len(chain) and len(result['messages']) < 200:
+            remaining = 200 - len(result['messages'])
+            rows = db.get_messages(chain[segment], include_inactive=True, limit=remaining, after_id=after_id)
+            if not rows:
+                segment, after_id = segment + 1, None
+                continue
+            for index, row in enumerate(rows):
+                more = index + 1 < len(rows) or (len(rows) == remaining and bool(db.get_messages(
+                    chain[segment], include_inactive=True, limit=1, after_id=row['id']))) or any(
+                    db.get_messages(part, include_inactive=True, limit=1) for part in chain[segment + 1:])
+                previous, attachment_count = result['next'], len(result['attachments'])
+                result['messages'].append({'segment': chain[segment], 'message': row})
+                result['next'] = {'segment': segment, 'after_id': row['id']} if more else None
+                try:
+                    if len(encode()) > budget:
+                        raise OverflowError('native message exceeds budget')
+                    if row.get('role') == 'tool':
+                        visit(row.get('content'))
+                except OverflowError:
+                    result['messages'].pop()
+                    del result['attachments'][attachment_count:]
+                    result['next'] = previous
+                    return result if result['messages'] else {'state': 'too_large'}
+                except (OSError, ValueError):
+                    return {'state': 'attachment_unavailable'}
+                if not more:
+                    return result
+            segment, after_id = segment + 1, None
+        return result if len(encode()) <= budget else {'state': 'too_large'}
+    except (OSError, sqlite3.Error):
+        return {'state': 'native_unavailable'}
 
 
 if __name__ == "__main__":

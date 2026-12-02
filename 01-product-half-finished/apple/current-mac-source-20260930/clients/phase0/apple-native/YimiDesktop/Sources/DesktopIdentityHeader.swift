@@ -9,9 +9,9 @@ struct DesktopIdentityHeader: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Image("YimMarkHeader").resizable().frame(width: 17, height: 17).accessibilityHidden(true)
-                    Text(showsConnection ? "依米 · " + (model.connected && !model.pause.paused ? "在呢" : model.presenceLabel) : "依米").fontWeight(.semibold).foregroundStyle(Yimi.klein)
+                    Text(showsConnection && !model.presenceLabel.isEmpty ? "依米 · " + (model.connected && !model.pause.paused ? "在呢" : model.presenceLabel) : "依米").fontWeight(.semibold).foregroundStyle(Yimi.klein)
                     if model.connected && !model.pause.paused { LiveDot(size: 6) }
-                    else { Circle().fill(Yimi.ink3).frame(width: 6, height: 6).accessibilityHidden(true) }
+                    else if !model.presenceLabel.isEmpty { Circle().fill(Yimi.ink3).frame(width: 6, height: 6).accessibilityHidden(true) }
                 }
                 Text(showsConnection ? model.connectionLabel + (model.connected ? " · 端到端加密" : "") : model.presenceLabel)
                     .font(.caption).foregroundStyle(Yimi.ink2)

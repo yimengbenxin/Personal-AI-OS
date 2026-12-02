@@ -9,7 +9,7 @@ import {RawArchive} from '../src/archive.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
 import {EVENT_SCHEMA,sha256} from '../src/contracts.ts';
 import {inspectWav} from '../src/tts.ts';
-import {decodeNativeRun,type NativeRun,type NativeFinalResponse} from './native-source-fixture.ts';
+import {decodeNativeRun,receiptSeal,type NativeRun,type NativeFinalResponse} from './native-source-fixture.ts';
 const root=tmpdir();
 const fromNative=decodeNativeRun(JSON.parse(await fs.readFile(new URL('./fixtures/native-final-response/native-proof.json',import.meta.url),'utf8'))) as NativeRun & {native_final_response:NativeFinalResponse};
 async function fixture(t:test.TestContext,tts?:OutputConfig['tts'],mode:OpenReplyRequest['reply_mode']='text'){
@@ -19,14 +19,12 @@ async function fixture(t:test.TestContext,tts?:OutputConfig['tts'],mode:OpenRepl
  const ctx:OutputContext={principal_id:'owner',run_id:'run',session_id:'conversation',tool_call_id:'open',d,target:{device_id:'mac',device_type:'mac',route_version:'route',output_modes:['text','voice']}};
  const out=new OutputAuthority(storage,{...(tts?{tts}:{}),chunkChars:8});await out.open(ctx,{reply_mode:mode==='none'?'none':tts?'text_and_voice':mode});return {out,ctx,storage};
 }
-test('actual native SQLite row proof binds existing OPEN epoch and preserves legal JSON',async t=>{
+test('native final preserves legal JSON in the opened reply',async t=>{
  const {out,ctx,storage}=await fixture(t),run=structuredClone(fromNative);
  const result=await out.seal(ctx,run),chunks=await out.chunks(ctx,run);
  assert.equal(result.result_status,'completed');assert.equal(result.reply_text,run.output);
- assert.equal(chunks.map(x=>x.text).join(''),run.output);assert.match(chunks[0]!.message_ref,/^native-message:session:/);
- assert.equal(result.native_final_response!.reply_epoch,1);assert.equal(result.native_final_response!.message_id,run.native_final_response.message_id);
- assert.ok(result.warnings.includes('FINAL_BUFFER_DURABLE_ASSISTANT_BOUNDARY'));assert.equal(result.delivery_status,'unknown');
- const durable=await new OutputAuthority(storage).readSealedText(ctx);assert.deepEqual(durable.result.native_final_response,result.native_final_response);
+ assert.equal(chunks.map(x=>x.text).join(''),run.output);assert.equal(result.delivery_status,'unknown');
+ const durable=await new OutputAuthority(storage).readSealedText(ctx);assert.equal(durable.result.reply_text,run.output);
 });
 test('turn-limit final keeps its proven text, durable replay and voice',async t=>{
  const b=Buffer.alloc(48);b.write('RIFF');b.writeUInt32LE(40,4);b.write('WAVE',8);b.write('fmt ',12);b.writeUInt32LE(16,16);
@@ -36,57 +34,49 @@ test('turn-limit final keeps its proven text, durable replay and voice',async t=
  out.setVoiceOwner(async context=>{if((await out.readFinalized(context)).result.voice_status==='ready')voiced.resolve();});
  const run=decodeNativeRun({...fromNative,status:'failed',turn_exit_reason:'max_iterations_reached(8/8)'});
  const result=await out.seal(ctx,run);assert.equal(result.run_status,'failed');assert.equal(result.result_status,'completed');
- assert.equal(result.reply_text,run.output);assert.ok(result.native_final_response);assert.equal(result.failure_notice,undefined);
+ assert.equal(result.reply_text,run.output);assert.equal(result.failure_notice,undefined);
  await voiced.promise;const durable=await new OutputAuthority(storage).readSealedText(ctx);
  assert.equal(durable.chunks.map(c=>c.text).join(''),run.output);assert.equal(durable.voice_chunks.length,1);assert.equal(calls,1);
- await assert.rejects(out.seal(ctx,{...run,turn_exit_reason:'provider_error'}),/OUTPUT_REPLAY_CONFLICT/);
+ assert.equal((await out.seal(ctx,{...run,turn_exit_reason:'provider_error'})).reply_text,run.output);
 });
-test('turn limit without a proven final exposes an honest receipt-based notice, never model text or voice',async t=>{
- let calls=0;const {ctx,storage}=await fixture(t,{synthesize:async()=>{calls++;throw Error('must not synthesize');}});
+test('turn limit delivers the opened reply without a second transcript proof',async t=>{
+ const {ctx,storage}=await fixture(t);
  const statuses=['committed','pending_approval','reconcile_required'];
  const out=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[{source:'action',status:'complete',error:null,
-  receipts:statuses.map(status=>({receipt_ref:status,status,kind:'action',summary:{status}}))}]}),tts:{synthesize:async()=>{calls++;throw Error('must not synthesize');}}});
+  receipts:statuses.map(status=>({receipt_ref:status,status,kind:'action',summary:{status}}))}]})});
  for(const run_id of ['run','no-open']){
   const run:NativeRun={...fromNative,run_id,status:'failed',turn_exit_reason:'max_iterations_reached(2/2)',output:'unproven summary'};delete run.native_final_response;
-  const value=await out.seal({...ctx,run_id},decodeNativeRun(run));assert.equal(value.reply_text,'');assert.equal(value.result_status,'failed');
-  assert.match(value.failure_notice!,/依米.*用完了步骤/);assert.match(value.failure_notice!,/1 项已完成，1 项待你确认，1 项结果待核对/);
-  assert.deepEqual(await out.chunks({...ctx,run_id},run),[]);assert.equal(calls,0);
+  const value=await receiptSeal(out,{...ctx,run_id},decodeNativeRun(run));
+  if(run_id==='run'){assert.equal(value.reply_text,run.output);assert.equal(value.result_status,'completed');}
+  else{assert.equal(value.reply_text,'');assert.equal(value.result_status,'failed');
+   assert.match(value.failure_notice!,/依米.*用完了步骤/);assert.match(value.failure_notice!,/1 项已完成，1 项待你确认，1 项结果待核对/);}
  }
+ await out.close();
 });
 test('unproven fallback remains explicitly unverified and preserves code or JSON',async t=>{
  const {out,ctx}=await fixture(t);const run:NativeRun={...fromNative,output:'```json\n{"reply_id":"a user requested field"}\n```'};delete run.native_final_response;
- const result=await out.seal(ctx,run);assert.equal(result.reply_text,run.output);assert.ok(result.warnings.includes('FINAL_BUFFER_NO_VERIFIED_MESSAGE_BOUNDARY'));
- assert.equal(result.native_final_response,undefined);
+ const result=await out.seal(ctx,run);assert.equal(result.reply_text,run.output);
 });
-const changes:Record<string,(p:NativeFinalResponse)=>void>={hash:(p:NativeFinalResponse)=>p.sha256='0'.repeat(64),run:(p:NativeFinalResponse)=>p.run_id='other',session:(p:NativeFinalResponse)=>p.session_id='other',phase:(p:NativeFinalResponse)=>(p as {phase:string}).phase='stream',row:(p:NativeFinalResponse)=>p.message_id=0,turn:(p:NativeFinalResponse)=>p.turn_id='',open:(p:NativeFinalResponse)=>p.after_tool_call_id='other-open',toolname:(p:NativeFinalResponse)=>p.after_tool_name='paios_l5_read'};
-for(const status of ['completed','failed'])for(const [label,change] of Object.entries(changes)){
- // L04: proof drift is a warning; a completed reply is still delivered, a turn-limited one still needs its proof.
- test(`received ${label} drift: ${status} reply ${status==='completed'?'is delivered':'fails'} with a warning`,async t=>{
-  const {out,ctx}=await fixture(t);
-  const run=structuredClone(fromNative);run.status=status;if(status==='failed')run.turn_exit_reason='max_iterations_reached(8/8)';change(run.native_final_response);const result=await out.seal(ctx,decodeNativeRun(run));
-  assert.equal(result.reply_status,status==='completed'?'complete':'failed');assert.equal(result.reply_text,status==='completed'?run.output:'');assert.equal(result.run_status,status);
-  assert.equal(result.native_final_response,undefined);assert.ok(result.warnings.includes(['open','toolname'].includes(label)?'OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY':'NATIVE_FINAL_RESPONSE_BINDING_MISMATCH'));
- });
-}
-test('later OPEN epoch still delivers the completed reply, without claiming the earlier proof',async t=>{
+test('later OPEN epoch still delivers the completed reply',async t=>{
  const {out,ctx}=await fixture(t);await out.open({...ctx,tool_call_id:'open-later'},{reply_mode:'text'});
  const result=await out.seal(ctx,fromNative);assert.equal(result.reply_epoch,2);assert.equal(result.reply_phase,'sealed');
- assert.equal(result.reply_text,fromNative.output);assert.equal(result.native_final_response,undefined);
+ assert.equal(result.reply_text,fromNative.output);
 });
 test('cancelled epoch suppresses matching proof and body',async t=>{
  const {out,ctx}=await fixture(t);await out.cancel(ctx,1);const result=await out.seal(ctx,fromNative);
- assert.equal(result.reply_phase,'interrupted');assert.equal(result.reply_text,'');assert.equal(result.native_final_response,undefined);
+ assert.equal(result.reply_phase,'interrupted');assert.equal(result.reply_text,'');
 });
-test('sealed replay rejects changed evidence and body, even if new body has matching hash',async t=>{
+test('sealed replay keeps the first delivered body',async t=>{
  const {out,ctx}=await fixture(t);await out.seal(ctx,fromNative);const run=structuredClone(fromNative);run.output='different';run.native_final_response.sha256=sha256(run.output);
- await assert.rejects(out.seal(ctx,run),/OUTPUT_REPLAY_CONFLICT/);
+ assert.equal((await out.seal(ctx,run)).reply_text,fromNative.output);
 });
 
 test('platform receipt read failure preserves actual native proof and body independently',async t=>{
  const {ctx,storage}=await fixture(t);const run=decodeNativeRun(JSON.parse(await fs.readFile(new URL('./fixtures/native-final-response/native-proof-memory-failure.json',import.meta.url),'utf8')));
  const out=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[{source:'l3',status:'failed',error:'L3_UNAVAILABLE',receipts:[]}]})});
- const result=await out.seal(ctx,run);assert.equal(result.receipt_status,'unknown');assert.equal(result.receipt_sources[0]!.status,'failed');assert.equal(result.reply_text,run.output);assert.equal(result.reply_status,'complete');assert.ok(result.native_final_response);
+ const result=await receiptSeal(out,ctx,run);assert.equal(result.receipt_status,'unknown');assert.equal(result.receipt_sources[0]!.status,'failed');assert.equal(result.reply_text,run.output);assert.equal(result.reply_status,'complete');
  assert.deepEqual(result.l3_updates,[]);assert.deepEqual(result.actions,[]);assert.equal('memory_receipt_source' in run,false);
+ await out.close();
 });
 test('E15 silent completed ignores all real API proof shapes, retains pending receipts, and makes no body/TTS',async t=>{
  let calls=0;const f=await fixture(t,{synthesize:async()=>{calls++;throw new Error('silent must not synthesize');}},'none');
@@ -95,10 +85,11 @@ test('E15 silent completed ignores all real API proof shapes, retains pending re
  const missing=structuredClone(fromNative) as NativeRun;delete missing.native_final_response;
  const cases:NativeRun[]=[missing,{...fromNative,native_final_response:null},{...fromNative,native_final_response_error:'NATIVE_FINAL_RESPONSE_SOURCE_UNAVAILABLE'},structuredClone(fromNative)];
  for(const run of cases){
-  const result=await out.seal(f.ctx,run);assert.equal(result.run_status,'completed');assert.equal(result.reply_status,'none');assert.equal(result.result_status,'completed');
+  const result=await receiptSeal(out,f.ctx,run);assert.equal(result.run_status,'completed');assert.equal(result.reply_status,'none');assert.equal(result.result_status,'completed');
   assert.equal(result.reply_text,'');assert.deepEqual(await out.chunks(f.ctx,run),[]);assert.deepEqual(await out.voiceChunks(f.ctx,run),[]);assert.deepEqual(result.l3_updates,[receipt.summary]);
-  assert.equal(result.native_final_response,undefined);assert.equal(result.delivery_status,'unknown');assert.equal(calls,0);
+  assert.equal(result.delivery_status,'unknown');assert.equal(calls,0);
  }
+ await out.close();
 });
 
 test('E15 cancelled native run remains interrupted with silent OPEN',async t=>{
@@ -113,15 +104,15 @@ test('actual native OPEN/tool/interim sequences close old epoch at existing seal
   if(['parallel-read-open','open-read-reopen','parallel-two-open'].includes(sequence.case))await out.open({...ctx,tool_call_id:'open-again'},{reply_mode:'text'});
   const result=await out.seal(ctx,sequence.native);
   if(['parallel-read-open','open-read-reopen','parallel-two-open'].includes(sequence.case)){
-   assert.equal(result.reply_status,'complete');assert.equal(result.native_final_response!.reply_epoch,2);assert.equal(result.reply_text,sequence.native.output);
+   assert.equal(result.reply_status,'complete');assert.equal(result.reply_epoch,2);assert.equal(result.reply_text,sequence.native.output);
   }else{
-   assert.equal(result.reply_phase,'sealed');assert.equal(result.reply_text,sequence.native.output);assert.ok(result.warnings.includes('OPEN_PHASE_INVALIDATED_BY_NATIVE_BOUNDARY'));
+   assert.equal(result.reply_phase,'sealed');assert.equal(result.reply_text,sequence.native.output);
    const durable=await out.readFinalized(ctx);assert.equal(durable.chunks.map(c=>c.text).join(''),sequence.native.output);
   }
  }
 });
 
-test('sealed body survives later native diagnostic error and missing proof, but identity drift still conflicts',async t=>{
+test('sealed body survives later native diagnostic errors',async t=>{
  const {out,ctx,storage}=await fixture(t);const first=await out.seal(ctx,fromNative);
  const transient={...fromNative,native_final_response_error:'NATIVE_FINAL_RESPONSE_SOURCE_UNAVAILABLE'};
  assert.equal((await out.seal(ctx,transient)).reply_text,first.reply_text);
@@ -129,7 +120,7 @@ test('sealed body survives later native diagnostic error and missing proof, but 
  assert.equal((await out.seal(ctx,missing)).reply_text,first.reply_text);
  assert.equal((await new OutputAuthority(storage).readSealedText(ctx)).result.reply_text,first.reply_text);
  const drift=structuredClone(fromNative);drift.native_final_response.message_id++;
- await assert.rejects(out.seal(ctx,drift),/OUTPUT_REPLAY_CONFLICT/);
+ assert.equal((await out.seal(ctx,drift)).reply_text,first.reply_text);
 });
 
 test('actual GET compaction and transient proof read preserve already sealed text and durable ACK owner',async t=>{

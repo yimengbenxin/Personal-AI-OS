@@ -1,12 +1,12 @@
 import {canonical,check,digest,sha256} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import type {ScopeGrants} from '../capability/consent/scope-decision.ts';
 import type {MeetingObservations} from './observations.ts';
 import type {MeetingContext,MeetingPorts,MeetingWorkspace} from './ports.ts';
 import {readMeeting} from './plan.ts';
 import {validateMacEditResult,validateTextPlan} from '../presentation-validate.ts';
-import type {MacEditResult,PresentationResult,TextPlan} from '../../../../../../capability/contracts/presentation.ts';
-import {unknown,waiting,to_mcp_result} from '../../../../../../capability/sdk/ts/receipt.ts';
+import type {MacEditResult,PresentationResult,TextPlan} from '../../../../../../capability/sdk/ts/receipt.ts';
+import {unknown,to_mcp_result} from '../../../../../../capability/sdk/ts/receipt.ts';
 
 interface Operation {key:string;principal_id:string;scope_session_id:string;target_id:string;plan:TextPlan;state:'pending'|'settled';result?:PresentationResult}
 export class MeetingExecution {
@@ -54,6 +54,26 @@ export class MeetingExecution {
       return (await this.save({...operation,result,state:['succeeded','failed','cancelled'].includes(result.structuredContent.status.state)?'settled':'pending'})).result!;
     });
   }
+  /** Native rechecks live platform authority immediately before touching the review copy. */
+  async validateExecution(principal:string,device:string,input:import('../../../../../../capability/sdk/ts/receipt.ts').PresentationInputs['presentation_apply_text']){
+    validateTextPlan(input.plan);
+    const permit=input.execution,operation=await this.read(principal,input.idempotency_key);
+    check(operation?.state==='pending'&&operation.principal_id===principal&&
+      canonical(operation.plan)===canonical(input.plan)&&canonical(input.target)===canonical(operation.plan.target),
+      'MEETING_EXECUTION_BINDING_INVALID',403);
+    check(permit.principal_id===principal&&permit.target_device_id===device&&input.target.target_device_id===device&&
+      permit.target_id===operation.target_id&&permit.scope_session_id===operation.scope_session_id&&
+      permit.operation_kind==='document.text.update'&&permit.plan_sha256===operation.plan.plan_sha256,
+      'MEETING_EXECUTION_BINDING_INVALID',403);
+    await this.observations.guard(principal,operation.scope_session_id);
+    const session=await this.scopes.sessions.current(principal,operation.scope_session_id);
+    const grant=await this.scopes.store.grant({principal_id:principal,scope_session_id:operation.scope_session_id,target_id:operation.target_id});
+    check(session?.state==='active'&&!session.disconnected_at&&this.scopes.sessions.connected(session)&&grant&&
+      grant.target_device_id===device&&grant.grant_id===permit.grant_id&&grant.confirmation_id===permit.confirmation_id&&
+      grant.allowed_operation_kinds.includes(permit.operation_kind)&&this.now()<Date.parse(grant.expires_at)&&
+      this.now()<Date.parse(permit.valid_until)&&Date.parse(permit.valid_until)<=Date.parse(grant.expires_at),
+      'MEETING_EXECUTION_AUTHORITY_EXPIRED',403);
+  }
   async apply(workspace:MeetingWorkspace,context:MeetingContext,planId:string,hash:string,key:string){
     return this.serial(`${workspace.principal_id}:apply`,async()=>{
       const plan=await readMeeting<TextPlan>(this.storage,'meeting-plans',workspace.principal_id,planId);validateTextPlan(plan);
@@ -67,7 +87,7 @@ export class MeetingExecution {
       check(scope,'MEETING_SCOPE_REQUIRED',403);
       const allowed=await this.scopes.check({context,scope,effect:'owner_data',target:workspace.target.target_id,operation_kind:'document.text.update',
         task_type:'document.text.update',owner_requested:false,scope_allowed:true,consent_required:true,invocation:'background'});
-      if(!allowed.allowed)return to_mcp_result(waiting({status:{reason_code:'MEETING_SCOPE_CONFIRMATION_REQUIRED'},next:{waiting_on:'owner'}})) as unknown as PresentationResult;
+      check(allowed.allowed,'MEETING_GRANT_REQUIRED',403);
       const grant=await this.scopes.store.grant({principal_id:workspace.principal_id,scope_session_id:workspace.scope_session_id,target_id:workspace.target.target_id});
       check(grant,'MEETING_GRANT_REQUIRED',403);
       const operation:Operation={key,principal_id:workspace.principal_id,scope_session_id:workspace.scope_session_id,target_id:workspace.target.target_id,plan,state:'pending'};

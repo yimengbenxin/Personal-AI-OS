@@ -1,6 +1,7 @@
 """The release's Compose inputs and writer boundary, shared with the watchdog."""
 import os
 from pathlib import Path
+import subprocess
 from release_watchdog import compose_files, release_files
 
 
@@ -15,17 +16,23 @@ def command(release, project, profiles, executable=('docker', 'compose')):
     return result
 
 
-def stop_release_watchdog(host, run):
+def watchdog_state(host, run):
     watchdog = 'release-watchdog' + host.suffix
     stopped_watchdog = watchdog in host.definition(host.release('current'))['services']
     running_watchdog = stopped_watchdog and watchdog in run(['ps','--status','running','--services'],capture_output=True,text=True).stdout.split()
-    if stopped_watchdog:
-        run(['stop', watchdog], capture_output=True)
     return {'watchdog_stopped': stopped_watchdog, 'watchdog_was_running': running_watchdog}
+
+
+def stop_release_watchdog(host, run, *, observed=None):
+    stopped = watchdog_state(host, run) if observed is None else observed
+    if stopped['watchdog_stopped']:
+        run(['stop', 'release-watchdog' + host.suffix], capture_output=True)
+    return stopped
 
 
 def retire_watchdog(host, run):
     """Under release.lock, revoke the armed contract durably before stopping any old executable."""
+    stopped = watchdog_state(host, run)
     state = host.lock_path().parent
     record = state / 'release.json'
     armed = record.read_text() if record.exists() else None
@@ -35,7 +42,15 @@ def retire_watchdog(host, run):
         os.fsync(fd)
     finally:
         os.close(fd)
-    return {**stop_release_watchdog(host, run), 'armed_record': armed}
+    retired = {**stopped, 'armed_record': armed}
+    try:
+        stop_release_watchdog(host, run, observed=stopped)
+        if stopped['watchdog_stopped']:
+            run(['rm', '-f', 'release-watchdog' + host.suffix], capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        restore_watchdog(host, run, retired)
+        raise
+    return retired
 
 
 def restore_watchdog(host, run, retired):
@@ -60,5 +75,8 @@ def stop_writers(host, run, *, stop_transport=True, stop_watchdog=False):
     if stop_transport and 'edge-forward' in host.config['profiles']:
         run(['stop', 'frpc'], capture_output=True)
     suffix = host.suffix
-    run(['stop', '-t', '120', *[name + suffix for name in ('gateway', 'hermes', 'workshop', 'workshop-link')]], capture_output=True)
+    names = ['gateway', 'hermes', 'workshop', 'workshop-link']
+    if 'task-watchdog' + suffix in host.definition(host.release('current'))['services']:
+        names.append('task-watchdog')
+    run(['stop', '-t', '120', *[name + suffix for name in names]], capture_output=True)
     return stopped

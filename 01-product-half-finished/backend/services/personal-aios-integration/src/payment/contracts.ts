@@ -3,6 +3,7 @@ import type {RegisteredDevice} from '../source-authority.ts';
 export interface UtteranceRef {
   device_id: string;
   device_type: 'phone'|'glasses';
+  microphone_id?: string;
   raw_ref: string;
   archive_revision?: string;
   start_ms: number;
@@ -34,7 +35,8 @@ export interface Initiating {
 export const PAYMENT_STATES=['awaiting_owner','auto_pending','verifying','granted','paying','paid','outcome_unknown','cancelled','expired','superseded','failed'] as const;
 export type PaymentState=typeof PAYMENT_STATES[number];
 export const TERMINAL_STATES:readonly PaymentState[]=['paid','outcome_unknown','cancelled','expired','superseded','failed'];
-export type PaymentMethod='card'|'voice'|'auto';
+export const AUTO_SWITCH_ACTOR='$server:auto_switch';
+export type PaymentMethod='card'|'voice'|'auto'|'auto_switch';
 export type OrderCancel='pending'|'done'|'failed'|'not_attempted'|'not_needed';
 export const CARD_REASONS=['INITIATING_NOT_VOICE','INITIATING_NOT_OWNER_VERIFIED','DIFFERENT_TERMINAL','TERMINAL_LOCKED','REQUEST_STALE',
   'OVER_AUTO_LIMIT','OVER_AUTO_DAY_LIMIT','OVER_VOICE_LIMIT','OVER_BUDGET','NEW_PAYEE','PAYEE_UNREADABLE','SAME_PAYEE_RECENT','AUTO_PAUSED',
@@ -54,15 +56,18 @@ export interface PaymentPolicy {
   principal_id:string;version:number;voice_enabled:boolean;auto_enabled:boolean;limits:Partial<Limits>;paused_until_ms:number|null;updated_at_ms:number;
 }
 export interface LockRow {device_id:string;principal_id:string;device_type:'phone'|'glasses';enabled:boolean;relock_s:number|null;updated_at_ms:number}
-export interface DeviceKey {device_id:string;role:'device'|'user'|'model_settings'|'model_settings_pending';principal_id:string;public_x963_b64:string;created_at_ms:number;revoked_at_ms:number|null}
+export interface DeviceKey {device_id:string;role:'device'|'user'|'model_settings'|'model_settings_pending'|'mac_payment';principal_id:string;public_x963_b64:string;created_at_ms:number;revoked_at_ms:number|null}
 export interface PaymentIntent {
   intent_id:string;principal_id:string;run_id:string;tool_call_id:string;session_id:string;processed_event_id:string;
+  /** Missing on legacy records: their worker ownership is unknown. */
+  child_id?:string|null;
   initiating:Initiating;initiating_text:string|null;purpose:string;app:string;budget_fen:number|null;
   created_at_ms:number;expires_at_ms:number;state:'open'|'bound'|'closed';closed_reason:string|null;
 }
 export interface Payment {
-  payment_id:string;intent_id:string;principal_id:string;job_id:string;seq:number;supersedes:string|null;app:string;checkout:'order_card'|'cashier';
-  amount_fen:number;payee:string|null;payee_key:string|null;items:string[];delivery:string|null;screen_sha256:string;
+  payment_id:string;intent_id:string;principal_id:string;job_id:string;seq:number;supersedes:string|null;app:string;checkout:'order_card'|'cashier'|'external';
+  external_checkout?:{merchant:string;order_id:string;payment_url?:string;qr_url?:string;quote_receipt_ref:string;payment_status:'unpaid'|'paid'|'unknown';order_receipt_ref:string;task_id:string;package:string;package_version:string|null;version_digest:string|null;status_indices:Record<string,number>};
+  amount_fen:number;payee:string|null;payee_key:string|null;items:string[];delivery:string|null;screen_sha256:string|null;
   state:PaymentState;version:number;decision_nonce:string;created_at_ms:number;expires_at_ms:number;auto_at_ms:number|null;
   voice_attempts:number;method:PaymentMethod|null;decided_by_device:string|null;decision:'pay'|'cancel'|null;reason:string|null;notice:Record<string,unknown>|null;
   next_payment_id:string|null;order_cancel:OrderCancel|null;finished_at_ms:number|null;

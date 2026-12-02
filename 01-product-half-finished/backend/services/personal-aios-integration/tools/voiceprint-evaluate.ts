@@ -1,14 +1,14 @@
 // Local, held-out evaluation. Default writes only ephemeral registries; no production registry is loaded.
 import {readFile,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {dirname,join,resolve} from 'node:path';
+import {dirname,join,resolve,relative} from 'node:path';
 import {createRequire} from 'node:module';
-import {check,digest} from '../src/contracts.ts';
-import {PosixStorage} from '../src/storage.ts';
+import {check,digest,isIdentifier,ContractError} from '../src/contracts.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
 import {VoiceprintRegistry,type SpeakerModel,type OwnerChannel} from '../src/voiceprint/registry.ts';
 import {embedSpeech,speechQuality,type SpeechEngine,type VoiceprintChannel} from '../src/voiceprint/contracts.ts';
 import {LocalSpeechEngine,parseLocalSpeechConfig} from '../src/voiceprint/engine.ts';
-import type {VoiceprintScoring} from '../src/voiceprint/scoring.ts';
+import type {VoiceprintScoring} from '../src/voiceprint/registry.ts';
 export interface EvaluationSample {
   id:string;channel:VoiceprintChannel;role:'enroll'|'probe'|'cohort';label:'owner'|'tv'|'other';
   speech_ms:number;quality?:number;wav?:string;embedding?:number[];
@@ -97,13 +97,83 @@ export async function evaluateVoiceprints(manifest:EvaluationManifest,ports:{bas
     speaker_model:model,enrollment:'fixed_canonical_embeddings_quality_weights_from_quality_weighting_ablation',baseline:'call_tail_1200ms_other_channels_legacy_10s_windows',sample_counts:{enroll:prepared.filter(p=>p.sample.role==='enroll').length,probe:prepared.filter(p=>p.sample.role==='probe').length,
       cohort:prepared.filter(p=>p.sample.role==='cohort').length},results};
 }
+type CallSample={file:string;device_id:string;channel:VoiceprintChannel;role:'enroll'|'confirmed'|'probe';label:'owner'|'video'|'guest';call_id?:string;observed_at:string};
+/** The input directory contains VAD-trimmed WAVs and labels.json; the result contains aggregate counts only. */
+export async function evaluateCallDirectory(directory:string,ports:{engine:EmbeddingEngine;model:SpeakerModel}){
+  const base=resolve(directory),manifest=JSON.parse(await readFile(join(base,'labels.json'),'utf8')) as {samples:CallSample[]};
+  check(Array.isArray(manifest.samples)&&manifest.samples.length>0,'EVALUATION_MANIFEST_INVALID');
+  const paths=new Set<string>(),prepared:{sample:CallSample;embedding:Float32Array;speech_ms:number;quality:number}[]=[];
+  const sherpa=createRequire(import.meta.url)('sherpa-onnx-node/addon.js') as {readWaveFromBinary(p:Uint8Array):{sampleRate:number;samples:Float32Array}};
+  for(const sample of manifest.samples){
+    check(typeof sample.file==='string'&&isIdentifier(sample.device_id)&&channels.includes(sample.channel)&&
+      ['enroll','confirmed','probe'].includes(sample.role)&&['owner','video','guest'].includes(sample.label)&&
+      (sample.role==='probe'||sample.label==='owner')&&(sample.role!=='enroll'||enrollmentChannels.includes(sample.channel))&&
+      (sample.role!=='confirmed'||isIdentifier(sample.call_id))&&typeof sample.observed_at==='string'&&Number.isFinite(Date.parse(sample.observed_at)),
+      'EVALUATION_SAMPLE_INVALID');
+    const path=resolve(base,sample.file),rel=relative(base,path);
+    check(rel&&!rel.startsWith('..')&&!paths.has(path),'EVALUATION_AUDIO_SPLIT_OVERLAP');paths.add(path);
+    const wave=sherpa.readWaveFromBinary(await readFile(path));check(wave.sampleRate===16000&&wave.samples.length>0,'EVALUATION_AUDIO_INVALID');
+    prepared.push({sample,embedding:await embedSpeech(ports.engine,wave.samples),speech_ms:wave.samples.length/16,quality:speechQuality(wave.samples)});
+  }
+  check(prepared.some(p=>p.sample.role==='enroll')&&prepared.some(p=>p.sample.role==='confirmed')&&prepared.some(p=>p.sample.role==='probe'),
+    'EVALUATION_SPLIT_REQUIRED');
+  const root=await mkdtemp(join(tmpdir(),'voiceprint-call-evaluate-')),storage=new PosixStorage(root),registry=new VoiceprintRegistry(storage,ports.model);
+  try{
+    for(const channel of [...new Set(prepared.filter(p=>p.sample.role==='enroll').map(p=>p.sample.channel))])
+      await registry.enrollOwner({speaker_model:ports.model,channel:channel as OwnerChannel,mode:'replace',at:'2000-01-01T00:00:00.000Z',
+        samples:prepared.filter(p=>p.sample.role==='enroll'&&p.sample.channel===channel).map(p=>({embedding:p.embedding,speech_ms:p.speech_ms,quality:p.quality}))});
+    const confirmed=prepared.filter(p=>p.sample.role==='confirmed').sort((a,b)=>a.sample.observed_at.localeCompare(b.sample.observed_at));
+    const measure=async(trusted=false)=>{
+      const groups:Record<string,{owner_n:number;owner_pass:number;video_n:number;video_false_accept:number;guest_n:number;false_accept:number;score_null:number;total:number}>={};
+      for(const p of prepared.filter(p=>p.sample.role==='probe')){
+        const s=p.sample;
+        if(trusted&&!confirmed.some(c=>c.sample.device_id===s.device_id&&c.sample.channel===s.channel))continue;
+        const identity=await registry.identify(p.embedding,{mode:'call',channel:s.channel,principal_id:'offline-owner',device_id:s.device_id,
+          learning_call_id:'offline-probe',...(trusted?{call_id:'offline-trusted'}:{}),learning:false,speech_ms:p.speech_ms,observed_at:s.observed_at});
+        const group=groups[s.device_id]??={owner_n:0,owner_pass:0,video_n:0,video_false_accept:0,guest_n:0,false_accept:0,score_null:0,total:0};
+        const pass=identity.kind==='owner'&&identity.band==='verified';group.total++;
+        if(s.label==='owner'){group.owner_n++;if(pass)group.owner_pass++;}
+        else if(s.label==='video'){group.video_n++;if(pass)group.video_false_accept++;}
+        else{group.guest_n++;if(pass)group.false_accept++;}
+        if(!('score'in identity))group.score_null++;
+      }
+      return Object.fromEntries(Object.entries(groups).map(([device,g])=>[device,{...g,owner_pass_rate:rate(g.owner_pass,g.owner_n),
+        video_false_accept_rate:rate(g.video_false_accept,g.video_n),false_accept_rate:rate(g.false_accept,g.guest_n),score_null_rate:rate(g.score_null,g.total)}]));
+    };
+    const before=await measure();
+    for(const call of [...new Set(confirmed.map(p=>p.sample.call_id!))]){
+      for(const p of confirmed.filter(p=>p.sample.call_id===call))await registry.confirmDeviceOwner(p.embedding,{speaker_model:ports.model,
+        channel:p.sample.channel,trust_scope:{principal_id:'offline-owner',device_id:p.sample.device_id},learning_call_id:call,
+        speech_ms:p.speech_ms,quality:p.quality,observed_at:p.sample.observed_at});
+      await registry.sealCallLearning(call);
+    }
+    const after=await measure(),anchors=new Set<string>();
+    for(const p of confirmed){
+      const s=p.sample,key=JSON.stringify([s.device_id,s.channel]);if(anchors.has(key))continue;anchors.add(key);
+      const scope={principal_id:'offline-owner',device_id:s.device_id};
+      registry.openTrustWindow(scope,{at:'2000-01-01T00:00:00.000Z',call_id:'offline-trusted'});
+      await registry.confirmDeviceOwner(p.embedding,{speaker_model:ports.model,channel:s.channel,trust_scope:scope,
+        call_id:'offline-trusted',learning_call_id:'offline-trusted',speech_ms:p.speech_ms,quality:p.quality,observed_at:s.observed_at});
+    }
+    return {before,after,confirmed_call:await measure(true)};
+  }finally{await registry.close();await storage.close();await rm(root,{recursive:true,force:true});}
+}
 export async function main(argv:string[]){
   if(argv.includes('--mode')||argv.includes('--registry-store')||argv.includes('--registry-file')){
     await (await import('./voiceprint-offline.ts')).main(argv);return;
   }
   const args=new Map<string,string>();check(argv.length%2===0,'EVALUATION_ARGUMENTS_INVALID');
-  for(let i=0;i<argv.length;i+=2){check(['--manifest','--config','--output','--record-result'].includes(argv[i]!)&&!args.has(argv[i]!),
+  for(let i=0;i<argv.length;i+=2){check(['--manifest','--config','--output','--record-result','--call-directory'].includes(argv[i]!)&&!args.has(argv[i]!),
     'EVALUATION_ARGUMENTS_INVALID');args.set(argv[i]!,argv[i+1]!);}
+  if(args.has('--call-directory')){
+    check(args.size===2&&args.has('--config'),'EVALUATION_ARGUMENTS_INVALID');
+    const config=JSON.parse(await readFile(args.get('--config')!,'utf8'));
+    const {kws:_k,tagging:_t,...speech}=parseLocalSpeechConfig(config.pcm.media.audio.config);
+    const engine=await LocalSpeechEngine.open({...speech,num_threads:1});
+    try{process.stdout.write(JSON.stringify(await evaluateCallDirectory(args.get('--call-directory')!,{engine,model:engine.speaker_model}),null,2)+'\n');}
+    finally{await engine.close();}
+    return;
+  }
   check(args.has('--manifest'),'EVALUATION_ARGUMENTS_INVALID');
   const path=resolve(args.get('--manifest')!),manifest=JSON.parse(await readFile(path,'utf8')) as EvaluationManifest;
   let engine:LocalSpeechEngine|undefined,resources:Record<string,unknown>|undefined;
@@ -115,7 +185,7 @@ export async function main(argv:string[]){
       const opened=await LocalSpeechEngine.open({...speech,num_threads:1});engine=opened;
       resources={num_threads:1,load_ms:performance.now()-started,load_rss_delta_bytes:process.memoryUsage.rss()-rss};
       timed={embed:async pcm=>{const at=performance.now(),e=await opened.embed(pcm);latencies.push(performance.now()-at);audio_ms+=pcm.length/16;return e;}};}
-    const result=await evaluateVoiceprints(manifest,{base:dirname(path),...(engine?{engine:timed,model:engine.speaker_model}:{})});
+    const result=await evaluateVoiceprints(manifest,{base:dirname(path),...(engine?{engine:timed!,model:engine.speaker_model}:{})});
     if(resources){const used=process.cpuUsage(cpu),sorted=latencies.sort((a,b)=>a-b),at=(q:number)=>sorted[Math.min(sorted.length-1,Math.floor(q*sorted.length))]??null;
       const inference_ms=sorted.reduce((n,v)=>n+v,0);
       Object.assign(resources,{embed_calls:sorted.length,embedded_audio_ms:audio_ms,embed_p50_ms:at(.5),embed_p95_ms:at(.95),embed_p99_ms:at(.99),
@@ -128,4 +198,5 @@ export async function main(argv:string[]){
     process.stdout.write(bytes);
   }finally{await engine?.close();}
 }
-if(import.meta.main)await main(process.argv.slice(2)).catch(e=>{console.error(e instanceof Error?e.message:String(e));process.exitCode=2;});
+if(import.meta.main)await main(process.argv.slice(2)).catch(e=>{console.error(process.argv.includes('--call-directory')?
+  e instanceof ContractError?e.code:'VOICEPRINT_CALL_EVALUATION_FAILED':e instanceof Error?e.message:String(e));process.exitCode=2;});

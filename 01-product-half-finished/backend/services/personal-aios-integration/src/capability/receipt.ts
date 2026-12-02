@@ -11,22 +11,22 @@ const ajv = new Ajv2020Module.default({strict: true});
 ajv.addFormat('date-time', value =>
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value) &&
   Number.isFinite(Date.parse(value)));
-const validate = ajv.compile<Receipt>(schema);
+export const validateReceipt = ajv.compile<Receipt>(schema);
 const uncertainReason = /(?:^|_)(?:TIMEOUT|DISCONNECTED)(?:_|$)/u;
 
 /** Trusted source publication must satisfy the same receipt contract before admission. */
 export function assertSourceReceipt(raw:unknown):asserts raw is Receipt {
-  check(validate(raw),'CAPABILITY_RECEIPT_INVALID');
+  check(validateReceipt(raw),'CAPABILITY_RECEIPT_INVALID');
 }
 
 /** Package trust boundary. Call with MCP structuredContent, not its text summary. */
-export function admitReceipt(raw: unknown): WorkItemReceipt {
-  if (!validate(raw)) {
+export function admitReceipt(raw: unknown, preDispatchBlocked = false): WorkItemReceipt {
+  if (!validateReceipt(raw)) {
     return unknown({status: {reason_code: 'CAPABILITY_RECEIPT_INVALID'},
-      unknowns: [unknown_fact('contract_violation', ajv.errorsText(validate.errors))]});
+      unknowns: [unknown_fact('contract_violation', ajv.errorsText(validateReceipt.errors))]});
   }
   const body = structuredClone(raw);
-  if (body.status.state === 'rejected') {
+  if (body.status.state === 'rejected' && !preDispatchBlocked) {
     body.status.state = 'unknown';
     body.status.reason_code = 'CAPABILITY_PACKAGE_REJECTED';
     body.next.retry = 'after_check';

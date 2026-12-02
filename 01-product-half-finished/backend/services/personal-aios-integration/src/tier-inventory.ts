@@ -42,53 +42,34 @@ export class TierInventory {
           oversized_records=oversized_records+(NEW.confirmed=1 AND NEW.size>67108864)-(OLD.confirmed=1 AND OLD.size>67108864),
           unconfirmed=unconfirmed+(NEW.confirmed=0)-(OLD.confirmed=0) WHERE id=1; END;`);
     const allowed=(ref:string)=>`EXISTS(SELECT 1 FROM tier_inventory_namespaces WHERE namespace=${ref}.namespace)`;
-    const record=(ref:string,condition='1')=>`INSERT INTO tier_inventory(namespace,layout,key,size,modified,confirmed,old)
-      SELECT ${ref}.namespace,'records',${ref}.key,b.size,b.modified,1,b.modified<(SELECT before FROM tier_inventory_state WHERE id=1)
-      FROM l5_blobs b WHERE b.id=${ref}.blob AND ${condition}
-      ON CONFLICT(namespace,layout,key) DO UPDATE SET size=excluded.size,modified=excluded.modified,confirmed=1,old=excluded.old
-      WHERE size<>excluded.size OR modified<>excluded.modified OR confirmed<>1 OR old<>excluded.old;`;
-    const file=(ref:string)=>`INSERT INTO tier_inventory(namespace,layout,key,size,modified,confirmed,old)
-      VALUES(${ref}.namespace,'files',${ref}.key,${ref}.size,${ref}.modified,0,0)
-      ON CONFLICT(namespace,layout,key) DO UPDATE SET size=excluded.size,modified=excluded.modified,confirmed=0,old=0;`;
-    db.exec(`CREATE TRIGGER IF NOT EXISTS tier_inventory_name_insert AFTER INSERT ON l5_names WHEN ${allowed('NEW')} BEGIN ${record('NEW')} END;
-      CREATE TRIGGER IF NOT EXISTS tier_inventory_name_update AFTER UPDATE ON l5_names BEGIN
-        DELETE FROM tier_inventory WHERE namespace=OLD.namespace AND layout='records' AND key=OLD.key
-          AND (OLD.namespace<>NEW.namespace OR OLD.key<>NEW.key OR NOT ${allowed('NEW')});
-        ${record('NEW',allowed('NEW'))} END;
-      CREATE TRIGGER IF NOT EXISTS tier_inventory_name_delete AFTER DELETE ON l5_names BEGIN
-        DELETE FROM tier_inventory WHERE namespace=OLD.namespace AND layout='records' AND key=OLD.key; END;
-      CREATE TRIGGER IF NOT EXISTS tier_inventory_blob_update AFTER UPDATE OF modified,size ON l5_blobs
-        WHEN OLD.modified<>NEW.modified OR OLD.size<>NEW.size BEGIN
-        UPDATE tier_inventory SET size=NEW.size,modified=NEW.modified,
-          old=NEW.modified<(SELECT before FROM tier_inventory_state WHERE id=1)
-          WHERE layout='records' AND (namespace,key) IN
-            (SELECT namespace,key FROM l5_names WHERE blob=NEW.id); END;
-      CREATE TRIGGER IF NOT EXISTS tier_inventory_file_insert AFTER INSERT ON l5_tier_files WHEN ${allowed('NEW')} BEGIN ${file('NEW')} END;
-      CREATE TRIGGER IF NOT EXISTS tier_inventory_file_update AFTER UPDATE ON l5_tier_files BEGIN
-        DELETE FROM tier_inventory WHERE namespace=OLD.namespace AND layout='files' AND key=OLD.key;
+    const replay="(SELECT replaying FROM l5_tier_projection_state WHERE id=1)=1";
+    db.exec(`CREATE TRIGGER IF NOT EXISTS tier_inventory_work_delete AFTER DELETE ON l5_tier_work
+      WHEN ${replay} AND OLD.projection_deleted=1 BEGIN
+        DELETE FROM tier_inventory WHERE namespace=OLD.namespace AND layout=OLD.layout AND key=OLD.key; END;
+      CREATE TRIGGER IF NOT EXISTS tier_inventory_name_update AFTER UPDATE ON l5_names WHEN ${replay} AND ${allowed('NEW')} BEGIN
         INSERT INTO tier_inventory(namespace,layout,key,size,modified,confirmed,old)
-          SELECT NEW.namespace,'files',NEW.key,NEW.size,NEW.modified,0,0 WHERE ${allowed('NEW')}; END;
-      CREATE TRIGGER IF NOT EXISTS tier_inventory_file_delete AFTER DELETE ON l5_tier_files BEGIN
-        DELETE FROM tier_inventory WHERE namespace=OLD.namespace AND layout='files' AND key=OLD.key; END;`);
+          SELECT NEW.namespace,'records',NEW.key,b.size,b.modified,1,b.modified<(SELECT before FROM tier_inventory_state WHERE id=1)
+          FROM l5_blobs b WHERE b.id=NEW.blob
+          ON CONFLICT(namespace,layout,key) DO UPDATE SET size=excluded.size,modified=excluded.modified,confirmed=1,old=excluded.old
+          WHERE size<>excluded.size OR modified<>excluded.modified OR confirmed<>1 OR old<>excluded.old; END;
+      CREATE TRIGGER IF NOT EXISTS tier_inventory_file_update AFTER UPDATE ON l5_tier_files WHEN ${replay} AND ${allowed('NEW')} BEGIN
+        INSERT INTO tier_inventory(namespace,layout,key,size,modified,confirmed,old)
+          VALUES(NEW.namespace,'files',NEW.key,NEW.size,NEW.modified,NEW.confirmed,
+            NEW.confirmed=1 AND NEW.modified<(SELECT before FROM tier_inventory_state WHERE id=1))
+          ON CONFLICT(namespace,layout,key) DO UPDATE SET size=excluded.size,modified=excluded.modified,confirmed=excluded.confirmed,old=excluded.old
+          WHERE size<>excluded.size OR modified<>excluded.modified OR confirmed<>excluded.confirmed OR old<>excluded.old; END;`);
   }
   /** Bounded keys from the caller's durable bootstrap page; replay never overwrites live projection changes. */
   bootstrap(namespace:string,layout:StorageLayout,keys:readonly string[]):number{
     let added=0;
     const source=layout==='records'?`SELECT n.namespace,'records',n.key,b.size,b.modified,1,
       b.modified<(SELECT before FROM tier_inventory_state WHERE id=1) FROM l5_names n JOIN l5_blobs b ON b.id=n.blob
-      WHERE n.namespace=? AND n.key=?`:`SELECT namespace,'files',key,size,modified,0,0 FROM l5_tier_files WHERE namespace=? AND key=?`;
+      WHERE n.namespace=? AND n.key=?`:`SELECT namespace,'files',key,size,modified,confirmed,
+      confirmed=1 AND modified<(SELECT before FROM tier_inventory_state WHERE id=1) FROM l5_tier_files WHERE namespace=? AND key=?`;
     const statement=this.db.prepare(`INSERT OR IGNORE INTO tier_inventory(namespace,layout,key,size,modified,confirmed,old)
       ${source} AND EXISTS(SELECT 1 FROM tier_inventory_namespaces WHERE namespace=?)`);
     for(const key of keys)added+=Number(statement.run(namespace,key,namespace).changes);
     return added;
-  }
-  /** Call only with actual stat metadata, not catalog values copied without inspecting the file. */
-  confirmFile(namespace:string,key:string,size:number,modified:number):boolean{
-    return Number(this.db.prepare(`UPDATE tier_inventory SET confirmed=1,
-      old=modified<(SELECT before FROM tier_inventory_state WHERE id=1)
-      WHERE namespace=? AND layout='files' AND key=? AND size=? AND modified=?
-      AND EXISTS(SELECT 1 FROM l5_tier_files f WHERE f.namespace=tier_inventory.namespace
-        AND f.key=tier_inventory.key AND f.size=? AND f.modified=?)`).run(namespace,key,size,modified,size,modified).changes)>0;
   }
   /** A publication reserves and invalidates this status before its name becomes visible. */
   confirmAbsent(item:TierWorkItem):boolean{

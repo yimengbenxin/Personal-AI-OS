@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -207,13 +208,9 @@ if (process.env.PAIOS_MEDIA_CHILD_URL) {
         const reading=c.repository.transaction('media-test.read-during-stop',tx=>tx.readCurrentBinding({realtimeSessionRef:session}))
           .then(value=>({value,error:undefined}),error=>({value:undefined,error}));
         try{
-          const deadline=Date.now()+5000;let blocked=false;
-          while(Date.now()<deadline){
-            const waiting=await admin.query("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND datname=$2 AND wait_event_type='Lock' AND query LIKE 'SELECT s.session_ref_id%') AS blocked",
-              [schemaFixture?'media-fixture-'+name:'personal-ai-os-platform-data',schemaFixture?'postgres':name]);
-            if(waiting.rows[0].blocked){blocked=true;break;}
-            await new Promise(resolve=>setTimeout(resolve,5));
-          }
+          let blocked=false;
+          await waitForCondition(async()=>{const waiting=await admin.query("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND datname=$2 AND wait_event_type='Lock' AND query LIKE 'SELECT s.session_ref_id%') AS blocked",
+              [schemaFixture?'media-fixture-'+name:'personal-ai-os-platform-data',schemaFixture?'postgres':name]);return blocked=waiting.rows[0].blocked;});
           assert.ok(blocked,'current binding read waits on the session lock held by Stop');
         }finally{commit.resolve();await stopping;}
         const raced=await reading;assert.ifError(raced.error);

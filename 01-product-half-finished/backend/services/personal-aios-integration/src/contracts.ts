@@ -1,5 +1,5 @@
-import {ContractError,check,canonical,sha256,digest} from '../../../../../capability/contracts/json.ts';
-export {ContractError,check,canonical,sha256,digest} from '../../../../../capability/contracts/json.ts';
+import {ContractError,check,canonical,sha256,digest} from '../../../../../capability/sdk/ts/receipt.ts';
+export {ContractError,check,canonical,sha256,digest} from '../../../../../capability/sdk/ts/receipt.ts';
 import type { TerminalCapability } from './source-authority.ts';
 import {validateVoiceprintSpeakers,voiceEvidence,principalAttribution} from './owner-authority.ts';
 export {voiceEvidence,directedVoice,runScope,guestKey,principalAttribution,isBuildTask,ownerActionGrant} from './owner-authority.ts';
@@ -76,7 +76,7 @@ export function validateAttachments(value: unknown): asserts value is FileAttach
 export interface RawEvent {
   schema_version: typeof EVENT_SCHEMA;
   event_id: string; device_id: string; device_type: DeviceType; captured_at: string;
-  source: {channel: string; app_id?: string; relay_device_id?: string; capture_timing?: CaptureTiming; location?: CaptureLocation};
+  source: {channel: string; app_id?: string; relay_device_id?: string; microphone_id?:string; capture_timing?: CaptureTiming; location?: CaptureLocation};
   media_type: MediaType; mime: string;
   representation: 'uploaded_original' | 'received_encoded_track' | 'received_decoded_sample' | 'encoded_video_segment';
   payload: Uint8Array; time_range?: TimeRange; attachments?: FileAttachment[];
@@ -133,7 +133,7 @@ export interface ProcessedEvent extends Omit<ArchivedEvent, 'attachments'> {
   coverage: MediaSegment['coverage']; content: {attachments?: FileAttachment[]; text?: string; app_event?: Json; transcript?: Json;
     audio_observations?: Json; visual_observations?: Json;
     /** A wake turn's request framing on the request revision of an ambient captured-speech D (see AmbientLane). */
-    wake_request?: Json; owner_override?: {authority:'owner_override';source_processed_event_id:string}};
+    wake_request?: Json};
   speakers: Json[]; intent_class: 'explicit_request' | 'observation' | 'unknown';
   reply_hint: 'respond' | 'policy';
   processing: {path_id: string; models: Json[]; policy_version: string; archive_revision: string; completed_at: string; reused_audio?:AudioReuseEvidence};
@@ -144,6 +144,10 @@ export interface AgentResult {
   consumed_revision: number; result_revision: number;
   reply_id: string | null; reply_epoch: number; reply_phase: 'sealed' | 'interrupted' | 'failed';
   reply_mode: 'none' | 'text' | 'voice' | 'text_and_voice'; reply_text: string;
+  /** Explicit speech declared by OPEN. Empty means no call speech; never derived from reply_text. */
+  say: string;
+  /** The text says of a run that declared several, in order; reply_text joins them. Each is one message to the owner. */
+  says?: string[];
   output_plan: Json[]; l3_updates: Json[]; actions: Json[]; l2_updates: Json[]; evidence_refs: string[]; warnings: string[];
   run_status: string; reply_status: 'none' | 'complete' | 'partial' | 'failed';
   delivery_status: 'unknown' | 'accepted' | 'rendered' | 'played' | 'partial';
@@ -154,6 +158,7 @@ export function bindRawSource(event: Omit<RawEvent, 'captured_at' | 'time_range'
   id(event.event_id); id(event.device_id); id(trusted.principal_id); id(trusted.consent_ref);
   utc(receivedAt);
   const timing = event.source.capture_timing;
+  if(event.source.microphone_id!==undefined)check(typeof event.source.microphone_id==='string'&&event.source.microphone_id.length>0&&event.source.microphone_id.length<=512,'INVALID_MICROPHONE_ID');
   if (timing !== undefined) check(timing && typeof timing === 'object' && typeof timing.basis_ref === 'string' && timing.basis_ref.length > 0 &&
     timing.basis_ref.length <= 200 && ['estimated','synthetic'].includes(timing.quality) &&
     Number.isFinite(timing.uncertainty_ms) && timing.uncertainty_ms >= 0, 'INVALID_CAPTURE_TIMING');

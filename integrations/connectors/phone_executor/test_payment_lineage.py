@@ -321,7 +321,7 @@ class Lineage(unittest.IsolatedAsyncioTestCase):
             yield
         jid = 'job-ffffffffffff'
         job = {**SCOPE, 'goal':'付款', 'title':'付款', 'app':'千问', 'tier':'fast', 'state':'waiting',
-            'since':0, 'started_at':'2026-10-16T07:00:00Z', 'phone_started_at':None,
+            'since':0, 'started_at':'2026-10-16T07:00:00Z', 'deadline_at':'2026-10-16T07:10:00Z', 'phone_started_at':None,
             'payment_intent':OWNER['intent_id'], 'step':0, 'max_steps':10, 'written':0}
         server._jobs[jid] = job
         server._spool(jid, {**job,'job_id':jid}, 'running')
@@ -349,10 +349,14 @@ class Lineage(unittest.IsolatedAsyncioTestCase):
                     await self.read()
                     await self.tap(1, 2)
             guard = SimpleNamespace(payment_intent=OWNER['intent_id'], inner=SimpleNamespace(tap=AsyncMock()))
+            def fail_binding(job_id, record, state):
+                if record.get('payment_binding'):
+                    raise OSError('binding write failed')
+                original(job_id, record, state)
             with patch.object(payment_checkpoint, 'PaymentCheckpoint', Checkpoint), \
                  patch.object(payment_checkpoint.PaymentHTTPClient, 'from_env', return_value=object()), \
                  patch.object(server, '_payment_screen', AsyncMock(return_value=CARD)), \
-                 patch.object(server, '_spool', side_effect=OSError('binding write failed')):
+                 patch.object(server, '_spool', side_effect=fail_binding):
                 with self.assertRaises(OSError):
                     await server._checkpoint_payment(guard, {}, '千问')
             guard.inner.tap.assert_not_awaited()

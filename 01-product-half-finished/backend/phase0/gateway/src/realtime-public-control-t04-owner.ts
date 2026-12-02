@@ -23,7 +23,7 @@ import type {
   RealtimeAcceptedUserActivityOwnerEvent,
   RealtimeAcceptedUserActivityOwnerSource,
 } from "./realtime-accepted-user-activity-production.ts";
-import type { AcceptedActivityRecord } from "../../../services/platform-data/src/accepted-activity-stream.ts";
+import type { AcceptedActivityRecord } from "../../../services/platform-data/src/realtime-public-control-t04-entry.ts";
 
 /** The only user action emitted by the post-connect bootstrap owner. */
 export const T04_ACCEPTED_USER_ACTION = "button_submit" as const;

@@ -5,11 +5,11 @@ import {pathToFileURL} from 'node:url';
 import {tmpdir} from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {PosixStorage} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
-import {RawArchive} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/archive.ts';
-import {requireRawAvailable,streamManifestRevision} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/stream-archive.ts';
+import {PosixStorage} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/memory/storage-entry.ts';
+import {RawArchive} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/memory/archive-entry.ts';
+import {requireRawAvailable,streamManifestRevision} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/memory/stream-entry.ts';
 import {check,digest} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
-import type {ColdConfig} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/cold-storage.ts';
+import type {ColdConfig} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/memory/cold-entry.ts';
 import {prepareSessionIndex,transferSession,verifySession,type SessionStorage} from './staging_snapshot_sessions.ts';
 
 const namespaces=['manifests','stream-revisions','quarantine-manifests'];

@@ -12,7 +12,7 @@ test('formal payment snapshots survive one SDK failure and a same-peer reconnect
     if(fail&&frame.operation==='payment_cards'){fail=false;failed.resolve();throw Error('fixture SDK publish');}
     packets.push(frame);
   };
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal'}]]),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2}}]]),
     on:(event:string,fn:(...args:any[])=>void)=>listeners.set(event,fn),off:(event:string)=>listeners.delete(event),
     localParticipant:{publishData:publish,sendText:publish}};
   const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>phone,paymentDetach:async()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchReminders:async()=>()=>{},

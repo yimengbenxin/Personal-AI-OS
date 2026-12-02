@@ -77,12 +77,19 @@ test('runtime metadata watch is bounded and detaches on close',async t=>{
   assert.deepEqual(Object.keys(views[0]!).sort(),['desired','environment_id','groups']);await f.runtime.close();
   f.authority.draft(f.source,{expected_revision:1,providers:[],roles:[],change_summary:'unchanged'});assert.equal(views.length,1);
 });
-test('active owner chat tools expose redacted pages and frozen signed UI draft, never keys or an applied mutation',async t=>{
+test('owner model changes apply once while provider changes still require a signed decision',async t=>{
   const f=await fixture(t);await f.admit();const context={run_id:'run',session_id:'session',tool_call_id:'settings'};
   const read=await f.runtime.tool('paios_model_settings_read',{context,args:{}}) as Record<string,unknown>;
   assert.equal(read.settings_entry,'模型与密钥');assert.ok(!JSON.stringify(read).includes('fixture-fake-key'));
-  const draft=await f.runtime.tool('paios_model_settings_draft',{context,args:{expected_revision:1,providers:[],roles:[{...f.roles[0]!,model_id:'draft-model'}],change_summary:'change'}}) as {status:string;draft:{draft_id:string}};
-  assert.equal(draft.status,'awaiting_owner_signature');assert.ok(draft.draft.draft_id);assert.equal(f.authority.read().desired,1);
+  const args={expected_revision:1,providers:[],roles:[{...f.roles[0]!,model_id:'draft-model'}],change_summary:'change'};
+  const saved=await f.runtime.tool('paios_model_settings_draft',{context,args}) as {status:string;desired:number};
+  assert.deepEqual(saved,{status:'committed',desired:2});assert.equal(f.authority.read().roles[0]!.model_id,'draft-model');
+  assert.deepEqual(await f.runtime.tool('paios_model_settings_draft',{context,args}),saved);
+  await assert.rejects(f.runtime.tool('paios_model_settings_draft',{context,args:{...args,roles:[{...f.roles[0]!,model_id:'other'}]}}),
+    /MODEL_SETTINGS_REQUEST_CONFLICT/);assert.equal(f.authority.read().desired,2);
+  const protectedDraft=await f.runtime.tool('paios_model_settings_draft',{context:{...context,tool_call_id:'provider'},args:{
+    expected_revision:2,providers:[{id:'custom',display_name:'Custom',wire_protocol:'chat_completions',base_url:'https://other.test/v1',credential_ref:'custom'}],roles:[],change_summary:'provider'}}) as {status:string};
+  assert.equal(protectedDraft.status,'awaiting_owner_signature');assert.equal(f.authority.read().desired,2);
   assert.equal((await f.runtime.tool('paios_model_settings_read',{context:{...context,run_id:'unbound'},args:{}}) as {error_code:string}).error_code,'RUN_BINDING_PENDING');
 });
 
@@ -145,4 +152,24 @@ for(const outcome of ['effective','busy','failed'] as const)test(`concurrent sig
     await new Promise<void>(done=>setImmediate(done));
     assert.deepEqual(revisions,[2,3],'busy or failed activation does not auto-retry');
   }finally{ack.resolve();unwatch();await Promise.allSettled([first,second].filter((value):value is Promise<unknown>=>!!value));}
+});
+
+test('settings tool switches the realtime call model and its effective dialect',async t=>{
+  const f=await fixture(t);
+  const provider={id:'qwen',display_name:'Qwen',wire_protocol:'dashscope_realtime' as const,
+    base_url:'wss://dashscope.aliyuncs.com/api-ws/v1/realtime',credential_ref:'custom',region:'cn-beijing',models:[
+      {id:'first',purpose:'realtime_voice' as const,dialect:'nested-audio' as const,transcription_model:'asr'},
+      {id:'second',purpose:'realtime_voice' as const,dialect:'flat-smart-turn-internal-asr' as const}]};
+  const role={id:'call.qwen',profile:'owner',provider_ref:'qwen',model_id:'first',parameters:{voice:'Tina'},
+    ordered_fallbacks:[],activation_boundary:'brain_idle' as const};
+  const draft=f.authority.draft(f.source,{expected_revision:1,providers:[provider],roles:[role]});
+  f.authority.commitDraft(f.source,draft.draft_id,'voice-setup');await f.authority.activateIdle('brain',true);
+  await f.admit();
+  const saved=await f.runtime.tool('paios_model_settings_draft',{context:{run_id:'run',session_id:'session',tool_call_id:'voice-switch'},
+    args:{expected_revision:2,providers:[],roles:[{...role,model_id:'second'}],change_summary:'Switch call model'}}) as {status:string};
+  assert.equal(saved.status,'committed');
+  await f.authority.activateIdle('brain',true);
+  const route=f.authority.resolve('test','owner','call.qwen',f.authority.read().groups.brain.effective);
+  assert.equal(route.model_id,'second');assert.equal(route.dialect,'flat-smart-turn-internal-asr');
+  assert.equal(route.transcription_model,undefined);
 });

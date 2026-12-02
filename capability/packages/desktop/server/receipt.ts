@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {effect, receipt, to_mcp_result, unknown_fact, value, type Receipt, type ReceiptOptions} from '../../../sdk/ts/receipt.ts';
-import {withMedia} from '../../../sdk/ts/mcp-media.ts';
+import {withMedia} from '../../../sdk/ts/receipt.ts';
 
 const manifest = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'));
 export const desktopPolicies = manifest.extensions['ai.yimi.capability'].tools as Record<string, {
@@ -75,9 +75,8 @@ export function desktopReceipt(name: string, args: Record<string, unknown>, resu
     const targets = Array.isArray(selected) ? selected : [String(selected ?? body.path ?? 'owner Mac')];
     for (const target of targets) fields.effects!.push(effect(policy.effect, target, name, 'service_ack', 'The existing desktop relay returned the Mac operation result.'));
   }
-  const truncated = body.truncated === true;
-  return receipt(truncated ? 'partial' : 'succeeded', {...fields,
-    ...(truncated ? {status: {reason_code: 'RESULT_TRUNCATED'}} : {}), next: {retry: 'forbidden'}});
+  if (body.truncated === true) fields.unknowns!.push(unknown_fact('truncated', '结果已截断，仅返回了部分列表或内容'));
+  return receipt('succeeded', {...fields, next: {retry: 'forbidden'}});
 }
 
 export function desktopPackageResult(name: string, args: Record<string, unknown>, result: DesktopResult) {

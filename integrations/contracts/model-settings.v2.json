@@ -54,7 +54,8 @@
             "low",
             "medium",
             "high",
-            "xhigh"
+            "xhigh",
+            "max"
           ]
         },
         "extra_body": {
@@ -74,7 +75,9 @@
                 "temperature",
                 "max_tokens",
                 "reasoning_effort",
-                "thinking"
+                "thinking",
+                "dialect",
+                "transcription_model"
               ]
             }
           }
@@ -86,9 +89,7 @@
         },
         "voice": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+          "minLength": 1
         }
       }
     },
@@ -112,6 +113,63 @@
         },
         "parameters": {
           "$ref": "#/$defs/ms_parameters"
+        }
+      }
+    },
+    "ms_provider_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "purpose"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "purpose": {
+          "enum": [
+            "text",
+            "realtime_voice",
+            "vision"
+          ]
+        },
+        "reasoning_efforts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ms_parameters/properties/reasoning_effort"
+          }
+        },
+        "thinking_toggle": {
+          "type": "boolean"
+        },
+        "voices": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+          }
+        },
+        "dialect": {
+          "enum": [
+            "nested-audio",
+            "flat-smart-turn",
+            "flat-smart-turn-internal-asr",
+            "flat-semantic-vad"
+          ]
+        },
+        "transcription_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
         }
       }
     },
@@ -145,7 +203,8 @@
             "vidu_component",
             "openai_live",
             "dashscope_realtime",
-            "dashscope_tts"
+            "dashscope_tts",
+            "breeze_tts"
           ]
         },
         "base_url": {
@@ -186,8 +245,49 @@
           "type": "string",
           "format": "uri",
           "maxLength": 2048
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ms_provider_model"
+          }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {"wire_protocol": {"const": "dashscope_realtime"}}
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "if": {"type": "object", "properties": {"purpose": {"const": "realtime_voice"}}},
+                  "then": {
+                    "type": "object",
+                    "properties": {"dialect": {}},
+                    "required": ["dialect"],
+                    "if": {"type": "object", "properties": {"dialect": {"const": "flat-smart-turn-internal-asr"}}},
+                    "then": {"not": {"type": "object", "properties": {"transcription_model": {}}, "required": ["transcription_model"]}},
+                    "else": {"type": "object", "properties": {"transcription_model": {}}, "required": ["transcription_model"]}
+                  },
+                  "else": {"not": {"anyOf": [{"type": "object", "properties": {"dialect": {}}, "required": ["dialect"]}, {"type": "object", "properties": {"transcription_model": {}}, "required": ["transcription_model"]}]}}
+                }
+              }
+            }
+          },
+          "else": {
+            "type": "object",
+            "properties": {
+              "models": {"type": "array", "items": {"not": {"anyOf": [{"type": "object", "properties": {"dialect": {}}, "required": ["dialect"]}, {"type": "object", "properties": {"transcription_model": {}}, "required": ["transcription_model"]}]}}}
+            }
+          }
+        }
+      ]
     },
     "ms_role": {
       "type": "object",
@@ -395,7 +495,7 @@
         "source": {
           "enum": [
             "provider_models_api",
-            "provider_no_list"
+            "configured"
           ]
         },
         "fetched_at": {
@@ -408,17 +508,39 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "id"
+              "id",
+              "source"
             ],
             "properties": {
               "id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 200
+                "$ref": "#/$defs/ms_provider_model/properties/id"
               },
               "display_name": {
-                "type": "string",
-                "maxLength": 200
+                "$ref": "#/$defs/ms_provider_model/properties/display_name"
+              },
+              "purpose": {
+                "$ref": "#/$defs/ms_provider_model/properties/purpose"
+              },
+              "reasoning_efforts": {
+                "$ref": "#/$defs/ms_provider_model/properties/reasoning_efforts"
+              },
+              "thinking_toggle": {
+                "$ref": "#/$defs/ms_provider_model/properties/thinking_toggle"
+              },
+              "voices": {
+                "$ref": "#/$defs/ms_provider_model/properties/voices"
+              },
+              "dialect": {
+                "$ref": "#/$defs/ms_provider_model/properties/dialect"
+              },
+              "transcription_model": {
+                "$ref": "#/$defs/ms_provider_model/properties/transcription_model"
+              },
+              "source": {
+                "enum": [
+                  "provider_models_api",
+                  "configured"
+                ]
               }
             }
           }
@@ -788,9 +910,7 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "draft_id",
-              "profile",
-              "role"
+              "draft_id"
             ],
             "properties": {
               "draft_id": {
@@ -1033,7 +1153,8 @@
                 "required": [
                   "credential_ref",
                   "key",
-                  "expected_revision"
+                  "expected_revision",
+                  "probe"
                 ],
                 "properties": {
                   "credential_ref": {
@@ -1047,6 +1168,34 @@
                   "expected_revision": {
                     "type": "integer",
                     "minimum": 0
+                  },
+                  "provider": {
+                    "$ref": "#/$defs/ms_provider"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/ms_role"
+                  },
+                  "probe": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "provider_ref",
+                      "model_id",
+                      "parameters"
+                    ],
+                    "properties": {
+                      "provider_ref": {
+                        "$ref": "#/$defs/ms_id"
+                      },
+                      "model_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "parameters": {
+                        "$ref": "#/$defs/ms_parameters"
+                      }
+                    }
                   }
                 }
               }
@@ -1577,7 +1726,12 @@
         "request": {
           "credential_ref": "cred:1",
           "key": "fixture-only-not-a-real-key",
-          "expected_revision": 0
+          "expected_revision": 0,
+          "probe": {
+            "provider_ref": "fixture",
+            "model_id": "fixture-model",
+            "parameters": {}
+          }
         }
       }
     ],
@@ -1646,7 +1800,8 @@
           "source": "provider_models_api",
           "models": [
             {
-              "id": "provider-model"
+              "id": "provider-model",
+              "source": "provider_models_api"
             }
           ],
           "message": null
@@ -1668,7 +1823,7 @@
           "fetched_at": "2026-10-24T12:00:00.000Z",
           "safe_error": null,
           "status": "unavailable",
-          "source": "provider_no_list",
+          "source": "configured",
           "models": [],
           "message": "服务商未提供模型列表，可填写模型 ID"
         },

@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 // Continuous source handle / detector lifecycle through the real Runtime -> MEDIA -> continuous C -> D -> Admission path.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -78,8 +79,6 @@ async function fixture(t:test.TestContext,options:{budget?:Partial<ContinuousBud
   return {directory,storage,archive,runtime,service,gate,device,append,errors,detectors,handles,analyses:()=>analyses,creates:()=>creates,
     other:()=>runtime.authenticate('other-token')};
 }
-const within=<T>(work:Promise<T>)=>Promise.race([work,new Promise<never>((_resolve,reject)=>setTimeout(()=>reject(new Error('did not settle')),30000).unref())]);
-async function until(run:()=>boolean){for(let i=0;i<400;i++){if(run())return;await new Promise(r=>setTimeout(r,5));}assert.fail('did not settle');}
 const idle={streams:0,pending_control:0,pending_chunks:0,pending_candidates:0};
 
 test('17 rotated capture spans, each finished: processing stays available and handles/detectors are reclaimed',async t=>{
@@ -117,7 +116,7 @@ test('a finished span whose pinned C is still processing keeps its handle until 
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const f=await fixture(t,{worker:async(request,signal)=>{entered.resolve();await release.promise;return analysis(request,signal);}});
   t.after(()=>release.resolve());
-  const a=await f.append('busy');await within(entered.promise);
+  const a=await f.append('busy');await entered.promise;
   assert.deepEqual(await f.runtime.finishContinuousMedia(a.event,chunk('busy')),{status:'input_exhausted'});
   assert.equal(f.runtime.continuousMedia().snapshot().streams,0);assert.equal(f.handles(),1); // held by the pending C job, not evicted
   release.resolve();await f.runtime.continuousMedia().drain();
@@ -129,7 +128,7 @@ test('retry of a pinned C after its span finished: bare retry cannot use a relea
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let fault=false;
   const f=await fixture(t,{contextFault:()=>fault,worker:async(request,signal)=>{entered.resolve();await release.promise;return analysis(request,signal);}});
   t.after(()=>release.resolve());
-  const a=await f.append('retry');await within(entered.promise);fault=true;
+  const a=await f.append('retry');await entered.promise;fault=true;
   await f.runtime.finishContinuousMedia(a.event,chunk('retry'));release.resolve();await f.runtime.continuousMedia().drain();
   assert.match(String(f.errors.at(-1)),/CONTROLLED_CONTEXT_UNAVAILABLE/);assert.equal(f.creates(),0);assert.equal(f.handles(),0);fault=false;
   const ref=`l5-continuous:${(await f.storage.list('media-continuous-candidates'))[0]}`;

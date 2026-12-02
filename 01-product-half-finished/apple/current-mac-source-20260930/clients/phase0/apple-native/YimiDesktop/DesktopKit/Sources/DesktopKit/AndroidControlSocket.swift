@@ -35,27 +35,46 @@ public final class AndroidControlSocket: @unchecked Sendable {
             Task {
                 let file = FileHandle(fileDescriptor: peer, closeOnDealloc: true)
                 do {
-                    guard ["status", "start"].contains(action) else { throw POSIXError(.EINVAL) }
+                    guard ["status", "start", "acquire", "stop"].contains(action) else { throw POSIXError(.EINVAL) }
                     let response: Data
                     do { response = try await handle(action) }
                     catch { response = try JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]) }
-                    try file.write(contentsOf: response + Data([10]))
+                    if action == "acquire" {
+                        Self.configure(peer, timeout: 0)
+                        var released = false
+                        do {
+                            try file.write(contentsOf: response + Data([10]))
+                            var byte: UInt8 = 1
+                            released = recv(peer, &byte, 1, 0) == 1 && byte == 0
+                        } catch { NSLog("Android control: %@", error.localizedDescription) }
+                        _ = try await handle(released ? "stop" : "lost")
+                        try? file.write(contentsOf: Data([10]))
+                    } else {
+                        try file.write(contentsOf: response + Data([10]))
+                    }
                 } catch { NSLog("Android control: %@", error.localizedDescription) }
             }
         }
         source.resume()
     }
     deinit { source.cancel(); unlink(path); close(lease) }
-    public static func request(_ action: String, directory: URL) throws -> Data {
+    public static func request(_ action: String, directory: URL, acquired: ((Data) throws -> Bool)? = nil) throws -> Data {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        configure(descriptor)
+        configure(descriptor, timeout: ["stop", "acquire"].contains(action) ? 120 : 5)
         var address = try address(directory.appendingPathComponent("control.sock").path)
         let connected = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         guard connected == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno)!) }
         try file.write(contentsOf: Data((action + "\n").utf8))
+        if let acquired {
+            var response = Data(), byte: UInt8 = 0
+            while recv(descriptor, &byte, 1, 0) == 1 && byte != 10 { response.append(byte) }
+            try file.write(contentsOf: Data([try acquired(response) ? 0 : 1]))
+            _ = try file.readToEnd()
+            return response
+        }
         shutdown(descriptor, SHUT_WR)
         return try file.readToEnd() ?? Data()
     }
@@ -67,10 +86,10 @@ public final class AndroidControlSocket: @unchecked Sendable {
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
         return address
     }
-    private static func configure(_ descriptor: Int32) {
-        var timeout = timeval(tv_sec: 5, tv_usec: 0), yes: Int32 = 1
-        setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    private static func configure(_ descriptor: Int32, timeout: Int = 5) {
+        var duration = timeval(tv_sec: timeout, tv_usec: 0), yes: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &duration, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &duration, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
     }
 }

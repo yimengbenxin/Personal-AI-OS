@@ -1,6 +1,6 @@
 import {check} from './contracts.ts';
-import type {L3Service} from './memory/l3.ts';
-import type {PosixStorage} from './storage.ts';
+import type {L3Service} from './memory/l3-entry.ts';
+import type {PosixStorage} from './memory/storage-entry.ts';
 import type {VoiceprintRegistry} from './voiceprint/registry.ts';
 
 type Event=Record<string,unknown>;

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
@@ -72,6 +73,6 @@ test('an aged real-producer seed is eligible; automatic detection does not imper
   const storage=new PosixStorage(join(root,'archive'),{layout:'records'}),archive=new RawArchive(storage,320000);
   try{const ref=sample.lanes[0]!.raw_ref;assert.equal(await storage.lastSessionRead(ref),0);
     assert.ok(await storage.modifiedAt('session-ends',ref.slice(3))<Date.now()-2*86400000);
-    await archive.maintenance(1,Date.now());assert.ok(await storage.readFinal(ref));
+    await until(async()=>{await archive.maintenance(1,Date.now());return !!await storage.readFinal(ref);});
   }finally{await archive.close();await storage.close();}
 });

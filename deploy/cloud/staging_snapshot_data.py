@@ -109,7 +109,9 @@ def copy_auxiliary(source, destination, omit_raw=False):
            'owner-deletions', 'cold.sqlite', 'cold.sqlite-wal', 'cold.sqlite-shm', 'visual-memory',
            'session-finals', 'session-ends', 'session-records.sqlite', 'session-records.sqlite-wal', 'session-records.sqlite-shm'}
     for path in Path(source).iterdir():
-        if path.name in raw or path.name in OMIT or staging_private_path(path.name) or path.name.startswith(('.pending-', '.cold-read-')):
+        # This report is regenerated from the target filesystem, not portable owner data.
+        if (path.name == 'storage-budget.json' or path.name in raw or path.name in OMIT
+                or staging_private_path(path.name) or path.name.startswith(('.pending-', '.cold-read-'))):
             continue
         if omit_raw and (path.name in RAW_CONSUMER_STORES or path.name.startswith(RAW_CONSUMER_PREFIXES)):
             continue
@@ -154,6 +156,7 @@ if __name__ == '__main__':
         copy_tree('/source/home', '/work/data/hermes-home', hermes=True)
         copy_tree('/source/owner', '/work/data/owner-data')
         copy_tree('/source/errands', '/work/data/owner-data/state/errands')
+        copy_tree('/source/profile', '/work/data/core-profile')
     elif sys.argv[1] == 'auxiliary':
         copy_auxiliary('/source/central-storage', '/work/data/owner-data/central-storage', '--omit-raw' in sys.argv[2:])
     elif sys.argv[1] == 'hermes-config':
@@ -163,7 +166,10 @@ if __name__ == '__main__':
     elif sys.argv[1] == 'verify':
         verify(Path('/work/data'), json.loads(Path('/work/files.json').read_text()))
     elif sys.argv[1] == 'install':
-        for name, target in [('hermes-home', '/restore/home'), ('owner-data', '/restore/owner')]:
+        targets = [('hermes-home', '/restore/home'), ('owner-data', '/restore/owner')]
+        if '--core-profile' in sys.argv[2:]:
+            targets.append(('core-profile', '/restore/profile'))
+        for name, target in targets:
             shutil.copytree('/work/data/' + name, target, dirs_exist_ok=True)
             for path in [Path(target), *Path(target).rglob('*')]:
                 os.chown(path, 10000, 10000)

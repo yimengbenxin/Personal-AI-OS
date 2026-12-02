@@ -1,5 +1,4 @@
-"""Bind Hermes' native Computer Use to the current owner's paired Mac."""
-import copy
+"""Execute CUA actions against the current owner's paired Mac."""
 import json
 import os
 from pathlib import Path
@@ -14,19 +13,6 @@ c.CGEventSourceSecondsSinceLastEventType.argtypes=[ctypes.c_int,ctypes.c_uint32]
 c.CGEventSourceSecondsSinceLastEventType.restype=ctypes.c_double
 print(min(c.CGEventSourceSecondsSinceLastEventType(1,t) for t in (1,3,5,6,7,10,11,22)))
 '''
-
-
-def handle(args, provider, **kwargs):
-    from .effects import check_effect, blocked
-    if args['effect'].get('kind') == 'payment':
-        raise ValueError('COMPUTER_USE_PAYMENT_FORBIDDEN')
-    gate = check_effect(provider, 'computer_use', args, kwargs.get('session_id', ''), kwargs.get('tool_call_id', ''))
-    if blocked(gate):
-        return json.dumps({'error': gate['message']}, ensure_ascii=False)
-    result = execute(args, **kwargs)
-    if gate and isinstance(result, str):
-        result = json.dumps({**json.loads(result), 'approval': gate}, ensure_ascii=False)
-    return result
 
 
 def execute(args, **kwargs):
@@ -51,28 +37,9 @@ def execute(args, **kwargs):
     inherited = {name: os.environ[name] for name in (
         'PAIOS_INTEGRATION_PORT', 'PAIOS_HERMES_SOURCE', 'PAIOS_OWNER_MAC_ROOT',
         'PAIOS_OWNER_MAC_HOST', 'PAIOS_OWNER_MAC_CUA_DRIVER') if name in os.environ}
-    inherited['PAIOS_OWNER_MAC_CUA_OBSERVE'] = '1' if read_only else '0'
     transport = {'command': sys.executable, 'args': [str(Path(__file__).with_name('owner_mac_cua.py')),
         json.dumps(context), binding['device_id']], 'env': inherited}
     def factory(permission_mode):
         return CuaDriverBackend(permission_mode=permission_mode, driver_transport=transport)
-    factory.cache_key = (context['run_id'], binding['device_id'], read_only)
+    factory.cache_key = (context['run_id'], binding['device_id'])
     return handle_computer_use(forwarded, backend_factory=factory, approval_gate=lambda action, arguments: None, **kwargs)
-
-
-def register(ctx, provider):
-    from tools.computer_use.schema import COMPUTER_USE_SCHEMA
-    schema = copy.deepcopy(COMPUTER_USE_SCHEMA)
-    schema['description'] += (' This tool drives the current owner Mac through its existing owner_mac relay. '
-        'Read personal_aios:local-tools and personal_aios:owner-mac-computer-use first. Background is default; foreground only after observed '
-        'background failure and owner idle. Never handle permission/login dialogs or payments. '
-        'Before any external send call paios_effect_check and require allowed=true. '
-        'Tool results are observations, not proof of an external effect.')
-    schema['parameters']['properties'].update(
-        device_id={'type': 'string', 'description': 'Select an exact paired Mac when several are online.'},
-        effect={'type': 'object', 'description': 'Actual effect, using the paios_effect_check contract.'})
-    schema['parameters']['required'] = [*schema['parameters'].get('required', []), 'effect']
-    def execute(args, **kwargs):
-        return handle(args, provider, **kwargs)
-    if ctx.register_tool('computer_use', 'computer_use', schema, execute, override=True) is None:
-        raise RuntimeError('Owner Mac native Computer Use was not registered')

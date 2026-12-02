@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -5,8 +6,10 @@ import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {registerHooks} from 'node:module';
-import {RawArchive} from '../src/archive.ts';
+import {DatabaseSync} from 'node:sqlite';
+import {RawArchive,FOLD_UNREAD_MS} from '../src/archive.ts';
 import {PosixStorage} from '../src/storage.ts';
+import {CareAuthority} from '../src/care/authority.ts';
 import {canonical,digest,sha256,type RawEvent,type TrustedContext} from '../src/contracts.ts';
 import {streamManifestRevision,type TrackChunk} from '../src/stream-archive.ts';
 import {createPersonalAIOSAssembly} from '../src/assembly.ts';
@@ -55,6 +58,28 @@ async function listen(assembly:ReturnType<typeof createPersonalAIOSAssembly>){
   assert.equal((await fetch(`http://127.0.0.1:${address.port}/health`)).status,200);
 }
 
+test('legacy armed and interrupted fall alerts never send after migration, restart or rollback',{skip:!exported},async t=>{
+  const root=await rootFor(t),directory=join(root,'care'),clock=Date.parse(at),messages:string[]=[];
+  const legacy=await import(pathToFileURL(resolve(exported!,'01-product-half-finished/backend/services/personal-aios-integration/src/care/authority.ts')).href);
+  const initial=legacy.CareAuthority.open(directory,()=>clock);initial.close();
+  const db=new DatabaseSync(join(directory,'care.sqlite'));
+  for(const state of ['armed','firing','fired'] as const){
+    db.prepare('INSERT INTO events(care_id,principal_id,device_id,at_ms) VALUES(?,?,?,?)').run(state,'owner','phone',clock-120000);
+    db.prepare('INSERT INTO escalations(care_id,principal_id,device_id,at_ms,due_ms,state,outcome) VALUES(?,?,?,?,?,?,?)')
+      .run(state,'owner','phone',clock-120000,clock-60000,state,state==='fired'?'previously sent':null);
+  }
+  db.close();t.mock.timers.enable({apis:['setTimeout']});
+  const ports={contacts:undefined,memory:async()=>['紧急联系人：家人 138-0000-0000'],locate:async()=>({current:undefined,last_known:undefined}),
+    reach:async()=>{},sms:async(message:{id:string})=>{messages.push(message.id);},admit:async()=>{},observe:async()=>{},health:()=>undefined};
+  for(const [stage,Current] of [['migration',CareAuthority],['restart',CareAuthority],['rollback',legacy.CareAuthority]] as const){
+    const care=Current.open(directory,()=>clock);care.attach(ports);t.mock.timers.tick(120000);
+    for(let n=0;n<20;n++)await new Promise(resolve=>setImmediate(resolve));care.close();
+    assert.deepEqual(messages,[],stage);
+  }
+  const read=new DatabaseSync(join(directory,'care.sqlite'),{readOnly:true});
+  try{assert.equal(read.prepare("SELECT outcome FROM escalations WHERE care_id='fired'").get()!.outcome,'previously sent');}finally{read.close();}
+});
+
 test('legacy starts; partial cleanup exposes its reader defect; intact folds reject cleanly and roll-forward restores all reads',{skip:!exported},async t=>{
   const old=await oldCode(),root=await rootFor(t),dav=await webdav(t,root),hot=join(root,'hot'),storage=new PosixStorage(hot,{cold:dav.config}),writer=make(storage);
   const sources=[];
@@ -89,7 +114,7 @@ test('legacy starts; partial cleanup exposes its reader defect; intact folds rej
   for(const [path,bytes] of before)if(!/^cold\.sqlite(?:-wal|-shm)?$/u.test(path))assert.ok(after.get(path)?.equals(bytes),`legacy reader changed branch data: ${path}`);
   const disk=new PosixStorage(hot,{cold:dav.config}),forward=make(disk);
   try{
-    await forward.recover();assert.deepEqual(await disk.pendingFinals(),[]);
+    await forward.recover();await waitForCondition(async()=>{await forward.maintenance(2,Date.now()+FOLD_UNREAD_MS+1000);return (await disk.pendingFinals()).length===0&&(await disk.list('session-finals')).length===4;});
     assert.equal((await forward.readCallTracks('call-round3','owner')).length,4);
     for(const source of sources)for(const receipt of source.receipts){const record=await forward.readExactChunk(receipt.event,chunk(receipt.chunk.seq),3200);
       assert.deepEqual(Buffer.from(record.bytes),Buffer.from(raw(source.mode,receipt.chunk.seq).payload));}
@@ -123,7 +148,7 @@ test('legacy retention cannot protect a folded-only dependency shared by another
       if(folding)await assert.rejects(forward.readExactChunk(receipts[0]!.event,chunk(0),3200),{code:'ENOENT'});
       else{
         for(const receipt of receipts)assert.deepEqual(Buffer.from((await forward.readExactChunk(receipt.event,chunk(receipt.chunk.seq),3200)).bytes),Buffer.from(raw('shared',receipt.chunk.seq).payload));
-        await forward.recover();assert.equal((await disk.list('session-finals')).length,1);
+        await forward.recover();await waitForCondition(async()=>{await forward.maintenance(2,Date.now()+FOLD_UNREAD_MS+1000);return (await disk.list('session-finals')).length===1;});
         assert.deepEqual((await forward.readCallBindings('gated-call','owner')).map(r=>r.finalized),[true]);
       }
     }finally{await forward.close();await disk.close();}
@@ -133,14 +158,14 @@ test('legacy retention cannot protect a folded-only dependency shared by another
 
 test('legacy recovers the G3 final-turn admission without rewrite or duplicate submission; image rollback then restore is readable',{skip:!exported},async t=>{
   const old=await oldCode(),root=await rootFor(t),storage=new PosixStorage(root),writer=make(storage);
-  let creates=0;const native=sourceClient({async create(body){creates++;return {run_id:'round3-run',session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};},async status(){return {run_id:'round3-run',session_id:'conversation',conversation_session_id:'conversation',status:'completed'};},async cancel(){throw Error('UNEXPECTED_CANCEL');}});
+  let creates=0,nativeSession='';const native=sourceClient({async create(body){creates++;nativeSession=body.session_id;return {run_id:'round3-run',session_id:nativeSession,conversation_session_id:nativeSession,status:'running'};},async status(){return {run_id:'round3-run',session_id:nativeSession,conversation_session_id:nativeSession,status:'completed'};},async cancel(){throw Error('UNEXPECTED_CANCEL');}});
   const service=createPersonalAIOSAssembly({...options,storage,archive:writer,native});
   t.after(async()=>{await service.close();await storage.close();});
   const source=await service.runtime.authenticate('legacy-proof-token');
   const event:RawEvent={...raw('voice-turn:'+digest(['conversation','call-round3',1]),0),media_type:'app_event',mime:'application/json',representation:'uploaded_original',
-    payload:Buffer.from(JSON.stringify({kind:'voice_turn',call_id:'call-round3',turn:1,user:'最后一句',assistant:''}))};
+    payload:Buffer.from(JSON.stringify({kind:'voice_turn',call_id:'call-round3',turn:1,speaker:'owner',route:'handoff',user:'最后一句',assistant:''}))};
   const accepted=await service.runtime.submitCallTurn(event,source,'conversation');
-  for(let n=0;!(await storage.list('run-terminals')).length&&n<1000;n++)await new Promise(done=>setTimeout(done,5));
+  await waitForCondition(async()=>Boolean((await storage.list('run-terminals')).length));
   assert.equal((await storage.list('run-terminals')).length,1);await service.close();await storage.close();assert.equal(creates,1);
   const before=await inventory(root),legacy=new old.storage.PosixStorage(root),oldService=old.assembly.createPersonalAIOSAssembly({...options,storage:legacy,native:old.fixture.sourceClient(noNative)});
   try{await listen(oldService);
@@ -181,7 +206,7 @@ test('legacy drains admitted ingress of a gated ended source; roll-forward folds
     const record=await reader.readRecord(ref,'owner',streamManifestRevision(head));assert.deepEqual(Buffer.from(record.chunks[3].bytes),Buffer.from(payload));
   }finally{await reader.close();await legacy.close();}
   const disk=new PosixStorage(root),forward=make(disk);
-  try{await forward.recover();await forward.maintenance(2,Date.parse(at)+1000);const final=await disk.readFinal(ref);assert.ok(final);assert.equal(final.bytes,12800);
+  try{await forward.recover();const final=await waitForCondition(async()=>{await forward.maintenance(2,Date.now()+FOLD_UNREAD_MS+1000);return disk.readFinal(ref);},Boolean);assert.equal(final.bytes,12800);
     await forward.finalizeSession(ref);assert.deepEqual(await disk.pendingFinals(),[]);assert.equal((await disk.list('session-finals')).length,1);
     assert.deepEqual(Buffer.from(await disk.read('objects',final.object_hash)),Buffer.concat([0,1,2,3].map(n=>Buffer.from(raw('pending-ended',n).payload))));
   }finally{await forward.close();await disk.close();}

@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
@@ -33,6 +34,7 @@ test('photo tool waits for requested upload and archived bytes; privacy pause pr
   const root=await mkdtemp(join(tmpdir(),'paios-photo-')),storage=new PosixStorage(root),archive=new RawArchive(storage,8192);
   const run={run_id:'photo-run',session_id:'owner-session',conversation_session_id:'owner-session',status:'running'};
   const native=sourceClient({create:async()=>run,status:async()=>run,cancel:async()=>({...run,status:'cancelled'})});
+  const admitted=Promise.withResolvers<string>(),now=Date.now(),clock=t.mock.method(Date,'now',()=>now);
   let slow=false;const embeddingStarted=Promise.withResolvers<void>(),releaseEmbedding=Promise.withResolvers<void>();
   const visual=await VisualMemory.open(join(root,'visual'),{embedImage:async()=>{if(slow){embeddingStarted.resolve();await releaseEmbedding.promise;}return Array(1024).fill(1);},embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'当前照片',ocr:''})});
   const admission=new RunAdmission(storage,native,{max_pending_events:4,max_pending_bytes:65536,max_event_age_ms:10000,
@@ -40,18 +42,20 @@ test('photo tool waits for requested upload and archived bytes; privacy pause pr
   const runtime=new PersonalAIOSRuntime({storage,archive,native,admission,visual_memory:visual,output:new OutputAuthority(storage),skill:'fixture',max_read_bytes:8192,
     devices:[['mac','mac',MAC_CAPABILITIES],['glasses','glasses',GLASSES_CAPABILITIES]].map(([device_id,device_type,capabilities])=>({
       principal_id:'owner',device_id,device_type,capabilities,channel:'formal',consent_ref:'consent',route_version:'r1',output_modes:['text'],token_sha256:sha256(String(device_id))})) as never});
-  t.after(async()=>{await runtime.close();await visual.close();await rm(root,{recursive:true,force:true});});
-  const mac=await runtime.authenticate('mac'),glasses=await runtime.authenticate('glasses');let frame='',captures=0;
+  t.after(async()=>{releaseEmbedding.resolve();await runtime.close();await visual.close();await rm(root,{recursive:true,force:true});});
+  const mac=await runtime.authenticate('mac'),glasses=await runtime.authenticate('glasses');let frame='',captures=0,captured=Promise.withResolvers<void>();
   t.after(await runtime.watchCare(glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,
-    {session:'camera',deliver:async()=>{},captureOnce:async id=>{frame=id;captures++;}}));
+    {session:'camera',deliver:async()=>{},captureOnce:async id=>{frame=id;captures++;captured.resolve();}}));
   await runtime.wearState(glasses,true);
-  await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'request-photo',device_id:'mac',device_type:'mac',captured_at:new Date().toISOString(),
+  const submitted=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'request-photo',device_id:'mac',device_type:'mac',captured_at:new Date().toISOString(),
     source:{channel:'formal'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('拍张眼前照片')},mac,'owner-session',true);
-  for(let n=0;!admission.find('photo-run')&&n<200;n++)await new Promise(r=>setTimeout(r,5));
+  t.after(await runtime.subscribeResult(mac,'owner-session',submitted.processed_event.processed_event_id,async()=>{},error=>admitted.resolve(String(error)),{
+    on_admission:async({admission})=>{if(admission.state==='running'||['expired','failed','cancelled','reconcile_required'].includes(admission.state))admitted.resolve(admission.state);}}));
+  assert.equal(await admitted.promise,'running');clock.mock.restore();
   const tool=()=>runtime.tool('paios_senses',{context:{run_id:'photo-run',session_id:'owner-session',tool_call_id:'photo'},args:{sense:'glasses_photo'}});
   t.mock.timers.enable({apis:['setTimeout']});
   let settled=false;const result=tool().then(value=>{settled=true;return value;});
-  const deadline=Date.now()+2000;while(!frame&&Date.now()<deadline)await new Promise(r=>setImmediate(r));assert.ok(frame);
+  await Promise.race([captured.promise,result.then(()=>{throw new Error('photo request ended before capture');})]);
   const image=(await prepareVisualImage(await readFile(new URL('fixtures/continuous-coverage-rgba2x1.png',import.meta.url)))).thumbnail,upload=(id:string)=>runtime.ingestVisualFrame(glasses,{frame_id:id,captured_at:new Date().toISOString(),
     image,trigger:'user_request',worn:true,private_paused:false},'camera');
   await upload('unrelated');assert.equal(settled,false);
@@ -67,9 +71,9 @@ test('photo tool waits for requested upload and archived bytes; privacy pause pr
     args:{frame_id:observed.visual_frame_id,question:'眼前是什么？',full:true}}),'看到了当前照片');
   await runtime.setCameraPrivatePause(glasses,true);
   assert.deepEqual(await tool(),{status:'unavailable',error_code:'CAMERA_CAPTURE_PAUSED'});assert.equal(captures,1);
-  await runtime.setCameraPrivatePause(glasses,false);frame='';settled=false;
+  await runtime.setCameraPrivatePause(glasses,false);frame='';settled=false;captured=Promise.withResolvers<void>();
   const deleted=tool().then(value=>{settled=true;return value;}),failed=assert.rejects(deleted,/RAW_DELETED/);
-  for(let n=0;!frame&&n<200;n++)await new Promise(r=>setTimeout(r,5));assert.ok(frame);
+  await Promise.race([captured.promise,deleted.then(()=>{throw new Error('photo request ended before capture');})]);
   const original=archive.archive.bind(archive);
   t.mock.method(archive,'archive',async(...args:Parameters<typeof archive.archive>)=>{
     const archived=await original(...args);await archive.delete(archived.raw_ref,'owner');return archived;
@@ -135,7 +139,7 @@ for(const initial of ['inactive','offline','unseen'])test(`${initial} phone came
   const raw=(event_id:string,payload:Buffer,media_type:'text'|'app_event'='text')=>({schema_version:EVENT_SCHEMA,event_id,device_id:'mac',device_type:'mac' as const,
     captured_at:new Date().toISOString(),source:{channel:'formal'},media_type,mime:media_type==='text'?'text/plain;charset=utf-8':'application/json',representation:'uploaded_original' as const,payload});
   const request=await runtime.submit(raw('request-phone-photo',Buffer.from('用手机后摄看看')),mac,'owner-session',true);
-  for(let n=0;!admission.find(run.run_id)&&n<200;n++)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(()=>Boolean(admission.find(run.run_id)));
   const context={run_id:run.run_id,session_id:'owner-session',tool_call_id:'phone-photo'};
   if(initial==='offline'){
     assert.deepEqual(await runtime.tool('paios_senses',{context,args:{sense:'phone_camera'}}),{status:'unavailable',error_code:'PHONE_CAMERA_NOT_CONNECTED'});
@@ -156,7 +160,7 @@ for(const initial of ['inactive','offline','unseen'])test(`${initial} phone came
   t.mock.timers.reset();
   assert.match(runtime.toolSchemas().find(tool=>tool.name==='paios_senses')!.description,/within 60 seconds/);
   runs.get(run.run_id)!.status='completed';
-  for(let n=0;admission.find(run.run_id)&&n<200;n++)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(()=>!(admission.find(run.run_id)));
   assert.equal(admission.find(run.run_id),undefined,'the original run is retired before the camera result arrives');
   const forged={kind:'camera_result',principal_id:'owner',job_id:`camera:${frame}`,origin_processed_event_id:request.processed_event.processed_event_id};
   await assert.rejects(runtime.submit(raw('forged-completion',Buffer.from(JSON.stringify(forged)),'app_event'),mac,'owner-session',false),/ERRAND_REPLAY_CONFLICT/);
@@ -167,10 +171,10 @@ for(const initial of ['inactive','offline','unseen'])test(`${initial} phone came
   const app=completion.processed_event.content.app_event;assert.equal(app.kind,'camera_result');assert.equal(app.frame_id,frame);assert.ok(app.visual_frame_id);
   t.mock.method(native,'analyzeVision',async(bytes:Buffer)=>{assert.deepEqual(bytes,image);return 'phone content';});
   const completedRun='phone-completion-run';assert.notEqual(completedRun,run.run_id);
-  for(let n=0;!admission.find(completedRun)&&n<200;n++)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(()=>Boolean(admission.find(completedRun)));
   assert.equal(await runtime.tool('paios_visual_analyze',{context:{run_id:completedRun,session_id:'owner-session',tool_call_id:'view-phone'},args:{frame_id:app.visual_frame_id,question:'照片是什么',full:true}}),'phone content');
   await runtime.submit(raw('guest-photo',Buffer.from(JSON.stringify({kind:'voice_turn',speaker:'other',user:'拍照'})),'app_event'),mac,'guest-session',false);
-  for(let n=0;!admission.find('phone-guest-run')&&n<200;n++)await new Promise(r=>setTimeout(r,5));
+  await waitForCondition(()=>Boolean(admission.find('phone-guest-run')));
   await assert.rejects(runtime.tool('paios_senses',{context:{run_id:'phone-guest-run',session_id:'guest-session',tool_call_id:'guest-photo'},args:{sense:'phone_camera'}}),/RUN_SCOPE_TOOL_DENIED/);
   const front=await runtime.tool('paios_senses',{context:{run_id:completedRun,session_id:'owner-session',tool_call_id:'front-photo'},args:{sense:'phone_camera',camera:'front'}});
   assert.equal(camera,'front');assert.equal((front as {pending:boolean}).pending,true);

@@ -1,19 +1,28 @@
 import {check,canonical,ContractError} from './contracts.ts';
 import {isIP} from 'node:net';
-import {validateProviderParameters,validateProviderVoice} from './model-settings-parameters.ts';
+import {providerVoiceName,validateProviderParameters,validateProviderVoice} from './model-settings-parameters.ts';
+import type {DashScopeDialect} from './voice/qwen-resources.mjs';
+const {DASHSCOPE_DIALECTS}=await import(new URL('../../qwen-embedded/shared/realtime-model-catalog.mjs',import.meta.url).href);
 
-export type ModelProtocol='chat_completions'|'codex_responses'|'anthropic_messages'|'local_onnx'|'dashscope_embedding'|'vidu_component'|'openai_live'|'dashscope_realtime'|'dashscope_tts';
+export type ModelProtocol='chat_completions'|'codex_responses'|'anthropic_messages'|'local_onnx'|'dashscope_embedding'|'vidu_component'|'openai_live'|'dashscope_realtime'|'dashscope_tts'|'breeze_tts';
+export const modelTransportScheme=(protocol:ModelProtocol|undefined):'wss:'|'https:'=>
+  protocol==='dashscope_realtime'||protocol==='dashscope_tts'?'wss:':'https:';
 /** Native task identities, without provider or model defaults. Absent roles are disabled by the producer. */
 export const auxiliaryModelRoles=['vision','compression','skills_hub','approval','review','mcp','title_generation',
   'memory_query_rewrite','tts_audio_tags','triage_specifier','kanban_decomposer','profile_describer','goal_judge',
   'curator','monitor','background_review','moa_reference','moa_aggregator'] as const;
 export const executorModelRoles=['manager','executor','fast_agent','app_opener','structured_output'] as const;
-export const openAILiveVoices=['alloy','ash','ballad','beacon','bossa','cedar','cinder','coral','delta','echo','gleam',
-  'marin','meridian','quartz','ripple','sage','shida','shimmer','stone','tempo','verse','vesper','willow'] as const;
+export const modelSettingsPageLimit=8000;
+export const modelReasoningEfforts=['none','minimal','low','medium','high','xhigh','max'] as const;
+export interface ConfiguredModel {
+  id:string;display_name?:string;purpose:'text'|'realtime_voice'|'vision';
+  reasoning_efforts?:Array<typeof modelReasoningEfforts[number]>;thinking_toggle?:boolean;voices?:string[];
+  dialect?:DashScopeDialect;transcription_model?:string;
+}
 export interface ModelProvider {
   id:string;display_name:string;wire_protocol:ModelProtocol;base_url:string;credential_ref:string|null;
   region?:string;catalog_capability?:'models'|'unavailable';usage_capability?:'balance'|'subscription'|'unknown';
-  session_affinity?:string;egress_proxy?:string;
+  session_affinity?:string;egress_proxy?:string;models?:ConfiguredModel[];
 }
 export interface ModelParameters {
   thinking?:{enabled:boolean;budget?:number};max_output_tokens?:number;temperature?:number;
@@ -30,6 +39,9 @@ export interface ModelRole {
   activation_boundary:'brain_idle'|'build_idle'|'read_only'|'client_restart';
 }
 export interface ModelSnapshot {providers:ModelProvider[];roles:ModelRole[]}
+export function selectedCallRole(snapshot:ModelSnapshot):ModelRole|undefined {
+  return ['call.voice','call.qwen'].map(id=>snapshot.roles.find(role=>role.profile==='owner'&&role.id===id&&!role.disabled)).find(Boolean);
+}
 export function mergeModelSnapshot(current:ModelSnapshot,patch:Partial<ModelSnapshot>):ModelSnapshot {
   return {providers:[...new Map([...current.providers,...patch.providers??[]].map(value=>[value.id,value])).values()],
     roles:[...new Map([...current.roles,...patch.roles??[]].map(value=>[modelRoleKey(value),value])).values()]};
@@ -43,6 +55,7 @@ export interface SettingsDraftRequest extends Partial<ModelSnapshot> {
 export interface ModelResolution {
   environment_id:string;profile:string;role:string;revision:number;disabled:boolean;
   provider?:ModelProvider;model_id?:string;parameters:ModelParameters;credential_version?:number;
+  dialect?:DashScopeDialect;transcription_model?:string;
   credential_handle?:string;ordered_fallbacks:Array<ModelRoute&{provider:ModelProvider;credential_version?:number;credential_handle?:string}>;
 }
 export const modelRoleKey=(role:Pick<ModelRole,'profile'|'id'>)=>`${role.profile}/${role.id}`;
@@ -71,30 +84,49 @@ export function validateModelParameters(value:ModelParameters):void {
   check(value.voice===undefined||typeof value.voice==='string','MODEL_SETTINGS_VOICE_INVALID');
   if(value.thinking!==undefined)check(value.thinking!==null&&typeof value.thinking==='object'&&!Array.isArray(value.thinking)&&exact(value.thinking,['enabled','budget'])&&typeof value.thinking.enabled==='boolean'&&
     (value.thinking.budget===undefined||Number.isSafeInteger(value.thinking.budget)&&value.thinking.budget>0),'MODEL_SETTINGS_PARAMETERS_INVALID');
-  check(value.reasoning_effort===undefined||['none','minimal','low','medium','high','xhigh'].includes(value.reasoning_effort),'MODEL_SETTINGS_PARAMETERS_INVALID');
+  check(value.reasoning_effort===undefined||(modelReasoningEfforts as readonly string[]).includes(value.reasoning_effort),'MODEL_SETTINGS_PARAMETERS_INVALID');
 }
 /**
  * The route a role runs: its own, or its inheritance chain's root role and that root's protocol. The one resolver for
  * the write contract and for stored-settings integrity, so both judge a role's parameters by the same protocol.
  */
-export function inheritedRoute(role:ModelRole,roles:ReadonlyMap<string,ModelRole>,providers:ReadonlyMap<string,ModelProvider>):{root:ModelRole;protocol:ModelProtocol|undefined} {
-  const seen=new Set<string>();let root=role;
+export function inheritedRoute(role:ModelRole,roles:ReadonlyMap<string,ModelRole>,providers:ReadonlyMap<string,ModelProvider>):{root:ModelRole;chain:ModelRole[];protocol:ModelProtocol|undefined} {
+  const seen=new Set<string>(),chain=[role];let root=role;
   while(root.inherit_from){check(!seen.has(modelRoleKey(root)),'MODEL_SETTINGS_INHERITANCE_CYCLE');seen.add(modelRoleKey(root));
-    const parent=roles.get(`${role.profile}/${root.inherit_from}`);check(parent,'MODEL_SETTINGS_INHERITANCE_MISSING');root=parent;}
-  return {root,protocol:root.provider_ref?providers.get(root.provider_ref)?.wire_protocol:undefined};
+    const parent=roles.get(`${role.profile}/${root.inherit_from}`);check(parent,'MODEL_SETTINGS_INHERITANCE_MISSING');root=parent;chain.push(root);}
+  return {root,chain,protocol:root.provider_ref?providers.get(root.provider_ref)?.wire_protocol:undefined};
 }
+export const effectiveRouteParameters=(role:ModelRole,fallback?:ModelRoute):ModelParameters=>
+  role.inherit_from||!fallback?role.parameters:fallback.parameters;
 /** The external snapshot is complete. Resolution never guesses a missing provider or model. */
 export function validateModelSnapshot(snapshot:ModelSnapshot,allowPrivate:readonly string[]=[]):void {
   check(snapshot!==null&&typeof snapshot==='object'&&exact(snapshot,['providers','roles'])&&Array.isArray(snapshot.providers)&&Array.isArray(snapshot.roles)&&snapshot.providers.length<=100&&snapshot.roles.length<=200,'MODEL_SETTINGS_SNAPSHOT_INVALID');
   const providers=new Map<string,ModelProvider>();
   for(const [index,provider] of snapshot.providers.entries()){
-    check(exact(provider,['id','display_name','wire_protocol','base_url','credential_ref','region','catalog_capability','usage_capability','session_affinity','egress_proxy'])&&
+    check(exact(provider,['id','display_name','wire_protocol','base_url','credential_ref','region','catalog_capability','usage_capability','session_affinity','egress_proxy','models'])&&
       identifier(provider.id)&&typeof provider.display_name==='string'&&provider.display_name.length>0&&provider.display_name.length<=120&&
-      ['chat_completions','codex_responses','anthropic_messages','local_onnx','dashscope_embedding','vidu_component','openai_live','dashscope_realtime','dashscope_tts'].includes(provider.wire_protocol)&&
+      ['chat_completions','codex_responses','anthropic_messages','local_onnx','dashscope_embedding','vidu_component','openai_live','dashscope_realtime','dashscope_tts','breeze_tts'].includes(provider.wire_protocol)&&
       typeof provider.base_url==='string'&&(provider.credential_ref===null||identifier(provider.credential_ref))&&!providers.has(provider.id),'MODEL_SETTINGS_PROVIDER_INVALID');
+    if(provider.models!==undefined){
+      check(Array.isArray(provider.models),'MODEL_SETTINGS_PROVIDER_INVALID');
+      for(const model of provider.models){
+        check(model&&typeof model==='object'&&!Array.isArray(model)&&exact(model,['id','display_name','purpose','reasoning_efforts','thinking_toggle','voices','dialect','transcription_model'])&&
+          typeof model.id==='string'&&model.id.length>0&&model.id.length<=200&&!/[\x00-\x1f\x7f]/u.test(model.id)&&
+          (model.display_name===undefined||typeof model.display_name==='string')&&['text','realtime_voice','vision'].includes(model.purpose)&&
+          (model.reasoning_efforts===undefined||Array.isArray(model.reasoning_efforts)&&new Set(model.reasoning_efforts).size===model.reasoning_efforts.length&&
+            model.reasoning_efforts.every(effort=>(modelReasoningEfforts as readonly string[]).includes(effort)))&&
+          (model.thinking_toggle===undefined||typeof model.thinking_toggle==='boolean')&&
+          (model.voices===undefined||Array.isArray(model.voices)&&model.voices.length<=100&&model.voices.every(voice=>typeof voice==='string'&&providerVoiceName.test(voice))),
+          'MODEL_SETTINGS_PROVIDER_INVALID');
+        if(provider.wire_protocol==='dashscope_realtime'&&model.purpose==='realtime_voice'){
+          const dialect=model.dialect&&Object.hasOwn(DASHSCOPE_DIALECTS,model.dialect)?DASHSCOPE_DIALECTS[model.dialect] as {internalTranscription?:boolean}:undefined;
+          check(dialect&&(dialect.internalTranscription?model.transcription_model===undefined:
+            typeof model.transcription_model==='string'&&model.transcription_model.length>0&&model.transcription_model.length<=200),'MODEL_SETTINGS_PROVIDER_INVALID');
+        }else check(model.dialect===undefined&&model.transcription_model===undefined,'MODEL_SETTINGS_PROVIDER_INVALID');
+      }
+    }
     if(provider.wire_protocol==='openai_live')check(provider.credential_ref!==null,'MODEL_SETTINGS_CREDENTIAL_REQUIRED');
-    if(provider.wire_protocol!=='local_onnx')validateModelUrl(provider.base_url,allowPrivate,
-      ['dashscope_realtime','dashscope_tts'].includes(provider.wire_protocol)?'wss:':'https:');
+    if(provider.wire_protocol!=='local_onnx')validateModelUrl(provider.base_url,allowPrivate,modelTransportScheme(provider.wire_protocol));
     if(['dashscope_realtime','dashscope_tts'].includes(provider.wire_protocol))check(provider.credential_ref!==null&&
       ['cn-beijing','ap-southeast-1'].includes(provider.region??''),'MODEL_SETTINGS_VOICE_PROVIDER_INVALID');
     if(provider.egress_proxy!==undefined){
@@ -117,7 +149,7 @@ export function validateModelSnapshot(snapshot:ModelSnapshot,allowPrivate:readon
       (role.inherit_from===undefined||identifier(role.inherit_from)),'MODEL_SETTINGS_ROLE_INVALID');
     role.ordered_fallbacks.forEach((value,index)=>{check(exact(value,['provider_ref','model_id','parameters']),'MODEL_SETTINGS_FALLBACK_INVALID');route(value);validateModelParameters(value.parameters);
       validateProviderParameters(value.parameters.extra_body,providers.get(value.provider_ref)!.wire_protocol,`/roles/${roleIndex}/ordered_fallbacks/${index}/parameters/extra_body`);
-      validateProviderVoice(value.parameters.voice,providers.get(value.provider_ref)!.wire_protocol,openAILiveVoices,`/roles/${roleIndex}/ordered_fallbacks/${index}/parameters/voice`);
+      validateProviderVoice(value.parameters.voice,providers.get(value.provider_ref)!.wire_protocol,`/roles/${roleIndex}/ordered_fallbacks/${index}/parameters/voice`);
       check(providers.get(value.provider_ref)!.wire_protocol!=='openai_live'&&value.parameters.session_affinity===undefined,'MODEL_SETTINGS_LIVE_ROLE_INVALID');});
     check(role.parameters.session_affinity===undefined||role.profile==='executor'&&!role.inherit_from&&
       providers.get(role.provider_ref!)?.wire_protocol==='chat_completions','MODEL_SETTINGS_PARAMETERS_INVALID');
@@ -140,26 +172,47 @@ export function validateModelSnapshot(snapshot:ModelSnapshot,allowPrivate:readon
         'MODEL_SETTINGS_VOICE_ROLE_INVALID');
       if(!role.disabled){
         // The session options themselves are the protocol's parameter contract (model-settings-parameters.ts).
-        const protocol=role.id==='reply.tts'?'dashscope_tts':'dashscope_realtime';
-        check(providers.get(role.provider_ref!)?.wire_protocol===protocol&&role.parameters.voice!==undefined&&
-          exact(role.parameters,['voice','extra_body'])&&role.parameters.extra_body!==undefined,'MODEL_SETTINGS_VOICE_SELECTION_INVALID');
+        const protocol=providers.get(role.provider_ref!)?.wire_protocol;
+        check((role.id==='reply.tts'?['dashscope_tts','breeze_tts']:['dashscope_realtime']).includes(protocol??'')&&role.parameters.voice!==undefined&&
+          exact(role.parameters,['voice','extra_body'])&&(role.id!=='reply.tts'||role.parameters.extra_body!==undefined),'MODEL_SETTINGS_VOICE_SELECTION_INVALID');
+        if(role.id==='reply.tts'&&protocol==='breeze_tts'&&role.parameters.extra_body?.transport==='hosted')
+          check(providers.get(role.provider_ref!)?.credential_ref!==null,'MODEL_SETTINGS_CREDENTIAL_REQUIRED');
       }
     }
     for(const ref of [role.provider_ref,...role.ordered_fallbacks.map(value=>value.provider_ref)])
-      check(!ref||!['dashscope_realtime','dashscope_tts'].includes(providers.get(ref)?.wire_protocol??'')||
+      check(!ref||!['dashscope_realtime','dashscope_tts','breeze_tts'].includes(providers.get(ref)?.wire_protocol??'')||
         qwenRole&&ref===role.provider_ref,'MODEL_SETTINGS_VOICE_ROLE_INVALID');
     check(!role.inherit_from||!role.provider_ref&&!role.model_id,'MODEL_SETTINGS_INHERITANCE_INVALID');roles.set(modelRoleKey(role),role);
   }
   const egress=new Map<string,string|undefined>();
   for(const [roleIndex,role] of [...roles.values()].entries()){
-    const {root,protocol}=inheritedRoute(role,roles,providers);
+    const {root,protocol,chain}=inheritedRoute(role,roles,providers);
     validateProviderParameters(role.parameters.extra_body,protocol,`/roles/${roleIndex}/parameters/extra_body`);
-    validateProviderVoice(role.parameters.voice,protocol,openAILiveVoices,`/roles/${roleIndex}/parameters/voice`);
+    validateProviderVoice(role.parameters.voice,protocol,`/roles/${roleIndex}/parameters/voice`);
     check(role.id==='call.voice'||protocol!=='openai_live','MODEL_SETTINGS_LIVE_ROLE_INVALID');
-    check(!['dashscope_realtime','dashscope_tts'].includes(protocol??'')||
+    check(!['dashscope_realtime','dashscope_tts','breeze_tts'].includes(protocol??'')||
       ['call.qwen','voice.frontend','reply.tts'].includes(role.id),'MODEL_SETTINGS_VOICE_ROLE_INVALID');
-    if(role.disabled||root.disabled)continue;
-    for(const ref of [root.provider_ref,...role.ordered_fallbacks.map(route=>route.provider_ref)]){
+    if(chain.some(item=>item.disabled))continue;
+    const configured=(providerRef:string,modelId:string,parameters:ModelParameters)=>{
+      const provider=providers.get(providerRef)!,model=provider.models?.find(value=>value.id===modelId);
+      if(provider.wire_protocol==='dashscope_realtime')check(model,'MODEL_SETTINGS_PROVIDER_INVALID');
+      if(!model)return;
+      const purpose=role.id==='auxiliary.vision'?'vision':['call.voice','call.qwen','voice.frontend'].includes(role.id)?'realtime_voice':
+        ['local_onnx','dashscope_embedding','vidu_component','dashscope_tts','breeze_tts'].includes(provider.wire_protocol)?undefined:'text';
+      check(!purpose||model.purpose===purpose||purpose==='text'&&model.purpose==='vision','MODEL_SETTINGS_ROLE_MODEL_PURPOSE_INVALID');
+      check(parameters.reasoning_effort===undefined||model.reasoning_efforts===undefined||
+        (model.reasoning_efforts as readonly string[]).includes(parameters.reasoning_effort),'MODEL_SETTINGS_PARAMETERS_INVALID');
+      check(parameters.thinking?.enabled!==false||model.thinking_toggle===undefined||model.thinking_toggle,'MODEL_SETTINGS_PARAMETERS_INVALID');
+      check(parameters.voice===undefined||model.voices===undefined||model.voices.includes(parameters.voice),'MODEL_SETTINGS_VOICE_INVALID');
+    };
+    configured(root.provider_ref!,root.model_id!,effectiveRouteParameters(role));
+    for(const fallback of root.ordered_fallbacks){
+      const parameters=effectiveRouteParameters(role,fallback);
+      validateProviderParameters(parameters.extra_body,providers.get(fallback.provider_ref)!.wire_protocol,`/roles/${roleIndex}/parameters/extra_body`);
+      validateProviderVoice(parameters.voice,providers.get(fallback.provider_ref)!.wire_protocol,`/roles/${roleIndex}/parameters/voice`);
+      configured(fallback.provider_ref,fallback.model_id,parameters);
+    }
+    for(const ref of [root.provider_ref,...root.ordered_fallbacks.map(route=>route.provider_ref)]){
       const provider=providers.get(ref!);if(!provider||provider.wire_protocol==='local_onnx')continue;
       const key=`${role.profile}/${role.activation_boundary}/${provider.base_url.replace(/\/$/u,'')}`;
       check(!egress.has(key)||egress.get(key)===provider.egress_proxy,'MODEL_SETTINGS_EGRESS_PROXY_CONFLICT');

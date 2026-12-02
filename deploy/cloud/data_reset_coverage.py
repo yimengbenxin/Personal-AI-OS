@@ -53,7 +53,7 @@ def coverage(settings, postgres=None, cold=None, *, verify_hashes=False):
         located = stack.enter_context(connect(index, scratch)) if index.is_file() else None
         indexed = dict(located.execute('SELECT key,size FROM packs')) if located else {}
         for row in planned:
-            if row['action'] not in ('clear', 'voiceprint', 'override', 'payment'):
+            if row['action'] not in ('clear', 'voiceprint', 'payment'):
                 continue
             path = Path(roots[row['root']]) / row['path']
             match = row['root'] == 'owner' and row['type'] == 'directory' and NAMESPACE.fullmatch(row['path'])

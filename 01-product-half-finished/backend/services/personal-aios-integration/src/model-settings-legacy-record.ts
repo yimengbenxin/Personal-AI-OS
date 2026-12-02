@@ -21,6 +21,8 @@ export interface Invalidated {role:string;reason:'route_changed_in_n15'|'provide
 
 const pick=<T extends object>(value:T,fields:string[],keep:boolean)=>
   Object.fromEntries(Object.entries(value).filter(([key])=>fields.includes(key)===keep)) as Partial<T>;
+const legacyParameters=(parameters:ModelParameters)=>{const base=pick(parameters,parameterFields,true);
+  if(base.reasoning_effort==='max')delete base.reasoning_effort;return base;};
 const routeIdentity=(role:ModelRole)=>canonical({provider_ref:role.provider_ref??null,model_id:role.model_id??null,
   inherit_from:role.inherit_from??null,disabled:role.disabled??false,fallbacks:role.ordered_fallbacks.map(route=>[route.provider_ref,route.model_id])});
 
@@ -49,9 +51,10 @@ export function splitRevision(value:SavedRevision):{base:SavedRevision;extension
   const overlay:Record<string,RoleOverlay>={},roles:ModelRole[]=[];
   for(const role of value.snapshot.roles.filter(role=>runnable.has(role))){
     const fallbacks=role.ordered_fallbacks.filter(route=>legacy.has(route.provider_ref))
-      .map(route=>({...route,parameters:pick(route.parameters,parameterFields,true)}));
-    const base={...role,parameters:pick(role.parameters,parameterFields,true),ordered_fallbacks:fallbacks};
+      .map(route=>({...route,parameters:legacyParameters(route.parameters)}));
+    const base={...role,parameters:legacyParameters(role.parameters),ordered_fallbacks:fallbacks};
     const parameters=pick(role.parameters,parameterFields,false);
+    if(role.parameters.reasoning_effort==='max')parameters.reasoning_effort='max';
     if(Object.keys(parameters).length||canonical(fallbacks)!==canonical(role.ordered_fallbacks))
       overlay[modelRoleKey(role)]={route:routeIdentity(base),parameters,
         ...(canonical(fallbacks)!==canonical(role.ordered_fallbacks)?{ordered_fallbacks:role.ordered_fallbacks}:{})};
@@ -83,13 +86,17 @@ export function mergeRevision(base:SavedRevision,extension:RevisionExtension|und
   const known=new Set(providers.map(provider=>provider.id));
   const roles=base.snapshot.roles.map(role=>{
     const overlay=extension.overlay[modelRoleKey(role)];if(!overlay)return role;
-    const fallbacks=overlay.ordered_fallbacks??role.ordered_fallbacks;
+    let index=0;
+    const fallbacks=overlay.ordered_fallbacks?.map(route=>{const base=role.ordered_fallbacks[index];
+      if(!base||base.provider_ref!==route.provider_ref||base.model_id!==route.model_id)return route;
+      index++;return {...route,parameters:{...pick(route.parameters,parameterFields,false),
+        ...(route.parameters.reasoning_effort==='max'?{reasoning_effort:'max'}:{}),...base.parameters}};})??role.ordered_fallbacks;
     if(overlay.route!==routeIdentity(role)||!fallbacks.every(route=>known.has(route.provider_ref))){
       invalidated.push({role:modelRoleKey(role),reason:overlay.route!==routeIdentity(role)?'route_changed_in_n15':'provider_removed_in_n15',
         parameters:Object.keys(overlay.parameters)});
       return role;
     }
-    return {...role,parameters:{...role.parameters,...overlay.parameters},ordered_fallbacks:fallbacks};
+    return {...role,parameters:{...overlay.parameters,...role.parameters},ordered_fallbacks:fallbacks};
   });
   const present=new Set(roles.map(modelRoleKey));
   for(const role of extension.roles.filter(role=>!present.has(modelRoleKey(role)))){

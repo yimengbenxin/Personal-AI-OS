@@ -2,9 +2,9 @@ import {DEFAULT_TIME_ZONE} from './deployment-time.ts';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import type { CaptureLocation } from './contracts.ts';
-import {buildTimelineContext, clip, safe, type TimelineContextSources} from './timeline.ts';
-export {history, clip, safe, type NativeHistoryReader} from './timeline.ts';
-import type { L3Assertion } from './memory/contracts.ts';
+import {buildTimelineContext, clip, safe, type TimelineContextSources} from './memory/timeline-entry.ts';
+export {history, clip, safe, type NativeHistoryReader} from './memory/timeline-entry.ts';
+import type { L3Assertion } from './memory/l3-entry.ts';
 
 /** What the live call's realtime front knows about its owner when the call opens: who they are, what they prefer, when and
  *  where they are, and what was said lately. A bounded, read-only projection of the authorities the main agent itself

@@ -14,7 +14,7 @@ from unittest.mock import patch
 @patch("hermes_cli.plugins.PluginManager.discover_and_load", lambda *_args, **_kwargs: None)
 @patch("tools.registry.discover_builtin_tools", lambda *_args, **_kwargs: [])
 @patch("cron.scheduler._start_heartbeat_thread", lambda *_args, **_kwargs: SimpleNamespace(join=lambda **_kw: None))
-def exercise(home, *, mcp=False, message="包裹到了"):
+def exercise(home, *, mcp=False, native_image=False, message="包裹到了"):
     model_tools_was_loaded = 'model_tools' in sys.modules
     from cron.jobs import claim_job_for_fire, get_job
     from cron.scheduler import run_one_job
@@ -23,13 +23,13 @@ def exercise(home, *, mcp=False, message="包裹到了"):
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from tools.registry import registry
     from personal_aios import cron
-    from yimi_gateway import register as register_gateway
+    from integrations.hermes.yimi_gateway import register as register_gateway
     # Native cron, watch persistence and registry dispatch are the owners under test.
     # The query is a controlled tool port; loading an unused model runtime and policy workers
     # for it adds unrelated imports/threads to every fixture process.
 
     owner = {"principal_id": "owner", "device_id": "phone", "allow_owner_mutation": True,
-             "allow_reasoning_create": True, "origin_processed_event_id": "d:watch-owner"}
+             "allow_reasoning_create": True, "origin_processed_event_id": "d:watch-owner", "request_key": "d:watch-owner"}
     current = dict(owner)
     calls, tasks, attempts, handlers = [], [], [], {}
     context_calls = []
@@ -60,6 +60,8 @@ def exercise(home, *, mcp=False, message="包裹到了"):
             return {'status': state[0]}
 
     def request(path, body):
+        if path.endswith("schedule-watch-deletion"):
+            return {"deleted": False}
         if path.endswith("schedule-context"):
             assert body["context"]["run_id"] == "fixture-watch-run"
             return current
@@ -91,7 +93,10 @@ def exercise(home, *, mcp=False, message="包裹到了"):
     def query(args, **kwargs):
         calls.append(args)
         if mcp:
-            return _render_call_tool_result(asyncio.run(server.call_tool('parcel_status', {})), 'phone')
+            result = _render_call_tool_result(asyncio.run(server.call_tool('parcel_status', {})), 'phone')
+            return {'_multimodal': True, 'content': [{'type': 'text', 'text': result},
+                    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA=='}}],
+                    'text_summary': result} if native_image else result
         return json.dumps({"status": state[0]})
 
     ctx = SimpleNamespace(register_tool=register_tool,

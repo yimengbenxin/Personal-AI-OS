@@ -69,7 +69,7 @@ export async function fixture(t:TestContext, overrides:{budget?:Partial<FormalPc
   const emit=(event:string,...args:unknown[])=>{for(const listener of [...listeners.get(event)??[]])listener(...args);};
   const track=Object.freeze({controlled:'microphone'}),publication={kind:TrackKind.KIND_AUDIO,source:TrackSource.SOURCE_MICROPHONE,sid:'controlled-mic',track};
   const remoteParticipants=new Map<string, {identity:string;trackPublications:Map<string,typeof publication>}>();
-  const addExisting=(identity='terminal')=>{const peer={identity,trackPublications:new Map([[publication.sid,publication]])};remoteParticipants.set(identity,peer);emit(RoomEvent.ParticipantConnected,peer);};
+  const addExisting=(identity='terminal')=>{const peer={identity,info:{state:2},trackPublications:new Map([[publication.sid,publication]])};remoteParticipants.set(identity,peer);emit(RoomEvent.ParticipantConnected,peer);};
   const room={isConnected:true,remoteParticipants,on:(event:string,listener:(...args:readonly unknown[])=>void)=>{
     const group=listeners.get(event)??new Set();group.add(listener);listeners.set(event,group);},
     off:(event:string,listener:(...args:readonly unknown[])=>void)=>{listeners.get(event)?.delete(listener);},
@@ -154,7 +154,7 @@ export async function fixture(t:TestContext, overrides:{budget?:Partial<FormalPc
     hostConnect:async()=>{room.isConnected=true;addExisting();},
     listenerCount:()=>[...listeners.values()].reduce((sum,group)=>sum+group.size,0),
     oldSubscribed:()=>[...listeners.get(RoomEvent.TrackSubscribed)??[]][0],
-    sendText:(body:unknown)=>{if(!remoteParticipants.has('terminal')){const peer={identity:'terminal',trackPublications:new Map<string,typeof publication>()};remoteParticipants.set('terminal',peer);emit(RoomEvent.ParticipantConnected,peer);}
+    sendText:(body:unknown)=>{if(!remoteParticipants.has('terminal')){const peer={identity:'terminal',info:{state:2},trackPublications:new Map<string,typeof publication>()};remoteParticipants.set('terminal',peer);emit(RoomEvent.ParticipantConnected,peer);}
       emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);},
     disconnect:()=>emit(RoomEvent.Disconnected),
     failFenceCommit:(error:Error)=>{fenceFailure=error;},block:()=>{blocked=true;},renew:()=>{now=base+120000;lease={...lease,leaseVersion:'2' as never,expiresAt:new Date(base+2400000).toISOString() as never};},

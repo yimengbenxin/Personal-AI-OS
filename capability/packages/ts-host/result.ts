@@ -1,6 +1,6 @@
 import {receipt, effect, unknown_fact, type Receipt, type State, type Next, type EffectKind,
   type Value} from '../../sdk/ts/receipt.ts';
-import {resultFacts} from '../../sdk/ts/result-values.ts';
+import {resultFacts} from '../../sdk/ts/receipt.ts';
 
 export interface ToolPolicy {
   effect?: EffectKind; effect_by_arg?: Record<string, Record<string, EffectKind>>;

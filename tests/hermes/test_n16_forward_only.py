@@ -165,6 +165,8 @@ def timeline_stack(tmp_path, monkeypatch, schema='paios.timeline-store.v2', fail
     stack = Stack(tmp_path, monkeypatch, fail_start=fail_start)
     old, candidate = (stack.root / 'releases' / name for name in ('old', 'cand'))
     contract = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())
+    contract.pop('required_capability_packages', None)  # These fixtures exercise the earlier Timeline-only contract.
+    contract.pop('task_watchdog', None)
     contract['store_backup']['schema'] = contract_schema
     declaration = candidate / 'deploy/cloud/release-contract.json'
     declaration.parent.mkdir(parents=True)
@@ -487,6 +489,7 @@ def test_preflip_recovery_that_opens_v3_keeps_prior_watchdog_retired(tmp_path, m
         def apply():
             raise RuntimeError('SYNTHETIC_AFTER_SUCCESSFUL_BACKUP')
         apply.verify_before_stop = lambda: None
+        apply.cleanup = lambda: None
         return apply
     monkeypatch.setattr(release.release_model_settings, 'prepare', prepare)
     def watchdog(*args):

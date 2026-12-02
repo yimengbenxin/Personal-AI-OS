@@ -12,6 +12,22 @@ import XCTest
             userID: "01900000-0000-7000-8000-000000000002", token: "test-pairing-token-00000000", governance: governance,
             media: ["data"], pairedAt: "2026-10-15T00:00:00Z", deviceType: "mac", capabilities: ["display", "chat_ui", "notifications"])
     }
+    func testShortReconnectDoesNotReportWeChatPreviewOffline() async throws {
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"]!).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preview = try DesktopWeChatPreview(file: root.appendingPathComponent("inbox.json"))
+        let pairing = pairing()
+        try await preview.configure(enabled: true, names: "测试聊天", owner: pairing.userID)
+        preview.activate { (pairing, false, false, nil) }
+        for _ in 0..<1000 where preview.status != "微信通知预览已开启" { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(preview.status, "微信通知预览已开启")
+        preview.stop()
+        preview.activate { (pairing, false, true, nil) }
+        for _ in 0..<1000 where preview.status != "电脑暂时离线，连接后继续整理" { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(preview.status, "电脑暂时离线，连接后继续整理")
+        preview.stop()
+    }
     func testReceiptMustMatchDurableBatchBeforeAcknowledgement() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

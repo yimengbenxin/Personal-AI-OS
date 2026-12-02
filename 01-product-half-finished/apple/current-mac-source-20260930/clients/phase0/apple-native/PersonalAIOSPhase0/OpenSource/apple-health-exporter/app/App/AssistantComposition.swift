@@ -261,7 +261,7 @@ final class AssistantComposition: ObservableObject {
         self.watchCredentialLifecycle = lifecycle
         let relay = WatchRelay(sources: { [unowned vm] in
             let owner = vm.ownerProjectionIdentity
-            return WatchRelaySources(ownerIdentity: (try? pairedBody?.pairing())?.userID,
+            return WatchRelaySources(ownerIdentity: pairedBody == nil ? nil : RealtimePairingSessionIdentity.shared.snapshot().principal,
                 ownerPairingIdentity: owner, items: adapter.isReachable ? vm.conversation.watchItems : [],
                 question: vm.questionCard, errands: vm.errands,
                 care: vm.careCheckinIdentity == owner ? vm.careCheckins.last : nil,
@@ -269,10 +269,9 @@ final class AssistantComposition: ObservableObject {
                 serverReachable: vm.sessionState.isActive, ride: vm.watchRideFeedback, rideMetrics: vm.watchRideMetrics,
                 historyEpoch: vm.terminalState.historyEpoch)
         }, currentOwner: { principal, ownerPairing in
-            guard let pairing = try? pairedBody?.pairing() else { return false }
-            return principal == pairing.userID
-                && ownerPairing == CentralOwnerDataIdentity.pairing(pairing)
-                && RealtimePairingSessionIdentity.shared.matches(ownerPairing)
+            let pairing = RealtimePairingSessionIdentity.shared.snapshot()
+            return pairedBody != nil && principal != nil && principal == pairing.principal
+                && ownerPairing != nil && ownerPairing == pairing.identity
         },
            publish: {
                try adapter.publishYimiState($0, credential: $1)

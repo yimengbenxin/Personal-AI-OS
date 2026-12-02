@@ -1,6 +1,6 @@
 import {canonical,check,id} from '../../contracts.ts';
 import {ScopeStore} from './scope-store.ts';
-import {SCOPE_SESSION_CAP_MS,SCOPE_DISCONNECT_MS,type ScopeSession,type ScopeEndReason,type ScopeTarget} from '../../../../../../../capability/contracts/scope-grant.ts';
+import {SCOPE_SESSION_CAP_MS,SCOPE_DISCONNECT_MS,type ScopeSession,type ScopeEndReason,type ScopeTarget} from '../../../../../../../capability/sdk/ts/receipt.ts';
 
 export class ScopeSessions {
   readonly store:ScopeStore;private readonly now:()=>number;

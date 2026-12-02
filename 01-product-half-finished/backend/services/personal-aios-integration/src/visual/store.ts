@@ -1,11 +1,11 @@
 import {DatabaseSync} from 'node:sqlite';
-import {mkdir,writeFile,unlink,open,lstat,chmod,readFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {mkdir,writeFile,unlink,open,lstat,chmod,readFile,rename} from 'node:fs/promises';
+import {dirname,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {getLoadablePath} from 'sqlite-vec';
 import {canonical,check,ContractError,digest,type ArchivedEvent} from '../contracts.ts';
-import type {RawArchive} from '../archive.ts';
-import {openOwnerDatabase,inTransaction} from '../owner-db.ts';
+import type {RawArchive} from '../memory/archive-entry.ts';
+import {openOwnerDatabase,inTransaction} from '../memory/owner-db-entry.ts';
 import {hasTerminalCapability,type RegisteredDevice} from '../source-authority.ts';
 import type {VoiceprintRegistry} from '../voiceprint/registry.ts';
 import {prepareVisualImage,VISUAL_IMAGE_BYTES,type FaceEngine} from './image.ts';
@@ -31,8 +31,8 @@ export class CameraCapturePolicies {
   private readonly records=new Map<string,Promise<CameraCapturePolicy>>();private readonly lastCapture=new Map<string,number>();
   private readonly leases=new Map<string,{purpose:string;until:number;interval:number}>();
   private readonly statuses=new Map<string,{principal_id:string;device_id:string;device_type:RegisteredDevice['device_type'];status:'available'|'paused'|'unavailable'|'error';error:string|null}>();
-  private readonly storage:import('../storage.ts').StoragePort; private readonly now:()=>number;
-  constructor(storage:import('../storage.ts').StoragePort,now:()=>number=Date.now) {this.storage=storage;this.now=now;}
+  private readonly storage:import('../memory/storage-entry.ts').StoragePort; private readonly now:()=>number;
+  constructor(storage:import('../memory/storage-entry.ts').StoragePort,now:()=>number=Date.now) {this.storage=storage;this.now=now;}
   private key(source:Pick<RegisteredDevice,'principal_id'|'device_id'>):string {
     return digest({principal_id:source.principal_id,device_id:source.device_id});
   }
@@ -101,7 +101,7 @@ export class CameraCapturePolicies {
 export interface VisualModels {
   embeddingSpace?:EmbeddingSpace;
   embedImage(bytes:Buffer,signal?:AbortSignal):Promise<number[]>;embedQuery(text:string):Promise<number[]>;
-  describe(bytes:Buffer,signal?:AbortSignal,context?:import('../hermes-client.ts').ModelSourceContext):Promise<{caption:string;ocr:string}>;
+  describe(bytes:Buffer,signal?:AbortSignal,context?:import('../hermes-client-entry.ts').ModelSourceContext):Promise<{caption:string;ocr:string}>;
 }
 export interface ColdVisualPort {
   download(reference:string):Promise<Uint8Array>;
@@ -141,7 +141,7 @@ const bounds=(args:{from?:unknown;until?:unknown})=>{
 
 /** Derived visual catalogue. Original bytes and retention belong to the runtime L5 archive. */
 export class VisualMemory {
-  private active:Promise<unknown>=Promise.resolve();private readonly captures=new Set<{principal:string;at:number;controller:AbortController;pending?:Promise<unknown>;admission?:boolean}>();private closed=false;
+  private active:Promise<unknown>=Promise.resolve();private readonly captures=new Set<{principal:string;at:number;controller:AbortController;pending?:Promise<unknown>;admission?:boolean;trash_ref?:string}>();private closed=false;
   private readonly deletions=new Set<Promise<unknown>>();
   private readonly embeddingSpaces:VisualEmbeddingSpaces|undefined;
   private readonly queries=new Set<Promise<void>>();
@@ -193,7 +193,7 @@ export class VisualMemory {
   /** Register before the producer's first await. Range deletion waits for its L5 cleanup. */
   captureArchive(principal:string,frame:CameraFrame,signal:AbortSignal,produce:()=>Promise<ArchivedEvent>) {
     check(!this.closed&&!this.closing,'VISUAL_CLOSED',503);
-    const controller=new AbortController(),capture:{principal:string;at:number;controller:AbortController;admission:boolean;pending?:Promise<unknown>}={principal,at:Date.parse(frame.captured_at),controller,admission:true};
+    const controller=new AbortController(),capture:{principal:string;at:number;controller:AbortController;admission:boolean;pending?:Promise<unknown>;trash_ref?:string}={principal,at:Date.parse(frame.captured_at),controller,admission:true};
     const fenced=AbortSignal.any([signal,controller.signal]);this.captures.add(capture);
     const pending=(async()=>{
       const archived=await produce();
@@ -204,7 +204,8 @@ export class VisualMemory {
         fenced.throwIfAborted();
         return {archived,signal:fenced};
       }catch(error){
-        if(fenced.aborted&&fenced.reason instanceof ContractError&&fenced.reason.code==='VISUAL_DELETED')await this.rawArchive!.delete(archived.raw_ref,principal);
+        if(fenced.aborted&&fenced.reason instanceof ContractError&&fenced.reason.code==='VISUAL_DELETED')
+          [capture.trash_ref]=(await this.rawArchive!.trashMany([archived.raw_ref],principal)).trash_refs;
         throw error;
       }
     })().finally(()=>this.captures.delete(capture));capture.pending=pending;return pending;
@@ -305,7 +306,7 @@ export class VisualMemory {
           this.db.prepare("UPDATE frames SET state='ready',caption=?,ocr=? WHERE id=?").run(description.caption,description.ocr,rowid!);
         });
         return {status:'kept',frame_id:frame.frame_id,visual_frame_id:reservation.key,keyframe:reservation.keyframe,people};});
-    }catch(error){if(signal.aborted&&signal.reason instanceof ContractError&&signal.reason.code==='VISUAL_DELETED'&&archived)await this.rawArchive!.delete(archived.raw_ref,principal);if(rowid!==undefined)await this.run(async()=>{this.db.prepare("UPDATE frames SET state='deleting' WHERE frame_key=?").run(key!);await this.finishDeletes();});signal.throwIfAborted();throw error;}
+    }catch(error){if(signal.aborted&&signal.reason instanceof ContractError&&signal.reason.code==='VISUAL_DELETED'&&archived)await this.rawArchive!.trashMany([archived.raw_ref],principal);if(rowid!==undefined)await this.run(async()=>{this.db.prepare("UPDATE frames SET state='deleting' WHERE frame_key=?").run(key!);await this.finishDeletes();});signal.throwIfAborted();throw error;}
   }
   async recall(principal:string,args:{query?:unknown;from?:unknown;until?:unknown;limit?:unknown}) {
     check(!this.closed&&!this.closing,'VISUAL_CLOSED',503);const {from,until}=bounds(args),limit=args.limit??5;
@@ -376,8 +377,11 @@ export class VisualMemory {
     check(args.from!==undefined&&args.until!==undefined,'VISUAL_DELETE_RANGE_REQUIRED');const {from,until}=bounds(args);
     const captures=[...this.captures].filter(capture=>capture.principal===principal&&capture.at>=from&&capture.at<until);
     for(const capture of captures)capture.controller.abort(new ContractError('VISUAL_DELETED',409));
-    await Promise.allSettled(captures.filter(capture=>capture.admission).map(capture=>capture.pending!));
-    const {originals,count}=await this.run(async()=>inTransaction(this.db,()=>({
+    const settled=await Promise.allSettled(captures.filter(capture=>capture.admission).map(capture=>capture.pending!));
+    for(const result of settled)if(result.status==='rejected'&&!(result.reason instanceof ContractError&&result.reason.code==='VISUAL_DELETED'))throw result.reason;
+    const {originals,count,refs,files}=await this.run(async()=>inTransaction(this.db,()=>({
+        refs:this.db.prepare('SELECT raw_ref FROM capture_refs WHERE owner_delete IN (0,1) AND principal_id=? AND captured_ms>=? AND captured_ms<?').all(principal,from,until).map(row=>String(row.raw_ref)),
+        files:this.db.prepare("SELECT original FROM frames WHERE original<>'' AND principal_id=? AND captured_ms>=? AND captured_ms<?").all(principal,from,until).map(row=>join('trash',String(row.original))),
         originals:this.db.prepare('UPDATE capture_refs SET owner_delete=1 WHERE owner_delete=0 AND principal_id=? AND captured_ms>=? AND captured_ms<?').run(principal,from,until).changes,
         count:this.db.prepare("UPDATE frames SET state='deleting',owner_delete=1 WHERE principal_id=? AND captured_ms>=? AND captured_ms<?").run(principal,from,until).changes})));
     await this.finishRawDeletes();
@@ -385,7 +389,7 @@ export class VisualMemory {
       await this.finishDeletes();this.db.exec("INSERT INTO frame_text(frame_text) VALUES('optimize');PRAGMA wal_checkpoint(TRUNCATE)");
       const pending=Number(this.db.prepare("SELECT COUNT(*) AS n FROM frames WHERE state='deleting' AND principal_id=? AND captured_ms>=? AND captured_ms<?").get(principal,from,until)!.n);
       const rawPending=Number(this.db.prepare('SELECT COUNT(*) AS n FROM capture_refs WHERE owner_delete=1 AND principal_id=? AND captured_ms>=? AND captured_ms<?').get(principal,from,until)!.n);
-      return {status:pending||rawPending?'pending':'deleted',raw_cleanup_pending:rawPending,frames:Number(count),originals:Number(originals),local_cleanup_pending:pending,remote_cleanup_pending:Number(this.db.prepare('SELECT COUNT(*) AS n FROM cold_deletes').get()!.n)};});
+      return {status:pending||rawPending?'pending':'trashed',recoverable:!pending&&!rawPending,trash_refs:[...new Set([...refs.map(ref=>digest(['manifest',principal,ref])),...captures.flatMap(c=>c.trash_ref?[c.trash_ref]:[])])],trash_files:files,raw_cleanup_pending:rawPending,frames:Number(count),originals:Number(originals),local_cleanup_pending:pending,remote_cleanup_pending:Number(this.db.prepare('SELECT COUNT(*) AS n FROM cold_deletes').get()!.n)};});
   });}
   /** RawArchive already owns revocation. Never call it again from its removal callback. */
   async forgetRawRefs(principal:string,refs:readonly string[]):Promise<void> {
@@ -403,7 +407,7 @@ export class VisualMemory {
       for(const ref of this.db.prepare('SELECT raw_ref,principal_id FROM capture_refs WHERE owner_delete=1').all()){
         const principal=String(ref.principal_id),refs=owners.get(principal)??[];refs.push(String(ref.raw_ref));owners.set(principal,refs);
       }
-      for(const [principal,refs] of owners){await this.rawArchive.deleteMany(refs,principal);
+      for(const [principal,refs] of owners){await this.rawArchive.trashMany(refs,principal);
         // Keep the revocation after cleanup: archive admission may have finished before indexing starts.
         this.db.prepare('UPDATE capture_refs SET owner_delete=2 WHERE raw_ref IN (SELECT value FROM json_each(?))').run(JSON.stringify(refs));}
     }
@@ -413,7 +417,12 @@ export class VisualMemory {
     const available=rows.filter(row=>!row.owner_delete||!row.raw_ref||this.rawArchive);
     if(!available.length)return;
     await this.people?.deleteFrameEvidence(available.map(r=>r.frame_key));
-    for(const row of available)for(const path of [row.owner_delete?row.original:'',row.thumbnail].filter(Boolean))await unlink(join(this.directory,path)).catch(error=>{if(error.code!=='ENOENT')throw error;});
+    for(const row of available){
+      if(row.owner_delete&&row.original){const target=join(this.directory,'trash',row.original);await mkdir(dirname(target),{recursive:true,mode:0o700});
+        try{await rename(join(this.directory,row.original),target);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;await lstat(target);}
+        for(const path of [dirname(target),join(this.directory,'trash'),this.directory]){const dir=await open(path,'r');try{await dir.sync();}finally{await dir.close();}}}
+      if(row.thumbnail)await unlink(join(this.directory,row.thumbnail)).catch(error=>{if(error.code!=='ENOENT')throw error;});
+    }
     const directory=await open(join(this.directory,'frames'),'r');try{await directory.sync();}finally{await directory.close();}
     inTransaction(this.db,()=>{for(const row of available){if(row.cold_ref)this.db.prepare('INSERT OR IGNORE INTO cold_deletes(reference) VALUES(?)').run(row.cold_ref);
       if(this.embeddingSpaces)this.embeddingSpaces.deleteRow(row.id);else this.db.prepare('DELETE FROM vectors WHERE rowid=?').run(BigInt(row.id));

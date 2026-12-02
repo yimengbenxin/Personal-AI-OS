@@ -10,6 +10,8 @@ final class AssistantWakeListening: AudioRenderer, @unchecked Sendable {
     private let resampler = WakePcmResampler()
     private let processingLock = NSLock()
     private var wireMuted = false
+    private var microphoneID: String?
+    private var routeObserver: NSObjectProtocol?
     private let captureTimeMs: @Sendable () -> Double
     private(set) var isRecording = false
     private let startCapture: @Sendable () throws -> Void
@@ -36,15 +38,27 @@ final class AssistantWakeListening: AudioRenderer, @unchecked Sendable {
         self.startCapture = startCapture
         self.stopCapture = stopCapture
         self.receiveSamples = receiveSamples ?? { listening.submit(samples: $0, sampleRate: $1) }
+        #if os(macOS)
+        let route = Notification.Name.assistantMicrophoneRouteChanged
+        #else
+        let route = AVAudioSession.routeChangeNotification
+        #endif
+        routeObserver = NotificationCenter.default.addObserver(forName: route, object: nil, queue: nil) { [weak self] _ in
+            Task { self?.refreshMicrophone() }
+        }
     }
+
+    deinit { if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) } }
 
     func start(usingPublishedCapture: Bool) throws {
         controller.setEnabled(true)
         pcm.setArmed(true)
         guard !isRecording else { return }
+        refreshMicrophone()
         AudioManager.shared.add(localAudioRenderer: self)
         do {
             if !usingPublishedCapture { try startCapture() }
+            refreshMicrophone()
             isRecording = true
         } catch {
             AudioManager.shared.remove(localAudioRenderer: self)
@@ -75,12 +89,19 @@ final class AssistantWakeListening: AudioRenderer, @unchecked Sendable {
     private func finishCaptureEpoch() {
         do {
             let tail = try resampler.finish()
-            pcm.append(samples: wireMuted ? tail.samples.map { _ in 0 } : tail.samples, capturedAtMs: tail.capturedAtMs)
+            pcm.append(samples: wireMuted ? tail.samples.map { _ in 0 } : tail.samples, capturedAtMs: tail.capturedAtMs, microphoneID: microphoneID)
         } catch { pcm.fail("wake_pcm_conversion_failed") }
         resampler.reset()
     }
 
     func setWireMuted(_ muted: Bool) { processingLock.withLock { wireMuted = muted } }
+
+    func refreshMicrophone() {
+        let current = SystemLiveKitRoomOperator.microphoneID()
+        processingLock.withLock {
+            if current != microphoneID { finishCaptureEpoch(); microphoneID = current }
+        }
+    }
 
     func sealWakeCall() {
         processingLock.withLock { finishCaptureEpoch(); pcm.seal() }
@@ -113,7 +134,7 @@ final class AssistantWakeListening: AudioRenderer, @unchecked Sendable {
                 || resampler.hasCaptureGap(capturedAtMs: capturedAtMs) { finishCaptureEpoch() }
             let frame = try resampler.convert(samples: mono, sampleRate: rate, capturedAtMs: capturedAtMs)
             pcm.append(samples: wireMuted ? frame.samples.map { _ in 0 } : frame.samples,
-                       capturedAtMs: frame.capturedAtMs)
+                       capturedAtMs: frame.capturedAtMs, microphoneID: microphoneID)
         } catch { pcm.fail("wake_pcm_conversion_failed") }
         receiveSamples(mono, rate)
     }

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -12,6 +13,11 @@ from uuid import uuid4
 
 import httpx
 from agent.model_usage import usage_context, provider_context, source_context, journal_context
+
+if __package__:
+    from .model_usage_stream import completed
+else:
+    from model_usage_stream import completed
 
 
 def _projection():
@@ -94,7 +100,7 @@ def _provider_numbers(usage, prefix=''):
 
 
 class _Attempt:
-    def __init__(self, request, projection):
+    def __init__(self, request, projection, actual=None):
         body = json.loads(request.content)
         context = _context()
         providers = projection['config']['providers']
@@ -105,17 +111,26 @@ class _Attempt:
                              if str(request.url).startswith(value['api'].rstrip('/') + '/')), None)
         if context['role'] == 'brain' and projection['group'] == 'build':
             context['role'] = 'build.workshop'
-        self.fact = {**context, 'attempt_id': str(uuid4()), 'environment': projection['environment_id'],
+        self.fact = actual or {**context, 'attempt_id': str(uuid4()), 'environment': projection['environment_id'],
             'profile': projection['profile'], 'revision': projection['revision'], 'provider_id': selected,
             'model_id': body['model'], 'base_url': providers.get(selected, {}).get('api'), 'captured_at': datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
             'input_tokens': None, 'output_tokens': None, 'cost': {'kind': 'unknown', 'amount': None, 'currency': 'CNY'}}
+        if actual is None:
+            if type(body.get('max_tokens')) is int and body['max_tokens'] > 0:
+                self.fact['max_tokens'] = body['max_tokens']
+            if isinstance(body.get('reasoning_effort'), str):
+                self.fact['reasoning_effort'] = body['reasoning_effort']
+            thinking = body.get('thinking')
+            if isinstance(thinking, dict) and thinking.get('type') in ('enabled', 'disabled'):
+                self.fact['thinking'] = thinking['type']
         self.pending = b''
         self.protocol = request.url.path.rsplit('/', 1)[-1]
         self.usage = {}
         self.provider_usage = {}
         self.done = False
         self.complete = False
-        if context.get('source_context'):
+        self.request_stream = body.get('stream') is True
+        if context.get('source_context') and actual is None:
             publish({**self.fact, 'phase': 'started', 'status': 'started', 'original_usage': {}})
             self.fact['phase'] = 'terminal'
 
@@ -132,7 +147,6 @@ class _Attempt:
         if usage:
             self.usage.update(_usage_numbers(usage, self.protocol))
             self.provider_usage.update(_provider_numbers(usage))
-
 
     def feed(self, chunk):
         self.pending += chunk
@@ -159,98 +173,25 @@ class _Attempt:
         self.finish('failed')
 
 
-class _ObservedResponse(httpx.SyncByteStream, httpx.AsyncByteStream):
-    def __init__(self, response, attempt, status):
-        self.attempt, self.status = attempt, status
-        self.bytes, self.async_bytes = response.iter_bytes, response.aiter_bytes
-        self.stream, self.exhausted = response.stream, False
-        self.sse = 'text/event-stream' in response.headers.get('content-type', '')
-        # Observe HTTPX's public decoded iterators, leaving transport bytes and headers intact.
-        response.iter_bytes, response.aiter_bytes = self.iter_bytes, self.aiter_bytes
-        response.stream = self
-
-    def __iter__(self):
-        yield from self.stream
-        self.exhausted = True
-
-    async def __aiter__(self):
-        async for chunk in self.stream:
-            yield chunk
-        self.exhausted = True
-
-    def feed(self, chunk):
-        if self.sse:
-            self.attempt.feed(chunk)
-        else:
-            self.attempt.pending += chunk
-
-    def iter_bytes(self, chunk_size=None):
-        try:
-            for chunk in self.bytes(chunk_size):
-                self.feed(chunk)
-                yield chunk
-        except httpx.HTTPError as error:
-            if self.status == 'cancelled':
-                self.attempt.finish('cancelled')
-            else:
-                self.attempt.fail(error)
-            raise
-        self.attempt.finish(self.status)
-
-    def close(self):
-        if not self.exhausted and not self.attempt.complete and self.status != 'failed':
-            self.status = 'cancelled'
-        self.stream.close()
-        # iter_raw closes at EOF before the content decoder flushes its last bytes.
-        if not self.exhausted or self.attempt.complete or self.status == 'cancelled':
-            self.attempt.finish(self.status)
-
-    async def aiter_bytes(self, chunk_size=None):
-        try:
-            async for chunk in self.async_bytes(chunk_size):
-                self.feed(chunk)
-                yield chunk
-        except httpx.HTTPError as error:
-            if self.status == 'cancelled':
-                await asyncio.to_thread(self.attempt.finish, 'cancelled')
-            else:
-                await asyncio.to_thread(self.attempt.fail, error)
-            raise
-        await asyncio.to_thread(self.attempt.finish, self.status)
-
-    async def aclose(self):
-        if not self.exhausted and not self.attempt.complete and self.status != 'failed':
-            self.status = 'cancelled'
-        await self.stream.aclose()
-        if not self.exhausted or self.attempt.complete or self.status == 'cancelled':
-            await asyncio.to_thread(self.attempt.finish, self.status)
-
-
 def instrument(client):
     if not os.environ.get('PAIOS_MODEL_SETTINGS_PROJECTION'):
         return client
     projection = _projection()
     send = client.send
 
-    def completed(response, attempt):
-        status = 'failed' if response.status_code >= 400 else 'completed'
-        reason = {401: 'authentication_error', 403: 'authentication_error', 404: 'model_not_found', 429: 'rate_limit'}.get(response.status_code)
-        if reason or response.status_code >= 500:
-            attempt.fact['fallback_reason'] = reason or 'provider_error'
-        if response.is_stream_consumed:
-            parse = attempt.feed if 'text/event-stream' in response.headers.get('content-type', '') else attempt.parse
-            parse(response.content)
-            attempt.finish(status)
-        else:
-            _ObservedResponse(response, attempt, status)
-        return response
-
     def sync_send(request, **kwargs):
         if request.method != 'POST' or not request.url.path.endswith(('/chat/completions', '/responses', '/messages')):
             return send(request, **kwargs)
         attempt = _Attempt(request, projection)
+        buffer = attempt.request_stream and not kwargs.get('stream', False)
+        if buffer:
+            kwargs['stream'] = True
+        attempt.started = time.monotonic()
         try:
-            return completed(send(request, **kwargs), attempt)
+            response = completed(send(request, **kwargs), attempt)
+            if buffer:
+                response.read()
+            return response
         except httpx.HTTPError as error:
             attempt.fail(error)
             raise
@@ -259,17 +200,31 @@ def instrument(client):
         if request.method != 'POST' or not request.url.path.endswith(('/chat/completions', '/responses', '/messages')):
             return await send(request, **kwargs)
         attempt = await asyncio.to_thread(_Attempt, request, projection)
+        buffer = attempt.request_stream and not kwargs.get('stream', False)
+        if buffer:
+            kwargs['stream'] = True
+        attempt.started = time.monotonic()
         try:
-            response = await send(request, **kwargs)
+            response = completed(await send(request, **kwargs), attempt)
+            if buffer:
+                await response.aread()
+            return response
         except httpx.HTTPError as error:
             await asyncio.to_thread(attempt.fail, error)
             raise
-        return completed(response, attempt)
-
     client.send = async_send if isinstance(client, httpx.AsyncClient) else sync_send
-    return client
+    if __package__:
+        from . import model_vision
+    else:
+        import model_vision
+    return model_vision.instrument(client, projection)
 
 
 def install():
     from agent import process_bootstrap
+    if __package__:
+        from . import model_vision
+    else:
+        import model_vision
+    model_vision.install()
     process_bootstrap._model_usage_observer = instrument

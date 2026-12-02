@@ -1,0 +1,322 @@
+{
+ "schema": "paios.test-suites.v1",
+ "suites": {
+  "gateway": {
+   "dir": "01-product-half-finished/backend/phase0/gateway",
+   "runner": "node",
+   "include": [
+    "tests/*.test.ts"
+   ],
+   "omissions": {
+    "enabled video requires the component contract and a protected key; absence explicitly disables it": "Requires a deployment-specific mac-product.json profile not included in this repository.",
+    "direct Watch routes are registered at the public edge, including strict-query rejection targets": "Requires an edge deployment configuration not included in this repository.",
+    "public edge admits enrollment, Mac pairing, capability declarations and SSH lifecycle but never internal desktop MCP": "Requires the same separately supplied edge deployment configuration.",
+    "live persona shares SOUL authority while guests never receive owner context": "Requires SOUL files from a separately supplied deployment profile.",
+    "debug text stream accepts one exact PCM envelope and reuses the normal STT/final/reply pipeline": "Uses the excluded legacy rayneo-android debug audio fixture.",
+    "debug text stream rejects binding, shape, encoding, hash, read, duplicate, and closed failures": "Uses the same excluded legacy rayneo-android debug audio fixture.",
+    "B1 source keeps token and attestation memory-only and statically binds React one-shot HTTPS": "Reads the excluded historical upstream React starter; current native clients remain in the export.",
+    "React consumes only directed Gateway ChatMessage events with lifecycle-clean room binding": "Reads the excluded historical upstream React starter.",
+    "React Stop helper verifies terminal cleanup and bounds in-progress polling": "Reads the excluded historical upstream React starter.",
+    "official React validator closes canSubscribe and grant claim variants": "Reads the excluded historical upstream React starter.",
+    "B1 generic React token route returns the same closed no-store 403 for every method": "Reads the excluded historical upstream React starter.",
+    "T15 Safari permission may remain pending past eight seconds and settles exactly once": "Reads the excluded historical React microphone control component.",
+    "T15 Phase-0 mic consumer has no permission timer, replacement, or media expansion": "Reads the excluded historical React microphone control component."
+   }
+  },
+  "integration": {
+   "dir": "01-product-half-finished/backend/services/personal-aios-integration",
+   "runner": "node",
+   "include": [
+    "tests/*.test.ts"
+   ],
+   "omissions": {
+    "new plaintext registry remains readable and enrollable by deployed 0dd85cf4": "Requires an earlier Git object not present in this repository.",
+    "legacy registry reads independent enrollment and its re-enrollment invalidates the call profile": "Requires an earlier Git object not present in this repository.",
+    "e248d09a production storage reader resolves retained folded and original records after reset": "Requires an earlier storage-reader Git object not present here; current storage/reset tests still run.",
+    "tracked Mac product snapshot passes the real central startup checks before deployment": "Requires a separately supplied mac-product.json deployment profile.",
+    "clean upstream pin + repo patch rebuilds the locked tree, the fixture producer and a gate-accepted checkout": "Requires producer provenance not included here; CI setup independently rebuilds and checks the producer."
+   }
+  },
+  "platform-data": {
+   "dir": "01-product-half-finished/backend/services/platform-data",
+   "runner": "node",
+   "node_args": [
+    "--experimental-strip-types"
+   ],
+   "include": [
+    "tests/*.test.ts"
+   ],
+   "exclude": [
+    "tests/*integration.test.ts"
+   ]
+  },
+  "platform-data-pg": {
+   "dir": "01-product-half-finished/backend/services/platform-data",
+   "runner": "node",
+   "node_args": [
+    "--experimental-strip-types"
+   ],
+   "include": [
+    "tests/*integration.test.ts"
+   ],
+   "needs": [
+    "postgres"
+   ],
+   "not_in_release": "Needs a database; the release image tests run offline and read-only, and her staging stage regresses against the real data snapshot."
+  },
+  "realtime-core": {
+   "dir": "01-product-half-finished/backend/services/realtime-core",
+   "runner": "node",
+   "node_args": [
+    "--experimental-strip-types"
+   ],
+   "include": [
+    "tests/*.test.ts"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "memory": {
+   "dir": "01-product-half-finished/backend",
+   "runner": "node",
+   "node_args": [
+    "--experimental-strip-types"
+   ],
+   "include": [
+    "tests/memory/*.test.ts"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "hermes-ts": {
+   "dir": "tests/hermes",
+   "runner": "node",
+   "node_args": [
+    "--experimental-strip-types"
+   ],
+   "include": [
+    "*.test.ts"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "capability-node": {
+   "dir": "capability/packages",
+   "runner": "node",
+   "include": [
+    "*/tests/*.test.ts"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "call-handoff-eval": {
+   "dir": "scripts/call-handoff-eval",
+   "runner": "node",
+   "include": [
+    "*.test.mjs"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "module-graph": {
+   "dir": "tools/dependencies",
+   "runner": "node",
+   "include": [
+    "*.test.mjs"
+   ],
+   "not_in_release": "Developer tool; runs in repository CI."
+  },
+  "hermes": {
+   "dir": "",
+   "runner": "pytest",
+   "include": [
+    "tests/hermes/**/test_*.py",
+    "tests/hermes/**/*_test.py",
+    "capability/sdk/python/test_yimi_receipt.py"
+   ],
+   "omissions": {
+    "tests/hermes/test_endpoint_rollback.py::RollbackEndpointTests::test_rel26_own_loader_and_edge_accept_n_rendered_endpoints": "Requires an earlier Git object and its deployment configuration; current deployment tests still run.",
+    "tests/hermes/test_cloud_init.py::test_cloud_image_input_has_no_mac_or_retired_phone_configuration": "Requires a separately supplied Hermes deployment profile.",
+    "tests/hermes/test_cloud_init.py::test_mac_mijia_config_uses_owner_volume_or_fake": "Requires an installed Mac profile and its deployment configuration.",
+    "tests/hermes/test_cloud_init.py::test_persona_and_main_skill_references_are_discoverable": "Requires a separately supplied Mac profile for the skill-discovery comparison.",
+    "tests/hermes/test_cloud_init.py::test_mac_staging_launcher_isolates_authority_before_start": "Requires a separately supplied Mac staging launcher.",
+    "tests/hermes/test_mac_model_settings_first_import_continuity.py": "Needs deploy/mac-product, which is not exported; runs in the private Mac suite.",
+    "tests/hermes/test_mac_model_settings_owner_preservation.py": "Needs deploy/mac-product, which is not exported; runs in the private Mac suite."
+   }
+  },
+  "contracts": {
+   "dir": "01-product-half-finished/backend/phase0/contracts",
+   "runner": "pytest",
+   "pytest_args": [
+    "--import-mode=importlib"
+   ],
+   "include": [
+    "demo_v0*/tests/test_*.py"
+   ],
+   "omissions": {
+    "demo_v0/tests/test_contract_compatibility.py::Phase0ContractCompatibilityTests::test_contract_markers_are_explicit": "Reads PHASE0_DEMO_CONTRACT.md, private documentation that is not exported; the rest of the demo contract tests run."
+   },
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "deploy-cloud": {
+   "dir": "deploy/cloud",
+   "runner": "pytest",
+   "include": [
+    "test_*.py",
+    "staging/test_*.py",
+    "staging/exam/test_*.py",
+    "openai-connect-relay/test_*.py"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "executor": {
+   "dir": "integrations/connectors/phone_executor",
+   "runner": "unittest",
+   "include": [
+    "test_*.py"
+   ],
+   "omissions": {
+    "test_payment_privacy": "Its test requires an earlier Gateway/Integration Git object not present in this repository.",
+    "test_payment_release_equality": "Its test compares the current guard with an earlier Git object not present here."
+   }
+  },
+  "e2e-runner": {
+   "dir": "tests/e2e-live",
+   "runner": "pytest",
+   "include": [
+    "test_*.py",
+    "tests/test_*.py"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "capability-packages": {
+   "dir": "capability/packages",
+   "runner": "unittest",
+   "include": [
+    "*/tests/test_*.py"
+   ],
+   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+  },
+  "apple-app": {
+   "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app",
+   "runner": "swiftpm",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "Tests/*Tests.swift"
+   ],
+   "not_in_release": "Runs in the Mac CI and client gate.",
+   "exclude": [
+    "Tests/YimiModelSettingsRenderingTests.swift",
+    "Tests/YimiPaymentRenderingTests.swift"
+   ]
+  },
+  "apple-voicewake": {
+   "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/VoiceWake",
+   "runner": "swiftpm",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "Tests/VoiceWakeTests/*Tests.swift"
+   ],
+   "not_in_release": "Runs in the Mac CI and client gate."
+  },
+  "apple-desktopkit": {
+   "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit",
+   "runner": "swiftpm",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "Tests/DesktopKitTests/*Tests.swift"
+   ],
+   "not_in_release": "Runs in the Mac CI and client gate."
+  },
+  "apple-ios": {
+   "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app",
+   "runner": "xcode",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "Tests/*Tests.swift"
+   ],
+   "scheme": "HealthKitExporter",
+   "target": "HealthKitExporterTests",
+   "not_in_release": "Runs in the Mac CI and client gate."
+  },
+  "apple-watch": {
+   "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app",
+   "runner": "xcode",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "WatchTests/*Tests.swift"
+   ],
+   "scheme": "PersonalAIOSWatch",
+   "target": "PersonalAIOSWatchTests",
+   "not_in_release": "Runs in the Mac CI and client gate."
+  },
+  "apple-mac": {
+   "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop",
+   "runner": "xcode",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "Tests/*Tests.swift"
+   ],
+   "scheme": "YimiDesktopTests",
+   "target": "YimiDesktopTests",
+   "not_in_release": "Runs in the Mac CI and client gate."
+  },
+  "glasses": {
+   "dir": "01-product-half-finished/glasses-android",
+   "runner": "gradle",
+   "needs": [
+    "macos"
+   ],
+   "include": [
+    "app/src/test/**/*Test.kt",
+    "app/src/test/**/*Tests.kt"
+   ],
+   "not_in_release": "Runs in the Mac CI and client gate."
+  }
+ },
+ "not_run": [
+  {
+   "pattern": "01-product-half-finished/backend/upstream/**",
+   "reason": "Vendored upstream snapshots (LiveKit, Hermes and others); their tests belong to those projects."
+  },
+  {
+   "pattern": "01-product-half-finished/apple/historical-full-source-20260811/**",
+   "reason": "Historical client snapshot; the current client runs in Mac CI."
+  },
+  {
+   "pattern": "01-product-half-finished/apple/windows-held-snapshots/**",
+   "reason": "Historical client snapshot; the current client runs in Mac CI."
+  },
+  {
+   "pattern": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/owner_ssh_lifecycle_test.py",
+   "reason": "Standalone owner SSH lifecycle harness requires a helper executable argument and has no registered runner."
+  },
+  {
+   "pattern": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/test_opengcua_proxy.py",
+   "reason": "Mac proxy unittest is not yet registered in a CI suite."
+  },
+  {
+   "pattern": "01-product-half-finished/backend/services/connector-runtime/**",
+   "reason": "Windows-only cold CAS (K: drive, C# helper): its tests need a Windows drive root and fail on Linux. The hermes_text production owner forbids allocating it (whole-product-hermes-owner test), so it never runs in production; deleting it also needs the import in phase0/gateway/src/rayneo-persistent-production-entrypoint.ts removed, which is outside PLAN-0018 scope."
+  },
+  {
+   "pattern": "02-consumption-and-goals/**",
+   "reason": "Historical migration archive, not product code."
+  },
+  {
+   "pattern": "tools/**",
+   "reason": "Other internal developer tools (export, scan, iPhone mirroring, voice trial); not part of the product."
+  },
+  {
+   "pattern": "deploy/pc1-avatar/**",
+   "reason": "Avatar worker that runs only on the owner PC1; not exported and not part of the cloud product."
+  }
+ ]
+}

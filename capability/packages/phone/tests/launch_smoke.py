@@ -24,7 +24,7 @@ async def smoke(python, host_config):
         home = Path(temporary)
         secret_dir = home / 'fixture-secrets'
         secret_dir.mkdir()
-        for name in ('model-settings-service.key', 'payment-executor.key'):
+        for name in ('model-settings-service.key', 'payment-executor.key', 'agentbay.key'):
             path = secret_dir / name
             path.write_text('fixture-only-never-use')
             path.chmod(0o600)
@@ -32,8 +32,9 @@ async def smoke(python, host_config):
         cloud = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cloud)
         cloud.SECRETS = secret_dir
-        os.environ.update(PAIOS_INTEGRATION_PORT='19661', PAIOS_DEPLOYMENT='image-smoke')
-        binding = cloud.phone_runtime(home, ROOT / 'integrations/hermes/personal_aios', 'mac-android', time_zone='UTC')
+        os.environ.update(PAIOS_INTEGRATION_PORT='19661', PAIOS_DEPLOYMENT='image-smoke',
+                          PAIOS_AGENTBAY_IMAGE='offline-smoke-fixture')
+        binding = cloud.phone_runtime(home, ROOT / 'integrations/hermes/personal_aios', 'agentbay', time_zone='UTC')
         binding['command'] = python
         binding['env']['PAIOS_ERRAND_SPOOL'] = str(home / 'spool')
         selection = {'capability_packages': {'enabled': ['phone'], 'gateway': ['phone']}}

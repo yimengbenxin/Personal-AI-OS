@@ -79,8 +79,8 @@ test('probe B: N16 voice change, rollback, N15 undo to 5, re-upgrade succeeds wi
   for(const group of ['brain','build'] as const)assert.equal((await n16.activateIdle(group,true)).status,'effective');
   assert.equal(n16.resolve(n16.environment_id,'owner','call.qwen',n16.read().desired).parameters.voice,'longanlingxin','N15\'s running voice wins');
   assert.deepEqual(result.differences.filter((item:any)=>item.change==='replaced'),
-    [{role:'owner/call.qwen',change:'replaced',saved:{parameters:{voice:'Cherry',extra_body:{dialect:'nested-audio',transcription_model:'qwen3-asr-flash'}}},
-      running:{parameters:{voice:'longanlingxin',extra_body:{dialect:'nested-audio',transcription_model:'qwen3-asr-flash'}}}}]);
+    [{role:'owner/call.qwen',change:'replaced',saved:{parameters:{voice:'Cherry'}},
+      running:{parameters:{voice:'longanlingxin'}}}]);
   assert.ok(result.differences.some((item:any)=>item.role==='executor/executor.thorough'&&item.change==='invalidated'),
     'the N16 overlay the N15 undo overrode is listed');
   assert.equal(n16.executorModels('fast').roles.manager!.model_id,'deepseek-flash');
@@ -161,7 +161,7 @@ test('probe D: output-schema field names are the owner\'s data, never credential
   assert.ok(readFileSync(current,'utf8').includes('page_token'),'the owner\'s schema reaches the projection and its auxiliary tasks');
   n16=ModelSettingsAuthority.open(directory,{...options,projection_dir:projections});
   assert.equal(n16.read().integrity,undefined,'no credential violation for schema field names: '+JSON.stringify(n16.read().integrity));
-  assert.ok(existsSync(current)&&existsSync(join(projections,'revisions-v2',String(revision),'owner.json')));
+  assert.ok(existsSync(current)&&existsSync(join(projections,'revisions-v5',String(revision),'owner.json')));
   n16.close();n16=undefined;
   // A credential name at a transport position (the top level of request_overrides) is still a violation.
   const tampered=JSON.parse(readFileSync(current,'utf8'));tampered.config.model.request_overrides.api_key='synthetic-only';

@@ -37,6 +37,139 @@ function promoted(identity:Awaited<ReturnType<VoiceprintRegistry['identify']>>) 
   assert.equal(identity.kind==='owner'&&identity.call_only,true);
 }
 
+test('confirmed call evidence is learned on seal, isolated by device, and never authorizes payment',async t=>{
+  const {registry,open}=await setup(t),scope={principal_id:'owner',device_id:'mac-1'},other={...scope,device_id:'mac-2'};
+  let now=Date.parse(AT)+10000;t.mock.method(Date,'now',()=>now);
+  const call='confirmed-call',owner=vector(.2),guest=vector(-.2,-1),echo=axes(0,0);
+  await registry.observeAssistant({voice:'realtime_call',embedding:echo,speech_ms:2000,at:AT});
+  const identify=(embedding:Float32Array,source=scope,mode:'call'|'payment'='call')=>registry.identify(embedding,
+    {mode,channel:'mac',speech_ms:1500,observed_at:new Date(now).toISOString(),...source,...(mode==='call'?{learning_call_id:'next-call',learning:false as const}:{})});
+  const before=await identify(owner),payment=await identify(owner,scope,'payment');
+  registry.openTrustWindow(scope,{at:new Date(now-2000).toISOString(),call_id:call});
+  assert.deepEqual(await registry.confirmDeviceOwner(owner,{speaker_model:MODEL,channel:'mac',speech_ms:1500,
+    observed_at:new Date(now).toISOString(),trust_scope:scope,call_id:call,learning_call_id:call}),{accepted:true});
+  // Identical sound at insufficient length, a known assistant and a guest are not eligible samples.
+  now+=2000;
+  await registry.identify(echo,{mode:'call',channel:'mac',speech_ms:1500,observed_at:new Date(now).toISOString(),...scope,call_id:call,learning_call_id:call});
+  now+=2000;
+  await registry.identify(guest,{mode:'call',channel:'mac',speech_ms:1500,observed_at:new Date(now).toISOString(),...scope,call_id:call,learning_call_id:call});
+  for(let n=1;n<=4;n++){
+    now+=2000;
+    await registry.identify(vector(.2,1,n),{mode:'call',channel:'mac',speech_ms:1500,observed_at:new Date(now).toISOString(),...scope,call_id:call,learning_call_id:call});
+  }
+  registry.closeTrustCall(scope,call);
+  registry.clearTrustWindows();
+  assert.deepEqual(await identify(owner),before,'unsealed samples cannot affect the next decision');
+  await registry.sealCallLearning(call);
+  const next=await identify(owner);
+  assert.equal(next.kind,'owner');assert.ok('score'in next&&next.score>.9);
+  assert.deepEqual(await identify(owner,other),before,'another Mac cannot borrow this capture profile');
+  assert.deepEqual(await identify(owner,scope,'payment'),payment,'learned call evidence cannot change payment');
+  assert.notEqual((await identify(guest)).kind,'owner');assert.notEqual((await identify(echo)).kind,'owner');
+  await registry.close();const reopened=open();
+  const afterRestart=await reopened.identify(owner,{mode:'call',channel:'mac',speech_ms:1500,observed_at:new Date(now).toISOString(),...scope,learning_call_id:'next-call',learning:false});
+  assert.equal(afterRestart.kind,'owner');assert.ok('score'in afterRestart&&afterRestart.score>.9);
+});
+
+test('a known video or guest voice that matches its own profile more closely is not the owner',async t=>{
+  const {registry}=await setup(t);
+  assert.equal((await registry.identify(vector(0),input('observe',2500))).kind,'speaker');
+  const result=await registry.identify(vector(.7),{...input('call'),principal_id:'owner',device_id:'mac-1',learning_call_id:'call-1'});
+  assert.equal(result.kind,'speaker');
+});
+
+test('one computer learns separate input microphones and preserves legacy device profiles',async t=>{
+  const {registry,open}=await setup(t),device={principal_id:'owner',device_id:'mac-1'};
+  const built={...device,microphone_id:'AppleHDA:1B,0'},headset={...device,microphone_id:'Headset:01'};
+  for(const [scope,sign] of [[built,1],[headset,-1]] as const){
+    for(let n=0;n<5;n++)await registry.confirmDeviceOwner(vector(.2,sign,n),{speaker_model:MODEL,channel:'mac',speech_ms:1500,
+      observed_at:new Date(Date.parse(AT)+(n+1)*2000).toISOString(),trust_scope:scope,learning_call_id:'same-call'});
+  }
+  await registry.sealCallLearning('same-call');await registry.close();const reopened=open();
+  const identify=(scope:typeof device,embedding:Float32Array)=>reopened.identify(embedding,{mode:'call',channel:'mac',...scope,
+    learning_call_id:'next-call',learning:false,speech_ms:1500,observed_at:AT});
+  assert.equal((await identify(built,vector(.2))).kind,'owner');
+  assert.equal((await identify(headset,vector(.2,-1))).kind,'owner');
+  assert.notEqual((await identify(headset,vector(.2))).kind,'owner');
+  assert.notEqual((await identify(device,vector(.2))).kind,'owner');
+});
+
+test('confirmed later calls still improve a full device profile',async t=>{
+  const {registry}=await setup(t),scope={principal_id:'owner',device_id:'mac-1'};
+  let now=Date.parse(AT)+1000;t.mock.method(Date,'now',()=>now);
+  for(let n=0;n<20;n++){
+    now+=2000;const id=`call-${n}`;
+    await registry.confirmDeviceOwner(vector(.68,1,n),{speaker_model:MODEL,channel:'mac',speech_ms:1500,
+      observed_at:new Date(now).toISOString(),trust_scope:scope,learning_call_id:id});
+    await registry.sealCallLearning(id);
+  }
+  const probe=vector(.2),identify=()=>registry.identify(probe,{mode:'call',channel:'mac',speech_ms:1500,
+    observed_at:new Date(now).toISOString(),...scope,learning_call_id:'probe',learning:false});
+  const before=await identify();now+=2000;
+  await registry.confirmDeviceOwner(probe,{speaker_model:MODEL,channel:'mac',speech_ms:1500,
+    observed_at:new Date(now).toISOString(),trust_scope:scope,learning_call_id:'later-call'});
+  await registry.sealCallLearning('later-call');
+  const after=await identify();assert.ok('score'in before&&'score'in after&&after.score>before.score);
+});
+
+test('call-follow learning waits for a realtime assistant voice to exclude echoes',async t=>{
+  const {registry}=await setup(t),scope={principal_id:'owner',device_id:'mac-1'},anchor=vector(.2);
+  const learn=async(call:string,start:number,count=4)=>{
+    await registry.confirmDeviceOwner(vector(.2,1,start),{speaker_model:MODEL,channel:'mac',speech_ms:1500,
+      observed_at:new Date(Date.parse(AT)+start*2000).toISOString(),trust_scope:scope,learning_call_id:call});
+    for(let n=1;n<=count;n++)await registry.recordCallFollow(vector(.2,1,start+n),anchor,{mode:'call',channel:'mac',...scope,
+      learning_call_id:call,speech_ms:1500,observed_at:new Date(Date.parse(AT)+(start+n)*2000).toISOString()});
+    await registry.sealCallLearning(call);
+  };
+  const identify=()=>registry.identify(anchor,{mode:'call',channel:'mac',...scope,learning_call_id:'next-call',learning:false,speech_ms:1500,observed_at:AT});
+  await learn('without-template',1,25);const before=await identify();assert.equal(before.kind==='owner'&&before.band,'uncertain');
+  await registry.observeAssistant({voice:'realtime_call',embedding:axes(0,0),speech_ms:2000,at:AT});
+  await learn('with-template',10);const after=await identify();assert.equal(after.kind==='owner'&&after.band,'verified');
+});
+
+test('confirmed call and video capture remain separate when a call changes mode',async t=>{
+  const {registry}=await setup(t),scope={principal_id:'owner',device_id:'phone-1'},call=vector(.2),video=vector(.2,-1);
+  for(const [channel,embedding,offset] of [['call',call,2000],['video',video,4000]] as const)
+    await registry.confirmDeviceOwner(embedding,{speaker_model:MODEL,channel,speech_ms:1500,observed_at:new Date(Date.parse(AT)+offset).toISOString(),
+      trust_scope:scope,learning_call_id:'same-call'});
+  await registry.sealCallLearning('same-call');
+  for(const [channel,embedding] of [['call',call],['video',video]] as const){
+    const result=await registry.identify(embedding,{mode:'call',channel,...scope,learning_call_id:'next-call',learning:false,speech_ms:1500,observed_at:AT});
+    assert.equal(result.kind,'owner');assert.ok('score'in result&&result.score>.9);
+  }
+});
+
+test('a phone microphone keeps its profile when a call changes video mode',async t=>{
+  const {registry}=await setup(t),scope={principal_id:'owner',device_id:'phone-1',microphone_id:'phone-mic'},owner=vector(.2);
+  for(let n=0;n<5;n++)await registry.confirmDeviceOwner(vector(.2,1,n),{speaker_model:MODEL,channel:'video',speech_ms:1500,
+    observed_at:new Date(Date.parse(AT)+(n+1)*2000).toISOString(),trust_scope:scope,learning_call_id:'video-call'});
+  await registry.sealCallLearning('video-call');
+  const result=await registry.identify(owner,{mode:'call',channel:'call',...scope,learning_call_id:'next-call',learning:false,speech_ms:1500,observed_at:AT});
+  assert.equal(result.kind,'owner');assert.equal(result.kind==='owner'&&result.band,'verified');
+});
+
+test('confirmed speech repairs an anonymous owner cluster without absorbing a guest',async t=>{
+  const {registry}=await setup(t),scope={principal_id:'owner',device_id:'mac-1'},clustered=vector(.25),confirmed=vector(.25),guest=vector(.2,-1);
+  await registry.forgetOwner();
+  for(const e of [clustered,guest])await registry.identify(e,input('observe',2500));
+  await registry.enrollOwner({speaker_model:MODEL,channel:'file',mode:'replace',samples:Array.from({length:5},()=>({embedding:BASE,speech_ms:2000})),at:AT});
+  assert.equal((await registry.clusters()).length,2);
+  const identify=(e:Float32Array)=>registry.identify(e,{mode:'call',channel:'mac',...scope,learning_call_id:'next-call',learning:false,speech_ms:1500,observed_at:AT});
+  assert.equal((await identify(clustered)).kind,'speaker');
+  await registry.confirmDeviceOwner(confirmed,{speaker_model:MODEL,channel:'mac',speech_ms:1500,observed_at:AT,trust_scope:scope,learning_call_id:'confirmed-call'});
+  await registry.sealCallLearning('confirmed-call');
+  assert.equal((await registry.clusters()).length,1);
+  assert.equal((await identify(clustered)).kind,'owner');assert.equal((await identify(guest)).kind,'speaker');
+});
+
+test('a high score without a confirmation does not train the next call',async t=>{
+  const {registry}=await setup(t),scope={principal_id:'owner',device_id:'mac-1'};
+  for(let n=0;n<5;n++)await registry.identify(vector(.68,1,n),{...input('call',1500,n*2000),...scope,channel:'mac',learning_call_id:'unconfirmed'});
+  await registry.sealCallLearning('unconfirmed');
+  const result=await registry.identify(UNCERTAIN,{...input('call'),...scope,channel:'mac',learning_call_id:'next',learning:false});
+  assert.deepEqual(result,{kind:'owner',band:'uncertain',score:.5});
+});
+
 test('call learning requires five independent-base-verified windows, persists and leaves payment/ordinary modes unchanged',async t=>{
   const {registry,open,document}=await setup(t);const before=(await document()).owner_sets;
   await assert.rejects(registry.enrollOwner({speaker_model:MODEL,channel:'call',mode:'replace',
@@ -223,14 +356,17 @@ test('device trust windows are scoped, expire after sixty seconds, and explicit 
   assert.equal(registry.trustWindowActive(scope,iso()),true);
   assert.equal(registry.trustWindowActive(other,iso()),false);
   now += 1000;
+  await registry.confirmDeviceOwner(CALL,{speaker_model:MODEL,channel:'call',speech_ms:400,observed_at:iso(),trust_scope:scope,call_id:'call-1'});
   promoted(await registry.identify(CALL,{...input('call',1000,1000),...scope,call_id:'call-1',channel:'call'}));
   now += 70000; assert.equal(registry.trustWindowActive(scope,iso()),true);
   registry.closeTrustCall(scope,'call-1');
   assert.equal(registry.trustWindowActive(scope,iso()),false);
   registry.openTrustWindow(scope,{at:iso(),call_id:'call-2'});
   registry.closeTrustCall(scope,'call-2');
-  now += 59999; assert.equal(registry.trustWindowActive(scope,iso()),true);
   now += 1; assert.equal(registry.trustWindowActive(scope,iso()),false);
+  assert.notEqual((await registry.identify(CALL,{...input('call',1000,now-Date.parse(AT)),...scope,call_id:'call-3',channel:'call'})).kind,'owner',
+    'the next call cannot borrow the previous call confirmation');
+  now += 59999;
   registry.openTrustWindow(scope,{at:iso()});
   now += 1000;
   promoted(await registry.identify(CALL,{...input('observe',1000,now-Date.parse(AT)),...scope,call_id:'ambient-stream',channel:'glasses'}));
@@ -269,6 +405,7 @@ test('trusted processing rejects preapproval audio and excludes low quality, ove
   let now = Date.parse(AT)+10000; t.mock.method(Date,'now',()=>now);
   registry.openTrustWindow(scope,{at:new Date(now).toISOString()});
   assert.equal((await registry.identify(CALL,{...input('call',1500,9000),...scope})).kind,'unknown');
+  await registry.confirmDeviceOwner(CALL,{speaker_model:MODEL,channel:'call',speech_ms:400,observed_at:new Date(now).toISOString(),trust_scope:scope});
   now += 1000;
   promoted(await registry.identify(CALL,{...input('call',1500,11000),...scope}));
   assert.equal((await document()).call_owner,undefined,'evidence beginning before approval never enters learning');
@@ -334,8 +471,8 @@ test('a short biometric-confirmed utterance guards later collection without ente
     ...input('call',400),trust_scope:scope,call_id:'short-call'}),{accepted:false});
   assert.equal((await document()).call_owner,undefined);
   now += 1500;
-  promoted(await registry.identify(vector(.2,-1),{...input('call',1500,1500),...scope,call_id:'short-call',channel:'call'}));
-  assert.equal((await document()).call_owner,undefined,'different future voice receives a reply but cannot become the first library sample');
+  assert.notEqual((await registry.identify(vector(.2,-1),{...input('call',1500,1500),...scope,call_id:'short-call',channel:'call'})).kind,'owner');
+  assert.equal((await document()).call_owner,undefined,'a different voice cannot become the first library sample');
   now += 1500;
   promoted(await registry.identify(vector(.2,1,1),{...input('call',1500,3000),...scope,call_id:'short-call',channel:'call'}));
   assert.equal((await document()).call_owner.samples.length,1);
@@ -349,6 +486,7 @@ test('a manual Mac trust window holds an explicitly identified call until hangup
   let now = Date.parse(AT); t.mock.method(Date,'now',()=>now);
   registry.openTrustWindow(scope,{at:AT});
   now += 1500;
+  await registry.confirmDeviceOwner(vector(.2,1),{speaker_model:MODEL,channel:'mac',speech_ms:400,observed_at:new Date(now).toISOString(),trust_scope:scope,call_id:'explicit-mac-call'});
   promoted(await registry.identify(vector(.2,1),{...input('call',1500,1500),...scope,channel:'mac',call_id:'explicit-mac-call'}));
   now += 61000;
   assert.equal(registry.trustWindowActive(scope,new Date(now).toISOString()),true);
@@ -372,7 +510,7 @@ test('window capture at second 59 remains trusted when processed at second 65 wi
   assert.notEqual((await registry.identify(vector(.2,1,1),{...input('verify',1500,60000),...scope,channel:'glasses'})).kind,'owner');
   assert.notEqual((await registry.identify(vector(.2,1,1),{...input('verify',1500,-1),...scope,channel:'glasses'})).kind,'owner');
   assert.equal((await document()).learned_owner.glasses.samples.length,1);
-  promoted(await registry.identify(vector(.2,1,2),{...input('call',1500,59000),...scope,channel:'mac',call_id:'expired-job-call'}));
+  assert.notEqual((await registry.identify(vector(.2,1,2),{...input('call',1500,59000),...scope,channel:'mac',call_id:'expired-job-call'})).kind,'owner');
   assert.equal(registry.trustWindowActive(scope,at()),false,'an expired queued job cannot attach a new call hold');
   registry.openTrustWindow(scope,{at:at()});
   assert.notEqual((await registry.identify(vector(.2,1),{...input('verify',1500,59000),...scope,channel:'glasses'})).kind,'owner','reopening replaces the old expired window');
@@ -450,15 +588,16 @@ test('replaying an older biometric approval cannot shorten a renewed trust windo
 });
 
 
-test('read-only window attribution returns the owner without seeding a sampling guard or library', async t => {
+test('read-only window attribution requires confirmed voice and does not learn it', async t => {
   const {registry,document} = await setup(t); await registry.forgetOwner();
   const scope = {principal_id:'owner',device_id:'glasses'};
   let now = Date.parse(AT); t.mock.method(Date,'now',()=>now);
   registry.openTrustWindow(scope,{at:AT});
+  await registry.confirmDeviceOwner(vector(.2,1),{speaker_model:MODEL,channel:'glasses',speech_ms:400,observed_at:AT,trust_scope:scope});
   now += 1500;
   promoted(await registry.identify(vector(.2,1),{...input('call',1500,1500),...scope,channel:'glasses',learning:false}));
   assert.equal((await document()).learned_owner,undefined);
   now += 1500;
-  promoted(await registry.identify(vector(.2,-1),{...input('call',1500,3000),...scope,channel:'glasses'}));
-  assert.equal((await document()).learned_owner.glasses.samples.length,1,'read-only speech does not anchor the next eligible sample to its voice');
+  assert.notEqual((await registry.identify(vector(.2,-1),{...input('call',1500,3000),...scope,channel:'glasses'})).kind,'owner');
+  assert.equal((await document()).learned_owner,undefined,'an unrelated voice cannot enter the library');
 });

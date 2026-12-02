@@ -9,14 +9,14 @@ import {CallToolRequestSchema,ListToolsRequestSchema,type Tool} from '@modelcont
 import {check,ContractError,EVENT_SCHEMA} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {readBody} from '../../../services/personal-aios-integration/src/http-body.ts';
 import {RuntimeEventStore} from '../../../services/personal-aios-integration/src/self-events.ts';
-import {runtimeAggregates,memoryLayerCounts} from '../../../services/personal-aios-integration/src/self-metrics.ts';
-import type {PersonalAIOSRuntime} from '../../../services/personal-aios-integration/src/runtime.ts';
-import type {PosixStorage} from '../../../services/personal-aios-integration/src/storage.ts';
-import type {L3Service} from '../../../services/personal-aios-integration/src/memory/l3.ts';
+import {runtimeAggregates,memoryLayerCounts} from '../../../services/personal-aios-integration/src/self-metrics-entry.ts';
+import type {PersonalAIOSRuntime} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
+import type {PosixStorage} from '../../../services/personal-aios-integration/src/memory/storage-entry.ts';
+import type {L3Service} from '../../../services/personal-aios-integration/src/memory/l3-entry.ts';
 import type {VoiceprintRegistry} from '../../../services/personal-aios-integration/src/voiceprint/registry.ts';
 import pkg from '../package.json' with {type:'json'};
 import {errandOutcomes} from './self-errands.ts';
-import {PersonalityZone} from '../../../services/personal-aios-integration/src/personality/zone.ts';
+import {PersonalityZone} from '../../../services/personal-aios-integration/src/personality/zone-entry.ts';
 
 const context={type:'object',properties:{run_id:{type:'string'},session_id:{type:'string'},tool_call_id:{type:'string'}},required:['run_id','session_id','tool_call_id'],additionalProperties:false};
 const tools=[
@@ -46,12 +46,14 @@ export async function createSelfSurface(options:{storage:PosixStorage;l3?:L3Serv
       const l4=args._l4 as {sessions?:unknown;complete?:unknown}|undefined;
       check(l4&&Number.isSafeInteger(l4.sessions)&&Number(l4.sessions)>=0&&Number(l4.sessions)<=10&&l4.complete===false,'SELF_L4_CONTEXT_REQUIRED');
       const identity=args._identity as Record<string,unknown>|undefined;
-      check(identity&&['hermes_version','provider','model'].every(k=>identity[k]===null||typeof identity[k]==='string'&&identity[k].length<=256),'SELF_IDENTITY_REQUIRED');
+      check(identity&&['hermes_version','provider','model'].every(k=>identity[k]===null||typeof identity[k]==='string'&&identity[k].length<=256)&&
+        typeof identity.remote_builder_configured==='boolean','SELF_IDENTITY_REQUIRED');
       return {schema:'paios.self.status.v1',as_of:Date.now(),...layers,l4:{sessions:l4.sessions,complete:l4.complete,source:'Hermes session_search',scope:'Browse-visible recent sessions, up to 10; current and hidden sessions excluded'},
         personality_zone:{read_only:true,...await new PersonalityZone(options.storage).read(owner.principal_id)},
         identity:{gateway_version:pkg.version,node:process.version,event_schema:EVENT_SCHEMA,policy_version:options.policy_version,
           hermes_version:identity.hermes_version,configured_main_model:{provider:identity.provider,model:identity.model},
-          configured_gateway_model:options.model_route?{provider:options.model_route.provider,model:options.model_route.model}:null},store:store.snapshot()};
+          configured_gateway_model:options.model_route?{provider:options.model_route.provider,model:options.model_route.model}:null,
+          remote_builder_configured:identity.remote_builder_configured},store:store.snapshot()};
     }
     const source=args.source??'metrics',limit=args.limit??50;
     check(tools[0].inputSchema.properties.source.enum.includes(source as never),'SELF_SOURCE_INVALID');

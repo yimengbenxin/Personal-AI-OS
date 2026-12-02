@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {createComponentVoiceFrontend} from '../src/persistent-public-execution-owner.ts';
-import {VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL} from '../src/vidu-call-session.ts';
+import {VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL,loadActionNames} from '../src/vidu-call-session.ts';
+import {createWireExtensions} from '../src/personal-aios-terminal-wire.ts';
+import {createFormalWireAjv} from '../src/personal-aios-formal-text.ts';
+import {RuntimeEventStore,installRuntimeEventStore} from '../../../services/personal-aios-integration/src/self-events.ts';
 import type {FrontSession} from '../src/voice-call-session.ts';
 
 type Callbacks=Parameters<typeof createComponentVoiceFrontend>[1];
@@ -44,4 +50,53 @@ test('component restores the previous mode and tools when a frontend update fail
   await assert.rejects(wrapped.setInstructions!('Rejected thinking scope.',{conversation_mode:'thinking',tools:[{name:'rejected-tool'}]}),/FIXTURE_UPDATE_REJECTED/);
   await wrapped.setInstructions!('Restored public scope.');
   assert.ok(updates[0]!.text.includes(VIDU_COMPONENT_RULES));assert.deepEqual(updates[0]!.tools,[{name:'owner-tool'},VIDU_GESTURE_TOOL]);
+});
+
+test('avatar action library names appear in rules and gesture tool only while avatar is open',async()=>{
+  let open=true,captured!:Callbacks;const updates:{text:string;tools:unknown[]|undefined}[]=[];
+  const front={...base(),setInstructions:async(text:string,extra?:{tools?:unknown[]})=>{updates.push({text,tools:extra?.tools});}};
+  const wrapped=createComponentVoiceFrontend(input=>{captured=input as Callbacks;return front;},callbacks,
+    {...component,avatar:()=>open,actions:()=>['跳一小段舞','比心']});
+  assert.match(captured.instructions,/跳一小段舞、比心/);assert.match(captured.instructionsFor!(false),/跳一小段舞、比心/);
+  const initialGesture=captured.tools!.at(-1) as {name:string;description:string};
+  assert.equal(initialGesture.name,'avatar_gesture');assert.match(initialGesture.description,/跳一小段舞、比心/);
+  open=false;await wrapped.setInstructions!('Voice only.');
+  assert.equal(updates[0]!.text.includes(VIDU_COMPONENT_RULES),false);
+  assert.equal(updates[0]!.text.includes('跳一小段舞'),false);
+  assert.deepEqual(updates[0]!.tools,[{name:'owner-tool'}]);
+  open=true;await wrapped.setInstructions!('Avatar reopened.');
+  assert.ok(updates[1]!.text.includes(VIDU_COMPONENT_RULES));assert.match(updates[1]!.text,/跳一小段舞、比心/);
+  assert.match((updates[1]!.tools!.at(-1) as {description:string}).description,/跳一小段舞、比心/);
+});
+
+test('loadActionNames caches per library and degrades to empty with a stage error event on failure',async t=>{
+  let calls=0;
+  const okFetch=(async(input:Parameters<typeof fetch>[0],init?:Parameters<typeof fetch>[1])=>{
+    calls++;assert.equal(String(input),'https://renderer.invalid/live/v1/action-libraries/lib-1/actions?pager.page=0&pager.pagesz=100');
+    assert.equal((init?.headers as Record<string,string>).Authorization,'Token k1');
+    return Response.json({items:[{name:'跳一小段舞'},{name:'比心'},{name:'跳一小段舞'}]});
+  }) as typeof fetch;
+  assert.deepEqual(await loadActionNames('lib-1',{baseUrl:'https://renderer.invalid',apiKey:'k1',fetch:okFetch}),['跳一小段舞','比心']);
+  assert.deepEqual(await loadActionNames('lib-1',{baseUrl:'https://renderer.invalid',apiKey:'k1',fetch:okFetch}),['跳一小段舞','比心']);
+  assert.equal(calls,1);
+  const dir=await mkdtemp(join(tmpdir(),'paios-action-lib-')),store=new RuntimeEventStore({directory:dir}),uninstall=installRuntimeEventStore(store);
+  t.after(async()=>{uninstall();await store.close();});
+  let failures=0;
+  const failFetch=(async()=>{failures++;return new Response('down',{status:503});}) as typeof fetch;
+  assert.deepEqual(await loadActionNames('lib-fail',{baseUrl:'https://renderer.invalid',apiKey:'k1',fetch:failFetch,callId:'call-1'}),[]);
+  assert.deepEqual(await loadActionNames('lib-fail',{baseUrl:'https://renderer.invalid',apiKey:'k1',fetch:failFetch,callId:'call-1'}),[]);
+  assert.equal(failures,2,'failed lookups are not pinned in cache');
+  await store.flush();
+  const events=await store.read();
+  assert.ok(events.some(event=>event.vidu_component_stage==='action_library_failed'&&event.level==='ERROR'&&String(event.message).includes('HTTP_503')));
+});
+
+test('wire extension reserved declaration falls back to ordinary queue when it throws',()=>{
+  const ajv=createFormalWireAjv();
+  const extensions=createWireExtensions([{
+    inputs:{probe:{definition:{type:'object',required:['operation'],properties:{operation:{const:'probe'}},additionalProperties:false},error:'PROBE_INVALID',
+      reserved:()=>{throw new Error('BAD_PREDICATE');}}},
+    outputs:{},handle:async()=>{}
+  }],{schema:'test.v1',inputs:{},outputs:{}},schema=>ajv.compile(schema));
+  assert.equal(extensions.reserved({operation:'probe'}),false);
 });

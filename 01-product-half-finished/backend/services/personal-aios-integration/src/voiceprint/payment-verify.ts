@@ -1,5 +1,5 @@
 import {check, ContractError, type TimeRange} from '../contracts.ts';
-import type {RawArchive, StreamArchiveRecord} from '../archive.ts';
+import type {RawArchive, StreamArchiveRecord} from '../memory/archive-entry.ts';
 import {mappedRange, type ClockMap} from '../media/align.ts';
 import {speechSpans} from '../media/continuous-source.ts';
 import type {VadStreamFactory} from '../media/silero-stream.ts';
@@ -17,7 +17,6 @@ export interface PaymentVoiceVerifierOptions {
    *  a first-track guess. The composition owns archivedReceiptClockMaps(principal, receipt, binding) and
    *  authorizeClockMaps(principal, maps, receipt, record.manifest); the verifier never invents source bindings. */
   clock_map: (principal: string, utterance: VoiceprintAudioRef, record: StreamArchiveRecord) => Promise<ClockMap>;
-  owner_override_active?: () => Promise<boolean>;
   carrier_ms: number;
   max_read_bytes: number;
 }
@@ -51,11 +50,10 @@ export class VoiceprintPaymentVerifier implements PaymentVoiceVerifier {
       initiating: {score: null, speech_ms: 0}, channel: deviceChannel(initiating.device_type) as VoiceVerdict['channel'],
       speaker_model: this.options.registry.model.id});
     signal.throwIfAborted();
-    if (await this.options.owner_override_active?.()) return unavailable();
     if (!await this.options.registry.paymentReady(deviceChannel(initiating.device_type))) return {...unavailable(), reason: 'not_enrolled'};
     const result = await this.verify(principal, initiating, pay, signal);
     signal.throwIfAborted();
-    return await this.options.owner_override_active?.() || !await this.options.registry.paymentReady(deviceChannel(initiating.device_type)) ? unavailable() : result;
+    return !await this.options.registry.paymentReady(deviceChannel(initiating.device_type)) ? unavailable() : result;
   }
   private async verify(principal: string, initiating: UtteranceRef, pay: UtteranceRef|undefined, signal: AbortSignal): Promise<VoiceVerdict> {
     signal.throwIfAborted();
@@ -93,7 +91,8 @@ export class VoiceprintPaymentVerifier implements PaymentVoiceVerifier {
     if (!speech.length) return {...result, verdict: 'insufficient', reason: 'no_speech'};
     try {
       const identity = await registry.identify(await embedSpeech(engine, speech, signal),
-        {mode: 'payment', channel: deviceChannel(initiating.device_type), speech_ms: result.initiating.speech_ms, observed_at: initiating.captured_at});
+        {mode: 'payment', channel: deviceChannel(initiating.device_type), principal_id:principal,device_id:initiating.device_id,
+          ...(initiating.microphone_id?{microphone_id:initiating.microphone_id}:{}),speech_ms: result.initiating.speech_ms, observed_at: initiating.captured_at});
       result.initiating.score = score(identity);
       Object.assign(result, conclusion(identity));
       if (result.verdict === 'pass' && result.initiating.speech_ms < registry.policy.min_identify_ms)
@@ -106,12 +105,13 @@ export class VoiceprintPaymentVerifier implements PaymentVoiceVerifier {
       if (result.pay.speech_ms < registry.policy.min_assistant_ms)
         return {...result, verdict: 'insufficient', reason: follow.length ? 'too_short' : 'no_speech'};
       if (initiating.device_id !== pay.device_id) return {...result, verdict: 'unavailable', reason: 'different_terminal'};
-      const carrier = speech.subarray(Math.max(0, speech.length - this.options.carrier_ms * 16));
+      const carrier = initiating.microphone_id===pay.microphone_id?speech.subarray(Math.max(0, speech.length - this.options.carrier_ms * 16)):speech.subarray(0,0);
       const combined = new Float32Array(carrier.length + follow.length);
       combined.set(carrier); combined.set(follow, carrier.length);
       const payEmbedding = await embedSpeech(engine, follow, signal);
       const combinedIdentity = await registry.identify(await embedSpeech(engine, combined, signal),
         {mode: 'payment', channel: deviceChannel(pay.device_type), speech_ms: Math.round(combined.length / 16), observed_at: pay.captured_at,
+          principal_id:principal,device_id:pay.device_id,...(pay.microphone_id?{microphone_id:pay.microphone_id}:{}),
           request: {embedding: payEmbedding, speech_ms: result.pay.speech_ms}});
       result.combined = {score: score(combinedIdentity), speech_ms: Math.round(combined.length / 16)};
       signal.throwIfAborted();

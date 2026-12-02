@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
@@ -11,7 +12,7 @@ import {MemoryToolAuthority} from '../src/memory/tools.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
-import {RunAdmission} from './native-source-fixture.ts';
+import {RunAdmission,receiptSeal} from './native-source-fixture.ts';
 import {PersonalAIOSRuntime} from './native-source-fixture.ts';
 import {OutputAuthority, type OutputContext} from '../src/output.ts';
 import {canonical} from '../src/contracts.ts';
@@ -58,7 +59,7 @@ test('runtime and OUT retain independent real PostgreSQL receipts through source
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:65536,max_event_age_ms:10000,
     poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'fixture'});
   let runtime: PersonalAIOSRuntime;
-  const out=new OutputAuthority(storage,{listRunReceipts:ctx=>runtime.runReceipts(ctx),resolveReceipt:(ref,ctx)=>runtime.resolveReceipt(ref,ctx),
+  const out=new OutputAuthority(storage,{listRunReceipts:ctx=>runtime.runReceipts(ctx),
     tts:{synthesize:async()=>{syntheses++; return inspectWav(wav());}}});
   try {
     await pool.query(await readFile(new URL('../../../migrations/0009_hermes_l3.up.sql',import.meta.url),'utf8'));
@@ -98,38 +99,37 @@ test('runtime and OUT retain independent real PostgreSQL receipts through source
     const files=await readdir(join(folder,'drafts','notes'));
     const before=await Promise.all(files.map(file=>stat(join(folder,'drafts','notes',file))));
     memFail=true;
-    const actionResult=await out.seal(ctx('action-only'),terminal('action-only'));
+    const actionResult=await receiptSeal(out,ctx('action-only'),terminal('action-only'));
     assert.equal(actionResult.receipt_status,'partial'); assert.deepEqual(actionResult.actions,[JSON.parse(canonical(action))]);
     assert.deepEqual(actionResult.l3_updates,[]); assert.equal(actionResult.receipt_sources[0]?.status,'failed');
     assert.equal(actionResult.receipt_sources[1]?.status,'complete'); assert.ok(memReads>0 && actReads>0);
     memFail=false; actFail=true;
-    const memResult=await out.seal(ctx('memory-only'),terminal('memory-only'));
+    const memResult=await receiptSeal(out,ctx('memory-only'),terminal('memory-only'));
     assert.equal(memResult.receipt_status,'partial'); assert.deepEqual(memResult.l3_updates,[JSON.parse(canonical(mem))]);
     assert.deepEqual(memResult.actions,[]);
     memFail=true;
-    const unknown=await out.seal(ctx('empty'),terminal('empty'));
+    const unknown=await receiptSeal(out,ctx('empty'),terminal('empty'));
     assert.equal(unknown.receipt_status,'unknown'); assert.deepEqual(unknown.receipt_refs,[]);
-    const retained=await out.seal(ctx('action-only'),terminal('action-only'));
+    const retained=await receiptSeal(out,ctx('action-only'),terminal('action-only'));
     assert.equal(retained.receipt_status,'partial'); assert.deepEqual(retained.actions,actionResult.actions);
-    // OPEN-authenticated facts survive both source failures, then persist across OUT restart.
-    await out.open(ctx('both'),{reply_mode:'text_and_voice',receipt_refs:[bothMem.receipt_ref,bothAction.receipt_ref]});
+    // A prior ledger snapshot survives source failures and OUT restart without another action.
+    await out.open(ctx('both'),{reply_mode:'text_and_voice'});
+    memFail=false; actFail=false;
+    await receiptSeal(out,ctx('both'),terminal('both'));
+    memFail=true; actFail=true;
     // The original OUT owner settles voice asynchronously. Receipt-source failure is independent.
-    let partial=await out.seal(ctx('both'),terminal('both'));
-    const settlementDeadline=Date.now()+3000;
-    while(partial.voice_status!=='ready' && Date.now()<settlementDeadline) {
-      assert.notEqual(partial.voice_status,'failed');
-      await new Promise(resolve=>setTimeout(resolve,5));
-      partial=(await out.readFinalized(ctx('both'))).result;
-    }
+    let partial=await receiptSeal(out,ctx('both'),terminal('both'));
+    await waitForCondition(async()=>{if(partial.voice_status==='ready')return true;assert.notEqual(partial.voice_status,'failed');partial=(await out.readFinalized(ctx('both'))).result;return partial.voice_status==='ready';});
     assert.equal(partial.voice_status,'ready');
     assert.equal(partial.receipt_status,'partial'); assert.equal(partial.receipt_refs.length,2); assert.equal(syntheses,1);
     const restarted=new OutputAuthority(storage,{listRunReceipts:context=>runtime.runReceipts(context),
       tts:{synthesize:async()=>{syntheses++; throw new Error('must not synthesize again');}}});
-    assert.deepEqual((await restarted.seal(ctx('both'),terminal('both'))).receipt_refs,partial.receipt_refs);
+    assert.deepEqual((await receiptSeal(restarted,ctx('both'),terminal('both'))).receipt_refs,partial.receipt_refs);
     memFail=false; actFail=false;
-    const recovered=await restarted.seal(ctx('both'),terminal('both'));
+    const recovered=await receiptSeal(restarted,ctx('both'),terminal('both'));
     assert.equal(recovered.receipt_status,'complete'); assert.equal(recovered.receipt_error,null);
     assert.equal(recovered.result_status,'completed'); assert.equal(recovered.reply_text,partial.reply_text);
+    await restarted.close();await out.close();
     assert.ok(recovered.result_revision>partial.result_revision); assert.equal(syntheses,1); assert.equal(nativeCreates,0);
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM paios_action_execution')).rows[0].n,2);
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM paios_l3_receipts')).rows[0].n,2);

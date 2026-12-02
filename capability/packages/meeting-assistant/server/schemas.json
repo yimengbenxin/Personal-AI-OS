@@ -25,6 +25,48 @@
           "tool_call_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lineage": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_lineage": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "hook_call": {
+            "type": "object"
+          },
+          "native_call": {
+            "type": "object"
           }
         },
         "additionalProperties": false
@@ -34,7 +76,6 @@
       }
     },
     "required": [
-      "target_id",
       "context"
     ],
     "additionalProperties": false
@@ -65,6 +106,48 @@
           "tool_call_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lineage": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_lineage": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "hook_call": {
+            "type": "object"
+          },
+          "native_call": {
+            "type": "object"
           }
         },
         "additionalProperties": false
@@ -126,6 +209,48 @@
           "tool_call_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lineage": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_lineage": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "hook_call": {
+            "type": "object"
+          },
+          "native_call": {
+            "type": "object"
           }
         },
         "additionalProperties": false
@@ -182,6 +307,48 @@
           "tool_call_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lineage": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_lineage": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "hook_call": {
+            "type": "object"
+          },
+          "native_call": {
+            "type": "object"
           }
         },
         "additionalProperties": false
@@ -237,6 +404,48 @@
           "tool_call_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lineage": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_lineage": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "hook_call": {
+            "type": "object"
+          },
+          "native_call": {
+            "type": "object"
           }
         },
         "additionalProperties": false

@@ -32,9 +32,44 @@ def manage(action, name='personal_aios:cloud-phone', **kwargs):
     return _dispatch(action=action, name=name, **kwargs)
 
 
+def test_skill_readers_receive_referenced_tool_names_and_missing_skill_errors(profile):
+    skills = {
+        'cloud-phone': ('phone_start', 'phone_status', 'phone_cancel'),
+        'desktop-assistant': ('search_files', 'read_text_file', 'window_capture'),
+        'failure-selfcheck': ('session_search', 'skill_manage'),
+        'local-tools': ('skills_list', 'skill_view', 'mcp__owner_mac__computer_use'),
+        'engineering-handbook': ('skills_hub', 'skill_manage'),
+    }
+    for name, tools in skills.items():
+        result = json.loads(read_skill('personal_aios:' + name))
+        assert result['success'], name
+        for tool in tools:
+            assert f'`{tool}`' in result['content'], (name, tool)
+    assert not json.loads(read_skill('personal_aios:owner-mac-computer-use'))['success']
+    assert not json.loads(read_skill('personal_aios:missing-contract-skill'))['success']
+    package = (ROOT / 'capability/packages/owner-mac/skills/owner-mac/SKILL.md').read_text()
+    assert 'mcp__owner_mac__computer_use' in package
+    assert '后台能力缺失或执行失败时停止受影响的动作，报告未完成，不切换前台重试。' in package
+    assert 'delivery_mode="foreground"' not in package and 'effect=' not in package
+
+
 def test_model_facing_persona_and_skills_do_not_expose_internal_turn_exit_reason():
     for path in [*PRODUCT.glob('persona/**/*.md'), *PRODUCT.rglob('SKILL.md')]:
         assert 'delegation_waiting' not in path.read_text(), str(path.relative_to(PRODUCT))
+
+
+def test_wechat_usage_rules_live_only_in_the_package_skill():
+    # One authority (PLAN-0008): a sub-agent that loads only wechat-mac must see every usage rule (11-09 RQ-305).
+    package = (ROOT / 'capability/packages/wechat-mac/skills/wechat-mac/SKILL.md').read_text()
+    errand = (PRODUCT / 'errands/wechat/SKILL.md').read_text()
+    for rule in ('发送前不预告确认，只有平台实际弹出确认卡后才说明', '不主动说明对方是否收到或已读',
+                 '只有主人问对方有没有读时，才说明看不到已读状态', '先用带 `recipient` 的 `wechat_read_recent` 读对方最近的消息',
+                 '主人给了要发的原文时，`text` 一字不差照抄，标点、空格、表情都不改', '主人只给意思、要求代拟时才组织文字'):
+        assert rule in package and rule not in errand
+    for text in (package, errand):
+        assert '首次向该人发送' not in text and '首次发送由平台确认' not in text
+    main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
+    assert 'context 标明「要发的原文」并一字不差交给子代理' in main
 
 
 def test_model_facing_undo_instructions_do_not_teach_a_fixed_trigger(monkeypatch):
@@ -62,8 +97,20 @@ def test_phone_closeout_rules_reach_native_skill_readers(profile):
     assert '平台回执中的账户决定' in main
     assert '只报告记录支持的事实' in main
     assert 'tool_trace' in main and '不包含工具结果原文' in main
-    assert 'context' in main and '先读取 personal_aios:cloud-phone' in main
+    assert 'context' in main
 
+
+
+def test_background_preparation_prompt_preserves_front_priority_and_read_only_scope():
+    main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
+    rules = [line for line in main.splitlines() if line.startswith('后台准备：')]
+    assert len(rules) == 1
+    for clause in ('paios_background_status', '`active_runs` 为空（没有在办的任务）',
+                   '无主人前台任务', '`active_runs` 非空、查询失败或状态未知时不新增准备工人', '只读检索、整理草稿',
+                   '来源、获取时间、有效期与未知', '过期不当作当前事实',
+                   '主代理核验并交付', '不得发送、付款或修改主人文件',
+                   '不代表 CPU 空闲', '不调用会写 checkpoint/通知的 `paios_watch_check`'):
+        assert clause in rules[0], clause
 
 
 def test_office_edit_method_reaches_native_skill_readers(profile):
@@ -71,9 +118,8 @@ def test_office_edit_method_reaches_native_skill_readers(profile):
     batch = json.loads(read_skill('personal_aios:code-batch-operation'))['content']
     desktop = json.loads(read_skill('personal_aios:desktop-assistant'))['content']
     main = (PRODUCT / 'skills/personal-aios-main/SKILL.md').read_text()
-    for phrase in ('### 修改已有 Office 文件', 'load_workbook(原文件)', '不手拼 zip', '`styles.xml`、theme、`workbook.xml`',
-                   'Calibri 11、family 2、主题色 1、scheme minor', '不静默丢失', '只比较原 Sheet 的 XML 不够',
-                   '日期基准（date1904）', '逐字节相同、经库重写但语义相同'):
+    for phrase in ('### 修改已有 Office 文件', '保留原有内容和格式', 'Excel 或 WPS 原生接口',
+                   'keep_vba=True', '不手拼 zip'):
         assert phrase in batch, phrase
     assert 'code-batch-operation' in desktop and '「修改已有 Office 文件」' in main
     assert 'zipfile' not in main and '保留原 Sheet 的 XML' not in main
@@ -113,18 +159,6 @@ def test_wechat_linked_index_resolves_all_bundled_mac_sources(profile):
         loaded = json.loads(read_skill('personal_aios:wechat', file_path=target))
         assert loaded['success'], loaded
         assert loaded['content'] == (root / target).read_text()
-
-
-def test_wechat_primitive_index_describes_the_current_file_send_contract():
-    index = (PRODUCT / 'errands/wechat/references/scripts.md').read_text()
-    rows = {row.split('|')[1].strip(): row for row in index.splitlines() if row.startswith('| [')}
-    send, attachment = rows['[ax-send.swift](../scripts/ax-send.swift)'], rows['[Attachment.swift](../scripts/Attachment.swift)']
-    # Round 3 blocked attachments and copied before approval; neither is the current contract.
-    assert '投递前阻止' not in send and '批准前创建' not in attachment
-    for phrase in ('原文件名', 'N15'):
-        assert phrase in send
-    for phrase in ('批准后', 'preparation_id', 'wechat_release_settled_attachment', 'confirmation_ids'):
-        assert phrase in attachment
 
 
 @pytest.mark.parametrize('origin', ['user', 'background_review'])

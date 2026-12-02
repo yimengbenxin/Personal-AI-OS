@@ -6,7 +6,7 @@ export type PublishingRoom={localParticipant?:{publishTrack?(track:LocalAudioTra
 export const CALL_PCM_LIMITS=Object.freeze({max_samples:30*24000,pause_samples:16*24000,resume_samples:8*24000,no_progress_ms:15000});
 /** 40 ms at 24 kHz: how a skipped clip that already started ends. */
 export const SKIP_FADE_SAMPLES=960;
-export type CallPcmReservation={release(samples:number,progress?:boolean):void};
+export type CallPcmReservation={release(samples:number,progress?:boolean):void;transient?:true};
 /** One per-call admission and progress authority, shared by held speech and both output routes. Video uses the same
  * limits: the renderer's in-flight PCM is bounded by its real-time pacing (about its render delay), not by this cap. */
 export class CallPcmBudget {
@@ -40,11 +40,10 @@ export interface CallPlayout {open():Promise<void>;push(pcm:Int16Array,reservati
   rebindRoom?(room:PublishingRoom):Promise<void>;
   /** 24 kHz output position since interrupt; Vidu is a labeled estimate, never a playback acknowledgement. */
   playedSamples?():number;
-  /** Ends the latest skippable push (the thinking sound) on the same track; returns the samples it will never play. */
   skip?():number}
 /** Owns the call's output. An interrupted track is retired, never reused: the phone mutes its SID to discard its jitter
  * buffer. Its replacement is published during the user's speech; audio waits for the SDK's first subscription. */
-export function createCallPlayout(room:PublishingRoom,id:string,reset:(sid:string)=>void,onError:(error:unknown)=>void,budget=new CallPcmBudget(),onPlayed?:(pcm:Int16Array)=>void):CallPlayout {
+export function createCallPlayout(room:PublishingRoom,id:string,reset:(sid:string)=>void,onError:(error:unknown)=>void,budget=new CallPcmBudget(),onPlayed?:(pcm:Int16Array)=>void,onTransient?:()=>void):CallPlayout {
   check(room.localParticipant?.publishTrack&&room.localParticipant.unpublishTrack,'VOICE_CALL_ROOM_REQUIRED',503);
   type Output={source:AudioSource;track:LocalAudioTrack;sid?:string;stopped:boolean;started:boolean;audio:boolean;stop:ReturnType<typeof Promise.withResolvers<void>>;
     room:PublishingRoom;captured:number;played:number;ready:Promise<void>;queue:Promise<void>;closing?:Promise<void>};
@@ -101,7 +100,7 @@ export function createCallPlayout(room:PublishingRoom,id:string,reset:(sid:strin
           // The SDK queues duration synchronously, before its native capture callback completes.
           const capture=out.source.captureFrame(new AudioFrame(frame,24000,1,frame.length));out.captured+=frame.length;
           await Promise.race([capture,out.stop.promise]);
-          if(out.stopped)return;if(onPlayed)try{onPlayed(frame);}catch(error){onError(error);}credit.release(frame.length);remaining-=frame.length;
+          if(out.stopped)return;try{if(credit.transient)onTransient?.();else onPlayed?.(frame);}catch(error){onError(error);}credit.release(frame.length);remaining-=frame.length;
           if(!out.started&&!out.stopped){out.started=true;
             emitRuntimeEvent({voice_call_stage:'first_playout_frame',call:id.slice(-8),track_sid:out.sid,at:Date.now()});}
         }

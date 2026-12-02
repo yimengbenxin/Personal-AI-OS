@@ -3,7 +3,7 @@ import {promises as fs} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {canonical,check,sha256} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts';
-import type {StoragePort} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/storage.ts';
+import type {StoragePort} from '../../01-product-half-finished/backend/services/personal-aios-integration/src/memory/storage-entry.ts';
 
 type Ref={namespace:string;key:string};
 type Call={call_id:string;principal_id:string;track:'pre_call_ambient'|'microphone'|'assistant_reply'};

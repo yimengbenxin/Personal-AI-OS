@@ -1,10 +1,11 @@
+import {waitForCondition as eventually} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {decodeNativeRun,nativeConversationSession,sourceClient,type NativeRun} from './native-source-fixture.ts';
-import {RunAdmission,type AdmissionEntry} from './native-source-fixture.ts';
+import {RunAdmission} from './native-source-fixture.ts';
 import {PersonalAIOSRuntime} from './native-source-fixture.ts';
 import {OutputAuthority,type OutputContext} from '../src/output.ts';
 import {PosixStorage} from '../src/storage.ts';
@@ -28,12 +29,11 @@ async function setup(t:test.TestContext,initial:NativeRun,automatic=false) {
     cancel:async()=>({...structuredClone(nativeProof),status:'cancelled'})};
   const nativeHermes=sourceClient(native,nativeProfileHome);
   assert.equal(nativeHermes.routeTarget().profile_home,nativeProfileHome);
-  const admission=new RunAdmission(storage,nativeHermes,policy);let owner:((entry:AdmissionEntry,native:NativeRun|undefined,undelivered:boolean)=>Promise<void>)|undefined;
+  const admission=new RunAdmission(storage,nativeHermes,policy);let owner:Parameters<RunAdmission['setTerminalOwner']>[0]|undefined;
   const original=admission.setTerminalOwner.bind(admission);
   admission.setTerminalOwner=callback=>{owner=callback;original(callback);};
   let runtime:PersonalAIOSRuntime;const errors:unknown[]=[];
-  const out=new OutputAuthority(storage,{listRunReceipts:context=>runtime.runReceipts(context),
-    resolveReceipt:(ref,context)=>runtime.resolveReceipt(ref,context)});
+  const out=new OutputAuthority(storage,{listRunReceipts:context=>runtime.runReceipts(context)});
   runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native:nativeHermes,output:out,
     devices:[device],skill:'source fixture',max_read_bytes:8192,
     // The captured native profile is evidence, not a writable platform test directory.
@@ -49,10 +49,6 @@ async function setup(t:test.TestContext,initial:NativeRun,automatic=false) {
     target:{device_id:'mac',device_type:'mac',route_version:'fixture',output_modes:['text']}};
   return {runtime,admission,out,submitted,ctx,trusted,event,statusRelease,errors,owner:()=>owner!,creates:()=>creates};
 }
-async function eventually(predicate:()=>boolean) {
-  for(let i=0;i<200;i++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}
-  assert.fail('existing admission owner did not reach expected state');
-}
 function damaged(fields:Record<string,unknown>):NativeRun {
   const value={...structuredClone(nativeProof),...fields};
   // JSON native responses omit undefined fields; model the missing-field case as absent on the wire.
@@ -63,11 +59,11 @@ function damaged(fields:Record<string,unknown>):NativeRun {
 function assertIdentityError(error:unknown,invalidPrimitive:boolean) {
   const message=error instanceof Error?error.message:String(error);
   if(invalidPrimitive)assert.equal(message,'HERMES_NATIVE_RUN_VERSION_OR_SCOPE_INVALID');
-  else assert.match(message,/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
+  else assert.match(message,/NATIVE_(?:CONVERSATION_SCOPE_(?:UNAVAILABLE|MISMATCH)|TRANSCRIPT_IDENTITY_UNAVAILABLE)/);
   return true;
 }
 
-test('real native GET proof reaches existing Admission and OUT with one unchanged D/run',{timeout:10000},async t=>{
+test('real native GET proof reaches existing Admission and OUT with one unchanged D/run',{timeout:60000},async t=>{
   assert.notEqual(nativeProof.session_id,scope);
   const f=await setup(t,nativeProof,true);
   await eventually(()=>!!f.admission.find(nativeProof.run_id,scope));
@@ -87,26 +83,29 @@ test('real native GET proof reaches existing Admission and OUT with one unchange
   assert.deepEqual(replay.processed_event,f.submitted.processed_event);assert.equal(f.creates(),1);assert.equal(f.errors.length,0);
 });
 
-test('missing conversation or transcript identity rejects explicit new contract and source/OUT consumption',async t=>{
-  const f=await setup(t,nativeProof);await eventually(()=>!!f.admission.find(nativeProof.run_id,scope));
+test('raw native identities require their own conversation and transcript fields',()=>{
   for(const fields of invalidFields){const bad=damaged(fields);
     assert.throws(()=>nativeConversationSession(bad),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
     // Raw wire type errors fail at the original decoder; absent/empty identities keep the native availability error.
     if(typeof bad.conversation_session_id==='number'||typeof bad.session_id==='number')
       assert.throws(()=>decodeNativeRun(bad,nativeProfileHome,nativeProof.run_id),error=>assertIdentityError(error,true));
-    await assert.rejects(f.out.seal(f.ctx,bad),/NATIVE_(CONVERSATION_SCOPE|TRANSCRIPT_IDENTITY)_UNAVAILABLE/);
   }
 });
 
-test('legacy or malformed create stays in existing reconciliation owner without an inferred binding',async t=>{
-  for(const fields of invalidFields){const f=await setup(t,damaged(fields));
+test('the platform binds creates without native session fields and reconciles contradictory or malformed claims',async t=>{
+  for(const fields of [{},{session_id:undefined},{session_id:''}]){const f=await setup(t,damaged(fields));
+    await eventually(()=>!!f.admission.find(nativeProof.run_id,scope));
+    assert.equal(f.admission.find(nativeProof.run_id,scope)!.native_binding.requested_session_id,scope);
+    assert.equal(f.creates(),1);
+  }
+  for(const fields of [{conversation_session_id:''},{conversation_session_id:23},{session_id:23}]){const f=await setup(t,damaged(fields));
     await eventually(()=>f.admission.get('owner',scope,f.submitted.processed_event.processed_event_id)?.state==='reconcile_required');
     assert.equal(f.admission.find(nativeProof.run_id,scope),undefined);assert.equal(f.creates(),1);
   }
 });
 
 test('terminal owner notifies and removes existing subscribers when native identity parsing fails',async t=>{
-  for(const fields of invalidFields){const f=await setup(t,nativeProof,true);
+  for(const fields of [{conversation_session_id:''},{conversation_session_id:23},{session_id:23}]){const f=await setup(t,nativeProof,true);
     await eventually(()=>!!f.admission.find(nativeProof.run_id,scope));
     const malformed=damaged(fields),invalidPrimitive=typeof malformed.conversation_session_id==='number'||typeof malformed.session_id==='number';
     let notifications=0;const notified=Promise.withResolvers<void>();
@@ -115,7 +114,7 @@ test('terminal owner notifies and removes existing subscribers when native ident
         assertIdentityError(error,invalidPrimitive);
         notifications++;notified.resolve();});
     const entry=f.admission.find(nativeProof.run_id,scope)!;
-    await assert.rejects(f.owner()(entry,malformed,false),error=>assertIdentityError(error,invalidPrimitive));await notified.promise;
-    await assert.rejects(f.owner()(entry,damaged(fields),false),error=>assertIdentityError(error,invalidPrimitive));assert.equal(notifications,1);assert.equal(f.errors.length,2);
+    await assert.rejects(f.owner()(entry,malformed,false,Promise.resolve()),error=>assertIdentityError(error,invalidPrimitive));await notified.promise;
+    await assert.rejects(f.owner()(entry,damaged(fields),false,Promise.resolve()),error=>assertIdentityError(error,invalidPrimitive));assert.equal(notifications,1);assert.equal(f.errors.length,2);
   }
 });

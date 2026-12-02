@@ -178,7 +178,7 @@ enum ComponentVideoFailureCode: String, Sendable {
 // One projection of the coordinator's existing Stop ownership. No UI-owned retry state.
 struct AssistantSessionSnapshot: Equatable, Sendable {
     let state: AssistantSessionState
-    let revision: UInt64
+    var revision: UInt64
     let isRestoringPendingStop: Bool
     let hasPendingStop: Bool
     let pendingStopRecoveryFailed: Bool
@@ -938,6 +938,11 @@ actor AssistantSessionCoordinator {
     /// A call's microphone off left the LiveKit track published and muted (see publishMedia); once no call is active
     /// the next pass unpublishes it.
     private var microphoneParked = false
+    private var microphoneRouteID: String?
+    private var microphoneRouteRevision: UInt64 = 0
+    #if os(macOS)
+    private var microphoneSelection: String?
+    #endif
     private var mediaFailures: [AssistantMediaSource: Error] = [:]
     private var mediaReconcilers: [AssistantMediaSource: (id: UInt64, task: Task<Void, Never>)] = [:]
     private var mediaReconcilerCounter: UInt64 = 0
@@ -1006,6 +1011,7 @@ actor AssistantSessionCoordinator {
     private var locationConsentVersion: UInt64 { locationChoice().version }
     /// New capture starts in foreground; an already running call microphone continues in background.
     private var appActive = true
+    private let microphoneMode: @MainActor @Sendable (Bool) -> String?
     private var cameraRequest: (frameID: String, camera: String, deadline: Date)?
     private var cameraRequestVisible = false
     private var cameraRequestUploaded = false
@@ -1015,7 +1021,8 @@ actor AssistantSessionCoordinator {
     func setNavigationStandby(_ enabled: Bool) { navigationStandby = enabled }
     private var foregroundCaptureWaiters: [CheckedContinuation<Void, Never>] = []
     private let voiceTurnSleep: @Sendable (UInt64) async throws -> Void
-    /// How long a voice_send waits for its confirmation (or the D's admission) before the one resend of the original.
+    /// How long a voice_send waits for its confirmation (or the D's admission) before the one resend of the original,
+    /// and how long a typed submit may go unadmitted before its connection counts as lost.
     private let voiceSendConfirmationWait: UInt64
     private var callAudioPlaying = false
     private var wakeWanted = false
@@ -1073,7 +1080,8 @@ actor AssistantSessionCoordinator {
         careIdentity: @escaping @Sendable () throws -> (identity: String, deviceID: String)? = {
             guard let pairing = try PairedRealtimeRequestBodyProvider().pairing() else { return nil }
             return (CentralOwnerDataIdentity.pairing(pairing), pairing.deviceID)
-        }
+        },
+        microphoneMode: @escaping @MainActor @Sendable (Bool) -> String? = { VoiceAudioRouteTrace.microphoneMode(prompt: $0) }
     ) {
         let healthStore = HKHealthStore()
         self.healthStore = healthStore
@@ -1088,6 +1096,7 @@ actor AssistantSessionCoordinator {
         self.bootstrapProvider = bootstrapProvider
         self.localDatabase = localDatabase
         self.careIdentity = careIdentity
+        self.microphoneMode = microphoneMode
         self.authenticateVoiceIdentity = authenticateVoiceIdentity
         self.voiceIdentityAuth = voiceIdentityAuth
         self.realtimeEventCapacity = realtimeEventCapacity
@@ -1412,11 +1421,19 @@ actor AssistantSessionCoordinator {
                 centralTextRecoveryTask = nil; centralTextRecoveryID = nil
             }
         }
+        // The gateway admits a submit within moments. One still unadmitted after the bounded wait means this room no
+        // longer delivers our packets although the SDK reports it connected (RQ-271: 39 minutes): recover it as a loss.
+        var unadmitted: UInt64 = 0
         while !Task.isCancelled, activeGeneration == generation {
             do {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, activeGeneration == generation,
+                guard !Task.isCancelled, let generation, activeGeneration == generation,
                       try centralConsumer.needsTypedRecovery else { return }
+                unadmitted = centralConsumer.awaitsTypedAdmission ? unadmitted + 2_000_000_000 : 0
+                if unadmitted >= voiceSendConfirmationWait {
+                    await handleRealtimeEvent(.disconnected(errorCode: "reconnect_timeout"), generation: generation)
+                    return
+                }
                 if !centralConsumer.pendingRenderedACKs.isEmpty {
                     try await retryCentralRenderedACK()
                 }
@@ -1555,6 +1572,29 @@ actor AssistantSessionCoordinator {
         }
     }
 
+    @discardableResult private func microphoneRouteChanged() -> Bool {
+        let current = SystemLiveKitRoomOperator.microphoneID()
+        guard current != microphoneRouteID else { return false }
+        microphoneRouteID = current; microphoneRouteRevision &+= 1
+        if mediaPublished.contains(.microphone) || microphoneParked || mediaReconcilers[.microphone] != nil {
+            mediaUnknown.insert(.microphone)
+            _ = reconcileMedia(.microphone)
+        }
+        return true
+    }
+
+    #if os(macOS)
+    func selectMicrophone(_ id: String) async throws {
+        guard AudioManager.shared.inputDevices.contains(where: { $0.deviceId == id }) else { throw LiveKitError(.invalidState) }
+        microphoneSelection = id
+        microphoneRouteRevision &+= 1
+        mediaFailures[.microphone] = nil
+        mediaUnknown.insert(.microphone)
+        await reconcileMedia(.microphone).value
+        if let failure = mediaFailures[.microphone] { throw failure }
+    }
+    #endif
+
     private func reconcileMedia(_ source: AssistantMediaSource) -> Task<Void, Never> {
         if let running = mediaReconcilers[source] { return running.task }
         mediaReconcilerCounter &+= 1
@@ -1585,6 +1625,26 @@ actor AssistantSessionCoordinator {
                 if wanted { failMedia(source, AssistantSessionCoordinatorError.notActive) }
                 return
             }
+            #if os(macOS)
+            if source == .microphone, let selection = microphoneSelection {
+                do {
+                    if mediaPublished.contains(.microphone) || microphoneParked {
+                        try await realtime.setMedia(source: .microphone, enabled: false, userInitiated: true, keepPublished: false)
+                        guard isCurrentGeneration(generation) else { return }
+                        mediaPublished.remove(.microphone); microphoneParked = false
+                    }
+                    guard let device = AudioManager.shared.inputDevices.first(where: { $0.deviceId == selection }) else { throw LiveKitError(.invalidState) }
+                    AudioManager.shared.inputDevice = device
+                    if microphoneSelection == selection { microphoneSelection = nil }
+                    microphoneRouteChanged()
+                    if wakeWanted { wakeListening.refreshMicrophone() }
+                    if !wantsMedia(.microphone) { mediaUnknown.remove(.microphone); restoreLocalWakeCapture() }
+                } catch {
+                    microphoneSelection = nil; failMedia(source, error); return
+                }
+                continue
+            }
+            #endif
             if wanted && (!encryptionActive || !callCloseReady) { return } // Recovery must not revoke standing ambient intent.
             let liveKitCapture = artcCallID == nil || gatewayCallAudio
             if wanted {
@@ -1603,13 +1663,20 @@ actor AssistantSessionCoordinator {
                 guard wantsMedia(source), canCaptureMedia(source) else { continue }
                 guard encryptionActive, callCloseReady else { return }
                 let recovery = callRecoveryRevision
+                let microphoneRevision = microphoneRouteRevision
+                let microphoneBefore = source == .microphone ? SystemLiveKitRoomOperator.microphoneID() : nil
                 do {
                     let parked = try await publishMedia(source, enabled: true)
                     guard isCurrentGeneration(generation), (artcCallID == nil || gatewayCallAudio) == liveKitCapture else { return }
                     // An old-room result cannot settle the replacement room's media state.
                     if recovery != callRecoveryRevision { if encryptionActive { continue }; return }
                     mediaPublished.insert(source)
-                    mediaUnknown.remove(source)
+                    if source == .microphone {
+                        let current = SystemLiveKitRoomOperator.microphoneID()
+                        microphoneRouteID = current
+                        if microphoneRevision != microphoneRouteRevision || microphoneBefore != current { mediaUnknown.insert(source) }
+                        else { mediaUnknown.remove(source) }
+                    } else { mediaUnknown.remove(source) }
                     if let parked { microphoneParked = parked }
                 } catch {
                     guard isCurrentGeneration(generation), (artcCallID == nil || gatewayCallAudio) == liveKitCapture else { return }
@@ -1893,6 +1960,8 @@ actor AssistantSessionCoordinator {
                 try await recoverCallOpening(call) { try await self.acquireMedia(.microphone, for: .call) }
             }
             try await waitForCallRecovery(call)
+            await recordCallMicrophoneMode(prompt: true)
+            try requireCall(call)
             if independentCallCamera && callCameraWanted {
                 do {
                     step = "camera"
@@ -1923,6 +1992,14 @@ actor AssistantSessionCoordinator {
             "CALL_START_FAILED step=\(step, privacy: .public) error_code=\(code, privacy: .public) error_domain=\(native.domain, privacy: .public) error_number=\(native.code, privacy: .public) rejoin_policy=\(rejoinPolicy, privacy: .public)")
     }
 
+    private func recordCallMicrophoneMode(prompt: Bool) async {
+        guard let id = centralConsumer.call.id,
+              let mode = await microphoneMode(prompt && appActive),
+              centralConsumer.call.id == id, centralConsumer.call.activeMicrophoneMode != mode else { return }
+        centralConsumer.recordCallMicrophoneMode(mode)
+        centralObserver?(centralConsumer)
+    }
+
     /// Hangs up: invalidates any opening attempt, closes an opening/live call and releases the call's media.
     func endCall(reason: String = "button", cancelPendingDial: Bool = true) async throws {
         if cancelPendingDial, let dial, dial.generation == nil { self.dial = nil }
@@ -1940,6 +2017,7 @@ actor AssistantSessionCoordinator {
             return // A repeated offline hang-up cannot replace its binding, reason or recovery budget.
         }
         let ending = Task {
+            if self.centralConsumer.call.isActive { await self.recordCallMicrophoneMode(prompt: false) }
             await self.realtime.setCallPlaybackID(nil)
             self.callAudioPlaying = false
             let endingGeneration = self.callGeneration
@@ -2171,6 +2249,7 @@ actor AssistantSessionCoordinator {
     func setAppActive(_ active: Bool) {
         appActive = active
         if active {
+            if centralConsumer.call.isActive { Task { await self.recordCallMicrophoneMode(prompt: true) } }
             if cameraRequest != nil, !cameraRequestVisible { resumeCameraRequest() }
             if wakeWanted, wakePhase == .unavailable {
                 Task {
@@ -2573,33 +2652,38 @@ actor AssistantSessionCoordinator {
     /// central's answer (the prompt leaves the pushed set, or the tap is refused).
     func confirmVoice(_ id: String, choice: CentralVoiceConfirmationChoice? = nil) async throws {
         guard let item = centralConsumer.ownerVoice.confirmable(id), !voiceIdentityAuthenticating.contains(id) else { throw CentralTextError.unavailable }
-        let binding = centralConsumer.binding
-        if !item.isNativeApproval {
-            guard choice == nil else { throw CentralTextError.unavailable }
+        let authenticate = !item.isNativeApproval || voiceIdentityAuth == "touch_id" && choice != .deny
+        if authenticate {
             voiceIdentityAuthenticating.insert(id)
             defer { voiceIdentityAuthenticating.remove(id) }
             try await authenticateVoiceIdentity()
             try Task.checkCancellation()
-            guard centralConsumer.binding == binding, centralConsumer.ownerVoice.confirmable(id) != nil else { throw CentralTextError.unavailable }
         }
-        try await sendVoiceConfirmation(id, choice: choice, auth: item.isNativeApproval ? nil : voiceIdentityAuth)
+        try await sendVoiceConfirmation(item, choice: choice, auth: authenticate ? voiceIdentityAuth : nil)
     }
 
     func trustVoiceWindow(sourceDeviceID: String) async throws {
-        let binding = centralConsumer.binding
         try await authenticateVoiceIdentity()
         try Task.checkCancellation()
-        guard centralConsumer.binding == binding else { throw CentralTextError.contextChanged() }
         let state = try await voiceprintControl("voice_trust_window_open", sourceDeviceID: sourceDeviceID)
         guard let id = state.trustConfirmationID else { throw CentralTextError.invalidPacket }
         for _ in 0..<200 where centralConsumer.ownerVoice.confirmable(id) == nil { try await Task.sleep(nanoseconds: 50_000_000) }
-        guard centralConsumer.binding == binding else { throw CentralTextError.contextChanged() }
-        guard centralConsumer.ownerVoice.confirmable(id) != nil else { throw CentralVoiceprintFailure(code: "VOICE_CONFIRMATION_TIMEOUT") }
-        try await sendVoiceConfirmation(id, auth: voiceIdentityAuth)
+        guard let item = centralConsumer.ownerVoice.confirmable(id) else { throw CentralVoiceprintFailure(code: "VOICE_CONFIRMATION_TIMEOUT") }
+        try await sendVoiceConfirmation(item, auth: voiceIdentityAuth)
     }
 
-    private func sendVoiceConfirmation(_ id: String, choice: CentralVoiceConfirmationChoice? = nil, auth: String?) async throws {
-        try await publishCentralRequest(centralConsumer.confirmVoice(id, choice: choice, auth: auth))
+    private func sendVoiceConfirmation(_ item: CentralVoiceConfirmation, choice: CentralVoiceConfirmationChoice? = nil, auth: String?) async throws {
+        let id = item.id
+        let binding = centralConsumer.binding
+        let request = try centralConsumer.confirmVoice(item, choice: choice, auth: auth)
+        do { try await publishCentralRequest(request) }
+        catch {
+            if centralConsumer.binding == binding {
+                centralConsumer.expireVoiceConfirm(id)
+                centralObserver?(centralConsumer)
+            }
+            throw error
+        }
         for _ in 0..<200 where centralConsumer.ownerVoice.confirming[id] != nil { try await Task.sleep(nanoseconds: 50_000_000) }
         if centralConsumer.ownerVoice.confirming[id] != nil {
             centralConsumer.expireVoiceConfirm(id)
@@ -3219,10 +3303,9 @@ actor AssistantSessionCoordinator {
         switch operation {
         case "ride_control":
             if try packet.fields.value("action", as: String.self) == "start" {
+                if nextMove.awaitingWatchSnapshot { stopWatchID = nextMove.watchWorkoutID }
                 events = nextMove.startRide(by: try packet.fields.value("requested_by", as: String.self)!, at: Date())
-                if !events.isEmpty {
-                    startWatchAt = nextMove.ride!.startedAt
-                }
+                if !events.isEmpty { startWatchAt = nextMove.ride!.startedAt }
             } else {
                 stopWatchID = nextMove.watchWorkoutID
                 events = nextMove.endRide(at: Date())
@@ -3253,7 +3336,7 @@ actor AssistantSessionCoordinator {
             return
         }
         do { try saveMoveCheckpoint(identity: identity) } catch { reportMoveFailure(error); return }
-        await moveSensors?.start(ride: moveSession.ride != nil) { [weak self] event in await self?.handleMoveSensor(event) }
+        await moveSensors?.start(ride: moveSession.isRiding) { [weak self] event in await self?.handleMoveSensor(event) }
     }
     func handleMoveSensor(_ event: MoveSensorEvent) async {
         do { try restoreMoveCheckpoint() } catch { reportMoveFailure(error); await moveSensors?.stop(); return }
@@ -3409,7 +3492,11 @@ actor AssistantSessionCoordinator {
             }
             if retainsSession(for: "app_background") { return }
             _ = await stop(reasonCode: "app_background")
-        case .incomingCall, .audioRouteChanged:
+        case .audioRouteChanged:
+            if microphoneRouteChanged(), centralConsumer.ownerVoice.enrollment.phase == .collecting {
+                do { try await voiceEnrollmentControl("pause") } catch { callFailure = Self.errorCode(error); publishSnapshot() }
+            }
+        case .incomingCall:
             if centralConsumer.ownerVoice.enrollment.phase == .collecting {
                 do { try await voiceEnrollmentControl("pause") } catch { callFailure = Self.errorCode(error); publishSnapshot() }
             }
@@ -3586,9 +3673,9 @@ actor AssistantSessionCoordinator {
                 guard isCurrentGeneration(generation), textOwner == .centralCandidate,
                       LiveKitSessionAdapter.isTransientConnectionFailure(error),
                       isActiveState || state == .reconnecting || transportRecovery != nil || centralBinding?.deviceClass == "mac" else { throw error }
-                // Mac launch also recovers its accepted bootstrap before the first room activation.
-                // Keep the accepted binding; then continue the requested media setup after recovery.
+                // Recovery may retire this generation or retain its binding for media setup.
                 if transportRecovery == nil { await handleRealtimeEvent(.disconnected(errorCode: "network"), generation: generation) }
+                try requireCurrentGeneration(generation)
                 if !isActiveState {
                     try await withCheckedThrowingContinuation { connectionWaiters.append($0) }
                 }
@@ -3756,14 +3843,9 @@ actor AssistantSessionCoordinator {
                 try await publisher.prepareCentralVoice(eventID: prompt.promptID)
                 guard activeGeneration == generation else { throw CentralTextError.contextChanged() }
             }
-            if let question {
-                try requireOwner(question.identity)
-                guard let card = centralConsumer.ownerVoice.questionCard,
-                      try question.text(for: card, now: Date()) == prompt.text else { throw CentralTextError.contextChanged() }
-            }
             let data = try centralConsumer.beginSubmit(eventID: prompt.promptID,
                 capturedAt: retained?.capturedAt ?? formatter.string(from: Date()), text: prompt.text,
-                location: retained != nil ? retained?.location?.observation : (acceptsLocation(locationVersion) ? location : nil), attachments: prompt.attachments)
+                location: retained != nil ? retained?.location?.observation : (acceptsLocation(locationVersion) ? location : nil), attachments: prompt.attachments, question: question)
             if centralConsumer.binding?.voiceTransport == AssistantCentralTextWire.voiceTransport {
                 try await publisher.observeCentralVoice(eventIDs: centralConsumer.observedVoiceEventIDs)
                 guard activeGeneration == generation else { throw CentralTextError.contextChanged() }
@@ -3849,6 +3931,8 @@ actor AssistantSessionCoordinator {
         }
 
         switch event {
+        case .microphoneRouteChanged:
+            microphoneRouteChanged()
         case .connected:
             switch state {
             case .connecting, .encryptionPreparing:
@@ -3950,7 +4034,7 @@ actor AssistantSessionCoordinator {
                 catch { centralConsumer.reportWireFailure(error); centralObserver?(centralConsumer) }
                 return
             }
-            if operation?.hasPrefix("payment_") == true || operation == "owner_override_status" || operation?.hasPrefix("model_settings_") == true,
+            if operation?.hasPrefix("payment_") == true || operation?.hasPrefix("model_settings_") == true,
                case .active(true) = state, encryptionActive, await paymentChannel.accept(packet) { return }
             guard textOwner == .centralCandidate, case .active(true) = state, encryptionActive else {
                 #if DEBUG
@@ -4021,7 +4105,7 @@ actor AssistantSessionCoordinator {
                     terminalObserver?(terminalState)
                     return
                 }
-                if try await acceptMoveRequest(packet) { return }
+                do { if try await acceptMoveRequest(packet) { return } } catch { reportMoveFailure(error); throw error }
                 if try acceptLocationRequest(packet, generation: generation) { return }
                 if try acceptOwnerDataReceipt(packet.fields) { return }
                 try centralConsumer.accept(packet)
@@ -4067,6 +4151,8 @@ actor AssistantSessionCoordinator {
                 // Reuse the ambient microphone; the call hold permits full-duplex speech under WebRTC AEC.
                 callGeneration &+= 1
                 mediaHolders[.microphone, default: []].insert(.call)
+                await recordCallMicrophoneMode(prompt: true)
+                guard isCurrentGeneration(generation) else { return }
             }
             if (operation == "call_state" || operation == "call_avatar_state"),
                (try? packet.fields.value("call_id", as: String.self)) == centralConsumer.call.id {
@@ -4093,6 +4179,9 @@ actor AssistantSessionCoordinator {
             if callWasActive, !centralConsumer.call.isActive {
                 // The call ended remotely (closed/failed): its media intent ends with it, nothing keeps capturing.
                 let failed = centralConsumer.call.state == "failed"
+                let id = centralConsumer.call.id
+                await recordCallMicrophoneMode(prompt: false)
+                guard isCurrentGeneration(generation), centralConsumer.call.id == id, !centralConsumer.call.isActive else { return }
                 revokeMedia([.call], reason: "call_" + centralConsumer.call.state)
                 try? await endCall(reason: failed ? "error" : "button", cancelPendingDial: false)
             }
@@ -4201,15 +4290,15 @@ actor AssistantSessionCoordinator {
             }
             _ = await watchControl.sendCyclingControl(command)
         case .disconnected(let errorCode):
-            if errorCode == LiveKitSessionAdapter.gatewayLeftCode {
-                // The gateway left this binding's room: a refresh would only rejoin a room no gateway serves. End the
-                // call as a network loss and fail the binding; its session owner then starts fresh with a bootstrap.
+            if errorCode == LiveKitSessionAdapter.gatewayLeftCode ||
+                (centralConsumer.binding?.deviceClass == "mac" && recoveryCallID == nil && !ringing && LiveKitSessionAdapter.isRecoverableDisconnection(errorCode)) {
+                // A departed gateway cannot be refreshed; an idle Mac loss also starts a fresh bootstrap.
                 if pendingCallClose == nil, centralConsumer.call.isActive {
                     callFailure = nil
                     centralConsumer.finishCall(centralConsumer.call.id, reason: "network")
                     centralObserver?(centralConsumer); publishSnapshot()
                 }
-                await terminalFailure(generation: generation, code: LiveKitSessionAdapter.gatewayLeftCode, reasonCode: "realtime_disconnected",
+                await terminalFailure(generation: generation, code: errorCode ?? "disconnected", reasonCode: "realtime_disconnected",
                                       receiptStatus: "disconnected_cleanup")
                 return
             }

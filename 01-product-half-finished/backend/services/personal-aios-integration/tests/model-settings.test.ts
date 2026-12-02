@@ -16,6 +16,35 @@ function fixture(activate=async()=>{}){const home=mkdtempSync(join(tmpdir(),'mod
   const authority=ModelSettingsAuthority.open(home,options);authority.bootstrap(seed,{'credential-custom':'fake-current-key-1234'});
   return {home,options,authority,close(){authority.close();rmSync(home,{recursive:true,force:true});}};}
 const changed=(id:string):ModelSnapshot=>({...structuredClone(seed),roles:[{...seed.roles[0]!,model_id:id}]});
+test('provider and credential share one tested draft and failed tests cannot be saved',async()=>{
+  const home=mkdtempSync(join(tmpdir(),'model-settings-provider-'));let pass=false;
+  const options={environment_id:'test',master_key:Buffer.alloc(32,7),activate:async()=>{},probe:async(input:Parameters<NonNullable<Parameters<typeof ModelSettingsAuthority.open>[1]['probe']>>[0])=>({
+    status:pass?'passed' as const:'failed' as const,http_status:pass?200:401,safe_error:pass?null:'invalid_api_key',trace_id:input.trace_id!,
+    actual_model:input.model_id,requested_model:input.model_id,model_verification:'exact' as const,latency_ms:1,usage:null,max_output_tokens:16,fallback_activated:false})};
+  let authority=ModelSettingsAuthority.open(home,options);
+  try{
+    authority.bootstrap(seed,{'credential-custom':'fixture-current-1234'});
+    const provider={...seed.providers[0]!,id:'new-provider',credential_ref:'new-credential'};
+    const draft=authority.keyDraft(actor,{expected_revision:1,credential_ref:'new-credential',key:'fixture-new-5678',provider,
+      probe:{provider_ref:provider.id,model_id:'cheap-model',parameters:{}}});
+    assert.throws(()=>authority.commitDraft(actor,draft.draft_id,'early'),/MODEL_SETTINGS_PROBE_REQUIRED/);
+    assert.equal((await authority.testConnection(actor,{draft_id:draft.draft_id})).status,'failed');
+    assert.throws(()=>authority.commitDraft(actor,draft.draft_id,'failed'),/MODEL_SETTINGS_PROBE_REQUIRED/);
+    assert.equal(authority.read().desired,1);assert.equal(authority.read().providers.length,1);
+    pass=true;assert.equal((await authority.testConnection(actor,{draft_id:draft.draft_id})).status,'passed');
+    authority.commitDraft(actor,draft.draft_id,'approved');authority.close();authority=ModelSettingsAuthority.open(home,options);
+    const state=authority.read();assert.equal(state.desired,2);assert.ok(state.providers.some(value=>value.id===provider.id));
+    assert.deepEqual(state.roles,seed.roles);assert.equal(state.credentials['new-credential']!.test_status,'passed');
+    assert.ok(state.credentials['new-credential']!.tested_at);
+    const rotation=authority.keyDraft(actor,{expected_revision:2,credential_ref:'credential-custom',key:'fixture-rotated-9012',
+      probe:{provider_ref:'custom',model_id:'initial',parameters:{}}});
+    await authority.testConnection(actor,{draft_id:rotation.draft_id});authority.commitDraft(actor,rotation.draft_id,'rotate');
+    assert.equal(authority.read().credentials['credential-custom']!.test_status,'passed');
+    await authority.activateIdle('brain',true);authority.close();authority=ModelSettingsAuthority.open(home,options);
+    assert.equal(authority.read().credentials['credential-custom']!.test_status,'passed');
+    assert.ok(authority.read().credentials['credential-custom']!.tested_at);
+  }finally{authority.close();rmSync(home,{recursive:true,force:true});}
+});
 test('settings probe uses one durable attempt, pause rejects before inference, and ledger replay does not duplicate',async()=>{
   const home=mkdtempSync(join(tmpdir(),'model-settings-probe-'));let usage:ModelUsage,calls=0;
   const authority=ModelSettingsAuthority.open(home,{environment_id:'test',master_key:Buffer.alloc(32,7),probeUsage:()=>usage,
@@ -179,13 +208,16 @@ test('native acknowledgement remains effective when pointer publication fails; r
   authority.close();authority=ModelSettingsAuthority.open(home,options);assert.equal(authority.read().groups.brain.effective,2);
  }finally{authority.close();rmSync(home,{recursive:true,force:true});}
 });
-test('test receipts cannot mark a different live generation passed and route commit invalidates prior test',async()=>{
+test('test receipts remain with the credential until its provider changes',async()=>{
  const home=mkdtempSync(join(tmpdir(),'model-tests-')),authority=ModelSettingsAuthority.open(home,{environment_id:'test',master_key:Buffer.alloc(32,4),probe:async input=>({status:'passed',latency_ms:1,http_status:200,safe_error:null,trace_id:input.trace_id!,actual_model:input.model_id,requested_model:input.model_id,model_verification:'exact',usage:null,max_output_tokens:16,fallback_activated:false})});
  try{
   authority.bootstrap(seed,{'credential-custom':'fake-key-1234'});
   const matching=authority.draft(actor,{expected_revision:1,roles:[]});await authority.testConnection(actor,{draft_id:matching.draft_id,profile:'owner',role:'brain'});
   const tested=authority.read().credentials['credential-custom'];assert.ok(tested);assert.equal(tested.test_status,'passed');
   const change=authority.draft(actor,{expected_revision:1,...changed('other')});authority.commitDraft(actor,change.draft_id,'route');
+  assert.equal(authority.read().credentials['credential-custom']!.test_status,'passed');
+  const provider={...seed.providers[0]!,base_url:'https://other.example.com/v1'};
+  const destination=authority.draft(actor,{expected_revision:2,providers:[provider]});authority.commitDraft(actor,destination.draft_id,'destination');
   const changedCredential=authority.read().credentials['credential-custom'];assert.ok(changedCredential);assert.equal(changedCredential.test_status,'untested');
   await authority.testConnection(actor,{draft_id:matching.draft_id,profile:'owner',role:'brain'});const currentCredential=authority.read().credentials['credential-custom'];assert.ok(currentCredential);assert.equal(currentCredential.test_status,'untested');
  }finally{authority.close();rmSync(home,{recursive:true,force:true});}

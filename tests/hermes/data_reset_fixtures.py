@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'deploy/cloud'))
 from data_reset_cold import Cold
-from data_reset_policy import RESET_ID, OVERRIDE_KEY, EPOCH_PATH, encoded, digest
+from data_reset_policy import RESET_ID, EPOCH_PATH, encoded, digest
 
 
 def write(root, path, value):
@@ -49,7 +49,6 @@ class Stores:
         write(root('release_dumps'),'releases/previous/.release/postgres-before.dump',b'synthetic-private-history-marker')
         write(root('release_dumps'),'releases/previous/protected-source.py',b'protected source baseline')
         write(root('snapshot_spool'),'snapshot-20261025T000000Z.age',b'synthetic encrypted old history')
-        write(root('owner'), 'central-storage/voiceprints/'+OVERRIDE_KEY, b'{"enabled":false,"expires_at":null,"enabled_by_device":null,"failures":[{"device":"synthetic-guest","at":1}]}')
         write(root('owner'), 'central-storage/camera-capture-policy/'+'e'*64, b'{"policy":{"enabled":false}}')
         write(root('owner'), 'central-storage/principal-preferences/'+'f'*64, b'{"call_conversation_mode":"chat"}')
         write(root('projections'), 'current.json', b'{"model":"fixture-brain","api_key":"synthetic-credential-never-print"}')

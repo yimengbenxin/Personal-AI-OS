@@ -12,7 +12,7 @@ async function fixture(t: test.TestContext,device_id:string,hold:'auth'|'sdk'|'h
   let blocking=false,auth=0,entered=0,publication=0,cancels=0,closes=0,voices=0;
   const entries:ReturnType<typeof deferred>[]=[],authEntries:ReturnType<typeof deferred>[]=[],sdkEntries:ReturnType<typeof deferred>[]=[],controls=deferred();
   const controlEntered=()=>{if(cancels+closes===4)controls.resolve();};
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal'}]]),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2}}]]),
     on:(event:string,fn:(...args:unknown[])=>void)=>handlers.set(event,fn),off:(event:string)=>handlers.delete(event),
     localParticipant:{sendText:async()=>{},publishData:async()=>{publication++;sdkEntries[publication-1]?.resolve();if(blocking&&hold==='sdk')await gate.promise;}}};
   const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>{auth++;authEntries[auth-1]?.resolve();if(blocking&&hold==='auth')await gate.promise;return source;},
@@ -21,7 +21,7 @@ async function fixture(t: test.TestContext,device_id:string,hold:'auth'|'sdk'|'h
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as never,runtime:runtime as never,
     authority:{credentialForBootstrap:()=>({})} as never,max_packet_bytes:12288,onError:error=>errors.push(error),
     voice_capture:{open:()=>{},cancel:()=>true,commit:async()=>({event_id:'voice-event',request:{} as never})},
-    voice_call:{open:async()=>{},close:async()=>{closes++;controlEntered();},attach:()=>()=>{}},
+    voice_call:{open:async()=>{},close:async()=>{closes++;controlEntered();},respond:async()=>false,attach:()=>()=>{}},
     errands:{cancel:async()=>{cancels++;controlEntered();await gate.promise;return true;}},
     extensions:[{inputs:{admission_probe:{definition:{type:'object',required:['operation'],additionalProperties:false,
       properties:{operation:{const:'admission_probe'},padding:{type:'string'}}},error:'INVALID_PROBE'}},

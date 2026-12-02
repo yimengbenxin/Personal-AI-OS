@@ -3,21 +3,21 @@ import XCTest
 
 final class DesktopCallTests: XCTestCase {
     @MainActor
-    func testMacAvatarEnableAndRetryExplainPhoneOnlySupportWithoutChangingMedia() async throws {
+    func testMacAvatarRequiresConfirmedQuoteWithoutChangingMedia() async throws {
         let sensors = AvatarUnavailableSensors()
         let coordinator = AssistantSessionCoordinator(bootstrapProvider: UnconfiguredAssistantBootstrapProvider(),
             realtime: AvatarUnavailableTransport(), mediaPermissions: sensors, locationService: sensors,
-            receipts: AppleReceiptStore(), careIdentity: { nil })
+            receipts: AppleReceiptStore(), contactsSync: AssistantContactsSync(source: sensors), careIdentity: { nil })
         let engine = DesktopCallEngine(coordinator: coordinator)
         let before = await coordinator.presentationSnapshot()
         for _ in 0..<2 {
             do {
                 try await engine.setAvatar(true)
-                XCTFail("Mac cannot authorize avatar activation")
+                XCTFail("Unconfirmed avatar activation must stay off")
             } catch {
-                XCTAssertEqual(error as? DesktopCallError, .avatarUnavailable)
+                XCTAssertEqual(error as? DesktopCallError, .avatarQuoteRequired)
                 XCTAssertEqual(DesktopUserFacingError.message(error),
-                    "Mac 上暂时不能开启数字人。请在 iPhone 通话里查看费用并确认开启。")
+                    "收费信息未取得或已变化，请重新确认。数字人保持关闭。")
             }
         }
         let after = await coordinator.presentationSnapshot()
@@ -26,6 +26,22 @@ final class DesktopCallTests: XCTestCase {
         XCTAssertEqual(after.media.microphone, before.media.microphone)
         let consumer = await coordinator.centralTextSnapshot()
         XCTAssertNil(consumer.call.id)
+    }
+
+    @MainActor
+    func testMacConfirmedAvatarUsesExistingCallCoordinator() async throws {
+        let sensors = AvatarUnavailableSensors()
+        let coordinator = AssistantSessionCoordinator(bootstrapProvider: UnconfiguredAssistantBootstrapProvider(),
+            realtime: AvatarUnavailableTransport(), mediaPermissions: sensors, locationService: sensors,
+            receipts: AppleReceiptStore(), contactsSync: AssistantContactsSync(source: sensors), careIdentity: { nil })
+        let quote = AssistantAvatarPrice(quote_id: "call-price-v1", price_text: "供应商实际通话报价", scope_text: "仅本通电话显示数字人")
+        do {
+            try await DesktopCallEngine(coordinator: coordinator).setAvatar(true, confirmedQuote: quote)
+            XCTFail("An inactive call cannot enable its avatar")
+        } catch {
+            XCTAssertEqual(error as? AssistantSessionCoordinatorError, .superseded,
+                "Mac confirmation reaches the existing call lifecycle instead of the old phone-only rejection")
+        }
     }
 
     private func packet(_ fields: [String: Any]) throws -> CentralTextPacket {
@@ -110,7 +126,9 @@ private actor AvatarUnavailableTransport: AssistantRealtimeTransporting {
     func stop() async {}
 }
 
-@MainActor private final class AvatarUnavailableSensors: AssistantLocationProviding, MediaPermissionProviding {
+@MainActor private final class AvatarUnavailableSensors: AssistantLocationProviding, MediaPermissionProviding, AssistantContactsReading {
+    func requestAccess() async throws { throw AssistantContactsFailure.permission }
+    func snapshot() async throws -> AssistantContactsSnapshot { throw AssistantContactsFailure.permission }
     func authorizationStatus() -> AssistantPermissionStatus { .unavailable }
     func cachedFixAgeMilliseconds() -> Int? { nil }
     func requestWhenInUseAuthorization(userInitiated: Bool) async throws -> AssistantPermissionStatus {

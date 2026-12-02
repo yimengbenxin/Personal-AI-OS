@@ -40,8 +40,37 @@ final class AssistantPaymentChannelTests: XCTestCase {
             let channel = AssistantPaymentChannel()
             var terminal = binding
             terminal.deviceClass = deviceClass
-            await channel.attach(binding: terminal) { _, _, _ in XCTFail("terminal published phone_presence") }
+            await channel.attach(binding: terminal) { bytes, _, dispatch in
+                try dispatch.begin()
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                XCTAssertEqual(deviceClass, "mac")
+                XCTAssertEqual(fields["operation"] as? String, "payment_contract_version")
+                XCTAssertEqual(fields["version"] as? Int, 3)
+            }
             try await channel.presence("foreground")
+            await channel.detach()
+        }
+    }
+
+    func testPhoneAndMacAnnouncePaymentContractAfterEachAttach() async throws {
+        for deviceClass in ["iphone", "mac"] {
+            let channel = AssistantPaymentChannel()
+            var terminal = binding
+            terminal.deviceClass = deviceClass
+            let announced = expectation(description: "\(deviceClass) announces on each attachment")
+            announced.expectedFulfillmentCount = 2
+            let sender: AssistantPaymentChannel.Sender = { bytes, _, dispatch in
+                try dispatch.begin()
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                if fields["operation"] as? String == "payment_contract_version" {
+                    XCTAssertEqual(fields["version"] as? Int, deviceClass == "mac" ? 3 : 2)
+                    announced.fulfill()
+                }
+            }
+            await channel.attach(binding: terminal, send: sender)
+            await channel.detach()
+            await channel.attach(binding: terminal, send: sender)
+            await fulfillment(of: [announced], timeout: 1)
             await channel.detach()
         }
     }
@@ -52,6 +81,40 @@ final class AssistantPaymentChannelTests: XCTestCase {
             await withCheckedContinuation { continuation = $0; entered.fulfill() }
         }
         func release() { continuation?.resume(); continuation = nil }
+    }
+    func testNegotiationPrecedesObserversAndPreservesSnapshotsReceivedDuringPublication() async throws {
+        let channel = AssistantPaymentChannel(), gate = PublishGate()
+        var mac = binding; mac.deviceClass = "mac"
+        let terminal = mac
+        let entered = expectation(description: "version publication held")
+        let early = expectation(description: "observer must wait for negotiation"); early.isInverted = true
+        let before: @Sendable (AssistantPaymentEvent) -> Void = { event in
+            switch event { case .attached, .output: early.fulfill(); default: break }
+        }
+        await channel.setObserver(before)
+        let attaching = Task {
+            await channel.attach(binding: terminal) { bytes, _, dispatch in
+                try dispatch.begin()
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                XCTAssertEqual(fields["operation"] as? String, "payment_contract_version")
+                await gate.wait(entered)
+            }
+        }
+        await fulfillment(of: [entered], timeout: 1)
+        await channel.setObserver(before)
+        let snapshot = try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: [
+            "schema_version": "paios.central.text-envelope.v1", "operation": "payment_mac_state",
+            "session_id": terminal.sessionID, "enabled": false]))
+        _ = await channel.accept(snapshot)
+        await fulfillment(of: [early], timeout: 0.05)
+        let attached = expectation(description: "attached after version publication")
+        let received = expectation(description: "initial snapshot follows attachment")
+        await channel.setObserver { event in
+            if case .attached = event { attached.fulfill() }
+            if case .output(let packet) = event { XCTAssertEqual(packet, snapshot); received.fulfill() }
+        }
+        await gate.release(); await attaching.value
+        await fulfillment(of: [attached, received], timeout: 1, enforceOrder: true)
     }
     private let binding = CentralTransportBinding(sessionID: "session-1", deviceID: "phone-1",
         connectionEpoch: "epoch-1", expectedGatewayIdentity: "gateway", maxPacketBytes: 12_288, deviceClass: "iphone")
@@ -104,7 +167,7 @@ final class AssistantPaymentChannelTests: XCTestCase {
             if fields["operation"] as? String == "phone_presence" {
                 XCTAssertEqual(fields["state"] as? String, "background")
                 presence.fulfill()
-            } else { sent.fulfill() }
+            } else if fields["operation"] as? String == "payment_dispute" { sent.fulfill() }
         }
         await channel.attach(binding: binding, send: sender)
         let bytes = try request()
@@ -136,7 +199,11 @@ final class AssistantPaymentChannelTests: XCTestCase {
         await channel.setObserver { event in
             if case .failed = event { failure.fulfill() }
         }
-        await channel.attach(binding: binding) { _, _, _ in throw CentralTextError.unavailable }
+        await channel.attach(binding: binding) { bytes, _, dispatch in
+            try dispatch.begin()
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            if fields["operation"] as? String == "phone_presence" { throw CentralTextError.unavailable }
+        }
         await fulfillment(of: [failure], timeout: 1)
         do { _ = try await channel.request(request(), id: "ctl-1", timeout: 1); XCTFail("failed attachment usable") }
         catch AssistantPaymentChannelError.notDispatched(let reason) {
@@ -187,7 +254,7 @@ final class AssistantPaymentChannelTests: XCTestCase {
         await channel.attach(binding: binding) { bytes, _, dispatch in
             try dispatch.begin()
             let fields = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
-            XCTAssertEqual(fields["operation"] as? String, "phone_presence")
+            XCTAssertTrue(["phone_presence", "payment_contract_version"].contains(fields["operation"] as? String ?? ""))
         }
         let bytes = try request()
         let response = Task {

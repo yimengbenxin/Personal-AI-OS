@@ -813,34 +813,64 @@
       }
     },
     "card_answer_command": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "operation",
-        "card_id",
-        "kind",
-        "answer"
-      ],
-      "properties": {
-        "operation": {
-          "const": "card_answer"
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "card_id",
+            "kind",
+            "answer"
+          ],
+          "properties": {
+            "operation": {
+              "const": "card_answer"
+            },
+            "card_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+            },
+            "kind": {
+              "enum": [
+                "nod",
+                "shake",
+                "tap"
+              ]
+            },
+            "answer": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+            }
+          }
         },
-        "card_id": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
-        },
-        "kind": {
-          "enum": [
-            "nod",
-            "shake",
-            "tap"
-          ]
-        },
-        "answer": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "card_id",
+            "option_id"
+          ],
+          "properties": {
+            "operation": {
+              "const": "card_answer"
+            },
+            "card_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+            },
+            "option_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+            },
+            "event_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+            }
+          }
         }
-      }
+      ]
     },
     "call_offer_answer_command": {
       "type": "object",
@@ -2205,6 +2235,32 @@
         ]
       }
     },
+    "call_playback_buffer": {
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "call_id",
+          "buffer_ms"
+        ],
+        "properties": {
+          "operation": {
+            "const": "call_playback_buffer"
+          },
+          "call_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "buffer_ms": {
+            "description": "Current client playback-buffer duration, rounded up to milliseconds.",
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "error": "FORMAL_CALL_INPUT_INVALID"
+    },
     "call_open": {
       "definition": {
         "type": "object",
@@ -3316,6 +3372,11 @@
           },
           "sample_rate": {
             "const": 16000
+          },
+          "microphone_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
           },
           "pcm_s16le_base64": {
             "type": "string",
@@ -4933,7 +4994,8 @@
               "purpose": {
                 "enum": [
                   "trust_window",
-                  "call"
+                  "call",
+                  "send"
                 ]
               },
               "source_device_id": {
@@ -6542,12 +6604,16 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "schema_version",
         "operation",
         "session_id",
         "processed_event_id",
         "card"
       ],
       "properties": {
+        "schema_version": {
+          "const": "paios.central.text-envelope.v1"
+        },
         "operation": {
           "const": "activity_update"
         },
@@ -6561,6 +6627,12 @@
         },
         "card": {
           "$ref": "#/$defs/activity_card"
+        },
+        "ledger_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Principal-scoped durable activity cursor, present only after activity cursor opt-in."
         }
       }
     }
@@ -6573,17 +6645,12 @@
     {
       "contract": "payment-message.v1.json",
       "version": 1,
-      "sha256": "02468dc5412c932565d76ebe26fcb9e0f68b165ce178f0af24e657883f07de70"
+      "sha256": "51746a397ff33ec333808432ed7bca9c7410d5c127b31b1b909afc793ac8de51"
     },
     {
       "contract": "terminal-message.v1.json",
-      "version": 5,
-      "sha256": "a927edfba983b40739259f01890819e0b7603a54c237ae34353c6df28b8397eb"
-    },
-    {
-      "contract": "owner-override-message.v1.json",
-      "version": 1,
-      "sha256": "ac6c5f332b1bbf95f9227b7abe243ab4a50533dbe9313ff4728b4277f293c7dd"
+      "version": 7,
+      "sha256": "8b94c7a33e7367379b3c35121e1c2e2572cb79164216ad87b0829c6a6a44f57c"
     },
     {
       "contract": "call-avatar.v1.json",
@@ -6598,7 +6665,7 @@
     {
       "contract": "model-settings.v2.json",
       "version": 2,
-      "sha256": "2c03cf52f6b67dc9a08f6a8f6e208dc7def37b56c1e93341115bf1ecf55eff3e"
+      "sha256": "f41529e6d2bb1a4a05f836aec28939b1ef92a6f23ae2e39ad385c50a2987c963"
     }
   ]
 }

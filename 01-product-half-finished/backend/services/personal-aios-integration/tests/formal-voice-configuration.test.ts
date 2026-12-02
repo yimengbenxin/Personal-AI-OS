@@ -2,9 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {provisionCentralResources} from '../src/main.ts';
 import type {CentralProvisionConfiguration} from '../src/main.ts';
-test('owner override TTL config rejects invalid shapes before opening resources',async()=>{
- for(const identity of [null,[],false,{unknown:true},{owner_override_ttl_s:-1},{owner_override_ttl_s:1.5},{owner_override_ttl_s:'86400'}])
-  await assert.rejects(provisionCentralResources({identity} as unknown as CentralProvisionConfiguration),/OWNER_OVERRIDE_CONFIGURATION_INVALID/);
+test('call sound binding follows the selected front, including Live',async()=>{
+ const {createQwenVoiceResources}=await import('../src/voice/qwen-resources.mjs');
+ const configuration={usable:true,provider:'dashscope',model:'input-model',voice:'input-voice',region:'cn-beijing',
+  endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',apiKey:'fixture',instructions:'call',
+  call:{model:'call-model',dialect:'nested-audio',voice:'call-voice'}};
+ const options={configuration,authorizeWindow:async()=>{},authorizeFinal:async()=>{},onError:()=>{}};
+ const open=(callModel?:()=>object)=>createQwenVoiceResources({...options,...(callModel?{callModel}:{})} as never)
+  .createFront({instructions:'call',onEvent:()=>{}});
+ assert.deepEqual(open().soundVoice,{model:'call-model',voice:'call-voice'});
+ assert.deepEqual(open(()=>({model:'gpt-live-1',voice:'live-voice',baseURL:'https://fixture.invalid/v1',apiKey:'fixture'})).soundVoice,
+  {model:'gpt-live-1',voice:'live-voice'});
 });
 test('formal voice config rejects invalid source shapes before reading keys or opening resources',async()=>{
  for(const formal_voice of [null,[],false,1,'voice',{}, {transport:'unknown'}, {transport:'wav_byte_stream_v1',forged:true}, {device_id:'phone',transport:'wav_byte_stream_v1'}]) {
@@ -107,6 +115,8 @@ test('expressive speech: on by default (speech emotion on the qwen-audio family,
  const even=await update({model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn',voice:'longanqian_v3.1',expressive:false});
  assert.equal(even.expressive,false);assert.equal(even.session.enable_speech_emotion,false);
  assert.deepEqual(even.session.input_audio_transcription,{model:'qwen3-asr-flash-realtime',language:'zh'});
+ const internal=await update({model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn-internal-asr',voice:'longanqian_v3.1'});
+ assert.deepEqual(internal.session.input_audio_transcription,{language:'zh'},'the call cannot inherit a different frontend ASR model');
  const configuredOmni=await update({model:'qwen3.8-omni-flash-realtime',voice:'Tina',silence_duration_ms:1800});
  assert.equal((configuredOmni.session.turn_detection as {silence_duration_ms:number}).silence_duration_ms,1800);
  const configuredAudio=await update({model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn',voice:'longanqian_v3.1',silence_duration_ms:1800});

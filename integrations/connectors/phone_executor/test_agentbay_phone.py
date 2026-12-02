@@ -80,6 +80,30 @@ class AgentBayPhone(unittest.IsolatedAsyncioTestCase):
         self.commands.append(command)
         return NS(stdout="1", returncode=0)
 
+    async def test_control_link_refreshes_the_recorded_session_without_reusing_progress(self):
+        self.assertIsNone(await asyncio.to_thread(provider.control_link))
+        phone = await provider.lease("login")
+        self.session.info.side_effect = [result(data=NS(resource_url=url)) for url in
+            ("https://view.example/fresh-1", "https://view.example/fresh-2")]
+        for expected in ("https://view.example/fresh-1", "https://view.example/fresh-2"):
+            self.assertEqual(await asyncio.to_thread(provider.control_link), expected)
+        self.assertEqual(provider.status()["view_url"], "https://view.example/phone")
+        await provider.release(phone, keep_warm=False, sync=False)
+        self.assertIsNone(await asyncio.to_thread(provider.control_link))
+
+    async def test_control_link_does_not_clean_up_an_expired_session(self):
+        record = json.dumps(dict(session_id="expired", serial="old:1234", purpose="login"))
+        missing = NS(success=False, code="InvalidMcpSession.NotFound", error_message="gone")
+        for stage in ("get-missing", "status-missing", "finished"):
+            with self.subTest(stage=stage):
+                self.state.write_text(record)
+                self.client.get.return_value = missing if stage == "get-missing" else result(session=self.session)
+                self.session.get_status.return_value = missing if stage == "status-missing" else result(status="FINISH")
+                self.assertIsNone(await asyncio.to_thread(provider.control_link))
+                self.assertEqual(self.state.read_text(), record)
+                self.assertEqual(self.commands, [])
+                self.client.delete.assert_not_called()
+                self.session.info.assert_not_called()
     async def test_create_then_warm_reuse_after_restart(self):
         first = await provider.lease()
         self.client.client.sync_context.reset_mock()

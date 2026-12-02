@@ -200,25 +200,13 @@ test('attachments reject untrusted sources and malformed metadata before origina
   assert.deepEqual(await storage.list('manifests'),[]);
 });
 
-for(const [success,terminal_reason] of [[true,'completed'],[false,'timed_out'],[true,undefined]] as const)
-  test(`native errand report projects executor facts without changing D or raw: ${success}/${terminal_reason}`,async t=>{
-    const {ingress,archive,storage}=await fixture(t),{nativeRunInput}=await import('../src/admission.ts');
-    const app={kind:'errand_result',job_id:'job-report',success,answer:'Recorded executor result',...(terminal_reason?{terminal_reason}:{})};
-    const payload=Buffer.from(JSON.stringify(app)),d=await ingress.accept(raw({media_type:'app_event',mime:'application/json',payload}),{...context,submission:'errand_result'});
-    assert.equal(d.origin,'device_observation');
-    const original=structuredClone(d),projected=JSON.parse((await nativeRunInput(d,storage)).input);
-    assert.deepEqual(projected,{...d,content:{...d.content,app_event:{...app,execution:{success,terminal_reason:terminal_reason??null},...(success?{task_retry_allowed:false}:{})}}});
-    assert.deepEqual(d,original);assert.deepEqual(d.content.app_event,app);
-    assert.deepEqual(await archive.read(d.raw_ref,d.principal_id,d.archive_revision),payload);
-    assert.equal(await archive.validateEvidence(d),true);
-  });
-
-test('native legacy errand report preserves unknown execution without rejecting or inventing failure',async t=>{
+test('a native errand report is the job record unchanged: no execution facts are overlaid on D or raw',async t=>{
   const {ingress,archive,storage}=await fixture(t),{nativeRunInput}=await import('../src/admission.ts');
-  const app={kind:'errand_result',job_id:'legacy-job',task:'Report the recorded task'},payload=Buffer.from(JSON.stringify(app));
-  const d=await ingress.accept(raw({media_type:'app_event',mime:'application/json',payload}),{...context,submission:'errand_result'}),original=structuredClone(d);
-  const projected=JSON.parse((await nativeRunInput(d,storage)).input);
-  assert.deepEqual(projected,{...d,content:{...d.content,app_event:{...app,execution:{success:null,terminal_reason:null}}}});
+  const app={kind:'errand_result',job_id:'job-report',success:true,answer:'Recorded executor result',terminal_reason:'completed'};
+  const payload=Buffer.from(JSON.stringify(app)),d=await ingress.accept(raw({media_type:'app_event',mime:'application/json',payload}),{...context,submission:'errand_result'});
+  assert.equal(d.origin,'device_observation');
+  const original=structuredClone(d);
+  assert.deepEqual(JSON.parse((await nativeRunInput(d,storage)).input),d);
   assert.deepEqual(d,original);assert.deepEqual(d.content.app_event,app);
   assert.deepEqual(await archive.read(d.raw_ref,d.principal_id,d.archive_revision),payload);
   assert.equal(await archive.validateEvidence(d),true);

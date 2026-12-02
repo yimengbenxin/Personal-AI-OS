@@ -1,8 +1,8 @@
 import {promises as fs} from 'node:fs';
 import {join,dirname,relative,resolve,basename} from 'node:path';
 import {execFileSync} from 'node:child_process';
-import {PosixStorage} from '../src/storage.ts';
-import {RawArchive} from '../src/archive.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
 import {sha256,check} from '../src/contracts.ts';
 import {generate,countTree,layoutNames,SEVEN} from './l5-production-sample.ts';
 import {guardSample,cgroupSample,PRODUCTION_RESERVE,type Scale} from './l5-fold-soak-scale.ts';

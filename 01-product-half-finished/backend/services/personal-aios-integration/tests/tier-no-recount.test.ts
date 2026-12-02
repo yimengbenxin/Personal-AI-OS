@@ -1,3 +1,4 @@
+import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -14,12 +15,12 @@ for(const layout of ['files','records'] as const)test(`${layout}: completed work
   const start=()=>{archive.setSessionFolding(false);archive.setAlert(async()=>{});};start();
   t.mock.method(console,'info',()=>{});
   t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
-  const records=[];
+  const records:{key:string;bytes:Buffer}[]=[];
   for(let i=0;i<130;i++){
     const bytes=Buffer.alloc(3400);bytes.write(`synthetic original ${i}`);const key=sha256(bytes);
     await storage.publish('objects',key,bytes);records.push({key,bytes});
   }
-  await archive.maintenance(1,Date.now(),{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,Date.now(),{budget_ms:30000});return (await Promise.all(records.map(record=>storage.cold!.contains('objects',record.key)))).every(Boolean);});
   for(const record of records)assert.ok(await storage.cold!.contains('objects',record.key));
   let examined:string[]=[];
   const observe=()=>{const page=storage.tierWorkPage.bind(storage);
@@ -34,7 +35,7 @@ for(const layout of ['files','records'] as const)test(`${layout}: completed work
   const lowest=records.map(record=>record.key).sort()[0]!;
   do{bytes=Buffer.from(`new original behind the prior cursor ${number++}`);key=sha256(bytes);}while(key>=lowest);
   await storage.publish('objects',key,bytes);
-  await archive.maintenance(1,Date.now(),{budget_ms:30000});
+  await until(async()=>{await archive.maintenance(1,Date.now(),{budget_ms:30000});return storage.cold!.contains('objects',key);});
   assert.deepEqual(examined,[key],'new keys behind the prior frontier are discovered after restart');
   assert.deepEqual(await storage.cold!.read('objects',key),bytes);
 });

@@ -1,0 +1,8 @@
+version: 1
+cases:
+  - tool: flyai_search
+    args: {operation: search-flight, arguments: {origin: 北京, unexpected: value}}
+    expect: {status.state: failed, status.reason_code: FLYAI_ARGUMENTS_INVALID}
+  - tool: flyai_search
+    args: {operation: search-hotel, arguments: {dest_name: ""}}
+    expect: {status.state: failed, status.reason_code: FLYAI_ARGUMENTS_INVALID}

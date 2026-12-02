@@ -21,7 +21,7 @@ def startup_program() -> str:
     return script.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
 
 
-def test_actual_mac_startup_keeps_owner_policy_while_authority_model_wins(tmp_path):
+def test_actual_mac_startup_keeps_owner_policy_while_authority_model_wins(tmp_path, monkeypatch):
     runtime = tmp_path / 'runtime'
     home = runtime / 'hermes-home'
     home.mkdir(parents=True)
@@ -74,6 +74,7 @@ def test_actual_mac_startup_keeps_owner_policy_while_authority_model_wins(tmp_pa
         'timezone': 'UTC',
         'delegation': {
             'enabled': True, 'provider': 'legacy-provider', 'model': 'legacy-delegation',
+            'backend': 'model_map',
             'max_concurrent_children': 11, 'max_spawn_depth': 4,
             'oneshot_max_children': 2, 'child_timeout_seconds': 77,
             'owner_policy': {'parallelism': 'synthetic-owner'},
@@ -130,6 +131,10 @@ def test_actual_mac_startup_keeps_owner_policy_while_authority_model_wins(tmp_pa
     assert not any(name in serialized for name in
                    ('legacy-model', 'legacy-provider', 'legacy-fallback-model'))
     assert 'custom_providers' not in actual and 'fallback_model' not in actual
+    from tools import delegate_tool
+    monkeypatch.setattr(delegate_tool, '_load_config', lambda: actual['delegation'])
+    fields = delegate_tool.registry.get_definitions({'delegate_task'})[0]['function']['parameters']['properties']['tasks']['items']['properties']
+    assert {'reasoning_effort', 'service_tier'}.isdisjoint(fields)
 
     missing = []
     if actual.get('mcp_servers', {}).get('owner_custom') != existing['mcp_servers']['owner_custom']:

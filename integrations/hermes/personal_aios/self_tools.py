@@ -8,10 +8,14 @@ SELF_TOOLS = frozenset({"mcp__self__runtime_query", "mcp__self__runtime_status"}
 def runtime_identity():
     from hermes_cli import __version__
     from hermes_cli.config import load_config_readonly
+    from .workshop import builder_config
     model = load_config_readonly()["model"]
+    remote_builder = bool(builder_config()["builder_url"])
     if isinstance(model, str):
-        return {"hermes_version": __version__, "provider": None, "model": model}
-    return {"hermes_version": __version__, "provider": model.get("provider"), "model": model.get("default")}
+        return {"hermes_version": __version__, "provider": None, "model": model,
+                "remote_builder_configured": remote_builder}
+    return {"hermes_version": __version__, "provider": model.get("provider"), "model": model.get("default"),
+            "remote_builder_configured": remote_builder}
 
 
 def recent_session_count(session_id):
@@ -54,10 +58,13 @@ def register(ctx, provider):
     ctx.register_hook("pre_tool_call", bind_self)
 
     def background_status(args, **kwargs):
+        from uuid import uuid4
+        from integrations.hermes.yimi_call_context import current_call
         from .call_context import tool_context
         from cron.jobs import list_jobs
         from .cron import job_owner
-        context = tool_context(provider)['context']
+        # Its own call id, as dispatch_nested_tool: the outer call's identity is held for this tool's name (409 otherwise).
+        context = tool_context(provider, {**current_call(), 'tool_call_id': uuid4().hex})['context']
         owner = provider._request("/internal/hermes/schedule-context", {"context": context})
         if owner.get("allow_owner_mutation") is not True:
             raise ValueError("SELF_OWNER_REQUEST_REQUIRED")

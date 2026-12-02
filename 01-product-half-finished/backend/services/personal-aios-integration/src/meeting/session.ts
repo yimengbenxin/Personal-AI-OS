@@ -1,5 +1,5 @@
 import {canonical,check,digest,sha256} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import type {ScopeGrants} from '../capability/consent/scope-decision.ts';
 import type {MeetingObservations,MeetingFrame} from './observations.ts';
 import {MeetingExecution} from './execution.ts';
@@ -8,7 +8,7 @@ import {meetingPlan,publishMeeting,readMeeting,meetingRows,removeMeeting,type Me
 import {locateMeetingRegion} from './pointing.ts';
 import {meetingPages} from './pages.ts';
 import {validatePresentationInput,validateSlideSnapshot} from '../presentation-validate.ts';
-import type {PresentationResult,TextPlan} from '../../../../../../capability/contracts/presentation.ts';
+import type {PresentationResult,TextPlan} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {succeeded,to_mcp_result} from '../../../../../../capability/sdk/ts/receipt.ts';
 
 export class MeetingSession {
@@ -45,8 +45,12 @@ export class MeetingSession {
   async workspaceById(principal:string,id:string){return readMeeting<MeetingWorkspace>(this.storage,'meeting-workspaces',principal,id);}
   async bind(principal:string,workspace:MeetingWorkspace,context:MeetingContext){
     const existing=await this.observations.scopes.store.binding(context);
-    if(existing){check(existing.principal_id===principal&&existing.scope_session_id===workspace.scope_session_id,'MEETING_RUN_SCOPE_MISMATCH',403);return;}
-    await this.observations.bindRun(principal,workspace.scope_session_id,context);
+    if(existing)check(existing.principal_id===principal&&existing.scope_session_id===workspace.scope_session_id,'MEETING_RUN_SCOPE_MISMATCH',403);
+    else await this.observations.bindRun(principal,workspace.scope_session_id,context);
+    if(workspace.attachment_grant_id)await this.observations.scopes.authorizeOwnerSelection(context,{
+      principal_id:principal,scope_session_id:workspace.scope_session_id,target_id:workspace.target.target_id,
+      target_device_id:workspace.target.target_device_id,selection_id:`owner-request:${workspace.origin_processed_event_id}`,
+      selected_at:new Date(this.now()).toISOString()});
   }
   async prepare(principal:string,context:MeetingContext,tool:MeetingTool,args:Record<string,unknown>){
     validateMeetingCall(tool,args);const workspace=await this.workspace(principal,String(args.target_id));
@@ -68,18 +72,20 @@ export class MeetingSession {
     return this.observations.scopes.store.serial(`meeting-evidence:${workspace.scope_session_id}`,async()=>{
     await this.observations.guard(principal,workspace.scope_session_id);
     if(tool==='read_deck'){
+      const requested_at=this.now();
       const result=await this.ports.invoke({principal_id:principal,target_device_id:workspace.target.target_device_id},'presentation_snapshot',
         {target:workspace.target,shared_window_id:workspace.shared_window_id},this.observations.signal(workspace.scope_session_id));
       if(result.structuredContent.status.state!=='succeeded')return result;
       await this.observations.guard(principal,workspace.scope_session_id);
       const snapshot=JSON.parse(result.structuredContent.content.find(row=>row.key==='slide_snapshot')!.text);validateSlideSnapshot(snapshot);
       check(canonical(snapshot.target)===canonical(workspace.target),'MEETING_TARGET_MISMATCH',403);
-      const ref=`snapshot:${digest([workspace.scope_session_id,snapshot])}`;
-      await publishMeeting(this.storage,'meeting-snapshots',principal,ref,{ref,principal_id:principal,scope_session_id:workspace.scope_session_id,snapshot});
-      const pages=await meetingPages(this.storage,workspace,{ref,principal_id:principal,scope_session_id:workspace.scope_session_id,snapshot},result);
+      const received_at=this.now(),ref=`snapshot:${digest([workspace.scope_session_id,snapshot,requested_at,received_at])}`;
+      const record:SnapshotRecord={ref,principal_id:principal,scope_session_id:workspace.scope_session_id,requested_at,received_at,snapshot};
+      await publishMeeting(this.storage,'meeting-snapshots',principal,ref,record);
+      const pages=await meetingPages(this.storage,workspace,record,result);
       if(snapshot.image){const image=result.content.find(block=>block.type==='image');check(image?.type==='image'&&sha256(Buffer.from(image.data,'base64'))===snapshot.image.sha256,'MEETING_IMAGE_MISMATCH');
         for(const [key,row] of this.images)if(this.now()>=row.expires)this.images.delete(key);
-        this.images.set(snapshot.image.image_ref,{principal,bytes:Buffer.from(image.data,'base64'),expires:Date.parse(snapshot.image.expires_at)});}
+        this.images.set(snapshot.image.image_ref,{principal,bytes:Buffer.from(image.data,'base64'),expires:requested_at+Date.parse(snapshot.image.expires_at)-Date.parse(snapshot.image.captured_at)});}
       return {...result,structuredContent:{...result.structuredContent,content:[...result.structuredContent.content,
         {key:'snapshot_ref',text:ref,provenance:'observed'},
         {key:'meeting_words',text:canonical(await this.observations.words(principal,workspace.scope_session_id)),provenance:'observed'},
@@ -99,8 +105,8 @@ export class MeetingSession {
     });
   }
   private async recentSnapshots(workspace:MeetingWorkspace){const rows:SnapshotRecord[]=[];for(const row of (await meetingRows<SnapshotRecord>(this.storage,'meeting-snapshots',workspace.scope_session_id)).values()){
-    if(row.principal_id===workspace.principal_id&&row.scope_session_id===workspace.scope_session_id&&this.now()-Date.parse(row.snapshot.captured_at)<=30000)rows.push(row);}
-    return rows.map(row=>({snapshot_ref:row.ref,captured_at:row.snapshot.captured_at,slide_id:row.snapshot.slide_id,slide_number:row.snapshot.slide_number}));}
+    if(row.principal_id===workspace.principal_id&&row.scope_session_id===workspace.scope_session_id&&this.now()-row.received_at<=30000)rows.push(row);}
+    return rows.map(row=>({snapshot_ref:row.ref,observed_at:row.snapshot.observed_at,slide_id:row.snapshot.slide_id,slide_number:row.snapshot.slide_number}));}
   tick():Promise<void>{if(this.closed)return Promise.resolve();return this.ticking??=this.poll().finally(()=>{this.ticking=undefined;});}
   async close(){this.closed=true;this.images.clear();await this.ticking;}
   private async retire(workspace:MeetingWorkspace){return this.observations.scopes.store.serial(`meeting-evidence:${workspace.scope_session_id}`,async()=>{

@@ -23,14 +23,16 @@ if __name__ == '__main__' and not __package__:
 if __package__:
     from .workshop import builder_body_limit
     from .workshop_sandbox import BuilderRefusal, test_tool, check_capability, invoke_capability, prepare_server, authorized
+    from .tool_lifecycle import _apply, _files
 else:
     from workshop import builder_body_limit
     from workshop_sandbox import BuilderRefusal, test_tool, check_capability, invoke_capability, prepare_server, authorized
+    from tool_lifecycle import _apply, _files
 
 
 def _admit_build():
     if __package__:
-        from .model_task_admission import require_new_task
+        from . import require_new_task
     else:
         from model_task_admission import require_new_task
     require_new_task('build')
@@ -52,7 +54,7 @@ def build_tool(request):
     from hermes_constants import get_hermes_home
     if __package__:
         from .workshop import register
-        from .skill_registry import dispatch
+        from . import dispatch
     else:
         from workshop import register
         from skill_registry import dispatch
@@ -70,7 +72,7 @@ def build_tool(request):
                     original = handler
                     def handler(args, **kwargs):
                         if args['action'] in {'package_write', 'package_read'}:
-                            from .workshop_capability import draft_files
+                            from . import draft_files
                             return json.dumps(draft_files(request['name'], args.get('files') if args['action'] == 'package_write' else None))
                         return original(args, **kwargs)
             registry.register(name=name, toolset=toolset, schema=schema, handler=handler)
@@ -87,7 +89,7 @@ def build_tool(request):
     run_id = uuid.uuid4().hex
     register(Tools())
     if request.get('files') and capability:
-        from .workshop_capability import draft_files
+        from . import draft_files
         draft_files(request['name'], request['files'])
     elif request.get('files'):
         if __package__:
@@ -435,14 +437,14 @@ def builder_server(address, token, tls, read_timeout=30):
                 request = json.loads(payload)
                 def activate_models(body):
                     if __package__:
-                        from .model_transport import activate
+                        from . import activate
                     else:
                         from model_transport import activate
                     if any(item['group'] != 'build' for item in body['projections']):
                         raise ValueError('Builder requires its own build projection')
                     return activate(Path(os.environ['HERMES_HOME']), body['projections'])
                 if __package__:
-                    from .model_task_admission import remote_context
+                    from . import remote_context
                 else:
                     from model_task_admission import remote_context
                 if self.path in {'/build', '/capability-build', '/repair'}:

@@ -1,6 +1,6 @@
 import {canonical,check,digest,id,sha256,type ArchivedEvent} from '../contracts.ts';
 import type {RegisteredDevice} from '../source-authority.ts';
-import type {StoragePort} from '../storage.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
 import type {MediaProcessRequest} from '../media/service.ts';
 import type {VoiceConfirmation,VoiceDecision,VoiceGrant,VoiceRecord} from './contracts.ts';
 

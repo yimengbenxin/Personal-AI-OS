@@ -14,8 +14,6 @@ module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 from owner_mac_package.package_server import OwnerMacPackage
-from integrations.hermes.personal_aios.owner_mac import create_server
-from mcp.types import CallToolResult
 
 fixtures = json.loads((directory / 'tests/contract.yaml').read_text())['cases']
 
@@ -25,13 +23,5 @@ def fixture(name):
                 (not os.environ.get('PAIOS_MAC_FAKE_SCENARIO') or item['id'] == os.environ['PAIOS_MAC_FAKE_SCENARIO']))
 
 
-class FakeTransport:
-    async def list_tools(self):
-        return await create_server().list_tools()
-
-    async def call_tool(self, name, args):
-        return CallToolResult(content=[{'type': 'text', 'text': json.dumps(fixture(name)['raw'])}])
-
-
 if __name__ == '__main__':
-    asyncio.run(OwnerMacPackage(legacy=FakeTransport(), computer=lambda args, **kw: fixture('computer_use')['raw']).run())
+    asyncio.run(OwnerMacPackage(runner=lambda name, args: fixture(name)['raw']).run())

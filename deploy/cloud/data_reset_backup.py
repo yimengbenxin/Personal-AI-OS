@@ -26,7 +26,7 @@ def document(settings, plan, archive, cold_mode, cold_access):
              for r in plan['files'] if r['action'] == 'clear']
     mixed = []
     for r in plan['files']:
-        if r['action'] in ('voiceprint', 'override', 'payment'):
+        if r['action'] in ('voiceprint', 'payment'):
             original = Path(roots[r['root']]) / r['path']
             mixed.append({'path': str(original), 'bytes': r['bytes'], 'sha256': r['original_sha256']})
             mixed += [{'path': str(Path(roots[r['root']]) / c['path']), 'bytes': c['bytes'], 'sha256': c['sha256']}

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://personal-ai-os.local/contracts/terminal-message.v1.json",
-  "version": 5,
+  "version": 7,
   "schema": "paios.central.text-envelope.v1",
   "input_topic": "paios.central.text.v1",
   "output_topic": "paios.central.sealed-text.v1",
@@ -260,6 +260,9 @@
             "main_agent"
           ]
         },
+        "media": {
+          "enum": ["voice", "video"]
+        },
         "duration_ms": {
           "type": "integer",
           "minimum": 0,
@@ -453,6 +456,12 @@
           },
           "page_markers": {
             "type": "boolean"
+          },
+          "activity_after_seq": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Opt in to ordered activity ledger replay strictly after this principal-scoped cursor, including every retained revision."
           }
         },
         "not": {
@@ -524,6 +533,32 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          }
+        }
+      },
+      "error": "FORMAL_CONTROL_ARGUMENT_INVALID"
+    },
+    "activity_sync": {
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "request_id",
+          "after_seq"
+        ],
+        "properties": {
+          "operation": {
+            "const": "activity_sync"
+          },
+          "request_id": {
+            "$ref": "#/$defs/id"
+          },
+          "after_seq": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Opt in to ordered activity updates strictly after this principal-scoped cursor. Zero replays all retained activity facts. No timeline access is granted."
           }
         }
       },
@@ -981,6 +1016,18 @@
         {
           "operation": "turns_sync",
           "request_id": "sync-turns-1"
+        }
+      ],
+      "activity_sync": [
+        {
+          "operation": "activity_sync",
+          "request_id": "activity-first",
+          "after_seq": 0
+        },
+        {
+          "operation": "activity_sync",
+          "request_id": "activity-reconnect",
+          "after_seq": 42
         }
       ]
     },

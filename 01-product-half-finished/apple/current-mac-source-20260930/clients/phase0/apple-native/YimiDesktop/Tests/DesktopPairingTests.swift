@@ -189,8 +189,9 @@ final class DesktopPairingTests: XCTestCase {
     }
 }
 
-private final class CapabilityDeclarationURLProtocol: URLProtocol {
+final class CapabilityDeclarationURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> Data)?
+    static var status = 200
     static func body(_ request: URLRequest) throws -> Data {
         if let data = request.httpBody { return data }
         let stream = try XCTUnwrap(request.httpBodyStream)
@@ -208,7 +209,7 @@ private final class CapabilityDeclarationURLProtocol: URLProtocol {
     override func startLoading() {
         do {
             let data = try Self.handler!(request)
-            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
@@ -216,7 +217,7 @@ private final class CapabilityDeclarationURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
-private final class PairingMemoryPersistence: DesktopPairingPersisting, DesktopRecipientKeyPersisting, @unchecked Sendable {
+final class PairingMemoryPersistence: DesktopPairingPersisting, DesktopRecipientKeyPersisting, @unchecked Sendable {
     var data: Data?
     var key: Curve25519.KeyAgreement.PrivateKey?
     var pairingReads = 0

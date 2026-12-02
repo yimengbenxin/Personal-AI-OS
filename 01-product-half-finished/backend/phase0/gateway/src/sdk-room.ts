@@ -1,6 +1,9 @@
 import { DisconnectReason, RemoteParticipant, Room, type ByteStreamReader } from '@livekit/rtc-node';
 import { FfiClient, FfiClientEvent, type FfiEvent } from '../node_modules/@livekit/rtc-node/dist/ffi_client.js';
 
+// Values from the pinned rtc-ffi-bindings ParticipantState and RoomEvent protocol.
+export const PARTICIPANT_ACTIVE = 2, PARTICIPANT_ACTIVE_EVENT = 'participantActive';
+
 // rtc-node 0.13.32 still rejects duplicate native joins. Keep this instance-only private
 // seam tied to the pinned SDK until its participant lifecycle is fixed upstream.
 export function createGatewayRoom(): Room {
@@ -30,6 +33,14 @@ export function createGatewayRoom(): Room {
   sdk.processFfiEvent = async (event: FfiEvent) => {
     const envelope = event.message;
     const notification = envelope.case === 'roomEvent' ? envelope.value.message : undefined;
+    if (envelope.case === 'roomEvent' && envelope.value.roomHandle === sdk.ffiHandle?.handle && notification?.case === 'participantActive') {
+      const participant = room.remoteParticipants.get(notification.value.participantIdentity!);
+      if (participant) {
+        participant.info.state = PARTICIPANT_ACTIVE;
+        (room.emit as (event: string, participant: RemoteParticipant) => boolean)(PARTICIPANT_ACTIVE_EVENT, participant);
+      }
+      return;
+    }
     if (envelope.case === 'roomEvent' && envelope.value.roomHandle === sdk.ffiHandle?.handle &&
         notification?.case === 'participantConnected') {
       const owned = notification.value.info!;
@@ -74,6 +85,7 @@ export interface BoundedByteStreamOptions<T> {
   room: unknown; reader: ByteStreamReader; maxBytes: number; current: () => boolean;
   authorize: (signal: AbortSignal) => Promise<T>; write: (chunk: Uint8Array) => void | Promise<void>;
   error: (kind: BoundedByteStreamFailure) => Error;
+  deadlineMs?: number;
 }
 // rtc-node 0.13.32 iterator.return() still only unlocks: own cancellation and its private queue here.
 export function consumeBoundedByteStream<T>(options: BoundedByteStreamOptions<T>): {done: Promise<T>; cancel: (reason?: unknown) => void} {
@@ -100,7 +112,7 @@ export function consumeBoundedByteStream<T>(options: BoundedByteStreamOptions<T>
       if (!current()) throw error('cancelled');
       if (!Number.isSafeInteger(total) || total! < 0 || total! > options.maxBytes) throw error('size');
       const interrupted = new Promise<never>((_resolve, reject) => abort.signal.addEventListener('abort', () => reject(abort.signal.reason), {once: true}));
-      activity(); deadline = setTimeout(() => cancel(error('deadline')), 30000).unref();
+      activity(); deadline = setTimeout(() => cancel(error('deadline')), options.deadlineMs ?? 30000).unref();
       const source = await Promise.race([options.authorize(abort.signal), interrupted]);
       while (true) {
         abort.signal.throwIfAborted();

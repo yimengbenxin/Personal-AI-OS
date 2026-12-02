@@ -19,17 +19,12 @@ def test_product_registers_public_terminal_backend(monkeypatch):
                for provider in providers)
 
 
-@pytest.mark.parametrize('owner_out', [True, False])
-def test_public_backend_runs_native_commands_and_closes_its_lease(tmp_path, monkeypatch, owner_out):
+@pytest.fixture
+def workshop_transport(tmp_path, monkeypatch):
     import subprocess
     import sys
-    from integrations.hermes.personal_aios.workshop_environment import WorkshopEnvironmentProvider, WorkshopEnvironment
-    from tools.environments.base import BaseEnvironment
-    from hermes_cli import config
+    from integrations.hermes.personal_aios.workshop_environment import WorkshopEnvironment
 
-    terminal = {'owner_out': owner_out, 'ssh_host': 'fixture.invalid', 'ssh_user': 'fixture',
-                'ssh_key': '/fixture/key'}
-    monkeypatch.setattr(config, 'load_config', lambda: {'terminal': terminal})
     # The fake transport executes commands locally. It does not emulate namespace isolation.
     driver = tmp_path / 'transport.py'
     driver.write_text('''import pathlib, shlex, shutil, subprocess, sys
@@ -55,6 +50,18 @@ elif parts[1] == 'exec':
 
     monkeypatch.setattr(subprocess, 'Popen', transport)
     monkeypatch.setattr(WorkshopEnvironment, '_sync_skills', lambda self: None)
+    return commands
+
+
+@pytest.mark.parametrize('owner_out', [True, False])
+def test_public_backend_runs_native_commands_and_closes_its_lease(tmp_path, monkeypatch, owner_out, workshop_transport):
+    from integrations.hermes.personal_aios.workshop_environment import WorkshopEnvironmentProvider
+    from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
+    from hermes_cli import config
+
+    terminal = {'owner_out': owner_out, 'ssh_host': 'fixture.invalid', 'ssh_user': 'fixture',
+                'ssh_key': '/fixture/key'}
+    monkeypatch.setattr(config, 'load_config', lambda: {'terminal': terminal})
     env = WorkshopEnvironmentProvider().create_environment(cwd='~', timeout=10,
                                                           task_id='native-task', future_field=True)
     assert isinstance(env, BaseEnvironment)
@@ -64,11 +71,150 @@ elif parts[1] == 'exec':
         expected = '/owner/out/' + env.scope_id if owner_out else 'unset'
         assert 'scope=' + expected in result['output']
         assert env.execute('cat', stdin_data='native stdin fixture')['output'].strip() == 'native stdin fixture'
-        assert all('SendEnv' not in item for argv in commands for item in argv)
-        assert all('StrictHostKeyChecking=yes' in argv for argv in commands)
+        assert env.execute(f'mkdir -p {env.get_temp_dir()}/hermes_rkernel_fixture')['returncode'] == 0
+        assert all('SendEnv' not in item for argv in workshop_transport for item in argv)
+        assert all('StrictHostKeyChecking=yes' in argv for argv in workshop_transport)
     finally:
         env.cleanup()
     assert env.lease.returncode == 0 and not env.heartbeat.is_alive()
+    assert not (tmp_path / ('hermes-workshop-' + env.scope_id)).exists()
+    with pytest.raises(EnvironmentConnectionError):
+        env.execute('true')
+
+
+def test_finishing_child_preserves_siblings_inflight_workshop_code(monkeypatch, request, workshop_transport):
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from gateway.session_context import scoped_session_key
+    from hermes_cli import config
+    from integrations.hermes.personal_aios.workshop_environment import WorkshopEnvironmentProvider
+    from run_agent import AIAgent
+    from tools import code_kernel_remote, terminal_tool
+    from tools.code_execution_tool import execute_code
+    from tools.delegate_tool_results import _run_child_lifecycle
+
+    terminal = {'env_type': 'yimi-workshop', 'owner_out': False, 'ssh_host': 'fixture.invalid', 'ssh_user': 'fixture',
+                'ssh_key': '/fixture/key'}
+    fixture_config = {'terminal': terminal, 'approvals': {'mode': 'off'}}
+    monkeypatch.setattr(config, 'load_config', lambda: fixture_config)
+    monkeypatch.setattr(config, 'load_config_readonly', lambda: fixture_config)
+    monkeypatch.setenv('TERMINAL_ENV', 'yimi-workshop')
+    # The fake SSH transport cannot host a detached kernel.
+    monkeypatch.setattr(code_kernel_remote, 'execute_in_remote_kernel', lambda *args, **kwargs: None)
+    env = WorkshopEnvironmentProvider().create_environment(cwd='~', timeout=10, task_id='session:run_parent')
+    request.addfinalizer(env.cleanup)
+    monkeypatch.setitem(terminal_tool._active_environments, 'session:run_parent', env)
+    with scoped_session_key('run_parent'):
+        seeded = json.loads(execute_code('import os; open(os.path.join(os.environ["HOME"], "state"), "w").write("preserved"); print("seeded")',
+                                        task_id='child-a', enabled_tools=[]))
+    assert seeded['status'] == 'success' and seeded['output'].strip() == 'seeded', seeded
+    entered, resume = threading.Event(), threading.Event()
+    execute = env.execute
+
+    def wait_for_sibling(command, **kwargs):
+        if command.startswith('command -v python3'):
+            entered.set()
+            assert resume.wait(30)
+        return execute(command, **kwargs)
+
+    monkeypatch.setattr(env, 'execute', wait_for_sibling)
+
+    class Child(AIAgent):
+        session_id = 'child-b'
+        model = 'fixture-model'
+        _delegate_saved_tool_names = []
+        _memory_manager = None
+
+        def __init__(self):
+            pass
+
+        def get_activity_summary(self):
+            return {'api_call_count': 1, 'max_iterations': 5, 'current_tool': None}
+
+        def run_conversation(self, **kwargs):
+            return {'completed': True, 'final_response': 'done', 'api_calls': 1, 'messages': []}
+
+    def run_code():
+        with scoped_session_key('run_parent'):
+            return json.loads(execute_code('import os; print(open(os.path.join(os.environ["HOME"], "state")).read())',
+                                           task_id='child-a', enabled_tools=[]))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run_code)
+        try:
+            assert entered.wait(30)
+            with scoped_session_key('run_parent'):
+                result = _run_child_lifecycle(0, 'finish without tools', Child(),
+                                              SimpleNamespace(_current_task_id=None))
+            assert result['status'] == 'completed'
+        finally:
+            resume.set()
+        outcome = future.result(timeout=30)
+        assert outcome['status'] == 'success', outcome
+        assert outcome['output'].strip() == 'preserved'
+
+
+def test_delegated_remote_kernel_shutdown_emits_stop_without_waiting_for_closed_scope(monkeypatch):
+    import tempfile
+    from types import SimpleNamespace
+    from hermes_cli import plugins
+    from integrations.hermes.personal_aios import workshop_environment as workshop
+    from tools.code_kernel_remote import RemoteKernel, _REMOTE_KERNELS
+    from tools.delegate_tool_results import _run_child_lifecycle
+
+    commands, kernel_commands, events = [], [], []
+    monkeypatch.setattr(workshop.WorkshopEnvironment, '_sync_skills', lambda self: None)
+    monkeypatch.setattr(workshop.WorkshopEnvironment, 'init_session', lambda self: None)
+    monkeypatch.setattr(plugins, 'invoke_hook', lambda name, **kwargs:
+                        events.append('stop') if name == 'subagent_stop' else None)
+    with tempfile.TemporaryFile() as heartbeat:
+        lease = Mock(stdin=heartbeat)
+        lease.wait.return_value = 0
+
+        def transport(argv, **kwargs):
+            if argv[-1].startswith('workshop-scope start '):
+                return lease
+            commands.append(argv[-1])
+            raise OSError('closed scope')
+
+        monkeypatch.setattr(workshop.subprocess, 'Popen', transport)
+        env = workshop.WorkshopEnvironment({'owner_out': True, 'ssh_host': 'fixture.invalid',
+                                            'ssh_user': 'fixture', 'ssh_key': '/fixture/key'})
+        execute = env.execute
+
+        def record_kernel_command(command, **kwargs):
+            kernel_commands.append(command)
+            return execute(command, **kwargs)
+
+        monkeypatch.setattr(env, 'execute', record_kernel_command)
+        owner = 'owner::child::workshop-child'
+        kernel = RemoteKernel(env=env, env_type='yimi-workshop',
+                              kernel_dir=env.get_temp_dir() + '/hermes_rkernel_fixture',
+                              pid='42', rpc_token='fixture', owner=owner)
+        monkeypatch.setitem(_REMOTE_KERNELS, (owner, 'remote', 'fixture'), kernel)
+
+        class Child:
+            session_id = 'workshop-child'
+            model = 'fixture-model'
+            _delegate_saved_tool_names = []
+
+            def get_activity_summary(self):
+                return {'api_call_count': 1, 'max_iterations': 5, 'current_tool': None}
+
+            def run_conversation(self, **kwargs):
+                events.append('end')
+                return {'completed': True, 'final_response': 'done', 'api_calls': 1, 'messages': []}
+
+            def close(self):
+                env.cleanup()
+
+        result = _run_child_lifecycle(0, 'inspect', Child(), SimpleNamespace(_current_task_id=None))
+        assert result['status'] == 'completed'
+        assert events == ['end', 'stop']
+        assert len(kernel_commands) == 2
+        assert not commands
 
 
 def test_workshop_terminal_uses_the_pinned_ssh_host(tmp_path, monkeypatch):

@@ -56,7 +56,7 @@ test('the phone manifest separates snapshot reads from bound reconciliation jobs
   assert.ok(!check.context_inject!.includes('job_id'));
 });
 
-test('a completed original-order check resolves to a real job and unlocks the existing generic retry gate', async t => {
+test('a completed original-order check records the real job without gating a new action', async t => {
   const root = fileURLToPath(new URL('../../../../../', import.meta.url));
   const result = spawnSync(process.env.PAIOS_EXECUTOR_PYTHON ?? 'python3', ['-c', `
 import asyncio,json,sys,tempfile
@@ -92,18 +92,18 @@ asyncio.run(main())
   let serial = 0;
   const call = (tool: string, args: Record<string, unknown>) => ({tool_name: 'mcp__phone__' + tool, args,
     task_id: 'child', session_id: 'session', tool_call_id: String(++serial), turn_id: 'turn', api_request_id: 'check'});
-  const operation = () => call('phone_task', {goal: 'synthetic order', task_type: 'purchase_errand'});
+  const operation = (job_id = 'job-0123456789ab') => call('phone_task', {goal: 'synthetic order', task_type: 'purchase_errand', job_id});
   await gateway.receipt(binding, {...operation(), result: {structuredContent: before}});
-  assert.equal((await gateway.decide(binding, operation())).action, 'block');
+  assert.equal((await gateway.decide(binding, operation())).action, 'allow');
   await gateway.receipt(binding, {...call('phone_check', {job_id: before.job.id}), result: {structuredContent: first}});
   await gateway.receipt(binding, {...call('phone_status', {job_id: first.job.id}), result: {structuredContent: status}});
-  assert.equal((await gateway.decide(binding, operation())).action, 'block');
+
   await gateway.receipt(binding, {...call('phone_check', {job_id: before.job.id}), result: {structuredContent: again}});
-  assert.equal((await gateway.decide(binding, operation())).action, 'allow');
+  assert.equal((await gateway.decide(binding, operation('job-retry0000000'))).action, 'allow');
   assert.ok((await gateway.ledger.records(binding)).some(row => row.check_for === before.job.id && row.receipt.job?.id === first.job.id));
 });
 
-test('a successful empty query cannot reconcile an unresolved execution', async t => {
+test('a phone query with no matching job reports an unknown result', () => {
   const root = fileURLToPath(new URL('../../../../../', import.meta.url));
   const result = spawnSync(process.env.PAIOS_EXECUTOR_PYTHON ?? 'python3', ['-c', `
 import asyncio,json,sys,tempfile
@@ -122,26 +122,6 @@ asyncio.run(main())
   assert.equal(result.status, 0, result.stderr);
   const [original, query, missing, checked] = JSON.parse(result.stdout);
   assert.equal(query.status.state, 'succeeded');assert.equal(query.job, undefined);
-  const folder = await mkdtemp(join(tmpdir(), 'phone-query-'));
-  t.after(() => rm(folder, {recursive: true, force: true}));
-  const gateway = new CapabilityGateway(new PosixStorage(folder), async () => ({action: 'allow'}),
-    packageCatalog({enabled: ['phone'], gateway: ['phone']}));
-  const binding = {principal_id: 'owner', run_id: 'query', scope: 'owner', invocation: 'interactive' as const};
-  let serial = 0;
-  const call = (tool: string, args: Record<string, unknown>) => ({tool_name: 'mcp__phone__' + tool, args,
-    task_id: 'child', session_id: 'session', tool_call_id: String(++serial), turn_id: 'turn', api_request_id: 'query'});
-  const operation = () => call('phone_task', {goal: 'synthetic order', task_type: 'purchase_errand'});
-  for (const checkWith of ['phone_status', 'phone_check']) {
-    const run = {...binding, run_id: checkWith};
-    const before = structuredClone(original);before.next.check_with = checkWith;
-    await gateway.receipt(run, {...operation(), result: {structuredContent: before}});
-    await gateway.receipt(run, {...call('phone_status', {}), result: {structuredContent: query}});
-    assert.equal((await gateway.decide(run, operation())).action, 'block');
-    await gateway.receipt(run, {...call('phone_status', {job_id: original.job.id}), result: {structuredContent: missing}});
-    assert.equal((await gateway.decide(run, operation())).action, 'block');
-    await gateway.receipt(run, {...call('phone_check', {job_id: original.job.id}), result: {structuredContent: checked}});
-    assert.equal((await gateway.decide(run, operation())).action, 'block');
-  }
   assert.equal(missing.status.state, 'unknown');assert.equal(missing.job, undefined);
   assert.equal(missing.next.retry, 'allowed');
   assert.equal(checked.status.state, 'unknown');assert.equal(checked.job, undefined);

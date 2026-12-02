@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
@@ -26,7 +27,7 @@ function fixture(t:test.TestContext){
   const lag={verdict:undefined as PromiseWithResolvers<void>|undefined,score:undefined as PromiseWithResolvers<void>|undefined};
   const errors:unknown[]=[],states:{state:string;error_code?:string}[]=[];let resets=0,samples=0,active=false;
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},onError:error=>errors.push(error),
-    turns:{config:{enabled:true,model:asset,thinking_sound:{...asset,model:'test',voice:'test'}},score:async()=>{await lag.score?.promise;return 1;},thinking:new Int16Array(480)} as never,
+    turns:{config:{enabled:true,model:asset},score:async()=>{await lag.score?.promise;return 1;}} as never,
     classifySpeech:async()=>({stop:false,guests:'unchanged' as const}),transcribeSpeech:async()=>'帮我查一下明天北京的天气然后提醒我带伞',
     identifySpeech:async window=>{if(Math.round(window[0]!*32768)===OTHER)return undefined;await lag.verdict?.promise;return true;},
     openVad:async()=>({write:async(pcm:Float32Array)=>{const before=samples;samples+=pcm.length;const speech=pcm.some(v=>v!==0),changed=speech!==active;active=speech;
@@ -42,7 +43,7 @@ function fixture(t:test.TestContext){
   const delivered=(socket:TlsSocket)=>{const sent=socket.sent.map(e=>e.type),commit=sent.lastIndexOf('input_audio_buffer.commit'),clear=sent.lastIndexOf('input_audio_buffer.clear');
     return {samples:commit<0?0:socket.sent.slice(clear+1,commit).filter(e=>e.type==='input_audio_buffer.append').reduce((n,e)=>n+Buffer.from(e.audio,'base64').length/2,0),
       replied:commit>=0&&sent.indexOf('response.create',commit)>commit};};
-  const answered=async()=>{for(let i=0;i<200&&!TlsSocket.sockets.at(-1)!.sent.some(e=>e.type==='response.create');i++)await settle();
+  const answered=async()=>{await waitForCondition(()=>TlsSocket.sockets.at(-1)!.sent.some(e=>e.type==='response.create'));
     const socket=TlsSocket.sockets.at(-1)!;socket.incoming({type:'response.created',response:{id:'answer'}});socket.incoming({type:'response.done',response:{id:'answer',status:'completed'}});await settle();};
   return {call,push,lag,errors,states,resets:()=>resets,delivered,answered};
 }
@@ -60,7 +61,7 @@ test('c17635e0: a long owner turn whose stream an unknown onset cleared is uploa
   f.lag.score.resolve();await f.answered();
   assert.deepEqual(f.errors,[],'the commit neither fails nor terminates the transport');
   assert.equal(TlsSocket.sockets.length,1,'no reconnect');assert.equal(f.resets(),0,'no playback flush');
-  assert.deepEqual(f.delivered(socket),{samples:437*512,replied:true},'the whole turn reaches the front once and gets a reply');
+  assert.deepEqual(f.delivered(socket),{samples:(437+6)*512,replied:true},'the whole turn reaches the front once and gets a reply');
   await f.call.closeAll();
 });
 
@@ -76,7 +77,7 @@ test('a front that loses its transport during the upload or at the commit replay
     f.lag.score.resolve();await f.answered();
     assert.deepEqual(f.errors.filter(e=>/INPUT_AUDIO/.test(String(e))),[],'no turn error');
     assert.equal(TlsSocket.sockets.length,2,'one reconnect');assert.equal(first.sent.some(e=>e.type==='response.create'),false);
-    assert.deepEqual(f.delivered(TlsSocket.sockets[1]!),{samples:speech*512,replied:true},'the reconnected front gets the whole turn and replies');
+    assert.deepEqual(f.delivered(TlsSocket.sockets[1]!),{samples:(speech+(loss==='upload'?6:0))*512,replied:true},'the reconnected front gets the whole turn and replies');
     await f.call.closeAll();t.mock.timers.reset();
   }
 });
@@ -112,10 +113,10 @@ test('a sub-budget write callback stall times out, informs the owner and replays
     assert.ok(f.states.slice(failure+1).some(s=>s.state==='live'),'the call reports live after the timeout and recovery');
     assert.equal(TlsSocket.sockets.length,2,'one reconnect');assert.equal(first.readyState,3);
     assert.equal(first.sent.some(e=>e.type==='input_audio_buffer.commit'||e.type==='response.create'),false,'the old front never commits or requests a reply');
-    const recovered=TlsSocket.sockets[1]!;assert.deepEqual(f.delivered(recovered),{samples:speech*512,replied:true});
+    const recovered=TlsSocket.sockets[1]!;assert.deepEqual(f.delivered(recovered),{samples:(speech+6)*512,replied:true});
     const commit=recovered.sent.findIndex(e=>e.type==='input_audio_buffer.commit');
     const exact=Buffer.concat(recovered.sent.slice(0,commit).filter(e=>e.type==='input_audio_buffer.append').map(e=>Buffer.from(e.audio,'base64')));
-    assert.deepEqual(exact,Buffer.from(new Int16Array(speech*512).fill(OWNER).buffer),'replay contains every original owner sample, in order');
+    assert.deepEqual(exact,Buffer.concat([Buffer.from(new Int16Array(speech*512).fill(OWNER).buffer),Buffer.from(new Int16Array(6*512).fill(OTHER).buffer)]),'replay contains both admitted spans in order');
     assert.equal(recovered.sent.filter(e=>e.type==='input_audio_buffer.commit').length,1);assert.equal(recovered.sent.filter(e=>e.type==='response.create').length,1);
     assert.equal(f.errors.filter(e=>/REALTIME_AUDIO_UPLOAD_TIMEOUT/.test(String(e))).length,1);
   }finally{await f.call.closeAll();}

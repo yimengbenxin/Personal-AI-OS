@@ -1,6 +1,9 @@
 """The restore gate must fail closed and keep actionable per-check evidence."""
 import json
 import os
+import asyncio
+import base64
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +15,39 @@ import pytest
 STAGING = Path(__file__).parents[2] / 'deploy/cloud/staging'
 sys.path.insert(0, str(STAGING))
 import regression
+import regression_effects
 import regression_turns
+
+
+def test_isolated_voice_fixture_accepts_a_call_and_returns_audio():
+    from aiohttp import ClientSession, web
+
+    async def exercise():
+        app = web.Application()
+        app.router.add_get('/realtime', regression_turns.realtime_fixture)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        server = web.TCPSite(runner, '127.0.0.1', 0)
+        await server.start()
+        try:
+            port = server._server.sockets[0].getsockname()[1]
+            async with ClientSession() as client, client.ws_connect(f'http://127.0.0.1:{port}/realtime') as socket:
+                assert (await socket.receive_json())['type'] == 'session.created'
+                await socket.send_json({'type': 'session.update'})
+                assert (await socket.receive_json())['type'] == 'session.updated'
+                await socket.send_json({'type': 'input_audio_buffer.append', 'audio': base64.b64encode(struct.pack('<h', 1000)).decode()})
+                assert (await socket.receive_json())['type'] == 'input_audio_buffer.speech_started'
+                await socket.send_json({'type': 'input_audio_buffer.append', 'audio': base64.b64encode(bytes(28800)).decode()})
+                events = [await socket.receive_json() for _ in range(8)]
+                assert [event['type'] for event in events[:3]] == [
+                    'input_audio_buffer.speech_stopped', 'input_audio_buffer.committed',
+                    'conversation.item.input_audio_transcription.completed']
+                assert next(event for event in events if event['type'] == 'response.audio.delta')['delta']
+                assert events[-1]['type'] == 'response.done'
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(exercise())
 
 
 def test_dry_run_needs_no_files_environment_or_docker(tmp_path):
@@ -28,6 +63,44 @@ def test_container_probe_requires_all_core_services():
     stack = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout='gateway-staging hermes-staging'))
     with pytest.raises(ValueError):
         regression.containers(stack, {})
+
+
+def test_smoke_receipt_does_not_claim_business_regression(tmp_path, monkeypatch):
+    receipt = tmp_path / 'snapshot-20261017T190500Z.json'
+    receipt.write_text('{}')
+    monkeypatch.setattr(regression, 'Stack', lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(regression, 'isolation', lambda *a: {'stage': 'staging'})
+    monkeypatch.setattr(regression, 'health', lambda stack, config, record: record('gateway.healthz', lambda: {}))
+    assert regression.execute({}, {}, receipt, smoke=True) == 0
+    result = json.loads(receipt.with_suffix('.regression.json').read_text())
+    assert result['smoke_passed'] and not result['passed']
+    assert all(row['status'] == 'not_run' for row in result['checks'] if row['name'] in regression.BUSINESS)
+
+
+@pytest.mark.parametrize('smoke', [True, False])
+@pytest.mark.parametrize('readable', [True, False])
+def test_unfrozen_rehearsal_requires_restored_store_reads(tmp_path, monkeypatch, readable, smoke):
+    receipt = tmp_path / 'snapshot-20261017T190500Z.json'
+    receipt.write_text(json.dumps({'consistency': 'online-read-only-unfrozen'}))
+    monkeypatch.setattr(regression, 'isolation', lambda *a: {'stage': 'staging'})
+    monkeypatch.setattr(regression, 'isolation_evidence', lambda *a: {'containers': 7})
+    monkeypatch.setattr(regression_turns, 'bootstrap', lambda *a: {'pairing_file': '/stage-private/pair.json'})
+    monkeypatch.setattr(regression_turns, 'run', lambda stack, config, evidence, record:
+                        [record(name, lambda: {}) for name in regression.BUSINESS])
+    monkeypatch.setattr(regression_effects, 'run', lambda *a: None)
+    monkeypatch.setattr(regression, 'health', lambda stack, config, record: record('gateway.healthz', lambda: {}))
+    def read(*args, **kwargs):
+        if args[0][0] == 'restart':
+            return SimpleNamespace(stdout='')
+        if not readable:
+            raise ValueError('fixture store unavailable')
+        return SimpleNamespace(stdout=json.dumps({'timeline_sample': 1, 'errands_read': True}))
+    monkeypatch.setattr(regression, 'Stack', lambda *a, **k: SimpleNamespace(run=read))
+    config = {'turns': {'chat': {}, 'call': {}}}
+    assert regression.execute({}, config, receipt, smoke=smoke) == (0 if readable else 1)
+    result = json.loads(receipt.with_suffix('.regression.json').read_text())
+    assert result['smoke_passed' if smoke else 'passed'] is readable
+    assert next(row for row in result['checks'] if row['name'] == 'rehearsal.data')['status'] == ('passed' if readable else 'failed')
 
 
 def test_health_failure_writes_failed_receipt_and_does_not_run_turns(tmp_path, monkeypatch):
@@ -62,6 +135,27 @@ def test_health_failure_writes_failed_receipt_and_does_not_run_turns(tmp_path, m
     assert row['error_type'] == 'CalledProcessError' and row['evidence']['exit_code'] == 1
 
 
+def test_isolated_rehearsal_continues_after_health_failure_without_passing(tmp_path, monkeypatch):
+    receipt = tmp_path / 'snapshot-20261017T190500Z.json'
+    receipt.write_text(json.dumps({'consistency': 'online-read-only-unfrozen'}))
+    monkeypatch.setattr(regression, 'Stack', lambda *a, **k: SimpleNamespace(
+        run=lambda *a, **k: SimpleNamespace(stdout='{}')))
+    monkeypatch.setattr(regression, 'isolation', lambda *a: {})
+    monkeypatch.setattr(regression, 'isolation_evidence', lambda *a: {})
+    monkeypatch.setattr(regression_turns, 'bootstrap', lambda *a: {'pairing_file': '/stage-private/pair.json'})
+    monkeypatch.setattr(regression, 'health', lambda stack, config, record:
+                        record('hermes.health', lambda: (_ for _ in ()).throw(ValueError('unhealthy'))))
+    monkeypatch.setattr(regression_turns, 'run', lambda stack, config, evidence, record:
+                        [record(name, lambda: {}) for name in regression.BUSINESS])
+    monkeypatch.setattr(regression_effects, 'run', lambda *a: None)
+    assert regression.execute({}, {'turns': {'chat': {}, 'call': {}}}, receipt) == 1
+    result = json.loads(receipt.with_suffix('.regression.json').read_text())
+    statuses = {row['name']: row['status'] for row in result['checks']}
+    assert not result['passed'] and result['diagnostic_continuation']
+    assert statuses['hermes.health'] == 'failed'
+    assert statuses['rehearsal.data'] == statuses['chat.accepted'] == 'passed'
+
+
 def test_failure_reason_keeps_last_line_caps_bytes_and_redacts_credentials():
     error = subprocess.CalledProcessError(1, ['never-copy-command'], stderr=(
         'never-copy-earlier-lines\nValueError: credential mismatch Authorization: Bearer abc123 '
@@ -82,7 +176,29 @@ def test_enabled_payment_fails_isolation(tmp_path, monkeypatch):
     stack = SimpleNamespace(settings={}, definition={'services': services}, config_mount=lambda: cloud)
     with pytest.raises(ValueError, match='Payment'):
         regression.isolation(stack, {'stores_verified': True, 'candidate_images':
-                             {name: service['image'] for name, service in services.items()}})
+                             {name.removesuffix('-staging'): service['image'] for name, service in services.items()}})
+
+
+def test_isolation_checks_the_running_native_build_profile(tmp_path, monkeypatch):
+    identities = {group: {'environment_id': 'staging-fixture', 'profile': profile, 'revision': 1, 'group': group}
+                  for group, profile in [('brain', 'owner'), ('build', 'workshop')]}
+    home = tmp_path / 'home'
+    for group, path in [('brain', home), ('build', home / 'profiles/yimi-build')]:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'config.yaml').write_text(json.dumps({'model_settings': identities[group]}))
+    (home / 'workshop').mkdir()
+    (home / 'workshop/config.yaml').write_text('{}')
+    cloud = tmp_path / 'cloud.json'
+    cloud.write_text(json.dumps({'payment': {'enabled': False, 'staging': True},
+                                 'product_resources': {'staging_effect_sink_file': '/fixture'}}))
+    projection = {group: {**value, 'configured': True} for group, value in identities.items()}
+    monkeypatch.setattr(regression, 'preflight', lambda *a: projection)
+    services = {name + '-staging': {'environment': {'PAIOS_STAGE': 'staging'}} for name in ('gateway', 'hermes')}
+    stack = SimpleNamespace(settings={}, definition={'services': services}, config_mount=lambda: cloud,
+        run=lambda args, **kwargs: subprocess.run([sys.executable, '-c', args[-1]],
+            env={**os.environ, 'HERMES_HOME': str(home)}, check=True, **kwargs))
+    source = {'stores_verified': True, 'candidate_images': {}, 'model_settings': regression.projection_receipt(projection)}
+    assert regression.isolation(stack, source)['stores_verified']
 
 
 def test_isolation_checks_running_native_generations_after_target_projection_check(tmp_path, monkeypatch):
@@ -99,18 +215,24 @@ def test_isolation_checks_running_native_generations_after_target_projection_che
                             run=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(stale)))
     with pytest.raises(ValueError, match='Running Hermes model-settings generation'):
         regression.isolation(stack, {'stores_verified': True, 'model_settings': projections,
-                             'candidate_images': {name: service['image'] for name, service in services.items()}})
+                             'candidate_images': {name.removesuffix('-staging'): service['image'] for name, service in services.items()}})
 
 
 @pytest.mark.parametrize('provider', ['agentbay', 'off'])
-def test_fixture_hook_preserves_model_and_existing_fake_phone_environment(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize('source', ['/opt/paios/integrations/hermes/personal_aios/staging/fake_phone.py',
+                                    '/opt/paios/capability/packages/phone/fake/server.py'])
+def test_fixture_hook_preserves_model_and_existing_fake_phone_environment(tmp_path, monkeypatch, provider, source):
     import yaml
     original = {'model': {'default': 'unchanged'}, 'providers': {'example': {'key_env': 'EXAMPLE_KEY'}},
                 'mcp_servers': {'phone': {'command': '/opt/hermes/.venv/bin/python',
-                    'args': ['/opt/paios/integrations/hermes/personal_aios/staging/fake_phone.py'],
+                    'args': [source],
                     'env': {'PAIOS_FAKE_PHONE_LOG': '/opt/data/fake-phone.jsonl'}}}}
     path = tmp_path / 'config.yaml'
     path.write_text(yaml.safe_dump(original))
+    directory = tmp_path / 'channel_directory.json'
+    directory.write_text(json.dumps({'platforms': {'wechat': [{'id': 'existing', 'name': 'existing'}]}}))
+    aliases = tmp_path / 'channel_aliases.json'
+    aliases.write_text(json.dumps({'wechat': {'existing': 'existing'}}))
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('PAIOS_STAGE', 'production')
     with pytest.raises(SystemExit):
@@ -125,13 +247,28 @@ def test_fixture_hook_preserves_model_and_existing_fake_phone_environment(tmp_pa
             runpy.run_path(str(STAGING / 'regression-init.py'))
         assert stopped.value.code == 0
         assert yaml.safe_load(path.read_text()) == original
+        assert len(json.loads(directory.read_text())['platforms']['wechat']) == 1
+        assert len(json.loads(aliases.read_text())['wechat']) == 1
         return
     runpy.run_path(str(STAGING / 'regression-init.py'))
     actual = yaml.safe_load(path.read_text())
     assert actual['mcp_servers']['phone'].pop('args') == [
-        '/stage-kit/regression_effects.py', '--fixture-config', '/stage-private/effects.json']
+        '/stage-kit/regression_effects.py', '--fixture-config', '/stage-private/effects.json', source]
     original['mcp_servers']['phone'].pop('args')
     assert actual == original
+    from integrations.hermes.personal_aios.send_recipients import wechat_recipient
+    from gateway import channel_directory
+    monkeypatch.setattr(channel_directory, '_directory_path', lambda: directory)
+    monkeypatch.setattr(channel_directory, '_aliases_path', lambda: aliases)
+    # A native directory rebuild discards cached entries; aliases are applied on every read.
+    directory.write_text(json.dumps({'platforms': {'personal_aios': []}}))
+    contacts = channel_directory.load_directory()
+    assert wechat_recipient('wechat:regression-fixture', contacts)['target'] == 'wechat:id:regression-fixture'
+    assert wechat_recipient('wechat:existing', contacts)['target'] == 'wechat:id:existing'
+    actual['mcp_servers']['phone']['args'] = [source]
+    path.write_text(yaml.safe_dump(actual))
+    runpy.run_path(str(STAGING / 'regression-init.py'))
+    assert len(json.loads(aliases.read_text())['wechat']) == 2
 
 
 def test_effect_observer_uses_native_key_without_a_device_bearer(tmp_path, monkeypatch):

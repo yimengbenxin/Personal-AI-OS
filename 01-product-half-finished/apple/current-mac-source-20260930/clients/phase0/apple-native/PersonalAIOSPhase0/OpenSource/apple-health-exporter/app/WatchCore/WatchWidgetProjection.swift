@@ -43,7 +43,7 @@ extension WatchWidgetSnapshot {
                         detail: nil, since: nil, link: WatchDeepLink.card(question.card_id).url)
         case .errands(let errands):
             let errand = errands[0]
-            return Item(kind: .errand, from: at, header: "依米在办", title: shortened(errand.title), detail: "第 \(errand.step) 步",
+            return Item(kind: .errand, from: at, header: "依米在办", title: shortened(errand.title), detail: WatchStateReducer.display(errand, now: at).status,
                         since: errand.started_at.flatMap(WatchStateReducer.date), link: WatchDeepLink.errand(errand.job_id).url)
         case .latest(let latest):
             return Item(kind: .reply, from: at, header: "依米刚说", title: shortened(latest.lines.joined(separator: " ")),

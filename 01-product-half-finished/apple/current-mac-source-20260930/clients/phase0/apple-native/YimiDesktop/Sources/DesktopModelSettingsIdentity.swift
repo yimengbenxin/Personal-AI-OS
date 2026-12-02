@@ -6,8 +6,11 @@ enum DesktopModelSettingsIdentity {
         let context = LAContext()
         context.localizedFallbackTitle = ""
         var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error),
-              context.biometryType == .touchID else { throw LAError(.biometryNotAvailable) }
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+            if let error { throw error }
+            throw LAError(.biometryNotAvailable)
+        }
+        guard context.biometryType == .touchID else { throw LAError(.biometryNotAvailable) }
         guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
             throw LAError(.authenticationFailed)
         }
@@ -16,16 +19,17 @@ enum DesktopModelSettingsIdentity {
 }
 
 extension DesktopAppModel {
-    func publishModelSettingsKey() async {
+    func publishModelSettingsKey(replacing: Bool = false) async {
         do {
-            guard let pairing, let store = pairingController?.store,
-                  modelSettings.binding?.deviceID == pairing.deviceID else { throw ModelSettingsError.changed }
-            let context = try await DesktopModelSettingsIdentity.context(reason: "在 iPhone 授权前登记这台 Mac 的签名密钥")
-            defer { context.invalidate() }
-            let key = try AssistantPaymentKeys(deviceID: pairing.deviceID).modelSettingsPublicKey(context: context)
-            guard self.pairing == pairing else { throw ModelSettingsError.changed }
-            try await modelSettings.publishMacKey(publicKey: key, principalID: pairing.userID,
-                recipient: store.loadOrCreateRecipientPrivateKey())
+            guard let pairing, let store = pairingController?.store else { throw ModelSettingsError.changed }
+            await modelSettings.publishMacKey(principalID: pairing.userID) {
+                let context = try await DesktopModelSettingsIdentity.context(reason: replacing ? "重新登记这台 Mac 的模型设置签名密钥" : "登记这台 Mac 的模型设置签名密钥")
+                defer { context.invalidate() }
+                let storage = makeSecureStorage(pairing.deviceID)
+                let key = try replacing ? storage.replace(.modelSettings, context: context).publicKey()
+                    : AssistantPaymentKeys(deviceID: pairing.deviceID, storage: storage).enrollmentPublicKey(role: .modelSettings, context: context)
+                return (key, try store.loadOrCreateRecipientPrivateKey())
+            }
         } catch { modelSettings.reportError(error) }
     }
 }

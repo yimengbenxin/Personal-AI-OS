@@ -1,8 +1,8 @@
-import {constants, promises as fs} from 'node:fs';
+import {constants, promises as fs, readFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {createHash, randomBytes} from 'node:crypto';
 import {check, ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
-import {openOwnerDatabase, inTransaction} from '../../../services/personal-aios-integration/src/owner-db.ts';
+import {openOwnerDatabase, inTransaction} from '../../../services/personal-aios-integration/src/memory/owner-db-entry.ts';
 import {consumeBoundedByteStream, type BoundedByteStreamOptions} from './sdk-room.ts';
 export const DESKTOP_FILE_TOPIC='paios.desktop.file.v1';
 type Reader=BoundedByteStreamOptions<unknown>['reader'];
@@ -17,6 +17,8 @@ export interface DesktopFileConfig {
 export interface DesktopTransfer {transfer_id:string;size:number;sha256:string}
 export interface DesktopUpload extends DesktopTransfer {workshop_path:string}
 const transferPattern=/^dt-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const uploadDeadlineMs:number=JSON.parse(readFileSync(new URL('../../../../../integrations/contracts/desktop-tools.v1.json',import.meta.url),'utf8'))
+  .tools.find((tool:{name:string})=>tool.name==='upload_to_workshop')['x-paios'].timeout_ms;
 const pathError=(error:unknown)=>{
   if(error instanceof ContractError)return error;
   const code=(error as NodeJS.ErrnoException)?.code;
@@ -65,7 +67,7 @@ export async function createDesktopFiles(config:DesktopFileConfig) {
       const a=reader.info.attributes??{},entry=pending.get(a.request??'');
       let handle:Awaited<ReturnType<typeof fs.open>>|undefined,created=false,reserved=false,stopped=false,day='',path='',size=0,declared=-1,preparing:Promise<void>|undefined,writing:Promise<void>|undefined;
       const hash=createHash('sha256'),valid=current()&&sender.identity===peer.identity;let cancelStream:((reason?:unknown)=>void)|undefined;
-      const bounded=consumeBoundedByteStream({room:peer.room,reader,maxBytes:config.max_file_bytes,current:()=>valid&&current(),
+      const bounded=consumeBoundedByteStream({room:peer.room,reader,maxBytes:config.max_file_bytes,deadlineMs:uploadDeadlineMs,current:()=>valid&&current(),
         error:kind=>new ContractError(kind==='size'?'TRANSFER_TOO_LARGE':kind==='incomplete'?'TRANSFER_INTEGRITY':kind==='cancelled'?'DESKTOP_CANCELLED':'DESKTOP_TIMEOUT',409),
         authorize:()=>preparing=(async()=>{
           declared=reader.info.totalSize??-1;

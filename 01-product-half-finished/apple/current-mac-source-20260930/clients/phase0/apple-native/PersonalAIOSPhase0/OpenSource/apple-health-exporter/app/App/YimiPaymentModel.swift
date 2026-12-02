@@ -7,6 +7,7 @@ import LocalAuthentication
 final class YimiPaymentModel: ObservableObject {
     @Published private(set) var settings: CentralPaymentSettings?
     @Published private(set) var cards: [CentralPaymentCard] = []
+    @Published private(set) var externalCheckouts: [CentralExternalCheckout] = []
     @Published private(set) var approvals: [CentralPaymentApproval] = []
     @Published private(set) var records: [CentralPaymentRecordItem] = []
     @Published private(set) var record: CentralPaymentRecord?
@@ -20,7 +21,6 @@ final class YimiPaymentModel: ObservableObject {
     @Published private var recordRequest: (id: String, paymentID: String, beforeSeq: Int?)?
     var loadingRecord: Bool { recordRequest != nil }
     @Published private(set) var receivedAt = Date()
-    @Published private(set) var approvalReceivedAt = Date()
     @Published private(set) var binding: CentralTransportBinding?
     @Published private(set) var wireUnsupported = false
     let appLock: YimiAppLock
@@ -28,7 +28,7 @@ final class YimiPaymentModel: ObservableObject {
     private let timeout: TimeInterval?
     private let notifications: (any AssistantNotificationScheduling)?
     private let makeKeys: (String) -> any AssistantPaymentSigning
-    private let authenticate: (LAContext, String) async throws -> Void
+    private let authenticate: (LAContext, String, LAPolicy) async throws -> Void
     private var send: ((Data, String, TimeInterval) async throws -> CentralTextPacket)?
     private var sendPresence: ((String) async throws -> Void)?
     private var events: Task<Void, Never>?
@@ -39,15 +39,16 @@ final class YimiPaymentModel: ObservableObject {
     private var authenticationContext: LAContext?
     private var authorizingRequests: [String: Task<CentralTextPacket, Error>] = [:]
     private var notificationWork: Task<Void, Never>?
-    private var notificationExpiry: Task<Void, Never>?
 
     init(appLock: YimiAppLock? = nil, notifications: (any AssistantNotificationScheduling)? = nil,
          timeout: TimeInterval? = nil,
          sender: ((Data, String, TimeInterval) async throws -> CentralTextPacket)? = nil,
          presence: ((String) async throws -> Void)? = nil,
-         makeKeys: @escaping (String) -> any AssistantPaymentSigning = { AssistantPaymentKeys(deviceID: $0) },
-         authenticate: @escaping (LAContext, String) async throws -> Void = { context, reason in
-             _ = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+         makeKeys: @escaping (String) -> any AssistantPaymentSigning = {
+             AssistantPaymentKeys(deviceID: $0, storage: KeychainSecureEnclaveKeyStorage(deviceID: $0))
+         },
+         authenticate: @escaping (LAContext, String, LAPolicy) async throws -> Void = { context, reason, policy in
+             _ = try await context.evaluatePolicy(policy, localizedReason: reason)
          }) {
         self.appLock = appLock ?? YimiAppLock()
         self.notifications = notifications
@@ -91,10 +92,12 @@ final class YimiPaymentModel: ObservableObject {
         case .detached:
             binding = nil
             settings = nil
-            cards = []; approvals = []; records = []; record = nil; recordsRequest = nil; recordRequest = nil
+            cards = []; externalCheckouts = []; approvals = []; records = []; record = nil; recordsRequest = nil; recordRequest = nil
+            submittedControls = [:]
         case .failed:
             binding = nil
             settings = nil
+            externalCheckouts = []
             recordsRequest = nil; recordRequest = nil
             self.error = "付款连接中断，重新连接后再试"
         case .output(let packet):
@@ -106,7 +109,7 @@ final class YimiPaymentModel: ObservableObject {
         guard let binding, try packet.fields.value("session_id", as: String.self) == binding.sessionID else { return }
         if packet.unsupportedPaymentWireVersion != nil {
             wireUnsupported = true
-            settings = nil; cards = []; approvals = []; records = []; record = nil; recordsRequest = nil; recordRequest = nil
+            settings = nil; cards = []; externalCheckouts = []; approvals = []; records = []; record = nil; recordsRequest = nil; recordRequest = nil
             error = "请更新依米后再使用付款"
             return
         }
@@ -117,7 +120,7 @@ final class YimiPaymentModel: ObservableObject {
             let snapshot = try decoder.decode(CentralPaymentSettings.self, from: packet.bytes)
             settings = snapshot
             guard snapshot.wire_version == 1 else {
-                cards = []; approvals = []; self.error = "请更新依米后再使用付款"; return
+                cards = []; externalCheckouts = []; approvals = []; self.error = "请更新依米后再使用付款"; return
             }
             appLock.configure(snapshot.locks.phone)
             if !snapshot.keys.device { Task { await registerDevice() } }
@@ -126,11 +129,11 @@ final class YimiPaymentModel: ObservableObject {
             guard snapshot.complete else { return }
             let oldIDs = Set(cards.map(\.id))
             cards = snapshot.cards
+            externalCheckouts = snapshot.externalCheckouts
             receivedAt = Date()
             let pending = Set(cards.filter { $0.state.canDecide }.map(\.id))
             reconcileNotifications(retaining: Set(pending.map { "payment-" + $0 }), approvals: false)
             reconcileSubmissions(pending.union(approvals.map(\.id)))
-            updateNotificationExpiry()
             if appLock.presence != "foreground" {
                 for card in cards where !oldIDs.contains(card.id) && card.state.canDecide {
                     notify(.payment(card))
@@ -143,8 +146,6 @@ final class YimiPaymentModel: ObservableObject {
             approvals = snapshot.approvals
             reconcileNotifications(retaining: Set(approvals.map { "payment-approval-" + $0.id }), approvals: true)
             reconcileSubmissions(Set(approvals.map(\.id) + cards.filter { $0.state.canDecide }.map(\.id)))
-            approvalReceivedAt = Date()
-            updateNotificationExpiry()
             if appLock.presence != "foreground" {
                 for item in approvals where !oldIDs.contains(item.id) { notify(.paymentApproval(item)) }
             }
@@ -166,9 +167,6 @@ final class YimiPaymentModel: ObservableObject {
             recordRequest = nil
         case "payment_receipt":
             let receipt = try decoder.decode(CentralPaymentReceipt.self, from: packet.bytes)
-            if !receipt.ok, receipt.state?.canDecide == true {
-                submittedControls = submittedControls.filter { $0.value != receipt.control_id }
-            }
             if !receipt.ok { self.error = AssistantPayment.errorLine(receipt.error_code ?? "PAYMENT_NOT_PENDING") }
         default: break
         }
@@ -180,12 +178,6 @@ final class YimiPaymentModel: ObservableObject {
         notificationWork = Task { await previous?.value; _ = await notifications.deliver(message) }
     }
 
-    private func withdraw(_ ids: [String]) {
-        guard let notifications, !ids.isEmpty else { return }
-        let previous = notificationWork
-        notificationWork = Task { await previous?.value; for id in ids { await notifications.revoke(identifier: id) } }
-    }
-
     private func reconcileNotifications(retaining ids: Set<String>, approvals: Bool) {
         guard let notifications else { return }
         let previous = notificationWork
@@ -194,22 +186,6 @@ final class YimiPaymentModel: ObservableObject {
             for id in await notifications.paymentNotificationIDs()
             where id.hasPrefix("payment-approval-") == approvals && !ids.contains(id) {
                 await notifications.revoke(identifier: id)
-            }
-        }
-    }
-
-    private func updateNotificationExpiry() {
-        notificationExpiry?.cancel()
-        guard notifications != nil else { return }
-        let deadlines = (cards.filter { $0.state.canDecide }.map {
-            ("payment-" + $0.id, receivedAt.addingTimeInterval(Double($0.expires_in_ms) / 1000))
-        } + approvals.map {
-            ("payment-approval-" + $0.id, approvalReceivedAt.addingTimeInterval(Double($0.expires_in_ms) / 1000))
-        }).sorted { $0.1 < $1.1 }
-        notificationExpiry = Task { [weak self] in
-            for (id, deadline) in deadlines {
-                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
-                self?.withdraw([id])
             }
         }
     }
@@ -233,18 +209,22 @@ final class YimiPaymentModel: ObservableObject {
     }
 
     func decide(_ card: CentralPaymentCard, decision: String) async {
-        // Never mint a second authorization after a lost reply. A fresh snapshot or reconnect reconciles it.
+        // The tap's "submitted" lasts only while its own reply is awaited; the server snapshot decides whether the card can still be answered.
         guard (decision == "cancel" || !submitted.contains(card.id)), card.state.canDecide else { return }
         await perform {
             var fields: [String: Any] = ["payment_id": card.id, "decision": decision]
             var authorization: Authorization?
             if decision == "pay" {
-                authorization = try self.authorization()
+                let auth = try self.authorization()
+                authorization = auth
                 guard !self.appLock.covered else { throw ActionError.code("PAYMENT_TERMINAL_LOCKED") }
+                let context = try await self.userContext("确认付款", authorization: auth, policy: .deviceOwnerAuthenticationWithBiometrics)
+                defer { context.invalidate() }
+                try await self.registerUser(context: context, authorization: auth)
                 let (id, keys) = try self.identity()
                 let statement = try AssistantPayment.decisionStatement(deviceID: id, card: card)
                 fields.merge(AssistantPayment.signedFields(statement: statement,
-                    signature: try keys.sign(statement, role: .device, context: nil))) { _, new in new }
+                    signature: try keys.sign(statement, role: .user, context: context))) { _, new in new }
             }
             _ = try await self.request("payment_decide", fields: fields, suppressing: card.id, authorization: authorization)
         }
@@ -421,12 +401,12 @@ final class YimiPaymentModel: ObservableObject {
         _ = try await exchange(bytes, id: controlID, authorization: authorization)
     }
 
-    private func userContext(_ reason: String, authorization: Authorization) async throws -> LAContext {
+    private func userContext(_ reason: String, authorization: Authorization, policy: LAPolicy = .deviceOwnerAuthentication) async throws -> LAContext {
         try check(authorization)
         let context = LAContext()
         authenticationContext = context
         defer { if authenticationContext === context { authenticationContext = nil } }
-        try await authenticate(context, reason)
+        try await authenticate(context, reason, policy)
         try check(authorization)
         return context
     }
@@ -439,8 +419,7 @@ final class YimiPaymentModel: ObservableObject {
     }
 
     private func check(_ authorization: Authorization) throws {
-        guard binding == authorization.binding, appLock.generation == authorization.generation,
-              appLock.protectedDataAvailable else { throw ActionError.authorizationExpired }
+        guard appLock.generation == authorization.generation, appLock.protectedDataAvailable else { throw ActionError.authorizationExpired }
     }
 
     private func identity() throws -> (String, any AssistantPaymentSigning) {
@@ -451,9 +430,7 @@ final class YimiPaymentModel: ObservableObject {
 
     private func challenge(_ purpose: String, authorization: Authorization? = nil) async throws -> CentralPaymentChallenge {
         let packet = try await request("payment_challenge_get", fields: ["purpose": purpose], requestID: true, authorization: authorization)
-        let challenge = try JSONDecoder().decode(CentralPaymentChallenge.self, from: packet.bytes)
-        guard challenge.purpose == purpose, challenge.expires_in_ms > 0 else { throw CentralTextError.invalidPacket }
-        return challenge
+        return try JSONDecoder().decode(CentralPaymentChallenge.self, from: packet.bytes)
     }
 
     private func request(_ operation: String, fields: [String: Any], requestID: Bool = false,
@@ -467,27 +444,24 @@ final class YimiPaymentModel: ObservableObject {
 
     private func exchange(_ bytes: Data, id: String, suppressing: String? = nil,
                           authorization: Authorization? = nil) async throws -> CentralTextPacket {
-        guard let send, let timeout, timeout > 0, let binding else { throw CentralTextError.unavailable }
+        guard let send, let timeout, timeout > 0, binding != nil else { throw CentralTextError.unavailable }
         if let authorization { try check(authorization) }
         if let suppressing, submittedControls[suppressing] == nil { submittedControls[suppressing] = id }
         let dispatch = Task { try await send(bytes, id, timeout) }
         if authorization != nil { authorizingRequests[id] = dispatch }
         defer { authorizingRequests.removeValue(forKey: id) }
-        let response: CentralTextPacket
-        do { response = try await dispatch.value }
-        catch AssistantPaymentChannelError.notDispatched(let reason) {
-            if let suppressing, submittedControls[suppressing] == id { submittedControls.removeValue(forKey: suppressing) }
-            throw reason
-        }
-        guard self.binding == binding else { throw CentralTextError.contextChanged() }
-        if try response.fields.value("operation", as: String.self) == "payment_receipt" {
-            let receipt = try JSONDecoder().decode(CentralPaymentReceipt.self, from: response.bytes)
-            if !receipt.ok, receipt.state?.canDecide == true {
-                submittedControls = submittedControls.filter { $0.value != receipt.control_id }
+        do {
+            let response = try await dispatch.value
+            if try response.fields.value("operation", as: String.self) == "payment_receipt" {
+                let receipt = try JSONDecoder().decode(CentralPaymentReceipt.self, from: response.bytes)
+                guard receipt.ok else { throw ActionError.code(receipt.error_code ?? "PAYMENT_NOT_PENDING") }
             }
-            guard receipt.ok else { throw ActionError.code(receipt.error_code ?? "PAYMENT_NOT_PENDING") }
+            return response
+        } catch {
+            if let suppressing, submittedControls[suppressing] == id { submittedControls.removeValue(forKey: suppressing) }
+            if case AssistantPaymentChannelError.notDispatched(let reason) = error { throw reason }
+            throw error
         }
-        return response
     }
 
     private func perform(exclusive: Bool = false, _ action: () async throws -> Void) async {

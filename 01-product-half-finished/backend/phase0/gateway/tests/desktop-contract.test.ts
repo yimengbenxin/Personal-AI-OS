@@ -51,7 +51,7 @@ const argumentsByTool: Record<string, object> = {
 
 
 test('terminal extension validates every operation example and rejects unknown fields', () => {
-  assert.deepEqual(Object.keys(wire.inputs).sort(), ['avatar_loaded', 'avatar_sync', 'desktop_pause', 'terminal_revoke', 'timeline_sync', 'turns_sync']);
+  assert.deepEqual(Object.keys(wire.inputs).sort(), ['activity_sync', 'avatar_loaded', 'avatar_sync', 'desktop_pause', 'terminal_revoke', 'timeline_sync', 'turns_sync']);
   assert.deepEqual(Object.keys(wire.outputs).sort(), ['avatar_state', 'confirmations', 'terminal_receipt', 'terminals', 'timeline_items', 'timeline_removed', 'timeline_reset', 'timeline_resync', 'turns_state']);
   for (const direction of ['inputs', 'outputs']) {
     for (const [op, schemas] of Object.entries(wire[direction]) as [string, any][]) {
@@ -67,6 +67,10 @@ test('terminal extension validates every operation example and rejects unknown f
 });
 
 test('terminal extension enforces cursor, terminal and read-only confirmation boundaries', () => {
+  const activity = compile(wire.inputs.activity_sync.definition);
+  assert.equal(activity({operation:'activity_sync',request_id:'first',after_seq:0}),true);
+  for(const after_seq of [-1,0.5,9007199254740992,'0',undefined])
+    assert.equal(activity({operation:'activity_sync',request_id:'bad',after_seq}),false);
   const sync = compile(wire.inputs.timeline_sync.definition);
   assert.equal(sync({ operation: 'timeline_sync', request_id: 'sync-1', after_seq: 0, before_seq: 2 }), false);
   assert.equal(sync({ operation: 'timeline_sync', request_id: 'sync-1', limit: 101 }), false);

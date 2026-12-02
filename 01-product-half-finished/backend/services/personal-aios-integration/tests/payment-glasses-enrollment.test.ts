@@ -20,59 +20,46 @@ for (const enrolled of [false, true]) test(`owner condition 8: glasses voice pay
   }
 });
 
-for (const source of [phone, glasses]) for (const method of ['voice', 'auto'] as const) {
-  for (const enrolled of [false, true]) test(`current ${source.device_type} enrollment ${enrolled ? 'allows' : 'is required for'} ${method} payment`, async t => {
+for (const source of [phone, glasses]) {
+  for (const enrolled of [false, true]) test(`current ${source.device_type} enrollment ${enrolled ? 'allows' : 'is required for'} voice payment`, async t => {
     const f = await paymentFixture(t);
-    await f.known(); await f.locks(); f.policy(true, method === 'auto');
+    await f.known(); await f.locks(); f.policy(true);
     f.ports.owner = async () => ({live: true, phone_app: source === phone ? enrolled : true, glasses: source === glasses ? enrolled : true});
     const card = await f.open({initiating: f.initiating('voice', source)});
-    if (method === 'auto') {
-      assert.equal(f.authority.store.getPayment(card.payment_id)!.state, enrolled ? 'auto_pending' : 'awaiting_owner');
-      await f.advance(f.config.auto.undo_s * 1000);
-    } else await f.authority.observePayUtterance('owner', f.utterance(source));
+    await f.authority.observePayUtterance('owner', f.utterance(source));
     assert.equal(f.authority.store.getPayment(card.payment_id)!.state, enrolled ? 'granted' : 'awaiting_owner');
-    assert.equal(f.authority.store.getGrant(card.payment_id)?.method, enrolled ? method : undefined);
-    if (!enrolled && method === 'voice') assert.equal(f.verifierCalls.pay, 0);
+    assert.equal(f.authority.store.getGrant(card.payment_id)?.method, enrolled ? 'voice' : undefined);
+    if (!enrolled) assert.equal(f.verifierCalls.pay, 0);
   });
 
-  test(`removing ${source.device_type} enrollment while ${method === 'voice' ? 'verification' : 'undo'} is pending prevents a grant`, async t => {
+  test(`removing ${source.device_type} enrollment while verification is pending prevents a grant`, async t => {
     const f = await paymentFixture(t);
-    await f.known(); await f.locks(); f.policy(true, method === 'auto');
+    await f.known(); await f.locks(); f.policy(true);
     let enrolled = true;
     f.ports.owner = async () => ({live: true, phone_app: source === phone ? enrolled : true, glasses: source === glasses ? enrolled : true});
     const card = await f.open({initiating: f.initiating('voice', source)});
-    if (method === 'voice') {
-      const verdict = Promise.withResolvers<typeof passing>(); f.deferVoice(verdict.promise);
-      const pending = f.authority.observePayUtterance('owner', f.utterance(source));
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'verifying');
-      enrolled = false; verdict.resolve(passing); await pending;
-    } else {
-      assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'auto_pending');
-      enrolled = false; await f.advance(f.config.auto.undo_s * 1000);
-    }
+    const verdict = Promise.withResolvers<typeof passing>(); f.deferVoice(verdict.promise);
+    const pending = f.authority.observePayUtterance('owner', f.utterance(source));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'verifying');
+    enrolled = false; verdict.resolve(passing); await pending;
     assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'awaiting_owner');
     assert.equal(f.authority.store.getGrant(card.payment_id), undefined);
   });
 
-  test(`${method} re-reads ${source.device_type} enrollment after asynchronous grant-time device validation`, async t => {
+  test(`voice re-reads ${source.device_type} enrollment after asynchronous grant-time device validation`, async t => {
     const f = await paymentFixture(t);
-    await f.known(); await f.locks(); f.policy(true, method === 'auto');
+    await f.known(); await f.locks(); f.policy(true);
     let enrolled = true;
     f.ports.owner = async () => ({live: true, phone_app: source === phone ? enrolled : true, glasses: source === glasses ? enrolled : true});
     const card = await f.open({initiating: f.initiating('voice', source)});
     const devices = f.ports.devices;
-    if (method === 'voice') {
-      const verdict = Promise.withResolvers<typeof passing>(); f.deferVoice(verdict.promise);
-      const pending = f.authority.observePayUtterance('owner', f.utterance(source));
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'verifying');
-      f.ports.devices = async principal => {enrolled = false; return devices(principal);};
-      verdict.resolve(passing); await pending;
-    } else {
-      f.ports.devices = async principal => {enrolled = false; return devices(principal);};
-      await f.advance(f.config.auto.undo_s * 1000);
-    }
+    const verdict = Promise.withResolvers<typeof passing>(); f.deferVoice(verdict.promise);
+    const pending = f.authority.observePayUtterance('owner', f.utterance(source));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'verifying');
+    f.ports.devices = async principal => {enrolled = false; return devices(principal);};
+    verdict.resolve(passing); await pending;
     assert.equal(f.authority.store.getPayment(card.payment_id)!.state, 'awaiting_owner');
     assert.equal(f.authority.store.getGrant(card.payment_id), undefined);
   });
@@ -91,15 +78,14 @@ for (const [initiator, payer] of [[phone, glasses], [glasses, phone]] as const) 
   });
 }
 
-for (const source of [phone, glasses]) for (const method of ['voice', 'auto'] as const) {
-  test(`${source.device_type} ${method} payment works with only its own current enrollment`, async t => {
+for (const source of [phone, glasses]) {
+  test(`${source.device_type} voice payment works with only its own current enrollment`, async t => {
     const f = await paymentFixture(t);
-    await f.known(); await f.locks(); f.policy(true, method === 'auto');
+    await f.known(); await f.locks(); f.policy(true);
     f.ports.owner = async () => ({live: true, phone_app: source === phone, glasses: source === glasses});
     const card = await f.open({initiating: f.initiating('voice', source)});
-    if (method === 'auto') await f.advance(f.config.auto.undo_s * 1000);
-    else await f.authority.observePayUtterance('owner', f.utterance(source));
-    assert.equal(f.authority.store.getGrant(card.payment_id)?.method, method);
+    await f.authority.observePayUtterance('owner', f.utterance(source));
+    assert.equal(f.authority.store.getGrant(card.payment_id)?.method, 'voice');
   });
 }
 

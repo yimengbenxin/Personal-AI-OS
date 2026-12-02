@@ -1,3 +1,4 @@
+import {waitForCondition as until,waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, mkdir, rm,writeFile } from 'node:fs/promises';
@@ -14,7 +15,6 @@ import { StreamArchive, type TrackChunk } from '../src/stream-archive.ts';
 import { MediaProcessor, type Capability, type WorkerPort, type WorkerRequest, type VoiceIdentityAnalysis } from '../src/media/processing.ts';
 import { MediaService, type MediaServiceConfig, type MediaVadPort } from '../src/media/service.ts';
 import {VoiceprintRegistry} from '../src/voiceprint/registry.ts';
-import {OwnerOverride,createOwnerOverrideSecret} from '../src/owner-override.ts';
 import {SherpaAudioWorker,sherpaAudioCapability} from '../src/media/sherpa-audio-worker.ts';
 import {controlledDetector,controlledEngine} from './speech-fixture.ts';
 import {runScope,voiceEvidence} from '../src/contracts.ts';
@@ -69,8 +69,7 @@ class Socket extends EventEmitter{
  send(wire:string){const event=JSON.parse(wire);this.sent.push(event);if(event.type==='session.update'&&this.acknowledgeUpdates)queueMicrotask(()=>this.incoming({type:'session.updated'}));}
  close(){this.readyState=3;queueMicrotask(()=>this.emit('close'));}terminate(){this.close();}
 }
-async function until(run:()=>boolean|Promise<boolean>){for(let i=0;i<200;i++){if(await run())return;await new Promise(r=>setTimeout(r,5));}assert.fail('did not settle');}
-async function voiceFixture(t:test.TestContext,configured=true,formal=false,macPtt=false,ptt?:{device_type:'phone'|'mac';audio:Buffer;identity:VoiceIdentityAnalysis},override=false){
+async function voiceFixture(t:test.TestContext,configured=true,formal=false,macPtt=false,ptt?:{device_type:'phone'|'mac';audio:Buffer;identity:VoiceIdentityAnalysis}){
  const f=await mediaFixture(t,defaultWorker,ptt?{voiceIdentity:ptt.identity,max_window_ms:4000}:{},!!ptt);f.processor.config.timeout_ms=3000;
  const socketStart=Socket.sockets.length;let nativeBody:unknown;let creates=0,opens=0;let state:VoiceDecision['state']='unknown',badEpoch=false,denied=false;const errors:unknown[]=[];
  const resources=createQwenVoiceResources({configuration:{usable:configured,WebSocket:Socket,
@@ -88,10 +87,7 @@ async function voiceFixture(t:test.TestContext,configured=true,formal=false,macP
   status:async(id:string)=>({run_id:id,session_id:nativeSessions.get(id)!,conversation_session_id:nativeSessions.get(id)!,status:nativePending?'running':'completed',...(macPtt&&!nativePending?{output:'Mac 文字回复。'}:{})}),cancel:async(id:string)=>({run_id:id,session_id:nativeSessions.get(id)!,conversation_session_id:nativeSessions.get(id)!,status:'cancelled' as const})};
  const admission=new RunAdmission(f.storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'controlled'});
  const source=ptt?{...trusted,device_id:ptt.device_type,device_type:ptt.device_type}:macPtt?{...trusted,device_id:'mac',device_type:'mac' as const}:trusted;
- const ownerOverride=new OwnerOverride({storage:f.storage,secret_root:f.storage.root,ttl_s:0});t.after(()=>ownerOverride.close());
- if(override){await writeFile(join(f.storage.root,'owner-override.json'),JSON.stringify(await createOwnerOverrideSecret('fixture override')),{mode:0o600});await ownerOverride.enable(source.device_id,'fixture override');}
  const runtime=new PersonalAIOSRuntime({storage:f.storage,archive:f.archive,admission,native,output:new OutputAuthority(f.storage,macPtt?{tts:{synthesize:async()=>{ttsCalls++;throw new Error('MAC_PTT_MUST_NOT_SYNTHESIZE');}}}:{}),media:f.service,voice,
-  owner_override:ownerOverride,
   devices:[{...source,...(macPtt?{capabilities:['display','microphone','chat_ui','desktop_tools',...(ptt?['owner_unlock' as const]:[])] as const}:{}),route_version:'route',output_modes:['text'],token_sha256:sha256('token')},...(ptt?.device_type==='mac'?[{...trusted,device_id:'phone',device_type:'phone' as const,route_version:'phone-route',output_modes:['text' as const],token_sha256:sha256('phone-token')}]:[])],skill:'controlled',max_read_bytes:100000,
   audio_route:async()=>({consumer:'voice',source_scope:'authenticated-continuity',capture_span:'button-span',purpose_evidence_ref:'capture:controlled'})});
  f.setCleanup(()=>runtime.close());const device=await runtime.authenticate('token');
@@ -103,8 +99,9 @@ async function voiceFixture(t:test.TestContext,configured=true,formal=false,macP
  const final=async()=>{await until(()=>Socket.sockets.length>socketStart&&Socket.sockets[socketStart]!.sent.some(e=>e.type==='input_audio_buffer.append')===true);const socket=Socket.sockets.at(-1)!;
   assert.ok(Buffer.from(socket.sent.find(e=>e.type==='input_audio_buffer.append')!.audio,'base64').equals(audio));
   socket.incoming({type:'conversation.item.input_audio_transcription.completed',item_id:'item:1',transcript:'不要开灯。只查询状态。'});
-  for(let i=0;i<100&&(await records()).length===0;i++)await new Promise(r=>setTimeout(r,5));
-  await new Promise(r=>setTimeout(r,10));return (await records()).find(r=>r.candidate.kind==='transcript')!;};
+  let transcript:VoiceRecord|undefined;
+  await until(async()=>{transcript=(await records()).find(r=>r.candidate.kind==='transcript');return !!transcript;});
+  return transcript!;};
  return {...f,runtime,admission,device,append,process,records,final,errors,nativeBody:()=>nativeBody,socket:()=>Socket.sockets[socketStart],opens:()=>opens,creates:()=>creates,ttsCalls:()=>ttsCalls,finishNative:()=>{nativePending=false;},state:(value:typeof state)=>{state=value;},badEpoch:()=>{badEpoch=true;},deny:()=>{denied=true;}};
 }
 test('actual L5 PCM→pure Qwen module→persistent final candidate→original D→original Admission/native once',async t=>{
@@ -135,8 +132,8 @@ test('unknown and other speaker final remain candidate only; cancel/retry cannot
 test('partial cannot finalize; close joins actual frontend and blocks late socket event',async t=>{
  const f=await voiceFixture(t);const a=await f.append();const work=f.process(a.event).catch(e=>e);await until(()=>f.socket()?.sent.some(e=>e.type==='input_audio_buffer.append')===true);
  const socket=f.socket()!;socket.incoming({type:'conversation.item.input_audio_transcription.delta',item_id:'item:1',delta:'打开'});
- for(let i=0;i<100&&(await f.records()).length===0;i++)await new Promise(r=>setTimeout(r,5));
- await new Promise(r=>setTimeout(r,10));const record=(await f.records())[0]!;assert.equal(record.candidate.kind,'partial');
+ await waitForCondition(async()=>(await f.records()).length>0);
+ const record=(await f.records())[0]!;assert.equal(record.candidate.kind,'partial');
  assert.equal(record.candidate.region,'unknown');
  await assert.rejects(f.runtime.finalizeVoice(f.device,'session','voice-op',record.candidate_ref,'request:partial'),/FINAL_TRANSCRIPT_REQUIRED/);
  await f.runtime.close();assert.match(String(await work),/ACCEPTANCE_UNKNOWN/);socket.incoming({type:'conversation.item.input_audio_transcription.completed',transcript:'late'});
@@ -494,6 +491,17 @@ test('call backchannels stay silent and discarded unheard replies leave no cloud
  socket.incoming({type:'response.done',response:{id:'unheard',status:'cancelled',output:[{id:'late-item'}]}});
  assert.deepEqual(socket.sent.filter(e=>e.type==='conversation.item.delete').map(e=>e.item_id),['early-item','late-item']);
 });
+test('Omni interrupted replies do not alter the provider conversation',async t=>{
+ const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
+  endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'Tina',apiKey:'synthetic-offline-only',
+  WebSocket:Socket,instructions:'call context',onEvent:()=>{}});
+ t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ socket.incoming({type:'response.created',response:{id:'unheard'}});
+ socket.incoming({type:'response.output_item.added',response_id:'unheard',item:{id:'early-item'}});
+ front.discardReply('unheard');
+ socket.incoming({type:'response.done',response:{id:'unheard',status:'cancelled',output:[{id:'late-item'}]}});
+ assert.deepEqual(socket.sent.filter(e=>e.type==='conversation.item.delete'),[]);
+});
 test('call front instruction promotion waits for configured session ACK and rejects provider failure or close',async()=>{
  for(const outcome of ['ack','error','close'] as const){
   const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
@@ -523,6 +531,11 @@ test('H manual ASR config survives configured refresh, commits once and never cr
  frontend.appendAudio(pcm.toString('base64'));frontend.commitInput();assert.throws(()=>frontend.commitInput(),/EMPTY_OR_NOT_READY/);
  assert.deepEqual(socket.sent.filter(event=>event.type.startsWith('input_audio_buffer.')).map(event=>event.type),['input_audio_buffer.append','input_audio_buffer.commit']);assert.equal(socket.sent.filter(event=>event.type==='response.create').length,0);
  frontend.appendAudio(pcm.toString('base64'));frontend.close();await frontend.join();await frontend.connect();socket=Socket.sockets.at(-1)!;checkSession();assert.throws(()=>frontend.commitInput(),/EMPTY_OR_NOT_READY/);assert.equal(socket.sent.filter(event=>event.type==='input_audio_buffer.commit').length,0);
+ const internal=createEmbeddedRealtimeSession({provider:'dashscope',model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn-internal-asr',region:'cn-beijing',
+  endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'longanqian_v3.1',apiKey:'fixture-key',WebSocket:Socket,instructions:'only candidate',onCandidate:()=>{}});
+ t.after(async()=>{internal.close();await internal.join();});await internal.connect();
+ const selected=Socket.sockets.at(-1)!.sent.find(event=>event.type==='session.update')!.session;
+ assert.deepEqual(selected.input_audio_transcription,{language:'zh'});assert.equal(selected.turn_detection,null);assert.deepEqual(selected.modalities,['text']);
 });
 test('original transport commits only sent audio and closes when a commit cannot be sent',async t=>{
  const core=originalTransport();t.after(async()=>{core.close();await core.join();});
@@ -736,8 +749,9 @@ test(`formal ${device_type} PTT scores ${verdict} through the unified registry b
  await f.runtime.configureTimeline({directory:join(f.storage.root,'timeline')});
  const phone=device_type==='phone'?f.device:await f.runtime.authenticate('phone-token');
  t.after(await f.runtime.watchCare(phone,async()=>true));
- const updates:import('../src/runtime.ts').PendingVoiceConfirmation[][]=[];
- const unwatch=await f.runtime.watchVoiceConfirmations(phone,async pending=>{updates.push(pending);},error=>{throw error;});t.after(unwatch);
+ const updates:import('../src/runtime.ts').PendingVoiceConfirmation[][]=[],deliveredAt:number[]=[];
+ const watchStartedAt=Date.now();
+ const unwatch=await f.runtime.watchVoiceConfirmations(phone,async pending=>{updates.push(pending);deliveredAt.push(Date.now());},error=>{throw error;});t.after(unwatch);
  const a=await f.append(),work=f.process(a.event),record=await f.final();
  await f.runtime.confirmFormalVoice(f.device,'session','voice-op',{candidate_ref:record.candidate_ref,candidate_revision:record.candidate_revision,
   window_ref:record.window_ref,selected_input_sha256:record.selected_input_sha256,transcript_sha256:sha256(String(record.candidate.event.transcript))});
@@ -761,7 +775,9 @@ test(`formal ${device_type} PTT scores ${verdict} through the unified registry b
   await until(()=>updates.some(pending=>pending.length===1));const pending=updates.flat().find(p=>p.processed_event_id===d.processed_event_id)!;
   assert.equal(pending.event_id,`voice-confirm:${fact.confirmation_id}`);assert.equal(pending.confirmation_id,fact.confirmation_id);
   assert.equal(pending.text,'不要开灯。只查询状态。');assert.equal(pending.session_id,'session');
-  assert.ok(pending.expires_in_ms>0&&pending.expires_in_ms<=120000);assert.ok(Math.abs(Date.now()+pending.expires_in_ms-fact.expires_at_ms)<1000);
+  assert.ok(pending.expires_in_ms>0&&pending.expires_in_ms<=120000);
+  const projectedAt=fact.expires_at_ms-pending.expires_in_ms;
+  assert.ok(projectedAt>=watchStartedAt&&projectedAt<=deliveredAt[updates.findIndex(batch=>batch.includes(pending))]!);
  }else {assert.equal(fact,verdict==='owner'?undefined:null);assert.ok(updates.every(pending=>pending.length===0));}
  if(verdict==='owner')assert.ok(f.runtime.timeline!.page('owner').items.some(item=>item.via==='ptt'&&item.text==='不要开灯。只查询状态。'));
  const replay=await f.process(a.event,'replay');assert.deepEqual(replay.processed_events,[d]);assert.equal(f.opens(),1);assert.equal(f.creates(),1);assert.deepEqual(engine.calls,speech?[`embed:${speech}`]:[]);
@@ -804,21 +820,6 @@ test('restart preserves an immutable legacy PTT final and does not rescore or re
  const restored=await restarted.finalizeVoice(segment,request,text,candidateRef,requestRef,model,new AbortController().signal,async()=>{throw new Error('LEGACY_FINAL_MUST_NOT_BE_RESCORED');});
  assert.deepEqual(restored,d);assert.equal(restored.revision,1);
  assert.ok(Buffer.from(await f.storage.read('processed-media-inputs',key)).equals(Buffer.from(before)));
-});
-
-for(const device_type of ['phone','mac'] as const)test(`owner override actual ${device_type} short PTT final admits owner without a confirmation card`,async t=>{
- const engine=controlledEngine({wake:[1]}),worker=new SherpaAudioWorker(async()=>engine,controlledDetector(),undefined,'turn');
- const audio=Buffer.alloc(4096);for(let n=0;n<1024;n++)audio.writeInt16LE(1,n*2);
- const f=await voiceFixture(t,true,true,device_type==='mac',{device_type,audio,
-  identity:async(request,signal)=>({result:await worker.analyzeIdentity(request,signal),capability:sherpaAudioCapability(engine,true,'turn')})},true);
- const a=await f.append(),work=f.process(a.event),record=await f.final();
- await f.runtime.confirmFormalVoice(f.device,'session','voice-op',{candidate_ref:record.candidate_ref,candidate_revision:record.candidate_revision,
-  window_ref:record.window_ref,selected_input_sha256:record.selected_input_sha256,transcript_sha256:sha256(String(record.candidate.event.transcript))});
- const result=await work,original=result.processed_events[0]!,accepted=result.events[0]!.processed_event;
- assert.equal(principalAttribution(accepted),'owner_override');assert.equal(runScope(accepted),'owner');assert.equal(result.events[0]!.voice_confirmation,undefined);
- assert.deepEqual(accepted.speakers,original.speakers);assert.equal(accepted.user_identity,original.user_identity);
- assert.equal(await f.archive.validateEvidence(accepted),true);await until(()=>f.creates()===1);
- const native=f.nativeBody() as {input:string};assert.equal((await f.admission.getNativeBinding(accepted.principal_id,'session',accepted.processed_event_id))!.scope,'owner');assert.equal(JSON.parse(native.input).voice_confirmation,undefined);
 });
 
 test('owner deletion fences a late real voice candidate and legacy candidate reads',async t=>{

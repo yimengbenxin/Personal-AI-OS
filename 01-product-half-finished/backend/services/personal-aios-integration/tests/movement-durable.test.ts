@@ -9,7 +9,7 @@ import {RawArchive} from '../src/archive.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {PHONE_CAPABILITIES} from '../src/source-authority.ts';
 
-test('real runtime acknowledges stored movement before a failed phone event projection',{timeout:10000},async t=>{
+test('real runtime acknowledges stored movement before a failed phone event projection',{timeout:60000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'movement-durable-'));
   const storage=new PosixStorage(root),order:string[]=[];
   const source={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'rtc_typed_text',

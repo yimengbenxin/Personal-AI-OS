@@ -63,7 +63,7 @@ def production(tmp_path, monkeypatch, repo):
     monkeypatch.setattr(release.release_checks, 'inside', lambda *args: {
         'native_tree': 'native-tree', 'skill_catalog': 'skills', 'package_registry': 'packages',
         'native_config_version': 46, 'native_latest_config_version': 46})
-    monkeypatch.setattr(release.release_checks, 'drain', lambda *args: {'passed': True})
+    monkeypatch.setattr(release.release_checks, 'drain', lambda *args, **kwargs: {'passed': True})
     monkeypatch.setattr(release.release_checks, 'wait_health', lambda *args: {'health': 'ready'})
     monkeypatch.setattr(release.release_checks, 'native_ready', lambda *args: {'official_native_ready': True})
     monkeypatch.setattr(release.release_checks, 'postcheck', lambda *args, **kwargs: {'passed': True})

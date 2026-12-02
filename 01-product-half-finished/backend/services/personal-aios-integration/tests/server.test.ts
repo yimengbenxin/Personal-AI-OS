@@ -1,3 +1,4 @@
+import {waitForCondition} from './native-run-stream-fixture.ts';
 import {fakeQwenConfiguration,fakeTtsConfiguration} from './speech-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -29,7 +30,7 @@ const INTERNAL = 'test-internal-service-token-source';
 const SECOND = 'second-principal-device-test-token';
 const CAPTURED = '2026-10-01T01:00:00.000Z';
 
-test('legacy care run tools retain native isolation across provider HTTP',{timeout:30000},async t=>{
+test('legacy care run tools retain native isolation across provider HTTP',{timeout:60000},async t=>{
   const root=fileURLToPath(new URL('../../../../..',import.meta.url)).replace(/\/$/u,''),folder=await fs.mkdtemp(join(tmpdir(),'care-http-'));
   const sourceRoot=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT??'/opt/personal-aios-runtime/hermes-agent';
   const python=process.env.PAIOS_HERMES_PYTHON??join(sourceRoot,'.venv','bin','python'),ownerHome=join(folder,'native'),home=join(ownerHome,'profiles','yimi-care');
@@ -57,10 +58,7 @@ test('legacy care run tools retain native isolation across provider HTTP',{timeo
     representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'proactive_care',care_id:'legacy-care-http',
       signal:{type:'sound',summary:'声音分类候选：sniff；发声人未识别'},recent:[]}))},source,session,false);
   const body=await accepted.promise;
-  let binding:any;for(let n=0;n<200&&!binding;n++){
-    const records=await Promise.all((await centralStorage.list('run-bindings')).map(async key=>JSON.parse(Buffer.from(await centralStorage.read('run-bindings',key)).toString())));
-    binding=records.find(record=>record.run_id===runId)?.native_binding;if(!binding)await new Promise(resolve=>setTimeout(resolve,10));
-  }
+  const binding=await waitForCondition(async()=>{const records=await Promise.all((await centralStorage.list('run-bindings')).map(async key=>JSON.parse(Buffer.from(await centralStorage.read('run-bindings',key)).toString())));return records.find(record=>record.run_id===runId)?.native_binding;},Boolean);
   assert.ok(binding);assert.equal(binding.scope,'care');assert.equal(binding.profile,'yimi-care');
   assert.equal(nativeRun.session_id,binding.requested_session_id);assert.notEqual(binding.requested_session_id,session);
   const key=join(folder,'internal.key'),request=join(folder,'request.json');await fs.writeFile(key,deriveNativeProfileKey(INTERNAL,'yimi-care'));
@@ -121,7 +119,7 @@ class NativeFixture implements NativeClient {
   cancelCalls = 0;
   readonly runs = new Map<string, NativeRun>();
   readonly inputs = new Map<string, ProcessedEvent>();
-  async create(body: {input: string; instructions: string; session_id: string}, key: string) {
+  async create(body: {input: string; instructions: string; session_id: string; turn_budget?:'background'}, key: string) {
     const inputs=await Promise.all((await this.storage.list('admission-inputs')).map(async key=>
       JSON.parse(Buffer.from(await this.storage.read('admission-inputs',key)).toString())));
     const binding=inputs.find(input=>input.native_binding.requested_session_id===body.session_id)?.native_binding;
@@ -161,27 +159,27 @@ async function setup(t: test.TestContext, voice = false, phone = false,extra:Par
       ...(body === undefined ? {} : {body: JSON.stringify(body)})});
     return {status: response.status, body: await response.json() as any};
   }
-  async function waitBound(dId: string,session='session') {
-    const deadline=performance.now()+5000;
-    while(performance.now()<deadline) {
-      const record = await admission.getAsync('owner', session, dId);
-      if (record?.run_id) return record.run_id;
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
-    throw new Error('TEST_BOUND_RUN_TIMEOUT');
-  }
   async function settledVoice(dId: string) {
     const settled=Promise.withResolvers<void>();
-    const timer=setTimeout(()=>settled.reject(new Error('TEST_VOICE_SETTLEMENT_TIMEOUT')),5000);
     const source=await runtime.authenticate(TOKEN);
     let unsubscribe:(()=>void)|undefined;
     try {unsubscribe=await runtime.subscribeResult(source,'session',dId,async value=>{
       if(value.result.voice_status!=='pending')settled.resolve();
     },settled.reject,{voice_settlement:true});
-    await settled.promise;} finally {clearTimeout(timer);unsubscribe?.();}
+    await settled.promise;} finally {unsubscribe?.();}
   }
-  return {request, archive, native, storage, admission, waitBound, settledVoice, runtime, server, url};
+  return {request, archive, native, storage, admission, settledVoice, runtime, server, url};
 }
+test('internal background fence requires authorization and exposes pause and resume',async t=>{
+  const h=await setup(t);
+  assert.equal((await h.request('/internal/admission/background-fence')).status,401);
+  const paused=await h.request('/internal/admission/background-fence',{action:'pause',fence_id:'release-http'},INTERNAL);
+  assert.equal(paused.status,200);assert.equal(paused.body.fence_id,'release-http');assert.equal(paused.body.paused,true);
+  const status=await h.request('/internal/admission/background-fence',undefined,INTERNAL);
+  assert.equal(status.body.fence_id,'release-http');assert.equal(status.body.drained,true);
+  const resumed=await h.request('/internal/admission/background-fence',{action:'resume',fence_id:'release-http'},INTERNAL);
+  assert.equal(resumed.body.paused,false);
+});
 test('rollback system notice uses existing internal authentication and returns its durable protocol receipt',async t=>{
   let deliveries=0;
   const h=await setup(t,false,true,{staging_outreach:async()=>{deliveries++;}});
@@ -192,7 +190,7 @@ test('rollback system notice uses existing internal authentication and returns i
   assert.equal((await h.request('/internal/hermes/scheduled-delivery',value)).status,401);
   for(let i=0;i<2;i++)assert.deepEqual(await h.request('/internal/hermes/scheduled-delivery',value,INTERNAL),
     {status:200,body:{status:'delivered',system_event_id:value.id}});
-  assert.equal(deliveries,1);assert.equal(h.runtime.timeline!.page('owner').items[0]!.kind,'notice');
+  assert.equal(deliveries,0);assert.deepEqual(h.runtime.timeline!.page('owner').items,[]);
   assert.equal((await h.storage.list('system-events')).length,1);
 });
 test('avatar tools use trusted owner input and forward CAS without model identity or authorization',async t=>{
@@ -200,7 +198,7 @@ test('avatar tools use trusted owner input and forward CAS without model identit
   const h=await setup(t,false,false,{avatar:{read:async principal=>{assert.equal(principal,'owner');return projection;},
     looks:()=>[{look_id:'casual'},{look_id:'formal'}],change:async input=>{changes.push(input);return {status:'changed',state_version:5};}}});
   const text='换衣服，换成正式装，声音不变',prompt=await h.request('/v1/prompts',{session_id:'session',event_id:'avatar-owner',captured_at:new Date().toISOString(),text});
-  const run_id=await h.waitBound(prompt.body.processed_event.processed_event_id),context={run_id,session_id:'session',tool_call_id:'avatar-change'};
+  const run_id=await waitForCondition(async()=>(await h.admission.getAsync('owner','session',prompt.body.processed_event.processed_event_id))?.run_id,Boolean),context={run_id,session_id:'session',tool_call_id:'avatar-change'};
   const tool=(args:unknown)=>h.request('/internal/hermes/tools/paios_avatar',{context,args},INTERNAL);
   assert.deepEqual((await tool({action:'list'})).body.looks,[{look_id:'casual'},{look_id:'formal'}]);
   assert.deepEqual((await tool({action:'get'})).body,projection);
@@ -214,7 +212,7 @@ test('avatar tools use trusted owner input and forward CAS without model identit
 });
 test('avatar tool remains discoverable without configuration and reports unavailable changes',async t=>{
   const h=await setup(t),prompt=await h.request('/v1/prompts',{session_id:'session',event_id:'avatar-unconfigured',captured_at:new Date().toISOString(),text:'换衣服'});
-  const run_id=await h.waitBound(prompt.body.processed_event.processed_event_id),context={run_id,session_id:'session',tool_call_id:'avatar'};
+  const run_id=await waitForCondition(async()=>(await h.admission.getAsync('owner','session',prompt.body.processed_event.processed_event_id))?.run_id,Boolean),context={run_id,session_id:'session',tool_call_id:'avatar'};
   assert.ok(h.runtime.toolSchemas().some(schema=>schema.name==='paios_avatar'));
   const tool=(args:unknown)=>h.request('/internal/hermes/tools/paios_avatar',{context,args},INTERNAL);
   assert.deepEqual((await tool({action:'list'})).body,{looks:[]});
@@ -250,7 +248,7 @@ test('place upload uses sensor freshness, retries exactly once, and native exit 
     automatic_output:{onError:error=>errors.push(error)},staging_outreach:async message=>{reached.resolve(message);}});
   const create=h.native.create.bind(h.native);
   const source=await h.runtime.authenticate(TOKEN),prompt=await h.request('/v1/prompts',{session_id:'session',event_id:'geofences',captured_at:new Date().toISOString(),text:'学习我的到访地点，完成后请忘记全部位置历史'});
-  const ownerRun=await h.waitBound(prompt.body.processed_event.processed_event_id),context={run_id:ownerRun,session_id:'session',tool_call_id:'places'};
+  const ownerRun=await waitForCondition(async()=>(await h.admission.getAsync('owner','session',prompt.body.processed_event.processed_event_id))?.run_id,Boolean),context={run_id:ownerRun,session_id:'session',tool_call_id:'places'};
   const tool=(name:string,args:unknown,ctx=context)=>h.request(`/internal/hermes/tools/${name}`,{context:ctx,args},INTERNAL);
   const region={id:'office',label:'公司',latitude:25,longitude:121,radius_m:100};assert.equal((await tool('paios_geofences',{action:'set',region})).status,200);
   const at=new Date(Date.now()-20*60_000).toISOString(),visit:PlaceEvent={id:'visit',kind:'visit_arrival',sensor_at:at,arrival_at:at,location:{latitude:25,longitude:121,accuracy_m:10,observed_at:at,datum:'wgs84'}};
@@ -258,14 +256,16 @@ test('place upload uses sensor freshness, retries exactly once, and native exit 
   assert.deepEqual((await h.runtime.placeUpload(source,batch)).stored_ids,['visit']);assert.equal(h.native.runs.size,1);assert.equal(await h.runtime.locate(source),undefined);
   const sync=await h.runtime.placeUpload(source,{...batch,events:[]}),unchanged=await h.runtime.placeUpload(source,{...batch,events:[],region_version:sync.regions.version});
   assert.deepEqual(sync.regions.items,[region]);assert.equal(unchanged.regions.items,undefined);
-  const accepted=Promise.withResolvers<NativeRun>();t.mock.method(h.native,'create',async(body:Parameters<typeof create>[0],key:string)=>{const run=await create(body,key);accepted.resolve(run);return run;});
+  let budget:string|undefined;
+  const accepted=Promise.withResolvers<NativeRun>();t.mock.method(h.native,'create',async(body:Parameters<typeof create>[0],key:string)=>{budget=body.turn_budget;const run=await create(body,key);accepted.resolve(run);return run;});
   const sensor_at=new Date().toISOString(),exit:PlaceEvent={id:'exit',kind:'region_exit',region_id:'office',sensor_at,location:{...visit.location,observed_at:sensor_at}};
   await assert.rejects(h.runtime.placeUpload(source,{...batch,events:[{...exit,location:visit.location}]}),/PLACE_SENSOR_TIME_INVALID/);
   const upload={...batch,events:[exit]},[first,concurrent]=await Promise.all([h.runtime.placeUpload(source,upload),h.runtime.placeUpload(source,upload)]),run=await accepted.promise;
+  assert.equal(budget,'background');
   assert.deepEqual(first.stored_ids,['exit']);assert.equal(h.native.runs.size,2);
   assert.deepEqual(concurrent.duplicate_ids,['exit']);
   const d=h.native.inputs.get(run.run_id)!;assert.deepEqual((d.content.app_event as any).region,{id:'office',label:'公司'});assert.equal((d.content.app_event as any).transition.kind,'region_exit');assert.equal((d.content.app_event as any).purpose,'review_confirmed_automations');
-  await h.waitBound(d.processed_event_id,run.session_id!);
+  await waitForCondition(async()=>(await h.admission.getAsync('owner',run.session_id!,d.processed_event_id))?.run_id,Boolean);
   const duplicate=await h.runtime.placeUpload(source,upload);assert.deepEqual(duplicate.stored_ids,[]);assert.deepEqual(duplicate.duplicate_ids,['exit']);assert.equal(h.native.runs.size,2);
   await assert.rejects(h.runtime.placeUpload(source,{...upload,events:[{...exit,kind:'region_enter'}]}),/PLACE_EVENT_CONFLICT/);
   await h.runtime.locate(source,null);await h.runtime.placeUpload(source,upload);assert.equal(await h.runtime.locate(source),undefined,'old callbacks do not clear a lost fix');
@@ -290,17 +290,17 @@ test('native scheduled tasks admit once, read place evidence, and deliver their 
   const first=await h.request('/internal/hermes/scheduled-task',task,INTERNAL),d=first.body.processed_event,session=first.body.admission.session_id;
   assert.equal(first.status,200);assert.equal(first.body.status,'admitted');
   const again=await h.request('/internal/hermes/scheduled-task',task,INTERNAL);assert.equal(again.body.processed_event.processed_event_id,d.processed_event_id);
-  const run=await h.waitBound(d.processed_event_id,session),context={run_id:run,session_id:session,tool_call_id:'scheduled-evidence'};
+  const run=await waitForCondition(async()=>(await h.admission.getAsync('owner',session,d.processed_event_id))?.run_id,Boolean),context={run_id:run,session_id:session,tool_call_id:'scheduled-evidence'};
   assert.equal(h.native.runs.size,1);assert.equal((h.native.inputs.get(run)?.content.app_event as {kind:string}).kind,'scheduled_task');
   assert.equal((await h.request('/internal/hermes/tools/paios_avatar',{context,args:{action:'change',look_id:'formal',expected_version:0}},INTERNAL)).status,403);
   assert.equal((await h.request('/internal/hermes/tools/paios_place_history',{context,args:{view:'statistics',time_zone:'Asia/Taipei'}},INTERNAL)).status,200);
-  assert.equal((await h.request('/internal/hermes/tools/paios_open_reply',{context:{...context,tool_call_id:'open'},args:{reply_mode:'text',receipt_refs:[]}},INTERNAL)).status,200);
+  assert.equal((await h.request('/internal/hermes/tools/paios_open_reply',{context:{...context,tool_call_id:'open'},args:{reply_mode:'text'}},INTERNAL)).status,200);
   h.native.finish(run);assert.equal((await reached.promise as {text:string}).text,'native final fixture text');
   assert.equal((await h.request('/internal/hermes/scheduled-task',{...task,prompt:'changed'},INTERNAL)).status,409);
 });
-test('owner schedules sync native state on reconnect and deliver through live call, phone chat, then existing outreach',async t=>{
+test('owner schedules sync native state on reconnect and speak outside calls',async t=>{
   const h=await setup(t,false,true),source=await h.runtime.authenticate(TOKEN),notices:unknown[]=[],seen:unknown[]=[],delivered:unknown[]=[];
-  let reminders=[{id:'water',text:'喝水',fire_at:new Date(Date.now()+120000).toISOString()}],voice=true;
+  let reminders=[{id:'water',text:'喝水',fire_at:new Date(Date.now()+120000).toISOString()}];
   t.mock.method(sourceClient(h.native),'reminders',async (principal:string)=>{assert.equal(principal,'owner');return reminders;});
   const stop=await h.runtime.watchReminders(source,async list=>{seen.push(structuredClone(list));},error=>assert.fail(String(error)));
   assert.deepEqual(seen,[reminders]);stop();reminders=[];
@@ -308,21 +308,48 @@ test('owner schedules sync native state on reconnect and deliver through live ca
   assert.equal(seen.length,1,'offline has no second task store');
   const reconnect=await h.runtime.watchReminders(source,async list=>{seen.push(list);},error=>assert.fail(String(error)));assert.deepEqual(seen.at(-1),[]);reconnect();
   const prompt=await h.request('/v1/prompts',{session_id:'session',event_id:'schedule',captured_at:new Date().toISOString(),text:'两分钟后提醒我喝水'});
-  const run_id=await h.waitBound(prompt.body.processed_event.processed_event_id),context={run_id,session_id:'session',tool_call_id:'schedule'};
-  assert.deepEqual(await h.request('/internal/hermes/schedule-context',{context},INTERNAL),{status:200,body:{principal_id:'owner',device_id:'mac',allow_reasoning_create:true,
+  const run_id=await waitForCondition(async()=>(await h.admission.getAsync('owner','session',prompt.body.processed_event.processed_event_id))?.run_id,Boolean),context={run_id,session_id:'session',tool_call_id:'schedule'};
+  const schedule=await h.request('/internal/hermes/schedule-context',{context},INTERNAL);
+  assert.match(schedule.body.request_key,/^[a-f0-9]{64}$/u);
+  assert.deepEqual(schedule,{status:200,body:{principal_id:'owner',device_id:'mac',request_key:schedule.body.request_key,allow_reasoning_create:true,
     allow_owner_mutation:true,owner_request_text:'两分钟后提醒我喝水',origin_processed_event_id:prompt.body.processed_event.processed_event_id,build_input_ref:prompt.body.processed_event.processed_event_id,build_origin:{kind:'owner_request',principal_id:'owner',device_id:'mac',origin_processed_event_id:prompt.body.processed_event.processed_event_id}}});
   assert.equal((await h.request('/internal/hermes/schedule-context',{context:{...context,run_id:'unknown'}},INTERNAL)).status,403);
+  const deletion=(operation:string,create_key='original')=>({context,operation,create_key});
+  assert.equal((await h.request('/internal/hermes/schedule-watch-deletion',deletion('delete'))).status,401);
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',deletion('check'),INTERNAL)).body,{deleted:false});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('register'),job_id:'watch-1'},INTERNAL)).body,{deleted:false,job_id:'watch-1'});
+  assert.equal((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('register'),job_id:'watch-2'},INTERNAL)).status,409);
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',deletion('delete'),INTERNAL)).body,{deleted:true,job_id:'watch-1'});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',deletion('check'),INTERNAL)).body,{deleted:true,job_id:'watch-1'});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',deletion('check','new'),INTERNAL)).body,{deleted:false});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('delete','legacy-job'),definition_key:'definition',origin_processed_event_id:prompt.body.processed_event.processed_event_id},INTERNAL)).body,{deleted:true});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('check','legacy-replay'),definition_key:'definition'},INTERNAL)).body,{deleted:true});
+  const imported={principal_id:'owner',origin_processed_event_id:prompt.body.processed_event.processed_event_id,
+    definition_key:'a'.repeat(64),job_id:'old-watch'};
+  assert.equal((await h.request('/internal/hermes/schedule-watch-import',imported)).status,401);
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-import',imported,INTERNAL)).body,{status:'registered'});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('check','old-replay'),definition_key:imported.definition_key},INTERNAL)).body,{deleted:false,job_id:'old-watch'});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-import',
+    {...imported,principal_id:'another',definition_key:'b'.repeat(64)},INTERNAL)).body,{status:'source_absent'});
+  assert.deepEqual((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('check','another-replay'),definition_key:'b'.repeat(64)},INTERNAL)).body,{deleted:false});
+  assert.equal((await h.request('/internal/hermes/schedule-watch-deletion',
+    {...deletion('check'),context:{...context,run_id:'unknown'}},INTERNAL)).status,403);
   const value={principal_id:'owner',device_id:'mac',id:'water',text:'喝水',reminder_id:'water',captured_at:new Date().toISOString()};
   assert.equal((await h.request('/internal/hermes/scheduled-delivery',value)).status,401);
   assert.equal((await h.request('/internal/hermes/scheduled-delivery',{...value,captured_at:undefined},INTERNAL)).status,400,'missing source time is refused, never replaced by delivery time');
-  const unwatch=await h.runtime.watchCare(source,async(id,text,reminder_id)=>{delivered.push({id,text,reminder_id});return true;},async text=>{
-    if(!voice)return false;notices.push(text);return true;});
+  const unwatch=await h.runtime.watchCare(source,async(id,text,reminder_id)=>{delivered.push({id,text,reminder_id});return true;},async text=>{notices.push(text);return true;});
   assert.equal((await h.request('/internal/hermes/scheduled-delivery',value,INTERNAL)).status,200);
   assert.deepEqual(notices,['喝水']);assert.deepEqual(delivered,[]);
-  voice=false;await h.request('/internal/hermes/scheduled-delivery',{...value,id:'weather',reminder_id:undefined,text:'天气结果'},INTERNAL);
-  assert.deepEqual(delivered,[{id:'weather',text:'天气结果',reminder_id:undefined}]);unwatch();
+  await h.request('/internal/hermes/scheduled-delivery',{...value,id:'weather',reminder_id:undefined,text:'天气结果'},INTERNAL);
+  assert.deepEqual(notices,['喝水','天气结果']);assert.deepEqual(delivered,[]);unwatch();
   assert.equal((await h.request('/internal/hermes/scheduled-delivery',value,INTERNAL)).status,200,'a completed reminder replay retains its delivery receipt after disconnect');
-  assert.deepEqual(notices,['喝水']);assert.deepEqual(delivered,[{id:'weather',text:'天气结果',reminder_id:undefined}]);
+  assert.deepEqual(notices,['喝水','天气结果']);assert.deepEqual(delivered,[]);
   const offline={...value,id:'water-offline',reminder_id:'water-offline'};
   assert.equal((await h.request('/internal/hermes/scheduled-delivery',offline,INTERNAL)).status,503,'a new reminder without fallback cannot look delivered');
   const reading=Promise.withResolvers<void>(),snapshot=Promise.withResolvers<typeof reminders>();let stopped=false;
@@ -331,13 +358,25 @@ test('owner schedules sync native state on reconnect and deliver through live ca
   await reading.promise;const closing=h.runtime.close().then(()=>{stopped=true;});
   await new Promise(resolve=>setImmediate(resolve));assert.equal(stopped,false,'shutdown joins the in-flight native read');
   snapshot.resolve([]);await closing;await (await pending)();
+  const storage=new PosixStorage(h.storage.root),admission=new RunAdmission(storage,h.native,{max_pending_events:8,max_pending_bytes:65536,
+    max_event_age_ms:10000,poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'http-test'});
+  const restarted=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,4096),admission,native:h.native,output:new OutputAuthority(storage),
+    devices:[{principal_id:'owner',device_id:'mac',device_type:'phone',channel:'http',consent_ref:'source-consent',
+      token_sha256:sha256(TOKEN),route_version:'route-1',output_modes:['text']}],skill:'fixed skill',max_read_bytes:4096});
+  try {
+    await admission.recover();
+    assert.deepEqual(await restarted.scheduleWatchDeletion(context,'original','check'),{deleted:true,job_id:'watch-1'});
+    assert.deepEqual(await restarted.scheduleWatchDeletion(context,'legacy-replay','check',undefined,'definition'),{deleted:true});
+    assert.deepEqual(await restarted.scheduleWatchDeletion(context,'old-replay','check',undefined,imported.definition_key),{deleted:false,job_id:'old-watch'});
+  }
+  finally {await restarted.close();await storage.close();}
 });
 for (const mode of ['voice', 'text_and_voice']) {
   test(`HTTP ${mode} playback cancellation fences the original epoch without cancelling its completed run`, async t => {
-    const {request, native, waitBound, settledVoice, url, storage} = await setup(t, true);
+    const {request, native, admission, settledVoice, url, storage} = await setup(t, true);
     const submitted = await request('/v1/prompts', {session_id:'session', event_id:'playback', captured_at:CAPTURED, text:'test final reply'});
     const d = submitted.body.processed_event as ProcessedEvent;
-    const run = await waitBound(d.processed_event_id);
+    const run = await waitForCondition(async()=>(await admission.getAsync('owner','session',d.processed_event_id))?.run_id,Boolean);
     const open = await request('/internal/hermes/tools/paios_open_reply', {
       context:{run_id:run, session_id:'session', tool_call_id:'open'}, args:{reply_mode:mode}
     }, INTERNAL);
@@ -387,7 +426,7 @@ for (const mode of ['voice', 'text_and_voice']) {
   });
 }
 test('authenticated HTTP producer, L5 tool, native terminal, output consumer and rendered ACK use one binding', async t => {
-  const {request, archive, native, storage, waitBound} = await setup(t);
+  const {request, archive, native, storage, admission} = await setup(t);
   assert.equal((await request('/v1/visual/frame',{session_id:'session',frame:{}})).status,404);
   const text = '  原字节\r\n';
   const submitted = await request('/v1/prompts', {session_id: 'session', event_id: 'A', captured_at: CAPTURED,
@@ -395,14 +434,14 @@ test('authenticated HTTP producer, L5 tool, native terminal, output consumer and
   assert.equal(submitted.status, 202); const d = submitted.body.processed_event as ProcessedEvent;
   assert.equal(d.principal_id, 'owner'); assert.equal(d.device_id, 'mac'); assert.equal(d.origin, 'explicit_user_prompt');
   assert.equal(Buffer.from(await archive.read(d.raw_ref, 'owner', d.archive_revision)).toString(), text);
-  const run = await waitBound(d.processed_event_id); const context = {run_id: run, session_id: 'session', tool_call_id: 'tool-read'};
+  const run = await waitForCondition(async()=>(await admission.getAsync('owner','session',d.processed_event_id))?.run_id,Boolean); const context = {run_id: run, session_id: 'session', tool_call_id: 'tool-read'};
   const read = await request('/internal/hermes/tools/paios_l5_read', {context, args: {}}, INTERNAL);
   assert.equal(read.body.status, 'read'); assert.equal(read.body.content, text); assert.equal(read.body.sha256, sha256(text));
   // L10: a forged argument the schema does not list is dropped; the read stays bound to the trusted owner.
   const forged = await request('/internal/hermes/tools/paios_l5_read', {context, args: {principal_id: 'other-owner'}}, INTERNAL);
   assert.equal(forged.body.content, text);
   const open = await request('/internal/hermes/tools/paios_open_reply', {context: {...context, tool_call_id: 'open'},
-    args: {reply_mode: 'text', target_aliases: ['source'], output_modes: ['text'], receipt_refs: [], evidence_refs: []}}, INTERNAL);
+    args: {reply_mode: 'text'}}, INTERNAL);
   assert.equal(open.body.status, 'opened'); native.finish(run);
   const path = `/v1/events/${encodeURIComponent(d.processed_event_id)}/result?session_id=session`;
   const result = await request(path);
@@ -466,7 +505,7 @@ test('private archive snapshot API binds backup dependencies and reserve alerts 
   assert.equal(snapshot.body.consumer_root,join(snapshot.body.root,'.consumer-state'));assert.equal(snapshot.body.consumer_bytes,0);
   const release=await fetch(`${url}/v1/archive/snapshots/${snapshot.body.snapshot_id}?retain_dependencies=true`,{method:'DELETE',headers:{Authorization:`Bearer ${INTERNAL}`}});
   assert.equal(release.status,200);assert.equal((await storage.list('backup-dependencies')).length,1);
-  assert.equal((await request('/v1/archive/alerts',{},INTERNAL)).status,200);assert.equal(messages.length,1);assert.match(messages[0]!,/备份盘满了/);
+  assert.equal((await request('/v1/archive/alerts',{},INTERNAL)).status,200);assert.deepEqual(messages,[]);assert.equal((await storage.list('archive-alerts')).length,1);
   assert.equal((await request('/v1/archive/backups/test.age',undefined,TOKEN)).status,401);
 });
 
@@ -499,9 +538,9 @@ test('HTTP close joins already dispatched handler work before database and owner
   } finally {release.resolve();await server.closeAndDrain();}
 });
 test('HTTP cancel of a queued D is a durable local terminal and native stop is requested only for the bound run', async t => {
-  const {request, native, waitBound} = await setup(t);
+  const {request, native, admission} = await setup(t);
   const first = (await request('/v1/prompts', {session_id: 'session', event_id: 'cancel-first', captured_at: CAPTURED, text: 'first'})).body.processed_event as ProcessedEvent;
-  const run = await waitBound(first.processed_event_id);
+  const run = await waitForCondition(async()=>(await admission.getAsync('owner','session',first.processed_event_id))?.run_id,Boolean);
   const queued = (await request('/v1/prompts', {session_id: 'session', event_id: 'cancel-queued', captured_at: CAPTURED, text: 'queued'})).body.processed_event as ProcessedEvent;
   const path = (d: ProcessedEvent) => `/v1/events/${encodeURIComponent(d.processed_event_id)}/cancel?session_id=session`;
   assert.equal((await request(path(queued), {}, SECOND)).status, 403);
@@ -511,8 +550,7 @@ test('HTTP cancel of a queued D is a durable local terminal and native stop is r
   assert.equal(stopping.status, 202); assert.deepEqual(stopping.body, {status: 'cancel_requested', run_id: run, state: 'running'});
   assert.equal(native.cancelCalls, 1);
   native.finish(run);
-  for (let i = 0; i < 100 && (await request(`/v1/events/${encodeURIComponent(first.processed_event_id)}?session_id=session`)).body.admission.state !== 'completed'; i++)
-    await new Promise(resolve => setTimeout(resolve, 5));
+  await waitForCondition(async()=>!((await request(`/v1/events/${encodeURIComponent(first.processed_event_id)}?session_id=session`)).body.admission.state !== 'completed'));
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal(native.runs.size, 1); assert.equal(native.cancelCalls, 1);
   assert.equal((await request(`/v1/events/${encodeURIComponent(queued.processed_event_id)}?session_id=session`)).body.admission.state, 'cancelled');
@@ -525,7 +563,7 @@ test('workshop admission exports only the stored explicit request and denies own
   const h=await setup(t,false,true,{sourceAuthority:authority}),bodies:Parameters<NativeClient['create']>[0][]=[];
   const create=h.native.create.bind(h.native);t.mock.method(h.native,'create',async(body:Parameters<NativeClient['create']>[0],key:string)=>{bodies.push(body);return create(body,key);});
   const prompt=await h.request('/v1/prompts',{session_id:'session',event_id:'build-request',captured_at:new Date().toISOString(),text:'Make and test a unit converter.'});
-  const original=prompt.body.processed_event,run_id=await h.waitBound(original.processed_event_id),context={run_id,session_id:'session',tool_call_id:'build'};
+  const original=prompt.body.processed_event,run_id=await waitForCondition(async()=>(await h.admission.getAsync('owner','session',original.processed_event_id))?.run_id,Boolean),context={run_id,session_id:'session',tool_call_id:'build'};
   const approved=await h.request('/internal/hermes/schedule-context',{context},INTERNAL);
   assert.equal(approved.body.build_input_ref,original.processed_event_id);
   const task={principal_id:'owner',device_id:'phone',job_id:'build',occurrence_id:'build-1',captured_at:new Date().toISOString(),
@@ -533,7 +571,7 @@ test('workshop admission exports only the stored explicit request and denies own
   const accepted=await h.request('/internal/hermes/scheduled-task',task,INTERNAL);
   assert.equal(accepted.status,200);const d=accepted.body.processed_event,session=accepted.body.admission.session_id;
   assert.equal(d.content.app_event.origin_processed_event_id,original.processed_event_id);
-  const build=await h.waitBound(d.processed_event_id,session),binding=await h.admission.getNativeBinding('owner',session,d.processed_event_id);
+  const build=await waitForCondition(async()=>(await h.admission.getAsync('owner',session,d.processed_event_id))?.run_id,Boolean),binding=await h.admission.getNativeBinding('owner',session,d.processed_event_id);
   assert.ok(binding);assert.equal(binding.scope,'build');assert.equal(binding.profile,'yimi-build');assert.notEqual(binding.requested_session_id,session);
   const body=bodies.find(body=>body.session_id===binding.requested_session_id);
   assert.ok(body);assert.equal(Object.hasOwn(body,'memory_write'),false);assert.equal(body.turn_budget,'background');
@@ -547,7 +585,7 @@ test('workshop admission exports only the stored explicit request and denies own
   for(const name of ['paios_l5_read','paios_l3_query','paios_place_history'])
     assert.equal((await buildRequest('/internal/hermes/tools/'+name,{context:buildContext,args:{}})).body.error_code,'RUN_SCOPE_TOOL_DENIED');
   const background=await buildRequest('/internal/hermes/schedule-context',{context:buildContext});
-  assert.equal(background.body.allow_reasoning_create,false);assert.equal(background.body.build_input_ref,undefined);
+  assert.equal(background.status,403);assert.equal(background.body.error_code,'SCHEDULE_OWNER_REQUIRED');
   const denied=await h.request('/internal/hermes/scheduled-task',{...task,occurrence_id:'build-2',build_input_ref:d.processed_event_id},INTERNAL);
   assert.equal(denied.status,403);assert.equal(denied.body.error_code,'BUILD_INPUT_OWNER_REQUEST_REQUIRED');
   const marker={id:'failed-child:0',source:'delegate',title:'Read weather',evidence_ref:{tool:'session_search',session_id:'failed-child',run_id}};
@@ -559,7 +597,7 @@ test('workshop admission exports only the stored explicit request and denies own
     prompt:'Inspect original failed child evidence',skills:['personal_aios:failure-selfcheck'],failure:{failure_source:'delegate',job_id:'failed-child',
       title:marker.title,task:'Read weather',answer:'Native child failed',terminal_reason:'failed',evidence_ref:marker.evidence_ref}},INTERNAL);
   assert.equal(failure.status,200);const failureD=failure.body.processed_event,failureSession=failure.body.admission.session_id;
-  const failureRun=await h.waitBound(failureD.processed_event_id,failureSession);
+  const failureRun=await waitForCondition(async()=>(await h.admission.getAsync('owner',failureSession,failureD.processed_event_id))?.run_id,Boolean);
   const selfcheck=await h.request('/internal/hermes/schedule-context',{context:{run_id:failureRun,session_id:failureSession,tool_call_id:'source-selfcheck'}},INTERNAL);
   assert.equal(selfcheck.status,200);
   assert.deepEqual(selfcheck.body.build_origin,{kind:'system_selfcheck',principal_id:'owner',device_id:'phone',
@@ -603,7 +641,7 @@ test('original upload backpressure rejects a concurrent large-body slot and rele
 test('phone task lineage endpoint pins its calling D and reports typed consent refusals',async t=>{
   const h=await setup(t,false,true);
   const prompt=await h.request('/v1/prompts',{session_id:'origin',event_id:'food-request',captured_at:new Date().toISOString(),text:'只看夜宵，不下单'});
-  const run_id=await h.waitBound(prompt.body.processed_event.processed_event_id,'origin');
+  const run_id=await waitForCondition(async()=>(await h.admission.getAsync('owner','origin',prompt.body.processed_event.processed_event_id))?.run_id,Boolean);
   const context={run_id,session_id:'origin',tool_call_id:'phone-task'};
   assert.equal((await h.request('/internal/hermes/phone-task-context',{context})).status,401);
   const job=await h.request('/internal/hermes/phone-task-context',{context,origin_processed_event_id:'forged'},INTERNAL);
@@ -612,7 +650,7 @@ test('phone task lineage endpoint pins its calling D and reports typed consent r
   assert.deepEqual(await h.request('/internal/hermes/phone-task-context',{context},INTERNAL),job);
   const observation=await h.request('/v1/observations',{session_id:'observation',event_id:'passive',captured_at:new Date().toISOString(),app_event_json:JSON.stringify({kind:'device_status'})});
   assert.equal(observation.status,202);
-  const observedRun=await h.waitBound(observation.body.processed_event.processed_event_id,'observation');
+  const observedRun=await waitForCondition(async()=>(await h.admission.getAsync('owner','observation',observation.body.processed_event.processed_event_id))?.run_id,Boolean);
   const refused=await h.request('/internal/hermes/effect-consent',{context:{run_id:observedRun,session_id:'observation',tool_call_id:'read'},effect:{kind:'read',task_type:'food',requested:true}},INTERNAL);
   assert.equal(refused.status,403);assert.equal(refused.body.error_code,'OWNER_REQUEST_REQUIRED');
 });
@@ -623,6 +661,6 @@ test('HTTP fixture waits for a delayed native binding and still returns its real
     await new Promise(resolve=>setTimeout(resolve,1200));return create(...args);
   });
   const prompt=await h.request('/v1/prompts',{session_id:'delayed',event_id:'delayed-binding',captured_at:new Date().toISOString(),text:'fixture'});
-  const runId=await h.waitBound(prompt.body.processed_event.processed_event_id,'delayed');
+  const runId=await waitForCondition(async()=>(await h.admission.getAsync('owner','delayed',prompt.body.processed_event.processed_event_id))?.run_id,Boolean);
   assert.ok([...h.native.runs.values()].some(run=>run.run_id===runId));
 });

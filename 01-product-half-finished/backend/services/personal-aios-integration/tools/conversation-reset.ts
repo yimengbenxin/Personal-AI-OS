@@ -2,15 +2,15 @@
 import {promises as fs} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createRequire} from 'node:module';
-import {PosixStorage} from '../src/storage.ts';
-import {RawArchive} from '../src/archive.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
 import {acquireProcessLock} from '../src/process-lock.ts';
 import {loadHostConfiguration} from '../src/host-configuration.ts';
 import {check} from '../src/contracts.ts';
-import {planArchiveConversationReset,executeArchiveConversationReset} from '../src/archive-conversation-reset.ts';
-import {resetIntegrationConversation} from '../src/conversation-reset.ts';
-import {resetPostgresConversations,inspectPostgresConversationReferences} from '../../platform-data/src/conversation-reset.ts';
-import type {ColdConfig} from '../src/cold-storage.ts';
+import {planArchiveConversationReset,executeArchiveConversationReset} from '../src/memory/reset-entry.ts';
+import {resetIntegrationConversation} from '../src/memory/reset-entry.ts';
+import {resetPostgresConversations,inspectPostgresConversationReferences} from '../../platform-data/src/conversation-reset-entry.ts';
+import type {ColdConfig} from '../src/memory/cold-entry.ts';
 import {resetTurnCorpus} from '../src/voice/turn-collection.ts';
 
 interface Request {

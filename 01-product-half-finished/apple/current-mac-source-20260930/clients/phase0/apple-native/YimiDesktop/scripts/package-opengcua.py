@@ -8,8 +8,10 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -23,6 +25,18 @@ MACHO = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\x
 
 def run(*args, **kwargs):
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def sign(signing, path, attempts=5):
+    """Each Mach-O needs its own secure timestamp; Apple's service drops requests on slow links (11-06: 3 failed builds)."""
+    for attempt in range(attempts):
+        result = subprocess.run(["codesign", *signing, str(path)], capture_output=True, text=True)
+        if result.returncode == 0:
+            return
+        if "timestamp service is not available" not in result.stderr or attempt == attempts - 1:
+            sys.stderr.write(result.stderr)
+            raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+        time.sleep(5 * (attempt + 1))
 
 
 def download(path, url, digest, verified_cache=False):
@@ -154,7 +168,7 @@ def main():
             with path.open("rb") as stream:
                 magic = stream.read(4)
             if magic in MACHO:
-                run("codesign", *signing, path)
+                sign(signing, path)
     run(destination / "bin/python3.12", "-I", "-B", "-c",
         "import mai_ui, qwen_intelligence; assert qwen_intelligence.Runtime is mai_ui.Runtime; print('Bundled SDK import OK')")
     run("codesign", "--verify", "--deep", "--strict", "-R", requirement, target)

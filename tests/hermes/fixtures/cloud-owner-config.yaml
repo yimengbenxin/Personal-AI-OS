@@ -179,11 +179,6 @@ mcp_servers:
     tools:
       resources: false
       prompts: false
-  amap:
-    url: https://mcp.amap.com/mcp?key=${PAIOS_AMAP_KEY}
-    tools:
-      resources: false
-      prompts: false
   desktop:
     url: http://127.0.0.1:18661/internal/desktop/mcp
     headers:

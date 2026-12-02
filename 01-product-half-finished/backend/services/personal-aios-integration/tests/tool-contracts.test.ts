@@ -5,6 +5,7 @@ import { mkdtemp,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {CapabilityGateway} from '../src/capability/gateway.ts';
+import {nativeToolRefusal} from '../src/capability/scope.ts';
 import {PosixStorage} from '../src/storage.ts';
 import { enabledToolSchemas } from '../src/tool-contracts.ts';
 import { prepareMemoryCommand, type MemoryCommandInput } from '../src/memory/tools.ts';
@@ -19,16 +20,20 @@ test('platform gateway withholds owner data schemas and blocks forged dispatch f
     const binding={principal_id:'owner',run_id:'run',scope,invocation:'interactive' as const,
       native:{conversation:false,grant_toolsets:['desktop','terminal','file']}};
     const names=gateway.modelTools(binding,schemas).map(schema=>schema.name);
-    const decide=(tool_name:string)=>gateway.decide(binding,{tool_name,args:{},session_id:'native-session',task_id:'task',
-      turn_id:'turn',tool_call_id:'call-'+tool_name,api_request_id:'attempt'});
+    const allowedDispatch=(tool_name:string)=>!nativeToolRefusal(binding,tool_name);
     for(const name of ['paios_health_query','paios_contacts_search','paios_visual_recall','paios_visual_delete','paios_people','paios_speaker_name','paios_personality_zone']){
       const allowed=scope==='owner'||scope==='care'&&name==='paios_health_query';
       assert.equal(names.includes(name),allowed,scope+':'+name);
-      assert.equal((await decide(name)).action,allowed?'allow':'block',scope+':'+name);
+      assert.equal(allowedDispatch(name),allowed,scope+':'+name);
     }
     for(const name of ['paios_terminal_question','paios_call_offer'])
-      assert.equal((await decide(name)).action,['owner','care'].includes(scope)?'allow':'block');
-    assert.equal((await decide('paios_open_reply')).action,'allow');
+      assert.equal(allowedDispatch(name),['owner','care'].includes(scope));
+    assert.equal(allowedDispatch('paios_open_reply'),true);
+    const conversation={...binding,native:{...binding.native,conversation:true}};
+    for(const name of ['paios_l3_commit','paios_l3_forget']){
+      assert.equal(gateway.modelTools(conversation,schemas).some(schema=>schema.name===name),scope==='owner');
+      assert.equal(nativeToolRefusal(conversation,name)===undefined,scope==='owner');
+    }
   }
 });
 
@@ -43,13 +48,13 @@ function input(): MemoryCommandInput {
       relation_to_peers: 'unknown', typed_scores: {}, depends_on: []}};
 }
 test('enabled central schema registers only implemented tools and leaves confirmation out of model tools', () => {
-  assert.deepEqual(enabledToolSchemas({memory: false}).map(s => s.name), ['paios_l5_read', 'paios_l5_locate', 'paios_open_reply','paios_personality_zone','paios_task_amend','paios_terminal_question','paios_call_offer','paios_glasses_pay','paios_visual_delete','paios_payment','paios_avatar','paios_senses']);
+  assert.deepEqual(enabledToolSchemas({memory: false}).map(s => s.name), ['paios_l5_read', 'paios_l5_locate', 'paios_open_reply','paios_personality_zone','paios_task_amend','paios_capability_registry','paios_terminal_question','paios_call_offer','paios_glasses_pay','paios_visual_delete','paios_payment','paios_avatar','paios_senses']);
   assert.deepEqual(enabledToolSchemas({memory: true}).map(s => s.name),
-    ['paios_l5_read', 'paios_l5_locate', 'paios_open_reply','paios_personality_zone','paios_task_amend', 'paios_l3_query', 'paios_l3_inspect', 'paios_l3_commit', 'paios_l3_forget','paios_terminal_question','paios_call_offer','paios_glasses_pay','paios_visual_delete','paios_payment','paios_avatar','paios_senses']);
+    ['paios_l5_read', 'paios_l5_locate', 'paios_open_reply','paios_personality_zone','paios_task_amend', 'paios_l3_query', 'paios_l3_inspect', 'paios_l3_commit', 'paios_l3_forget','paios_capability_registry','paios_terminal_question','paios_call_offer','paios_glasses_pay','paios_visual_delete','paios_payment','paios_avatar','paios_senses']);
   assert.equal(enabledToolSchemas({memory: true, actions: true}).some(s => s.name === 'paios_action_request'), true);
   // Owner-only ambient tools appear only with the journal / voiceprint registry they serve.
   assert.deepEqual(enabledToolSchemas({memory: false, ambient: true, voiceprint: true}).map(s => s.name).slice(5),
-    ['paios_terminal_question','paios_call_offer','paios_glasses_pay','paios_visual_delete','paios_payment','paios_avatar','paios_senses','paios_ambient_journal_search', 'paios_speaker_name','paios_people']);
+    ['paios_capability_registry','paios_terminal_question','paios_call_offer','paios_glasses_pay','paios_visual_delete','paios_payment','paios_avatar','paios_senses','paios_ambient_journal_search', 'paios_speaker_name','paios_people']);
   assert.equal(enabledToolSchemas({memory: false, ambient: true}).some(s => s.name === 'paios_speaker_name'), false);
   assert.deepEqual(enabledToolSchemas({memory: false, voiceprint: true}).find(s => s.name === 'paios_speaker_name')!.parameters.required, ['speaker']);
   for (const schema of enabledToolSchemas({memory: true})) {
@@ -121,6 +126,18 @@ test('public commit schema accepts exactly full command or dual references', () 
   const fresh = enabledToolSchemas({memory: true}).find(s => s.name === 'paios_l3_commit')!;
   assert.equal(fresh.parameters.oneOf!.length, 2);
   assert.equal((fresh.parameters.properties.assertion as {required: string[]}).required.includes('authorize'), false);
+});
+
+test('public forget contract can select one exact evidence source',()=>{
+  const schema=enabledToolSchemas({memory:true}).find(s=>s.name==='paios_l3_forget')!;
+  const validate=new Ajv({strict:true,validateFormats:false}).compile(schema.parameters);
+  const request={command_id:'forget',assertion_id:'assertion',expected_version:1,
+    scope:'l3_live_payloads_all_versions',retention:'audit_metadata'};
+  assert.equal(validate(request),true);
+  assert.equal(validate({...request,evidence_ref:input().evidence_refs[0]}),true);
+  const {time_range,...imported}=input().evidence_refs[0]!;
+  assert.equal(validate({...request,evidence_ref:imported}),true);
+  assert.equal(validate({...request,evidence_ref:{raw_ref:input().evidence_refs[0]!.raw_ref}}),false);
 });
 
 

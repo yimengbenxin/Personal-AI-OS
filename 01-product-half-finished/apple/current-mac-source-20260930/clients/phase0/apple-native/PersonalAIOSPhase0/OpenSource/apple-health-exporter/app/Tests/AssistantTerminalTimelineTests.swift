@@ -547,7 +547,7 @@ final class AssistantTerminalTimelineTests: XCTestCase {
         var scroll = YimiChatScrollState()
         _ = scroll.update(.init(top: -500, bottom: 600, viewport: 600))
         XCTAssertNil(state.requestID, "Layout alone cannot load history")
-        XCTAssertFalse(scroll.drag(towardHistory: true, began: true))
+        scroll.beginInteraction()
         XCTAssertTrue(scroll.update(.init(top: 0, bottom: 1100, viewport: 600)))
         let bytes = try XCTUnwrap(state.loadOlder(before: 672))
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])

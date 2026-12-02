@@ -1,6 +1,6 @@
 import {canonical,check,digest} from '../contracts.ts';
-import type {StoragePort} from '../storage.ts';
-import type {PresentationResult} from '../../../../../../capability/contracts/presentation.ts';
+import type {StoragePort} from '../memory/storage-entry.ts';
+import type {PresentationResult} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {validatePresentationOutline} from '../presentation-validate.ts';
 import type {MeetingWorkspace,SnapshotRecord,PageRecord} from './ports.ts';
 import {publishMeeting,meetingRows} from './plan.ts';
@@ -10,7 +10,7 @@ export async function meetingPages(storage:StoragePort,workspace:MeetingWorkspac
   const content=result.structuredContent.content.find(c=>c.key==='deck_outline');if(!content)return [];
   const outline=JSON.parse(content.text);validatePresentationOutline(outline);
   check(canonical(outline.target)===canonical(workspace.target)&&outline.deck_revision===record.snapshot.deck_revision&&
-    outline.captured_at===record.snapshot.captured_at,'MEETING_OUTLINE_BINDING_INVALID');
+    outline.observed_at===record.snapshot.observed_at,'MEETING_OUTLINE_BINDING_INVALID');
   const {slides,version:_,...source}=outline;
   return Promise.all(slides.map(async slide=>{
     const page={...source,...slide},ref=`page:${digest([workspace.scope_session_id,record.ref,page])}`;

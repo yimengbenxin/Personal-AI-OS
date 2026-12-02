@@ -3,7 +3,7 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {tmpdir} from 'node:os';
 import {check,sha256} from '../src/contracts.ts';
-import {PosixStorage} from '../src/storage.ts';
+import {PosixStorage} from '../src/memory/storage-entry.ts';
 
 export interface RestoreOptions {apply?:boolean;gatewayStopped?:boolean}
 /** Restore original loose keys before starting a reader that predates session folding. Never removes the final ledger. */

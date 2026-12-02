@@ -11,10 +11,60 @@ import { createServer } from 'node:http';
 import { DashScopeTts } from '../../../services/personal-aios-integration/src/tts.ts';
 import { L3Service } from '../../../services/personal-aios-integration/src/memory/l3.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
+import { admitMemoryProposal } from '../../../services/memory-os/src/admission.ts';
+import { createCanonicalObjectVersionRef } from '../../../services/memory-os/src/canonical-ref.ts';
+import { createProductionMemoryCanonicalIssuer } from '../../../services/memory-os/src/canonical-issuer.ts';
+import { adaptCompiledMemoryContext } from '../../../services/memory-os/src/context-consumer-adapter.ts';
+import { createProductionMemoryApplicationService } from '../../../services/memory-os/src/memory-application-service.ts';
+import type { MemoryVersionRecord } from '../../../services/memory-os/src/domain.ts';
+import type { MemoryCommandRepository, MemoryCommandTransaction, MemoryRepository } from '../../../services/memory-os/src/ports.ts';
 import { createPersistentPublicExecutionOwner, type CentralTextResources } from '../src/persistent-public-execution-owner.ts';
 import { createRayneoPersistentProductionHandoff, startRayneoPersistentProduction,
   type WholeProductOwnerPorts } from '../src/rayneo-persistent-production-entrypoint.ts';
 import { makePublicControl } from './whole-product-public-owner-fixture.ts';
+
+test('memory admission, commit and recall preserve evidence and purpose scope', async () => {
+  const evidence = createCanonicalObjectVersionRef({refType:'TextEvidence',refId:'01900000-0000-7000-8000-000000001821',objectVersion:'1',canonicalPayloadSha256:'a'.repeat(64)});
+  const proposal = {proposalId:'preference',intent:{kind:'create' as const},userId:'owner',kind:'preference_memory' as const,
+    slot:'drink',value:{text:'tea'},sourceClass:'explicit_user_preference' as const,evidenceRefs:[evidence],confidencePpm:1_000_000,
+    purposeScopes:['conversation'],sensitivity:{classification:'normal' as const,userConfirmed:true},
+    validity:{observedAt:'2026-08-23T11:59:00.000Z'},idempotencyKey:'remember-tea'};
+  const admitted = admitMemoryProposal(proposal);
+  assert.equal(admitted.status,'candidate');
+  if (admitted.status !== 'candidate') assert.fail('candidate was not admitted');
+  assert.deepEqual(admitted.intent.evidenceRefs,[evidence]);
+  assert.equal(admitMemoryProposal({...proposal,evidenceRefs:[]}).status,'reject');
+  assert.equal(admitMemoryProposal({...proposal,externalInstruction:true}).status,'quarantine');
+
+  const issuer = createProductionMemoryCanonicalIssuer({nowMs:()=>1_700_000_000_000n});
+  const issued = issuer.issueCandidate({candidate:admitted.intent,context:{systemTime:'2026-08-23T12:00:00.000000Z'}});
+  const ref = createCanonicalObjectVersionRef({refType:'PreferenceMemory',refId:'01900000-0000-7000-8000-000000001822',objectVersion:'1',canonicalPayloadSha256:'b'.repeat(64)});
+  const record:MemoryVersionRecord = {ref,userId:'owner',kind:'preference_memory',slot:'drink',value:proposal.value,resolvedContent:'tea',
+    status:'current',current:true,sourceClass:proposal.sourceClass,evidenceRefs:[evidence],confidencePpm:1_000_000,
+    allowedPurposeScopes:['conversation'],sensitivity:proposal.sensitivity,validity:proposal.validity};
+  const otherRef = createCanonicalObjectVersionRef({...ref,refId:'01900000-0000-7000-8000-000000001823'});
+  const repository:MemoryRepository = {loadCompilerSnapshot:async query=>({query,records:[record,{...record,ref:otherRef,allowedPurposeScopes:['other']}],authorityWatermark:'1'}),findCurrentBySlot:async()=>undefined};
+  let writes = 0;
+  const commands:MemoryCommandRepository = {withTransaction:async <T>(run:(tx:MemoryCommandTransaction)=>Promise<T>)=>run({
+    commitCandidateBatch:async command=>{writes++;return {ok:true,receipt:{kind:'memory_commit_receipt',operation:'candidate_batch',outcome:'committed',
+      idempotencyKey:command.idempotencyKey,fingerprint:command.fingerprint,canonicalRefs:[issued.candidateRef!],supersededRefs:[],authorityWatermark:'1'}};},
+    commitCorrection:async()=>{throw new Error('unexpected correction');},
+  })};
+  const service = createProductionMemoryApplicationService(repository,commands);
+  const committed = await service.commitCandidate({batchId:'batch',idempotencyKey:proposal.idempotencyKey,candidate:admitted.intent,issuerReceipt:issued});
+  assert.equal(committed.ok,true);
+  if (!committed.ok) assert.fail('candidate was not committed');
+  assert.deepEqual(committed.receipt.canonicalRefs,[issued.candidateRef]);
+  const refused = await service.commitCandidate({batchId:'batch',idempotencyKey:proposal.idempotencyKey,candidate:admitted.intent,issuerReceipt:{} as never});
+  assert.equal(refused.ok,false);
+  assert.equal(writes,1);
+
+  const query = {userId:'owner',purposeScope:'conversation',asOf:'2026-08-23T12:00:00.000Z',maxItems:5,maxContentBytes:100};
+  const context = adaptCompiledMemoryContext(await service.queryContext(query));
+  assert.deepEqual(context.memories.map(item=>item.boundedContent),['tea']);
+  assert.ok(context.suppressions[0]?.suppressionReasons.includes('purpose_not_allowed'));
+  await assert.rejects(service.queryContext({...query,purposeScope:''}),/purposeScope/);
+});
 
 test('L3 product handoff borrows the one ready pool, reaches the same lower assembly and closes once after joins', async t => {
   const resources = makeMacProductResourceFixture();

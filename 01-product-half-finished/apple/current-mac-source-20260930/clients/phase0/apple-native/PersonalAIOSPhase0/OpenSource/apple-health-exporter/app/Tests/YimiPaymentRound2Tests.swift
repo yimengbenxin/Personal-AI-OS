@@ -154,7 +154,7 @@ extension YimiPaymentFlowTests {
         }
     }
 
-    func testI3TypedNotDispatchedAndAuthoritativeFailedReceiptRestorePayButLostReplyDoesNot() async throws {
+    func testI3NotDispatchedFailedReceiptAndLostReplyAllRestorePayAndOnlyTheSnapshotRetiresASubmittedDecision() async throws {
         let (model, transport, _) = try await fixture()
         let card = try XCTUnwrap(model.cards.first)
         transport.notDispatchedPay = true
@@ -162,6 +162,8 @@ extension YimiPaymentFlowTests {
         transport.notDispatchedPay = false; transport.failedPayReceipt = true
         await model.decide(card, decision: "pay"); XCTAssertFalse(model.submitted.contains(card.id))
         transport.failedPayReceipt = false; transport.losePayReply = true
+        await model.decide(card, decision: "pay"); XCTAssertFalse(model.submitted.contains(card.id))
+        transport.losePayReply = false
         await model.decide(card, decision: "pay"); XCTAssertTrue(model.submitted.contains(card.id))
         let count = transport.requests.count
         try project("payment_cards", into: model)
@@ -216,8 +218,8 @@ extension YimiPaymentFlowTests {
         XCTAssertTrue(revoked.isSuperset(of: ["payment-stale", "payment-approval-stale", "payment-" + cardID, "payment-approval-" + approvalID]))
     }
 
-    func testI8ExpiredCardsAndApprovalsWithdrawWithoutAnotherSnapshot() async throws {
-        let removed = expectation(description: "expiry withdrawal"); removed.expectedFulfillmentCount = 2
+    func testI8NotificationsFollowTheAuthoritySnapshot() async throws {
+        let removed = expectation(description: "authority withdrawal"); removed.expectedFulfillmentCount = 2
         let scheduler = RecordingAssistantNotificationScheduling(onRevoke: { _ in removed.fulfill() })
         let (model, _, _) = try await fixture(notifications: scheduler)
         _ = await scheduler.deliver(.payment(try XCTUnwrap(model.cards.first)))
@@ -228,6 +230,10 @@ extension YimiPaymentFlowTests {
         try project("payment_approvals", into: model) { output in
             var approvals = output["approvals"] as! [[String: Any]]; approvals[0]["expires_in_ms"] = 30; output["approvals"] = approvals
         }
+        try await Task.sleep(for: .milliseconds(80))
+        let pending = await scheduler.paymentNotificationIDs(); XCTAssertEqual(pending.count, 2)
+        try project("payment_cards", into: model) { $0["cards"] = [] }
+        try project("payment_approvals", into: model) { $0["approvals"] = [] }
         await fulfillment(of: [removed], timeout: 1)
         let ids = await scheduler.paymentNotificationIDs(); XCTAssertTrue(ids.isEmpty)
     }

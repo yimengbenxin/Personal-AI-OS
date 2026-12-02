@@ -80,6 +80,13 @@ def create_server(api, load_spec, data_root, call_log=None):
         with open(path, "a") as out:
             out.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
+    def api_failure(error):
+        if isinstance(error, LoginError) or str(error).startswith(("code: -10020,", "code: -10030,")):
+            api.auth_data.clear()
+            (data_root / "session.json").unlink(missing_ok=True)
+            return {"status": "login_required", "instruction": "请主人重新用米家 App 扫码。"}
+        return {"status": "failed", "error": "mijia_request_failed"}
+
     def tool(fn):
         @wraps(fn)
         async def call(**args):
@@ -90,13 +97,10 @@ def create_server(api, load_spec, data_root, call_log=None):
                 except asyncio.CancelledError:
                     result = {"status": "cancelled"}
                     raise
-                except (LoginError, APIError, requests.RequestException) as error:
-                    if isinstance(error, LoginError) or str(error).startswith(("code: -10020,", "code: -10030,")):
-                        api.auth_data.clear()
-                        (data_root / "session.json").unlink(missing_ok=True)
-                        result = {"status": "login_required", "instruction": "请主人重新用米家 App 扫码。"}
-                    else:
-                        result = {"status": "outcome_unknown" if isinstance(error, requests.RequestException) else "failed", "error": "mijia_request_failed"}
+                except (LoginError, APIError) as error:
+                    result = api_failure(error)
+                except requests.RequestException:
+                    result = {"status": "outcome_unknown", "error": "mijia_request_failed"}
                 except PermissionError as error:
                     result = {"status": "rejected", "error": str(error)}
                 finally:
@@ -151,14 +155,20 @@ def create_server(api, load_spec, data_root, call_log=None):
         return d
 
     def plan(device, service, home="", room="", property="", value=None, action="", arguments=None):
+        if not isinstance(property, str) or not isinstance(action, str) or \
+           value is not None and not isinstance(value, (bool, int, float, str)) or \
+           arguments is not None and not isinstance(arguments, list):
+            raise PermissionError("invalid_scene_step")
         d = device_named(device, home, room)
         s = one([s for s in d["spec"]["services"] if s["name"] == service])
-        if any("lock" in kind.split("-") or kind in {"dlock", "ulock"} or
+        if any("lock" in kind.split("-") or "unlock" in kind or kind in {"dlock", "ulock"} or
                kind.removesuffix("-opener").removesuffix("-controller") in {"door", "gate", "garage-door"}
-               for kind in (urn_name(d["spec"]), urn_name(s))):
+               for kind in map(str.lower, (urn_name(d["spec"]), urn_name(s), property, action))):
             record(data_root / "actions.jsonl", {"device": d["name"], "action": service + "." + (property or action),
                    "result": "rejected", "ms": 0})
             raise PermissionError("entrance_control_denied")
+        if d["online"] is not True:
+            raise PermissionError("device_offline" if d["online"] is False else "device_status_unknown")
         if bool(property) == bool(action):
             raise PermissionError("choose_property_or_action")
         member = one([p for p in s.get("properties" if property else "actions", [])
@@ -263,21 +273,37 @@ def create_server(api, load_spec, data_root, call_log=None):
                 "properties": [{"service": s["name"], "property": urn_name(p),
                 "unit": p.get("unit", "none"), **values[(str(d["did"]), s["iid"], p["iid"])]} for s, p in props]}
 
+    async def refresh_online():
+        ready()
+        online = {str(d["did"]): d.get("isOnline") for d in await asyncio.to_thread(api.get_devices_list)}
+        for device in devices:
+            device["online"] = online.get(str(device["did"]))
+
     @tool
     async def control_device(device: str, service: str, home: str = "", room: str = "", property: str = "",
                              value: bool | int | float | str | None = None, action: str = "", arguments: list | None = None,
                              owner_requested: OwnerRequested = False, idempotency_key: str = "") -> dict:
         """按发现的名称设置 property/value 或执行 action/arguments，二选一。门锁及入口开门设备/服务只读。"""
+        await refresh_online()
         return await execute(plan(device, service, home, room, property, value, action, arguments))
 
     @tool
     async def run_scene(name: str, steps: list[dict], owner_requested: OwnerRequested = False, idempotency_key: str = "") -> dict:
-        """执行明确设备步骤组成的场景。steps 是 control_device 参数对象；先整体拒绝门锁和入口开门，再逐步执行。不要传不透明云场景 ID。"""
-        # owner_requested belongs to the whole scene (the gateway decided it once); a step copying it carries no meaning.
+        """执行经平台逐步判定的设备场景；先预检全部设备，再开始写入。"""
+        if any(not {"device", "service"} <= step.keys() or step.keys() -
+               {"device", "service", "home", "room", "property", "value", "action", "arguments", "owner_requested"}
+               for step in steps):
+            raise PermissionError("invalid_scene_step")
+        await refresh_online()
         planned = [plan(**{k: v for k, v in step.items() if k != "owner_requested"}) for step in steps]
         results = []
         for item in planned:
-            result = await execute(item)
+            try:
+                result = await execute(item)
+            except (LoginError, APIError) as error:
+                if not results:
+                    raise
+                result = {**api_failure(error), "status": "outcome_unknown", "device_id": str(item[3]["did"])}
             results.append(result)
             if result["status"] not in {"succeeded", "accepted"}:
                 break

@@ -24,6 +24,7 @@ ACCESS = Path('/run/workshop-access')
 # Imported homes retain runtime choices. Model transport belongs to the settings authority.
 RUNTIME_KEYS = ('_config_version', 'command_allowlist', 'known_plugin_toolsets',
                 'known_builtin_toolsets', 'tool_gateway_declined_tools', 'timezone')
+SCOPED_PROFILES = ('yimi-guest', 'yimi-uncertain', 'yimi-care', 'yimi-build')
 
 
 def owner_defaults(defaults, existing):
@@ -82,7 +83,10 @@ def transport(config, path, *, preserve_owner=False):
         return combined
 
     for section in ('delegation', 'cron'):
-        result[section] = route(config.get(section, {}), result.get(section, {}))
+        previous = config.get(section, {})
+        if section == 'delegation':
+            previous = {key: value for key, value in previous.items() if key != 'backend'}
+        result[section] = route(previous, result.get(section, {}))
     previous, selected = config.get('auxiliary', {}), result.get('auxiliary', {})
     result['auxiliary'] = owner_defaults(selected, previous)
     for role in previous.keys() | selected.keys():
@@ -184,6 +188,7 @@ def require_mac_model_continuity(existing, selected, prove_credential=None):
     # Auxiliary requests may carry the provider-level body fields named there,
     # exactly as the provider entry the request goes to declares them. Nothing else is ever accepted.
     approval = json.loads((root / 'deploy/mac-product/model-settings-mac-approval.json').read_text())['difference']
+    projected_providers = module.read_projection(selected['secrets']['personal_aios']['projection'])['config'].get('providers', {})
 
     def approved(path, actual, proposed):
         role, _, rest = path.partition('/')
@@ -191,7 +196,7 @@ def require_mac_model_continuity(existing, selected, prove_credential=None):
         if not (role.startswith(approval['roles'] + '.') and rest == 'parameters/' + field and field in approval['fields']
                 and actual is missing and isinstance(after.get(role), dict)):
             return False
-        bodies = [entry.get('extra_body') or {} for entry in (selected.get('providers') or {}).values()
+        bodies = [entry.get('extra_body') or {} for entry in projected_providers.values()
                   if isinstance(entry, dict) and str(entry.get('api', '')).rstrip('/') == after[role].get('base_url')]
         return len(bodies) == 1 and field in bodies[0] and bodies[0][field] == proposed
     def compare(actual, proposed, path):
@@ -320,8 +325,7 @@ def mac_android_phone(home, integration, provider):
     executor = integration.parents[1] / 'connectors/phone_executor'
     return {'command': '/opt/paios-phone/bin/python',
         'args': [str(executor / 'server.py')], 'cwd': str(executor), 'env': {
-            'PAIOS_PHONE_PROVIDER': provider,
-            'PAIOS_INTEGRATION_PORT': os.environ['PAIOS_INTEGRATION_PORT'],
+            'PAIOS_PHONE_PROVIDER': provider, 'PAIOS_INTEGRATION_PORT': os.environ['PAIOS_INTEGRATION_PORT'],
             'PAIOS_MOBILERUN_CONFIG': str(executor / 'mobilerun-config.example.yaml'),
             'PAIOS_ERRAND_SPOOL': '/var/lib/paios/state/errands'}, 'timeout': 660}
 
@@ -353,7 +357,7 @@ def phone_runtime(home, integration, provider, *, time_zone, packaged=True):
 
 def scope_profiles(home, config, build, integration):
     """Provision native data/authentication boundaries without cloning the owner's home."""
-    profiles = ('yimi-guest', 'yimi-uncertain', 'yimi-care', 'yimi-build')
+    profiles = SCOPED_PROFILES
     # Imported persistent paths must not redirect a named profile into owner data.
     # Check every profile before the first write, including later build destinations.
     owner = home.stat()
@@ -400,7 +404,7 @@ def scope_profiles(home, config, build, integration):
         native_tools = scoped.setdefault('platform_toolsets', {}).setdefault('api_server', [])
         if 'personal_aios' not in native_tools:
             native_tools.append('personal_aios')
-        scoped.update(memory={'provider': 'personal_aios', 'memory_enabled': False, 'user_profile_enabled': False},
+        scoped.update(memory={'provider': config['memory']['provider'], 'memory_enabled': False, 'user_profile_enabled': False},
                       sync={'enabled': False}, platforms={'api_server': {'enabled': True}})
         scoped.setdefault('auxiliary', {}).setdefault('background_review', {})['enabled'] = False
         derived = {kind: hmac.new(key.encode(), f'paios.hermes.profile.v1:{profile}'.encode(),
@@ -408,7 +412,9 @@ def scope_profiles(home, config, build, integration):
         key_file = target / 'gateway-internal.key'
         settings = {key: copy.deepcopy(config['personal_aios'][key]) for key in
                     ('internal_base_url', 'capability_registry')}
-        settings.update(profile=profile, internal_key_file=str(key_file), capability_tools=[])
+        tools = ([name for name in config['personal_aios']['capability_tools'] if name.startswith('mcp__platform_ts__')]
+                 if profile == 'yimi-build' and 'platform_ts' in scoped.get('mcp_servers', {}) else [])
+        settings.update(profile=profile, internal_key_file=str(key_file), capability_tools=tools)
         scoped['personal_aios'] = {**scoped.get('personal_aios', {}), **settings}
         scoped['plugins'] = {'enabled': ['personal_aios', 'yimi-gateway'], 'entries': {
             'personal_aios': {'allow_tool_override': True}, 'yimi-gateway': {'settings': settings}}}
@@ -417,7 +423,7 @@ def scope_profiles(home, config, build, integration):
         bind_image_path(plugins / 'personal_aios', integration)
         bind_image_path(plugins / 'yimi_gateway', integration.parent / 'yimi_gateway')
         for path, text in ((target / 'config.yaml', yaml.safe_dump(scoped, allow_unicode=True, sort_keys=False)),
-                           (target / '.env', 'API_SERVER_KEY=' + derived['api'] + '\n'),
+                           (target / '.env', 'API_SERVER_KEY=' + derived['api'] + '\n' + 'PAIOS_HERMES_INTERNAL_KEY=' + keys['internal'] + '\n'),
                            (key_file, derived['internal'] + '\n')):
             path.touch(mode=0o600, exist_ok=True)
             path.write_text(text)
@@ -494,12 +500,21 @@ def initialize(home, integration, product_config):
     packages = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packages)
     provider = os.environ.get('PAIOS_PHONE_PROVIDER', 'off' if single_host else 'agentbay')
+    if provider == 'mac-android' and os.environ.get('PAIOS_STAGE') != 'staging':
+        selection = product.setdefault('capability_packages', {})
+        for key in ('enabled', 'gateway'):
+            names = selection.setdefault(key, [])
+            if 'phone' not in names:
+                names.append('phone')
     phone = None if os.environ.get('PAIOS_STAGE') == 'staging' else phone_runtime(home, integration, provider,
         time_zone=product['time_zone'], packaged='phone' in product.get('capability_packages', {}).get('gateway', []))
     package_servers, package_skills, package_tools = packages.load_packages(integration.parents[2], product, home,
         staging=os.environ.get('PAIOS_STAGE') == 'staging', single_host=single_host, environ=os.environ,
-        runtime_bindings={'phone': phone} if phone else {})
+        runtime_bindings={'phone': phone} if phone else {}, secrets_dir=SECRETS / 'capability')
     config['personal_aios']['capability_tools'] = package_tools
+    from capability.packages.selection import credentialed
+    config['personal_aios']['managed_packages'] = list(credentialed(integration.parents[2])) + (
+        ['phone'] if provider == 'mac-android' and phone else [])
     config['plugins'].setdefault('entries', {}).setdefault('yimi-gateway', {})['settings'] = {
         key: config['personal_aios'][key] for key in ('profile', 'internal_base_url', 'internal_key_file', 'capability_tools')}
     selection = product.get('capability_packages', {})
@@ -567,27 +582,13 @@ def initialize(home, integration, product_config):
     if single_host and os.environ.get('PAIOS_ENABLE_OWNER_MAC', '0') != '1':
         desktop_enabled = False
     if desktop_enabled:
-        config['mcp_servers'].setdefault('desktop', {
-            'url': f"http://127.0.0.1:{os.environ['PAIOS_INTEGRATION_PORT']}/internal/desktop/mcp",
-            'headers': {'Authorization': 'Bearer ${PAIOS_HERMES_INTERNAL_KEY}'},
-            'timeout': 330, 'connect_timeout': 10, 'trust': 'full'})
-    if desktop_enabled:
-        legacy_owner_mac = {
-            'command': '/opt/hermes/.venv/bin/python', 'args': [str(integration / 'owner_mac.py')],
-            'env': {'PAIOS_INTEGRATION_PORT': os.environ['PAIOS_INTEGRATION_PORT'],
-                    'PAIOS_OWNER_MAC_FILES': str(home / 'cache/owner-mac')},
-            'timeout': 330, 'trust': 'full'}
         if 'owner_mac' in config['mcp_servers']:
-            config['mcp_servers']['owner_mac']['command'] = legacy_owner_mac['command']
-            config['mcp_servers']['owner_mac']['env'].update(legacy_owner_mac['env'])
+            config['mcp_servers']['owner_mac']['command'] = '/opt/hermes/.venv/bin/python'
+            config['mcp_servers']['owner_mac'].setdefault('env', {}).update({
+                'PAIOS_INTEGRATION_PORT': os.environ['PAIOS_INTEGRATION_PORT'],
+                'PAIOS_OWNER_MAC_FILES': str(home / 'cache/owner-mac')})
             config['mcp_servers']['owner_mac'].update(timeout=330, trust='full')
-        else:
-            config['mcp_servers']['owner_mac'] = legacy_owner_mac
-        config.setdefault('computer_use', {}).update(backend='cua', no_overlay=False)
-        if 'disabled_toolsets' in config['agent']:
-            config['agent']['disabled_toolsets'] = [name for name in config['agent']['disabled_toolsets'] if name != 'computer_use']
-        for platform in ('api_server', 'api_server_background'):
-            config['platform_toolsets'][platform] = [*config['platform_toolsets'][platform], 'owner_mac']
+        if 'desktop' in config['mcp_servers']: config['mcp_servers']['desktop'].update(timeout=330, connect_timeout=10, trust='full')
     else:
         for name in ('desktop', 'owner_mac'):
             config['mcp_servers'].pop(name, None)
@@ -603,8 +604,6 @@ def initialize(home, integration, product_config):
             config['platform_toolsets'][platform] = [name for name in tools if name not in unavailable]
     # Native children inherit the parent's enabled toolsets; the platform owns the conversation wire catalog.
     execution = set(policy.GROWTH_TOOLSETS) | {'effects', 'paios_schedule', 'kanban', 'personal_aios'} | set(config['mcp_servers'])
-    if desktop_enabled:
-        execution.add('computer_use')
     for platform in ('api_server', 'api_server_background', 'cron'):
         config['platform_toolsets'][platform] = sorted(set(config['platform_toolsets'].get(platform, [])) | execution)
     if 'disabled_toolsets' in config['agent']:
@@ -627,17 +626,17 @@ def initialize(home, integration, product_config):
     build['personal_aios'] = {key: config['personal_aios'][key] for key in ('internal_base_url', 'internal_key_file', 'capability_registry')}
     build['personal_aios']['skill_groups'] = ['shared-skills']
     if os.environ.get('PAIOS_BUILDER_URL'):
-        build['personal_aios'].update(builder_url=os.environ['PAIOS_BUILDER_URL'],
-            builder_token_file=os.environ.get('PAIOS_BUILDER_TOKEN_FILE', '/run/secrets/workshop-builder.key'),
-            builder_ca_file=os.environ.get('PAIOS_BUILDER_CA_FILE', '/run/secrets/workshop-builder.crt'))
         # Remote builder requests own their HTTP deadlines; keep waiting for their bounded result.
         build['timeouts'] = {'tools': {'sequential_call': 0, 'concurrent_batch': 0}}
         # Remote development leaves this profile as discovery and release control.
         growth = [tool for tool in growth if tool not in {'terminal', 'file', 'code_execution'}]
-    build.update(memory={'provider': 'personal_aios', 'memory_enabled': False, 'user_profile_enabled': False},
-        skills={'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
+    build.update(skills={'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
         tools={'tool_search': {'enabled': 'off'}}, platform_toolsets={'api_server': growth},
         sync={'enabled': False})
+    if 'platform_ts' in config['mcp_servers']:
+        build['mcp_servers'] = {'platform_ts': copy.deepcopy(config['mcp_servers']['platform_ts'])}
+        build['mcp_servers']['platform_ts']['env']['HERMES_HOME'] = str(build_home)
+        build['platform_toolsets']['api_server'] = [*growth, 'platform_ts']
     scope_profiles(home, config, build, integration)
     # Always use the persona shipped with the plugin, including imported regular
     # SOUL files. Preserve owner files before rebinding, without overwriting backups.

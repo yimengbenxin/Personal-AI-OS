@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
+import Ajv2020Module from 'ajv/dist/2020.js';
+import addFormatsModule from 'ajv-formats';
 
 import {
   createRealtimePublicControlHandoffTerminalCodec,
@@ -28,6 +30,22 @@ const handoffTerminal = handoffFixture.terminal_result as JsonRecord;
 const OCCURRED = assertCanonicalTimestamp('2026-08-23T01:00:00.000Z');
 const DEVICE_ID = '018f0000-0000-7000-8000-000000000002';
 const TERMINAL_DEVICE_ID = '018f0000-0000-7000-8000-000000000012';
+
+test('handoff request contract accepts its fixture and rejects a missing target device', () => {
+  const ajv = new Ajv2020Module.default({ strict: false });
+  addFormatsModule.default(ajv);
+  ajv.addFormat('paios-utc', true);
+  const common = new URL('../../../contracts/json-schema/common/', import.meta.url);
+  for (const name of readdirSync(common).filter(name => name.endsWith('.json'))) {
+    ajv.addSchema(JSON.parse(readFileSync(new URL(name, common), 'utf8')));
+  }
+  const schema = JSON.parse(readFileSync(new URL('../../../contracts/json-schema/realtime/realtime-handoff-request.v1.schema.json', import.meta.url), 'utf8'));
+  const validate = ajv.compile(schema);
+  assert.equal(validate(handoffWire), true);
+  const missingTarget = { ...handoffWire };
+  delete missingTarget.to_device_id;
+  assert.equal(validate(missingTarget), false);
+});
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;

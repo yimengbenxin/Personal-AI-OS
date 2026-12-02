@@ -1,3 +1,4 @@
+import {waitForCondition} from '../../../services/personal-aios-integration/tests/native-run-stream-fixture.ts';
 import './gateway-test-port.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -216,7 +217,7 @@ async function fixture(t:test.TestContext,memoryProfile?:string) {
     readCurrentAuthority:()=>({userId:'owner',deviceId:'phone',principal,policyDecisionRef:policy,allowedMediaCapabilities:['data'],
       governance:{consent_record_refs:[{ref_type:'ConsentRecord',ref_id:'consent'}]}})};
   const listeners=new Map<string,(...args:any[])=>void>(),packets:any[]=[];
-  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',trackPublications:new Map()}]]),on:(event:string,fn:(...args:any[])=>void)=>listeners.set(event,fn),off:(event:string)=>listeners.delete(event),
+  const room={isConnected:true,remoteParticipants:new Map([['terminal',{identity:'terminal',info:{state:2},trackPublications:new Map()}]]),on:(event:string,fn:(...args:any[])=>void)=>listeners.set(event,fn),off:(event:string)=>listeners.delete(event),
     localParticipant:{sendText:async(_text:string)=>{},publishData:async(bytes:Uint8Array)=>packets.push(JSON.parse(Buffer.from(bytes).toString()))}};
   const publicFixture=makePublicControl();
   const ports={start:startRayneoPersistentProduction,createHandoff:async(selection:WholeProductExecutionSelection)=>{
@@ -242,15 +243,11 @@ async function fixture(t:test.TestContext,memoryProfile?:string) {
     issuedSource=await owned.authority.authenticate(owned.authority.credentialForBootstrap(input));
     const bytes=Buffer.from(JSON.stringify({operation:'submit',event_id:'controlled-provision-event',captured_at:new Date(now).toISOString(),text:'  原始文字\r\n'}));
     const emit=()=>listeners.get(RoomEvent.DataReceived)!(bytes,{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);
-    emit();for(let n=0;n<2000&&requests.length===0;n++)await new Promise(resolve=>setTimeout(resolve,5));
+    emit();await waitForCondition(()=>requests.length!==0);
     assert.equal(requests.length,1);emit();await new Promise(resolve=>setTimeout(resolve,30));assert.equal(requests.length,1);
     // Native acceptance and a persisted binding can precede the runtime's live tool owner.
     let bound=false;
-    for(let n=0;n<2000;n++){
-      const located=await owned.assembly.runtime.tool('paios_l5_locate',{context:{run_id:'native-controlled',session_id:'continuity',tool_call_id:'fixture-binding-check'},args:{}});
-      if(!(located && typeof located==='object' && 'error_code' in located && located.error_code==='RUN_BINDING_PENDING')){bound=true;break;}
-      await new Promise(resolve=>setTimeout(resolve,5));
-    }
+    await waitForCondition(async()=>{const located=await owned!.assembly.runtime.tool('paios_l5_locate',{context:{run_id:'native-controlled',session_id:'continuity',tool_call_id:'fixture-binding-check'},args:{}});return bound=!(located && typeof located==='object' && 'error_code' in located && located.error_code==='RUN_BINDING_PENDING');});
     assert.equal(bound,true,'native acceptance must reach the live tool owner');
     return JSON.parse(requests[0].body.input);
   }

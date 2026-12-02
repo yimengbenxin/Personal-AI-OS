@@ -1,3 +1,4 @@
+import './gateway-test-port.ts';
 import {sourceClient} from '../../../services/personal-aios-integration/tests/native-source-fixture.ts';
 import assert from 'node:assert/strict';
 import {canonical} from '../../../services/personal-aios-integration/src/contracts.ts';
@@ -19,7 +20,7 @@ import * as candidate from '../src/rayneo-persistent-production-entrypoint.ts';
 import {PERSISTENT_PUBLIC_SECRET_REFERENCES} from '../src/realtime-public-control-persistent-public-ports.ts';
 import {pairDevice} from '../src/paired-device-registration.ts';
 const entry:typeof candidate=candidate;
-import {makeMacProductResourceFixture as fixture,now} from './mac-product-resource-fixture.ts';
+import {makeMacProductResourceFixture as fixture,now,user} from './mac-product-resource-fixture.ts';
 const at=(n:number)=>new Date(n).toISOString();
 
 test('real selected product handoff consumes same qualified POSIX config without legacy reads; allocation failure closes pool',async()=>{
@@ -68,14 +69,14 @@ test('real POSIX resources and unique isolated PG product construction/start/clo
   const r=candidate.createConfiguredProductResources({...f.config,postgres:{...f.config.postgres,database:name}});
   const identity=createProductionRealtimeIdentityPort({clock:{now:()=>assertCanonicalTimestamp(at(now))}});
   const recipient=generateKeyPairSync('x25519').publicKey.export({format:'jwk'}).x!;
-  const pairing=await pairDevice({pool,identity,origin:'https://api.example:9443',registration:Buffer.from(JSON.stringify({public_raw32_base64url:recipient,
+  const pairing=await pairDevice({pool,identity,ownerUserId:user,origin:'https://api.example:9443',registration:Buffer.from(JSON.stringify({public_raw32_base64url:recipient,
     public_sha256:createHash('sha256').update(Buffer.from(recipient,'base64url')).digest('hex')}))});
-  assert.equal(pairing.origin,'https://api.example:9443');assert.equal(pairing.token.length,43);assert.equal((await pool.query("SELECT count(*)::int AS n FROM realtime_sessions")).rows[0].n,0);
+  assert.equal(pairing.origin,'https://api.example:9443');assert.equal(pairing.user_id,user);assert.equal(pairing.token.length,43);assert.equal((await pool.query("SELECT count(*)::int AS n FROM realtime_sessions")).rows[0].n,0);
   handoff=await candidate.createRayneoPersistentProductionHandoff({executionOwner:'hermes_text',product_resources:{...f.config,postgres:{...f.config.postgres,database:name}},inputReadiness:{owner:'controlled-native-not-model',isReady:()=>true},central:{
    storage:new PosixStorage(join(f.root,'storage')),native:sourceClient({create:async()=>{throw new Error('MODEL_NOT_ALLOWED');},status:async()=>{throw new Error('MODEL_NOT_ALLOWED');},cancel:async()=>{throw new Error('MODEL_NOT_ALLOWED');}}),
    admission:{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'mac-product-controlled'},skill:'controlled-fixed-skill',max_event_bytes:8192,max_read_bytes:8192,http:{internal_token:'isolated-synthetic-internal-key-20261004',max_request_bytes:8192,request_timeout_ms:10000}}});
   handle=await candidate.startRayneoPersistentProduction(handoff.launcherInput,{executionOwner:'hermes_text',publicControl:handoff.publicControl,centralListenPort:18761});
-  assert.equal(handle.port,8787);await handle.close();await handle.close();handle=undefined;handoff=undefined;
+  assert.equal(handle.port,Number(process.env.PAIOS_GATEWAY_TEST_PORT));await handle.close();await handle.close();handle=undefined;handoff=undefined;
   writeFileSync(join(f.root,'native.key'),'synthetic-controlled-native-api-key-20261004',{mode:0o600});
   writeFileSync(join(f.root,'skill'),'source-owned controlled fixture: no model requests',{mode:0o600});
   const configuration:candidate.HermesProductConfiguration={executionOwner:'hermes_text',product_resources:{...f.config,postgres:{...f.config.postgres,database:name}},storage_root:join(f.root,'configured-storage'),lock_file:join(f.root,'lock'),port:18762,hermes_base_url:`http://127.0.0.1:${nativeAddress.port}`,hermes_key_file:join(f.root,'native.key'),internal_key_file:join(f.root,'native.key'),skill_file:join(f.root,'skill'),native_request_timeout_ms:1000,http_request_timeout_ms:1000,max_request_bytes:16384,max_event_bytes:8192,max_read_bytes:8192,admission:{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'mac-product-config'}};

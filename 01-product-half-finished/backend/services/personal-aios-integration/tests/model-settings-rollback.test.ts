@@ -111,6 +111,37 @@ test('N15 can read and project the shared owner database after N16 saves extra_b
   assert.deepEqual((recovered.config as any).model.request_overrides.extra_body,extraBody);
 });
 
+test('max survives reopening while N15 can edit both routes after rollback',n15Prerequisite,async t=>{
+  const root=mkdtempSync(join(tmpdir(),'reasoning-rollback-')),directory=join(root,'owner'),archive=join(root,'n15');
+  mkdirSync(archive);
+  const options={environment_id:'rollback-fixture',master_key:Buffer.alloc(32,19),activate:async()=>{}};
+  let authority=ModelSettingsAuthority.open(directory,options);
+  t.after(()=>{authority.close();rmSync(root,{recursive:true,force:true});});
+  const snapshot:ModelSnapshot={providers:[{id:'fixture',display_name:'Fixture',wire_protocol:'chat_completions',
+    base_url:'https://provider.invalid/v1',credential_ref:null}],roles:[{
+    id:'brain',profile:'owner',provider_ref:'fixture',model_id:'deepseek-flash',
+    parameters:{context_limit:4096,max_output_tokens:64,reasoning_effort:'max'},
+    ordered_fallbacks:[{provider_ref:'fixture',model_id:'deepseek-v4.1-flash',parameters:{reasoning_effort:'max',max_output_tokens:64}}],
+    activation_boundary:'brain_idle'}]};
+  authority.bootstrap(snapshot);authority.close();
+  authority=ModelSettingsAuthority.open(directory,options);
+  assert.equal(authority.resolve(options.environment_id,'owner','brain',1).parameters.reasoning_effort,'max');
+  assert.equal(authority.resolve(options.environment_id,'owner','brain',1).ordered_fallbacks[0]!.parameters.reasoning_effort,'max');
+  authority.close();
+  const old=(await loadN15Authority(archive)).ModelSettingsAuthority.open(directory,options);
+  try{
+    const role=old.readRevision(1).snapshot.roles[0];
+    role.parameters.reasoning_effort='low';role.ordered_fallbacks[0].parameters.reasoning_effort='low';
+    delete role.ordered_fallbacks[0].parameters.max_output_tokens;
+    const draft=old.draft(actor,{expected_revision:1,roles:[role]});old.commitDraft(actor,draft.draft_id,'rollback-edit');
+  }finally{old.close();}
+  authority=ModelSettingsAuthority.open(directory,options);
+  const restored=authority.resolve(options.environment_id,'owner','brain',2);
+  assert.equal(restored.parameters.reasoning_effort,'low');
+  assert.equal(restored.ordered_fallbacks[0]!.parameters.reasoning_effort,'low');
+  assert.equal(restored.ordered_fallbacks[0]!.parameters.max_output_tokens,undefined);
+});
+
 test('staging preserves N16 revision namespace so N15 can write the same target revision',n15Prerequisite,async t=>{
   const root=mkdtempSync(join(tmpdir(),'model-settings-staging-rollback-'));
   const ownerDirectory=join(root,'owner'),projections=join(root,'projections'),home=join(root,'home');mkdirSync(projections);
@@ -136,9 +167,9 @@ test('staging preserves N16 revision namespace so N15 can write the same target 
     input:JSON.stringify({brain,build}),encoding:'utf8',timeout:30_000});
   assert.equal(installed.status,0,installed.stderr||installed.stdout);
   const legacy=join(projections,'revisions','1','owner.json');
-  const n16Revision=join(projections,'revisions-v2','1','owner.json');
+  const n16Revision=join(projections,'revisions-v5','1','owner.json');
   const n16Bytes=readFileSync(n16Revision,'utf8');
-  assert.equal(brain.projection_version,2);
+  assert.equal(brain.projection_version,5);
   assert.deepEqual(JSON.parse(n16Bytes),brain);
   assert.equal(existsSync(legacy),false,'staging must leave the N15 immutable namespace available');
 

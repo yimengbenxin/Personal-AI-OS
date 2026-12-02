@@ -10,15 +10,15 @@ import {readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {provisionCentralResources, type CentralProvisionConfiguration} from '../src/main.ts';
 import {createPersonalAIOSAssembly} from '../src/assembly.ts';
-import {RawArchive} from '../src/archive.ts';
-import {StreamArchive} from '../src/stream-archive.ts';
+import {RawArchive} from '../src/memory/archive-entry.ts';
+import {StreamArchive} from '../src/memory/stream-entry.ts';
 import {MediaProcessor} from '../src/media/processing.ts';
 import {MediaService} from '../src/media/service.ts';
 import {createQwenVoiceResources} from '../src/voice/qwen-resources.mjs';
 import {createFormalVoiceAuthority} from '../src/voice/formal-authority.ts';
 import {sha256, type RawEvent, type TimeRange} from '../src/contracts.ts';
 import type {ClockMap} from '../src/media/align.ts';
-import type {TrackChunk} from '../src/stream-archive.ts';
+import type {TrackChunk} from '../src/memory/stream-entry.ts';
 
 interface RunConfig {
   central: CentralProvisionConfiguration; audio_file: string; session_id: string;
@@ -26,7 +26,7 @@ interface RunConfig {
   device: {principal_id: string; device_id: string; device_type: 'phone'|'mac'|'glasses'|'watch'; output_modes: string[]};
 }
 // Live-call measurements use the existing encrypted subscriber probe and never start a main-agent profile.
-if(process.argv.includes('--call')){await import('../../../phase0/gateway/tools/call-front-probe.ts');process.exit(process.exitCode??0);}
+if(process.argv.includes('--call')){await import('../../../phase0/gateway/tools/call-front-entry.ts');process.exit(process.exitCode??0);}
 const runDir = process.argv[2];
 if (!runDir) throw new Error('usage: local-voice-e2e.ts <run-dir> [--fake-asr text]');
 const fakeIndex = process.argv.indexOf('--fake-asr');

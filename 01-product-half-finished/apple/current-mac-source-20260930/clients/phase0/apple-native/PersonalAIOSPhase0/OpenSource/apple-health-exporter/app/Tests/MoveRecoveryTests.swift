@@ -26,12 +26,44 @@ final class MoveRecoveryTests: XCTestCase {
         _ = session.watchMetric(metric(2, seconds: 3), at: start.addingTimeInterval(3))
         return session
     }
+    private let route = NavRoute(nav_id: "nav", revision: 2, mode: "bicycling",
+        destination: .init(name: "end", lat: 1, lng: 2.01), total_m: 1000, total_s: 200,
+        steps: [.init(index: 0, maneuver: "straight", instruction: "continue", distance_m: 1000, duration_s: 200,
+            polyline: [.init(lat: 1, lng: 2), .init(lat: 1, lng: 2.01)])])
+    func testOwnerStartEndsRecoveredRideAwaitingWatchAtItsLastSample() throws {
+        let previous = running()
+        var restored = try MoveSession(checkpoint: previous.checkpoint())
+        XCTAssertFalse(restored.isActive)
+        let events = restored.startRide(by: "owner", at: start.addingTimeInterval(90_000))
+        guard events.count == 2, case .rideState(let ended) = events[0], case .rideState(let started) = events[1] else {
+            return XCTFail("Expected the old ride ended, then the new ride started")
+        }
+        XCTAssertEqual(ended.ride_id, previous.rideID)
+        XCTAssertEqual(ended.state, "ended")
+        XCTAssertEqual(ended.summary?.ended_at, start.addingTimeInterval(3))
+        XCTAssertEqual(started.state, "started")
+        XCTAssertEqual(started.ride_id, restored.rideID)
+        XCTAssertNotEqual(started.ride_id, previous.rideID)
+        XCTAssertTrue(restored.isRiding)
+    }
+    func testRecoveredNavigationKeepsSensorsWithoutRecordingTheDormantRide() throws {
+        var previous = running()
+        _ = previous.follow(route, at: start)
+        var restored = try MoveSession(checkpoint: previous.checkpoint())
+        XCTAssertTrue(restored.isActive)
+        XCTAssertFalse(restored.isRiding)
+        let distance = restored.ride!.distance
+        _ = restored.observe(MoveFix(position: .init(lat: 1, lng: 2.002, accuracy_m: 3), at: start.addingTimeInterval(60), speedKmh: 20))
+        _ = restored.observe(MoveFix(position: .init(lat: 1, lng: 2.0021, accuracy_m: 3), at: start.addingTimeInterval(61), speedKmh: 20))
+        XCTAssertEqual(restored.ride!.distance, distance)
+        guard case .frame(let frame) = try XCTUnwrap(restored.frame(at: start.addingTimeInterval(61), cadence: nil)) else { return XCTFail("Expected a frame") }
+        XCTAssertEqual(frame.nav_id, "nav")
+        XCTAssertNotNil(frame.nav)
+        XCTAssertNil(frame.ride_id)
+        XCTAssertNil(frame.ride)
+    }
     func testPreviousNavigationCheckpointReprojectsAfterUpgrade() throws {
         var previous = running()
-        let route = NavRoute(nav_id: "nav", revision: 2, mode: "bicycling",
-            destination: .init(name: "end", lat: 1, lng: 2.01), total_m: 1000, total_s: 200,
-            steps: [.init(index: 0, maneuver: "straight", instruction: "continue", distance_m: 1000, duration_s: 200,
-                polyline: [.init(lat: 1, lng: 2), .init(lat: 1, lng: 2.01)])])
         _ = previous.follow(route, at: start)
         let fix = MoveFix(position: .init(lat: 1, lng: 2.002, accuracy_m: 3), at: start.addingTimeInterval(4), speedKmh: 20)
         _ = previous.observe(fix)

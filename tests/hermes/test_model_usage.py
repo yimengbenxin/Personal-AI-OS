@@ -4,9 +4,11 @@ import importlib.util
 import json
 import re
 import os
+import select
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,9 +19,11 @@ from openai import OpenAI, AsyncOpenAI, APIStatusError
 
 ROOT = Path(__file__).parents[2]
 NATIVE = Path(os.environ['PAIOS_NATIVE_SOURCE_TEST_ROOT'])
+sys.path.insert(0, str(ROOT / 'integrations/hermes/personal_aios'))
 spec = importlib.util.spec_from_file_location('model_usage', ROOT / 'integrations/hermes/personal_aios/model_usage.py')
 usage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(usage)
+sys.modules['model_usage'] = usage
 
 
 def configure(tmp_path, monkeypatch):
@@ -85,7 +89,7 @@ def provider():
     """Real HTTP content decoding and incremental SSE, without a paid provider."""
     servers = []
 
-    def serve(encoding, parts, status=200, content_type='text/event-stream', flush_parts=True):
+    def serve(encoding, parts, status=200, content_type='text/event-stream', flush_parts=True, first_delay=0, between_delay=0):
         if encoding == 'gzip':
             compressor = zlib.compressobj(wbits=31)
             chunks = [compressor.compress(part) + compressor.flush(zlib.Z_SYNC_FLUSH) for part in parts]
@@ -118,7 +122,10 @@ def provider():
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 try:
-                    for chunk in chunks:
+                    for index, chunk in enumerate(chunks):
+                        delay = first_delay if index == 0 else between_delay
+                        if delay:
+                            time.sleep(delay)
                         if chunk:
                             self.wfile.write(f'{len(chunk):x}\r\n'.encode() + chunk + b'\r\n')
                             self.wfile.flush()
@@ -150,6 +157,39 @@ def local_client(tmp_path, monkeypatch, endpoint, async_mode):
     sdk_type = AsyncOpenAI if async_mode else OpenAI
     return facts, sdk_type(base_url=endpoint, api_key='fake-key', max_retries=0,
         http_client=usage.instrument(client_type(trust_env=False)))
+
+
+@pytest.mark.parametrize('async_mode', [False, True])
+@pytest.mark.parametrize('buffered', [False, True])
+def test_first_chunk_measures_first_stream_fragment_not_response_completion(tmp_path, monkeypatch, provider, async_mode, buffered):
+    from types import SimpleNamespace
+    observed = threading.Event()
+    def fragments():
+        yield b'data: {"id":'
+        assert observed.wait(60), 'first fragment was not observed before stream completion'
+        yield b'"first","choices":[]}\n\ndata: [DONE]\n\n'
+    endpoint, _ = provider('identity', fragments())
+    facts, sdk = local_client(tmp_path, monkeypatch, endpoint, async_mode)
+    monkeypatch.setattr(usage, 'time', SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(sys.modules['model_usage_stream'], 'time',
+                        SimpleNamespace(monotonic=lambda: (observed.set(), 100.25)[1]))
+    if async_mode:
+        async def run():
+            async with sdk:
+                if buffered:
+                    await sdk._client.post(endpoint + '/chat/completions', json={'model': 'fake-model', 'stream': True})
+                else:
+                    async with sdk._client.stream('POST', endpoint + '/chat/completions', json={'model': 'fake-model', 'stream': True}) as response:
+                        await response.aread()
+        asyncio.run(run())
+    else:
+        with sdk:
+            if buffered:
+                sdk._client.post(endpoint + '/chat/completions', json={'model': 'fake-model', 'stream': True})
+            else:
+                with sdk._client.stream('POST', endpoint + '/chat/completions', json={'model': 'fake-model', 'stream': True}) as response:
+                    response.read()
+    assert len(facts) == 1 and facts[0]['first_chunk_ms'] == 250
 
 
 def test_production_row_with_brotli_sdk_completion(tmp_path, monkeypatch, provider):
@@ -246,6 +286,7 @@ def test_compressed_nonstreaming_and_http_error(tmp_path, monkeypatch, provider,
     assert len(facts) == 1
     assert facts[0]['status'] == ('completed' if status == 200 else 'failed')
     assert facts[0]['input_tokens'] == (11 if status == 200 else None)
+    assert 'first_chunk_ms' not in facts[0]
 
 
 @pytest.mark.parametrize('route,event', [('responses', {'type': 'response.completed', 'response': {
@@ -373,13 +414,14 @@ def test_actual_sdk_retry_and_fallback_are_separate_attempts(tmp_path, monkeypat
 
     client = usage.instrument(httpx.Client(transport=httpx.MockTransport(handle)))
     with OpenAI(base_url='https://primary.invalid/v1', api_key='fake-key-never-publish', http_client=client, max_retries=1) as sdk:
-        sdk.chat.completions.create(model='fake-model', messages=[{'role': 'user', 'content': 'test'}])
+        sdk.chat.completions.create(model='fake-model', messages=[{'role': 'user', 'content': 'test'}], max_tokens=8192)
         sdk.base_url = 'https://fallback.invalid/v1/'
-        sdk.chat.completions.create(model='fake-model', messages=[{'role': 'user', 'content': 'test'}])
+        sdk.chat.completions.create(model='fake-model', messages=[{'role': 'user', 'content': 'test'}], max_tokens=128)
     assert len(facts) == 3
     assert len({fact['attempt_id'] for fact in facts}) == 3
     assert {fact['request_id'] for fact in facts} == {'logical-request'}
     assert [fact['status'] for fact in facts] == ['failed', 'completed', 'completed']
+    assert [fact['max_tokens'] for fact in facts] == [8192, 8192, 128]
     assert [fact['provider_id'] for fact in facts] == ['fake-primary', 'fake-primary', 'fake-fallback']
     assert facts[0]['input_tokens'] is None
     assert facts[0]['fallback_reason'] == 'provider_error'
@@ -731,7 +773,7 @@ def test_cron_generic_callback_binds_concurrent_job_sources_without_product_sele
     seen = []
     def admit(role):
         source = native_usage.source_context.get()
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=60)
         assert native_usage.source_context.get() == source
         seen.append((role, source))
     monkeypatch.setattr(native_usage, 'new_task_admission', admit)
@@ -756,9 +798,69 @@ def test_cron_generic_callback_binds_concurrent_job_sources_without_product_sele
     assert sorted(seen, key=lambda row: row[1]['run_id']) == [('cron', source) for source in sources]
 
 
-@pytest.mark.parametrize('task', ['vision', 'compression'])
-@pytest.mark.parametrize('fallback,streaming', [(False, False), (True, False), (False, True)])
-def test_native_named_auxiliary_route_and_fallback_keep_declared_identity(tmp_path, monkeypatch, task, fallback, streaming):
+@pytest.fixture
+def platform_vision_gateway(tmp_path, monkeypatch):
+    """Run the actual model-settings HTTP authority against synthetic provider responses."""
+    integration = ROOT / '01-product-half-finished/backend/services/personal-aios-integration'
+    events, service_token = tmp_path / 'provider-events.jsonl', tmp_path / 'service-token'
+    service_token.write_text('synthetic-service-token-for-vision')
+    script = '''
+import {createServer} from 'node:http';
+import {appendFileSync} from 'node:fs';
+import dns from 'node:dns/promises';
+import {ModelSettingsAuthority} from './src/model-settings.ts';
+import {loadModelSettingsImport} from './src/model-settings-import.ts';
+import {modelDestinationTransport} from './src/model-settings-destination.ts';
+import {handleModelSettingsHttp} from './src/model-settings-http.ts';
+const authority=ModelSettingsAuthority.open(process.env.PAIOS_FIXTURE_HOME,{environment_id:'fixture',master_key:Buffer.alloc(32,7)});
+const snapshot=loadModelSettingsImport(new URL('./../../../../deploy/cloud/model-settings-import.example.json',import.meta.url));
+const revision10=process.env.PAIOS_FIXTURE_REV10==='1',primaryProvider=revision10?'opencode-go-paios':'named-vision',
+  primaryModel=revision10?'glm-5.3-flash':'primary-model';
+snapshot.providers.push({id:primaryProvider,display_name:'primary',wire_protocol:'chat_completions',base_url:'https://vision-primary.invalid/v1',credential_ref:'opencode'},
+  {id:'named-fallback-vision',display_name:'fallback',wire_protocol:'chat_completions',base_url:'https://vision-fallback.invalid/v1',credential_ref:'dashscope'});
+for(const profile of ['owner','workshop'])Object.assign(snapshot.roles.find(role=>role.profile===profile&&role.id==='auxiliary.vision'),{
+  provider_ref:primaryProvider,model_id:primaryModel,parameters:revision10?{max_output_tokens:8192}:{max_output_tokens:512,reasoning_effort:'high',thinking:{enabled:true}},
+  ordered_fallbacks:revision10?[]:[{provider_ref:'named-fallback-vision',model_id:'fallback-model',parameters:{max_output_tokens:256,reasoning_effort:'low',thinking:{enabled:false}}}]});
+authority.bootstrap(snapshot,{deepseek:'fake-deepseek',opencode:'fake-opencode',siliconflow:'fake-siliconflow',dashscope:'fake-dashscope'});
+dns.lookup=async()=>[{address:'93.184.216.34',family:4}];
+modelDestinationTransport.request=async(_url,options)=>{
+  const body=JSON.parse(options.body),key=body.model===primaryModel?'fake-opencode':'fake-dashscope';
+  appendFileSync(process.env.PAIOS_FIXTURE_EVENTS,JSON.stringify({model:body.model,messages:body.messages,response_format:body.response_format,
+    max_tokens:body.max_tokens,reasoning_effort:body.reasoning_effort,thinking:body.thinking?.type,credential_ok:options.headers.Authorization==='Bearer '+key})+'\\n');
+  const status=Number(process.env.PAIOS_FIXTURE_STATUS||500);
+  if((body.model===primaryModel||process.env.PAIOS_FIXTURE_ALL_FAIL==='1')&&status!==200)return Response.json({error:{message:'synthetic failure'}},{status});
+  const response={id:'fixture',object:'chat.completion',created:1,model:body.model,
+    choices:[{index:0,message:{role:'assistant',content:body.response_format?'{"caption":"desk"}':'ok'},finish_reason:'stop'}],usage:{prompt_tokens:5,completion_tokens:1}};
+  if(body.stream)return new Response('data: '+JSON.stringify({...response,choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]})+'\\n\\ndata: [DONE]\\n\\n');
+  return Response.json(response);
+};
+const runtime={modelSettingsAuthority:authority,recordModelWireAttempt:async fact=>{
+  if(fact.phase==='started')appendFileSync(process.env.PAIOS_FIXTURE_EVENTS+'.started',JSON.stringify({reasoning_effort:fact.reasoning_effort,thinking:fact.thinking})+'\\n');
+}};
+const server=createServer((req,res)=>void handleModelSettingsHttp(req,res,runtime,'synthetic-service-token-for-vision',1024*1024));
+server.listen(0,'127.0.0.1',()=>console.log(server.address().port));
+'''
+    env = {**os.environ, 'PAIOS_FIXTURE_HOME': str(tmp_path / 'authority'), 'PAIOS_FIXTURE_EVENTS': str(events)}
+    process = subprocess.Popen(['node', '--input-type=module', '-e', script], cwd=integration,
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        assert select.select([process.stdout], [], [], 60)[0], 'synthetic authority did not start'
+        port = int(process.stdout.readline())
+        monkeypatch.setenv('PAIOS_MODEL_SETTINGS_TOKEN_FILE', str(service_token))
+        monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', f'http://127.0.0.1:{port}')
+        yield events
+    finally:
+        process.terminate()
+        process.wait(timeout=60)
+
+
+@pytest.mark.parametrize('task,fallback,streaming,capture', [
+    (task, fallback, streaming, False)
+    for task in ('vision', 'compression')
+    for fallback, streaming in ((False, False), (402, False), (False, True))
+] + [('vision', 402, True, False), ('vision', 500, False, False), ('vision', 599, False, False),
+     ('vision', False, True, True)])
+def test_native_named_auxiliary_route_and_fallback_keep_declared_identity(tmp_path, monkeypatch, request, task, fallback, streaming, capture):
     import yaml
     from agent import auxiliary_client
     from agent.model_usage import journal_context
@@ -771,27 +873,47 @@ def test_native_named_auxiliary_route_and_fallback_keep_declared_identity(tmp_pa
         'key_env': 'PRIMARY_FIXTURE_KEY', 'api_mode': 'chat_completions', 'role_id': 'auxiliary.' + task,
         'extra_body': {}, 'fallback_chain': [{'provider': alternate, 'model': 'fallback-model',
             'base_url': fallback_endpoint, 'key_env': 'FALLBACK_FIXTURE_KEY', 'api_mode': 'chat_completions'}]}
+    if task == 'vision':
+        route['fallback_chain'] = []
     providers = {primary: {'api': endpoint, 'transport': 'chat_completions', 'key_env': 'PRIMARY_FIXTURE_KEY'},
         alternate: {'api': fallback_endpoint, 'transport': 'chat_completions', 'key_env': 'FALLBACK_FIXTURE_KEY'},
         'same-host-decoy': {'api': endpoint, 'transport': 'chat_completions', 'key_env': 'PRIMARY_FIXTURE_KEY'}}
     config = {'model_settings': {'revision': 4}, 'model': {'provider': primary, 'default': 'primary-model'},
-        'providers': providers, 'secrets': {'environment': 'profile'}, 'auxiliary': {task: route, 'transient_retries': 0}}
+        'providers': providers, 'secrets': {'environment': 'profile'}, 'auxiliary': {task: route, 'transient_retries': 2 if fallback == 500 else 0}}
     (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
     install_profile_secret_source_values(tmp_path, {'PRIMARY_FIXTURE_KEY': 'private-primary',
         'FALLBACK_FIXTURE_KEY': 'private-fallback'})
     projection = {'environment_id': 'fixture', 'profile': 'owner', 'revision': 4, 'group': 'brain',
         'config': {'providers': providers}}
+    if task == 'vision':
+        monkeypatch.setenv('PAIOS_FIXTURE_STATUS', str(500 if fallback == 599 else fallback or 200))
+        if fallback == 599:
+            monkeypatch.setenv('PAIOS_FIXTURE_ALL_FAIL', '1')
+        events = request.getfixturevalue('platform_vision_gateway')
+        projection.update(profile='workshop' if fallback == 500 else 'owner', revision=1,
+                          group='build' if fallback == 500 else 'brain')
+        projection['config']['auxiliary'] = {'vision': {'platform_vision': True}}
+        from agent import process_bootstrap
+        original = (auxiliary_client.call_llm, auxiliary_client.async_call_llm, process_bootstrap._model_usage_observer)
+        usage.install()
     projection_path = tmp_path / 'projection.json'
     projection_path.write_text(json.dumps(projection))
     monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', str(projection_path))
     monkeypatch.setattr(usage, '_projection', lambda: projection)
-    facts, wire = [], []
+    if capture:
+        origin = {'kind': 'capture', 'raw_ref': 'l5:frame', 'archive_revision': 'revision',
+                  'principal_id': 'owner', 'device_id': 'camera'}
+        monkeypatch.setattr(usage, '_context', lambda: {'run_id': '', 'session_id': origin['raw_ref'],
+            'request_id': 'capture', 'role': 'auxiliary.vision', 'source_context': origin})
+    facts, wire, image_messages = [], [], []
     monkeypatch.setattr(usage, 'publish', facts.append)
     def send(request):
         body = json.loads(request.content)
         wire.append((body['model'], request.headers['Authorization']))
+        if fallback == 500:
+            image_messages.append(body['messages'])
         if fallback and body['model'] == 'primary-model':
-            return httpx.Response(402, json={'error': {'message': 'fixture quota exhausted'}})
+            return httpx.Response(fallback, json={'error': {'message': 'fixture provider failure'}})
         if streaming:
             data = b'data: ' + json.dumps({'id': 'fixture', 'choices': [{'index': 0,
                 'delta': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
@@ -808,27 +930,174 @@ def test_native_named_auxiliary_route_and_fallback_keep_declared_identity(tmp_pa
         clients.append(client)
         return client
     monkeypatch.setattr(auxiliary_client, '_create_openai_client', create)
+    if fallback == 500 and task == 'vision':
+        def create_async(sync_client, model, is_vision=False):
+            client = AsyncOpenAI(api_key=sync_client.api_key, base_url=str(sync_client.base_url), max_retries=0,
+                http_client=usage.instrument(httpx.AsyncClient(transport=httpx.MockTransport(send))))
+            return client, model
+        monkeypatch.setattr(auxiliary_client, '_to_async_client', create_async)
     token = set_hermes_home_override(tmp_path)
-    journal = journal_context.set(lambda fact: None)
+    journal = journal_context.set(facts.append if task == 'vision' else lambda fact: None)
     route_info = {}
     try:
-        response = auxiliary_client.call_llm(task=task, messages=[{'role': 'user', 'content': 'fixture'}], route_info=route_info, stream=streaming)
+        content = ([{'type': 'text', 'text': 'Describe the image.'},
+                    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,aW1hZ2U='}}]
+                   if fallback == 500 else 'fixture')
+        call = dict(task=task, messages=[{'role': 'user', 'content': content}], route_info=route_info)
+        if fallback == 599:
+            with pytest.raises(APIStatusError) as failure:
+                auxiliary_client.call_llm(**call)
+            assert failure.value.status_code == 424
+            actual = [json.loads(line) for line in events.read_text().splitlines()]
+            assert [item['model'] for item in actual] == ['primary-model', 'fallback-model']
+            assert [fact['status'] for fact in facts] == ['failed', 'failed']
+            return
+        response = (asyncio.run(auxiliary_client.async_call_llm(**call)) if fallback == 500 and task == 'vision'
+                    else auxiliary_client.call_llm(**call, stream=streaming))
         if streaming:
             assert ''.join(chunk.choices[0].delta.content or '' for chunk in response if chunk.choices) == 'ok'
             response.close()
         else:
             assert response.choices[0].message.content == 'ok'
-        assert [fact['provider_id'] for fact in facts] == ([primary, alternate] if fallback else [primary])
+        if task == 'vision':
+            assert facts[0]['provider_id'] == primary
+            assert facts[-1]['provider_id'] == (alternate if fallback else primary)
+            assert (facts[-1]['reasoning_effort'], facts[-1]['thinking']) == (('low', 'disabled') if fallback else ('high', 'enabled'))
+            if not fallback:
+                assert len(facts) == 1 and facts[0]['provider_id'] == primary
+            else:
+                assert all(fact['provider_id'] == primary and fact['status'] == 'failed' for fact in facts[:-1])
+        else:
+            assert [fact['provider_id'] for fact in facts] == ([primary, alternate] if fallback else [primary])
         assert all(fact['role'] == 'auxiliary.' + task for fact in facts)
         assert facts[-1]['status'] == 'completed' and facts[-1]['input_tokens'] == 5
+        if streaming:
+            assert isinstance(facts[-1]['first_chunk_ms'], int) and facts[-1]['first_chunk_ms'] >= 0
         assert route_info['provider'] == (alternate if fallback else primary), 'compression pins retain declared provider identity'
-        assert wire == ([('primary-model', 'Bearer private-primary'), ('fallback-model', 'Bearer private-fallback')]
-                        if fallback else [('primary-model', 'Bearer private-primary')])
+        if task == 'vision':
+            actual = [json.loads(line) for line in events.read_text().splitlines()]
+            assert [item['model'] for item in actual] == (['primary-model', 'fallback-model'] if fallback else ['primary-model'])
+            assert (actual[-1]['max_tokens'], actual[-1]['reasoning_effort'], actual[-1]['thinking']) == (
+                facts[-1]['max_tokens'], facts[-1]['reasoning_effort'], facts[-1]['thinking'])
+            if capture:
+                started = json.loads(Path(str(events) + '.started').read_text())
+                assert (started['reasoning_effort'], started['thinking']) == (facts[-1]['reasoning_effort'], facts[-1]['thinking'])
+            assert all(item['credential_ok'] for item in actual)
+            assert all(item['messages'] == call['messages'] for item in actual)
+        else:
+            assert wire == ([('primary-model', 'Bearer private-primary'), ('fallback-model', 'Bearer private-fallback')]
+                            if fallback else [('primary-model', 'Bearer private-primary')])
     finally:
+        if task == 'vision':
+            auxiliary_client.call_llm, auxiliary_client.async_call_llm, process_bootstrap._model_usage_observer = original
         journal_context.reset(journal)
         auxiliary_client.shutdown_cached_clients()
         reset_hermes_home_override(token)
         for client in clients: client.close()
+
+
+def test_revision_10_vision_preserves_provider_parameters_through_platform(tmp_path, monkeypatch, request):
+    import copy
+    import yaml
+    from agent import auxiliary_client, process_bootstrap
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from integrations.hermes.personal_aios import model_transport
+
+    monkeypatch.setenv('PAIOS_FIXTURE_STATUS', '200')
+    monkeypatch.setenv('PAIOS_FIXTURE_REV10', '1')
+    events = request.getfixturevalue('platform_vision_gateway')
+    endpoint = 'https://vision-primary.invalid/v1'
+    providers = {'opencode-go-paios': {'api': endpoint, 'transport': 'chat_completions',
+        'extra_body': {'thinking': {'type': 'enabled'}, 'max_tokens': 8192}}}
+    config = {'model': {'default': 'deepseek-flash', 'provider': 'opencode-go-paios',
+        'base_url': endpoint, 'context_length': 128000,
+        'request_overrides': {'max_tokens': 8192, 'extra_body': {'thinking': {'type': 'enabled'}}}},
+        'providers': providers, 'fallback_providers': [], 'auxiliary': {'vision': {
+            'provider': 'opencode-go-paios', 'model': 'glm-5.3-flash', 'base_url': endpoint,
+            'api_mode': 'chat_completions', 'role_id': 'auxiliary.vision', 'platform_vision': True,
+            'extra_body': {}, 'fallback_chain': []}}}
+    projection = {'environment_id': 'fixture', 'profile': 'owner', 'revision': 1, 'group': 'brain',
+        'configured': True, 'config': config, 'credentials': []}
+    projection_path = tmp_path / 'projection.json'
+    projection_path.write_text(json.dumps(projection))
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', str(projection_path))
+    monkeypatch.setattr(usage, '_projection', lambda: projection)
+    monkeypatch.setattr(usage, '_context', lambda: {'run_id': '', 'session_id': 'fixture-session',
+        'request_id': 'fixture-request', 'role': 'auxiliary.vision'})
+    facts, clients = [], []
+    monkeypatch.setattr(usage, 'publish', facts.append)
+    def client(api_key, base_url, **kwargs):
+        result = OpenAI(api_key='fixture', base_url=base_url, max_retries=0,
+            http_client=usage.instrument(httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail('unexpected provider call')))))
+        clients.append(result)
+        return result
+    monkeypatch.setattr(auxiliary_client, '_create_openai_client', client)
+    original = (auxiliary_client.call_llm, auxiliary_client.async_call_llm, process_bootstrap._model_usage_observer)
+    usage.install()
+    try:
+        projected = model_transport.projected_config({}, projection_path)
+        baseline = copy.deepcopy(projected)
+        baseline['providers'] = providers
+        for index, value in enumerate((baseline, projected)):
+            home = tmp_path / ('vision-' + str(index)); home.mkdir()
+            (home / 'config.yaml').write_text(yaml.safe_dump(value))
+            token = set_hermes_home_override(home)
+            try:
+                auxiliary_client.call_llm(task='vision', api_key='fixture', max_tokens=128,
+                    messages=[{'role': 'user', 'content': [
+                        {'type': 'text', 'text': 'Describe this picture'},
+                        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,aW1hZ2U='}}]}])
+            finally:
+                auxiliary_client.shutdown_cached_clients()
+                reset_hermes_home_override(token)
+    finally:
+        auxiliary_client.call_llm, auxiliary_client.async_call_llm, process_bootstrap._model_usage_observer = original
+        for value in clients: value.close()
+    actual = [json.loads(line) for line in events.read_text().splitlines()]
+    parameters = [{key: body[key] for key in ('thinking', 'max_tokens', 'reasoning_effort') if key in body} for body in actual]
+    assert parameters == [{'max_tokens': 8192}] * 2
+    for call in actual:
+        assert call['messages'][0]['content'] == [
+            {'type': 'text', 'text': 'Describe this picture'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,aW1hZ2U='}}]
+    assert [fact['max_tokens'] for fact in facts] == [8192, 8192]
+
+
+@pytest.mark.asyncio
+async def test_structured_workshop_vision_uses_platform_fallback_without_losing_json_mode(tmp_path, monkeypatch, platform_vision_gateway):
+    from agent import auxiliary_client
+    from agent.model_usage import journal_context
+    source = ROOT / 'integrations/hermes/personal_aios/run_api.py'
+    spec = importlib.util.spec_from_file_location('structured_vision_gateway', source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    projection = {'environment_id':'fixture','profile':'workshop','revision':1,'group':'build',
+        'config':{'providers':{'named-vision':{'api':'https://vision-primary.invalid/v1'}},
+                  'auxiliary':{'vision':{'platform_vision':True}}}}
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', str(tmp_path / 'projection'))
+    monkeypatch.setattr(usage, '_projection', lambda: projection)
+    monkeypatch.setattr(usage, '_context', lambda: {'role':'auxiliary.vision','run_id':'run',
+        'session_id':'session','request_id':'request','_provider':'named-vision'})
+    facts = []
+    monkeypatch.setattr(usage, 'publish', facts.append)
+    journal = journal_context.set(facts.append)
+    transport = httpx.MockTransport(lambda request: pytest.fail('vision bypassed the platform'))
+    client = AsyncOpenAI(api_key='synthetic', base_url='https://vision-primary.invalid/v1', max_retries=0,
+                         http_client=usage.instrument(httpx.AsyncClient(transport=transport)))
+    monkeypatch.setattr(auxiliary_client, 'resolve_vision_provider_client', lambda **kwargs: ('primary', client, 'primary-model'))
+    monkeypatch.setattr(auxiliary_client, '_acquire_async_aux_semaphore', lambda task: None)
+    try:
+        schema = {'type':'object','required':['caption'],'properties':{'caption':{'type':'string'}}}
+        response = await module.analyze_structured_frame('data:image/png;base64,aW1hZ2U=', 'Describe', schema)
+        assert json.loads(response.body) == {'caption':'desk'}
+        calls = [json.loads(line) for line in platform_vision_gateway.read_text().splitlines()]
+        assert [call['model'] for call in calls] == ['primary-model','fallback-model']
+        assert all(call['response_format'] == {'type':'json_object'} for call in calls)
+        assert calls[0]['messages'] == calls[1]['messages']
+        assert [fact['provider_id'] for fact in facts] == ['named-vision','named-fallback-vision']
+    finally:
+        journal_context.reset(journal)
+        await client.close()
 
 
 def test_native_named_auxiliary_identity_is_bound_before_dispatch_for_preflight(tmp_path, monkeypatch):

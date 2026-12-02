@@ -86,3 +86,17 @@ test('legacy queue schema upgrades without losing pending plaintext or admitted 
   const d={principal_id:'owner',device_id:'mac',event_id:admitted.queue_id,content:{app_event:{queue_id:admitted.queue_id,task:'private task 2',origin_processed_event_id:'origin'}}} as ProcessedEvent;
   assert.equal(reopened.queueOrigin(d),'origin');
 });
+
+test('observations include outreach greetings and care-delivery notices but exclude ordinary notices',async t=>{
+  const f=await fixture(t),now=Date.now();
+  f.store.outreach('owner','phone','care:1:checkin','依米：你还好吗？手表说你可能摔倒了。',now);
+  f.store.append({principal_id:'owner',item_id:'care-delivery:care:1:checkin',kind:'notice',via:'proactive',
+    text:'关心未送达：设备离线；通知出口未配置',at_ms:now,source_device_id:'phone'});
+  f.store.append({principal_id:'owner',item_id:'dispatch-task-1',kind:'notice',via:'text',
+    text:'派发通知',at_ms:now});
+
+  const lines=f.store.observations('owner');
+  assert.ok(lines.some(l=>l.who==='依米'&&l.text==='依米：你还好吗？手表说你可能摔倒了。'));
+  assert.ok(lines.some(l=>l.who==='观察'&&l.text==='关心未送达：设备离线；通知出口未配置'));
+  assert.equal(lines.some(l=>l.text==='派发通知'),false);
+});

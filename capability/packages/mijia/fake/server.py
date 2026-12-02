@@ -21,7 +21,7 @@ class FakeAPI:
         self.writes = 0
         if self.outcome == "login_required":
             self.auth_data.clear()
-        self.devices = [{"did": str(i), "name": name, "home_id": "1", "spec_type": urn("device", kind)}
+        self.devices = [{"did": str(i), "name": name, "home_id": "1", "isOnline": True, "spec_type": urn("device", kind)}
                         for i, (name, kind) in enumerate([("客厅灯", "light"), ("入户门锁", "door-lock"),
                             ("空调", "air-conditioner"), ("净化器", "air-purifier"), ("窗帘", "curtain")])]
         self.values = {(d["did"], s["iid"], p["iid"]): 30 if p["type"].split(":")[3] == "indoor-temperature"

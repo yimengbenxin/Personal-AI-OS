@@ -89,19 +89,45 @@ try{
   const journal=async(run)=>{const entries=[],scope=digest({principal_id:principal,run_id:run});
    for(let seq=0;;seq++){try{entries.push(await read('output-journal',digest({scope,seq})));}catch(error){if(error.code==='ENOENT')break;throw error;}}return entries;};
   const source=await journal(r.run_id),report=await journal(e.run_id),seal=report.find(x=>x.operation==='seal');
+  const projected=report.findLast(x=>x.capabilityCheck)?.capabilityCheck;
   assert(source.some(x=>x.operation==='seal'&&x.result.run_status==='completed'&&(x.result.reply_mode==='none'||x.result.reply_mode==='text'&&x.result.reply_text.trim())));
   assert(seal?.result.processed_event_id===e.processed_event_id&&seal.result.reply_text.trim()&&seal.result.reply_phase==='sealed'&&
     seal.result.reply_id===e.reply_id&&seal.result.reply_epoch===e.reply_epoch);
-  assert(seal.chunks.length===e.highest_contiguous_seq&&seal.chunks.every(c=>['output_id','reply_id','reply_epoch','route_version','target_device_id','run_id','event_id'].every(k=>c[k]===e[k])));
+  const chunks=projected?.chunks??seal.chunks;
+  assert(chunks.length===e.highest_contiguous_seq&&chunks.every(c=>['output_id','reply_id','reply_epoch','route_version','target_device_id','run_id','event_id'].every(k=>c[k]===e[k])));
   assert(report.some(x=>x.ack&&['output_id','reply_id','reply_epoch','route_version','target_device_id','highest_contiguous_seq'].every(k=>x.ack[k]===e[k])&&x.ack.status==='rendered'));
-  assert(db.prepare('SELECT * FROM items WHERE principal_id=? AND processed_event_id=? AND kind=?').all(principal,e.processed_event_id,'yimi').some(x=>x.text===seal.result.reply_text));
+  assert(db.prepare('SELECT * FROM items WHERE principal_id=? AND processed_event_id=? AND kind=?').all(principal,e.processed_event_id,'yimi').some(x=>x.text===(projected?.text??seal.result.reply_text)));
  }
  const approvals=[];
  for(const step of r.approvals){
   const approval=await read('voice-confirmations',step.confirmation_id),decision=await read('voice-confirmation-decisions',step.confirmation_id);
-  assert(approval.kind==='native_approval'&&approval.native_run_id===r.run_id&&approval.processed_event_id===r.processed_event_id&&
-    approval.principal_id===verified[0].principal_id&&decision.choice==='once'&&decision.reason==='resolved'&&step.choice==='approve');
-  approvals.push({confirmation_id:step.confirmation_id,request_id:approval.approval_request_id,run_id:approval.native_run_id,choice:decision.choice});
+  if(approval.processed_event_id===r.processed_event_id)assert(approval.native_run_id===r.run_id);
+  else{
+   const continuation=await read('processed-events',digest({principal_id:approval.principal_id,processed_event_id:approval.processed_event_id}));
+   const app=continuation.content.app_event;
+   const binding=await read('run-bindings',digest({principal_id:approval.principal_id,session_id:approval.session_id,processed_event_id:approval.processed_event_id}));
+   assert(continuation.source.channel==='background_scheduled'&&app.kind==='capability_result'&&
+    app.origin_processed_event_id===r.processed_event_id&&approval.session_id===verified[0].session_id&&binding.run_id===approval.native_run_id);
+   if(app.native_completion){
+    const completion=await read('native-completion-events',app.native_completion.key);
+    assert(completion.principal_id===approval.principal_id&&completion.session_id===approval.session_id&&completion.run_id===r.run_id&&
+     completion.origin_processed_event_id===r.processed_event_id&&completion.unit===app.native_completion.unit&&
+     app.native_completion.key===digest([completion.profile,completion.native_session_id,completion.unit])&&
+     continuation.event_id===`native-completion:${app.native_completion.key}`);
+   }else{
+    const ready=app.delegate_ready,original=await read('run-bindings',digest({principal_id:approval.principal_id,
+     session_id:approval.session_id,processed_event_id:r.processed_event_id}));
+    assert(ready&&continuation.event_id===`delegate-ready:${ready.queue_id}:${ready.offer_revision}`&&
+     original.run_id===r.run_id&&original.session_id===approval.session_id&&binding.session_id===approval.session_id&&
+     digest(binding.native_binding)===digest(original.native_binding));
+   }
+  }
+  assert((approval.kind==='capability_call'&&approval.capability_call.consent.effect==='send'||
+    approval.kind==='effect_consent'&&approval.effect_consent.effect.kind==='send')&&
+    approval.principal_id===verified[0].principal_id&&step.choice==='approve'&&decision.choice===undefined&&
+    decision.confirmation?.confirmation_id===step.confirmation_id&&decision.confirmation.confirmed_by===approval.principal_id&&
+    decision.confirmation.surface.device_id===decision.device_id);
+  approvals.push({confirmation_id:step.confirmation_id,request_id:approval.approval_request_id,run_id:approval.native_run_id,choice:'approve'});
  }
  assert(verified.length>0);console.log(JSON.stringify({verified,approvals}));
 }finally{db.close();await disk.close();}
@@ -179,6 +205,68 @@ def bootstrap(stack, config):
     if result['status'] != 'paired':
         raise ValueError('Staging fixture pairing failed')
     return {key: result[key] for key in ('status', 'device_id', 'pairing_file')}
+
+
+async def realtime_fixture(request):
+    """Synthetic external voice service for the isolated call regression."""
+    import asyncio
+    import base64
+    import math
+    import struct
+    from aiohttp import web
+
+    socket = web.WebSocketResponse()
+    await socket.prepare(request)
+    await socket.send_json({'type': 'session.created', 'session': {'id': 'fixture-session'}})
+    greeted = heard = started = False
+    quiet_samples = 0
+
+    async def reply(response_id):
+        await socket.send_json({'type': 'response.created', 'response': {'id': response_id, 'status': 'in_progress'}})
+        pcm = b''.join(struct.pack('<h', int(3000 * math.sin(2 * math.pi * 440 * i / 24000))) for i in range(7200))
+        await socket.send_json({'type': 'response.audio.delta', 'response_id': response_id, 'delta': base64.b64encode(pcm).decode()})
+        await socket.send_json({'type': 'response.audio_transcript.delta', 'response_id': response_id, 'delta': '隔离测试'})
+        await socket.send_json({'type': 'response.audio_transcript.done', 'response_id': response_id, 'transcript': '隔离测试'})
+        await socket.send_json({'type': 'response.done', 'response': {'id': response_id, 'status': 'completed', 'output': []}})
+
+    async def greeting():
+        await asyncio.sleep(1)
+        if not socket.closed:
+            await reply('fixture-greeting')
+
+    async for message in socket:
+        if message.type != web.WSMsgType.TEXT:
+            continue
+        event = json.loads(message.data)
+        kind = event.get('type')
+        if kind == 'session.update':
+            await socket.send_json({'type': 'session.updated', 'session': {'id': 'fixture-session'}})
+            if not greeted:
+                greeted = True
+                asyncio.create_task(greeting())
+        elif kind == 'conversation.item.create':
+            await socket.send_json({'type': 'conversation.item.created', 'item': event['item']})
+        elif kind == 'input_audio_buffer.append' and not heard:
+            pcm = base64.b64decode(event['audio'])
+            if any(abs(value[0]) > 100 for value in struct.iter_unpack('<h', pcm)):
+                quiet_samples = 0
+                if not started:
+                    started = True
+                    await socket.send_json({'type': 'input_audio_buffer.speech_started', 'item_id': 'fixture-input'})
+            elif started:
+                quiet_samples += len(pcm) // 2
+                if quiet_samples >= 14400:
+                    heard = True
+                    await socket.send_json({'type': 'input_audio_buffer.speech_stopped', 'item_id': 'fixture-input'})
+                    await socket.send_json({'type': 'input_audio_buffer.committed', 'item_id': 'fixture-input'})
+                    await socket.send_json({'type': 'conversation.item.input_audio_transcription.completed', 'item_id': 'fixture-input', 'transcript': '隔离测试'})
+                    await reply('fixture-speech')
+        elif kind == 'input_audio_buffer.commit':
+            await socket.send_json({'type': 'input_audio_buffer.committed', 'item_id': 'fixture-input'})
+            await socket.send_json({'type': 'conversation.item.input_audio_transcription.completed', 'item_id': 'fixture-input', 'transcript': '隔离测试'})
+        elif kind == 'response.create':
+            await reply('fixture-response')
+    return socket
 
 
 def client(stack, config, kind, evidence_dir, *, prompt=None, confirmation=None, errand_token=None):

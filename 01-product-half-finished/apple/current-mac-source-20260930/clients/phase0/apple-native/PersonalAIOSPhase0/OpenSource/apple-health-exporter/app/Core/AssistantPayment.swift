@@ -145,9 +145,44 @@ struct CentralPaymentRecordData: Codable, Sendable {
     let decision_label: String?
 }
 
+struct CentralExternalCheckout: Codable, Sendable, Identifiable {
+    struct Amount: Codable, Sendable { let value: Int; let unit: String }
+    enum Status: String, Codable, Sendable { case unpaid, paid, unknown }
+    var id: [String] { [merchant, order_id] }
+    let type: String
+    let action: String
+    let merchant: String
+    let order_id: String
+    let amount: Amount
+    let payment_url: String?
+    let qr_url: String?
+    let quote_receipt_ref: String
+    let payment_status: Status
+}
+
+enum CentralPaymentCardEntry: Codable, Sendable {
+    case payment(CentralPaymentCard)
+    case external(CentralExternalCheckout)
+
+    private enum Kind: String, CodingKey { case type }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Kind.self)
+        self = try fields.contains(.type) ? .external(CentralExternalCheckout(from: decoder)) : .payment(CentralPaymentCard(from: decoder))
+    }
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .payment(let card): try card.encode(to: encoder)
+        case .external(let card): try card.encode(to: encoder)
+        }
+    }
+}
+
 struct CentralPaymentCards: Codable, Sendable {
     let complete: Bool
-    let cards: [CentralPaymentCard]
+    private let entries: [CentralPaymentCardEntry]
+    private enum CodingKeys: String, CodingKey { case complete; case entries = "cards" }
+    var cards: [CentralPaymentCard] { entries.compactMap { if case .payment(let card) = $0 { return card }; return nil } }
+    var externalCheckouts: [CentralExternalCheckout] { entries.compactMap { if case .external(let card) = $0 { return card }; return nil } }
 }
 
 struct CentralPaymentNoticeSnapshot: Codable, Sendable {
@@ -169,6 +204,8 @@ struct CentralPaymentSettings: Codable, Sendable {
     let keys: CentralPaymentKeys
     let prerequisites: CentralPaymentPrerequisites
 }
+
+struct CentralMacPaymentState: Decodable { let enabled: Bool }
 
 struct CentralPaymentLocks: Codable, Sendable {
     let phone: CentralPaymentPhone
@@ -241,6 +278,7 @@ struct CentralPaymentReceipt: Codable, Sendable {
     let missing: [String]?
     let payment_id: String?
     let state: CentralPaymentState?
+    let confirmation_surface: String?
 }
 
 struct CentralPaymentRecords: Codable, Sendable {
@@ -302,7 +340,7 @@ struct CentralPaymentChange: Codable, Sendable {
 }
 
 enum AssistantPayment {
-    static let contractSHA256 = "02468dc5412c932565d76ebe26fcb9e0f68b165ce178f0af24e657883f07de70"
+    static let contractSHA256 = "51746a397ff33ec333808432ed7bca9c7410d5c127b31b1b909afc793ac8de51"
     static func amount(_ fen: Int) -> String {
         let yuan = fen / 100, fraction = abs(fen % 100)
         if fraction == 0 { return "\(yuan)" }
@@ -356,6 +394,7 @@ enum AssistantPayment {
         case "PAYMENT_SIGNATURE_REQUIRED", "PAYMENT_SIGNATURE_INVALID": return "身份确认未通过，请重新确认"
         case "PAYMENT_CHECKPOINT_ACTIVE": return "请先完成或取消一笔进行中的付款"
         case "APPROVAL_BUSY": return "请先处理眼镜上正在等待确认的请求"
+        case "PAYMENT_MAC_DISABLED": return "请在这台 Mac 重新登记 Touch ID 付款"
         case "PAYMENT_DISABLED": return "支付暂未开放"
         case "GLASSES_NOT_WORN", "APPROVAL_WEAR_CHANGED": return "请戴好眼镜，再发起确认"
         case "GLASSES_NOT_CONNECTED": return "请先连接眼镜"
@@ -416,6 +455,7 @@ extension AssistantPayment {
     static func validateOutput(operation: String, data: Data) throws {
         let decoder = JSONDecoder()
         switch operation {
+        case "payment_mac_state": _ = try decoder.decode(CentralMacPaymentState.self, from: data)
         case "payment_cards": _ = try decoder.decode(CentralPaymentCards.self, from: data)
         case "payment_notice": _ = try decoder.decode(CentralPaymentNoticeSnapshot.self, from: data)
         case "payment_settings": _ = try decoder.decode(CentralPaymentSettings.self, from: data)

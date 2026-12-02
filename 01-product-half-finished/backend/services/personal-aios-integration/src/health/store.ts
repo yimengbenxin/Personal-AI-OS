@@ -1,6 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {check,digest,isIdentifier} from '../contracts.ts';
-import {inTransaction,openOwnerDatabase} from '../owner-db.ts';
+import {inTransaction,openOwnerDatabase} from '../memory/owner-db-entry.ts';
 import {metricByWire,type HealthMetricSpec} from './metrics.ts';
 import {dayWindow,nextDay,validDay,validZone} from './calendar.ts';
 import {summarize,type DaySummary,type HealthRow,type WorkoutValue} from './summary.ts';

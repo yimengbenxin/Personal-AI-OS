@@ -102,7 +102,7 @@ def invoke_capability(request):
 
 def prepare_server():
     from agent.terminal_env_registry import register_provider
-    from .workshop_environment import WorkshopEnvironmentProvider
+    from . import WorkshopEnvironmentProvider
     register_provider(WorkshopEnvironmentProvider())
     import importlib.util
     spec = importlib.util.spec_from_file_location('builder_config', '/opt/paios/workshop-builder-init.py')
@@ -115,7 +115,7 @@ def prepare_server():
         os.setuid(10000)
     secrets = Path(os.environ['PAIOS_SECRET_ROOT'])
     if __package__:
-        from .model_transport import initialize_credentials
+        from . import initialize_credentials
     else:
         from model_transport import initialize_credentials
     initialize_credentials(Path(os.environ['HERMES_HOME']))

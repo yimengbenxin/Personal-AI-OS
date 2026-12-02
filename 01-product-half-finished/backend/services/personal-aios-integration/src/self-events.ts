@@ -2,6 +2,7 @@ import {mkdir, readdir, open, rename, rm, lstat, chmod} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {channel} from 'node:diagnostics_channel';
 import {join} from 'node:path';
+import {isIdentifier} from './contracts.ts';
 
 type Event = Record<string, unknown>;
 type Options = {directory:string;max_file_bytes?:number;files?:number;retention_ms?:number;max_queue_bytes?:number;now?:()=>number;onError?:(error:unknown)=>void};
@@ -30,6 +31,10 @@ function sanitize(input:Event, now:number):Event|undefined {
   if(!stage)return;
   // channel is the producing input device; unknown records absent metadata, never an output, recipient or routing result.
   const output:Event = {[stage[0]]:stage[1],at:typeof input.at==='number'&&Number.isFinite(input.at)?input.at:now,channel:'unknown'};
+  if(stage[0]==='voice_call_stage'&&(stage[1]==='session_open'||stage[1]==='state'&&input.state==='closed')){
+    if(isIdentifier(input.call_id))output.call_id=input.call_id;
+    if(typeof input.opened_at==='number'&&Number.isFinite(input.opened_at))output.opened_at=input.opened_at;
+  }
   for(const [key,value] of Object.entries(input)){
     if(Object.hasOwn(values,key)&&values[key]!.has(value as string))output[key]=value;
     if(key==='channel'&&typeof value==='string'&&/^rtc_[a-z_]{1,24}$/.test(value))output[key]=value;
@@ -49,7 +54,7 @@ const bounded = (value:number|undefined, fallback:number) => {
   const n=value??fallback;if(!Number.isSafeInteger(n)||n<1)throw new RangeError('Invalid runtime event store bound');return n;
 };
 
-/** Retained metrics exclude private strings. Explicit producer logs add bounded, credential-redacted diagnostics. */
+/** Retained metrics exclude private strings except lifecycle call IDs. Explicit logs add bounded, redacted diagnostics. */
 export class RuntimeEventStore {
   private readonly options:Required<Omit<Options,'onError'>> & Pick<Options,'onError'>;
   private chain:Promise<void>;
