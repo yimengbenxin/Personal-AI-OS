@@ -1,7 +1,7 @@
-Current distribution: Apache-3.0-NoClaude-NOTICE, revision 3.0.
+Current distribution: AGPL 3.0-NoClaude-NOTICE, revision 3.0.
 Last pre-change main snapshot: 496f07307581ab634cf30bc511466ef14a7e3433
 Pre-existing external contributions without separate permission remain Apache-2.0. All separately licensed assets and upstream material identified below remain under their existing terms, including the GPL-3.0-or-later Mi Home MCP component, and material in the separate qwen-embedded component.
-Redistributions of covered project material must retain this NOTICE. Prior grants and separately licensed material remain unaffected.
+For covered material, redistributions and corresponding-source offers under section 13 must retain this NOTICE. The custom license does not change earlier grants, including the prior custom-license snapshot at 42f7af8d3ec7a29004ab35dc1f502dde3cf11b09. Prior grants and separately licensed material remain unaffected.
 
 Personal-AI-OS 0.0.2
 Copyright 2026 Personal AI OS contributors

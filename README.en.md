@@ -202,7 +202,7 @@ This checks the shared protocol only. Calls, device permissions, external execut
 
 ## License
 
-Project material for which the maintainers have relicensing authority uses the custom [Apache-3.0-NoClaude-NOTICE (revision 3.0)](LICENSE). Covered material must not be provided to Claude, and redistributions must include [NOTICE](NOTICE). Prior grants, pre-existing external contributions and separately licensed material retain their existing terms. The Mi Home MCP service, `capability/packages/mijia/server/mijia.py`, is GPL-3.0-or-later and runs as a separate process. The default avatar depicts an AI-generated fictional person; see NOTICE. Other third-party dependencies, models, SDKs and assets keep their own licenses.
+Project material for which the maintainers have relicensing authority uses the custom [AGPL 3.0-NoClaude-NOTICE (revision 3.0)](LICENSE). Modified versions offered to remote users must provide their Corresponding Source to those users at no charge. Covered material must not be provided to Claude, and redistributions must include [NOTICE](NOTICE). This custom license is not the standard AGPL 3.0. Prior grants, pre-existing external contributions and separately licensed material retain their existing terms. The Mi Home MCP service, `capability/packages/mijia/server/mijia.py`, is GPL-3.0-or-later and runs as a separate process. The default avatar depicts an AI-generated fictional person; see NOTICE. Other third-party dependencies, models, SDKs and assets keep their own licenses.
 
 ## Details
 
