@@ -10,7 +10,7 @@ She runs on a server you deploy, uses the models you choose, and uses connected 
 
 Looking further ahead: once everyone has their own assistant, assistants could talk to each other directly, within what each user allows, to set up a dinner, find a time or split a bill. People would then need far fewer apps and platforms to get everyday things done. That is where we are heading; version 0.1.6 does not yet have complete A2A integration.
 
-The project started in October 2026 and is licensed under Apache-2.0.
+The project started in October 2026. See [License](#license) for current terms and exceptions.
 
 ## What was new in 0.1.5 (historical)
 
@@ -202,7 +202,7 @@ This checks the shared protocol only. Calls, device permissions, external execut
 
 ## License
 
-Except where individual files or [NOTICE](NOTICE) say otherwise, the code is licensed under the [Apache License 2.0](LICENSE). The Mi Home MCP service, `capability/packages/mijia/server/mijia.py`, is GPL-3.0-or-later and runs as a separate process. The default avatar depicts an AI-generated fictional person; see NOTICE. Other third-party dependencies, models, SDKs and assets keep their own licenses.
+Project material for which the maintainers have relicensing authority uses the custom [Apache-2.0-NoClaude-NOTICE (revision 3.0)](LICENSE). Covered material must not be provided to Claude, and redistributions must include [NOTICE](NOTICE). Prior grants, pre-existing external contributions and separately licensed material retain their existing terms. The Mi Home MCP service, `capability/packages/mijia/server/mijia.py`, is GPL-3.0-or-later and runs as a separate process. The default avatar depicts an AI-generated fictional person; see NOTICE. Other third-party dependencies, models, SDKs and assets keep their own licenses.
 
 ## Details
 

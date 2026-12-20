@@ -10,7 +10,7 @@
 
 再往远一点看：如果每个人都有自己的助理，助理之间就可以在各自使用者允许的范围内直接商量，比如约一顿饭、对一下时间、分一笔账。到那时，办一件事不必再打开一个又一个 App 或平台。这是我们想走的方向；0.1.6 还没有完整的 A2A 接入。
 
-项目始于 2026 年 10 月，采用 Apache-2.0 许可。
+项目始于 2026 年 10 月。当前源码的许可范围见下方[许可](#许可)。
 
 ## 0.1.5 的更新（历史）
 
@@ -202,7 +202,7 @@ node --test tests/activity-update-contract.test.ts
 
 ## 许可
 
-除单个文件和 [NOTICE](NOTICE) 另有说明的部分外，代码采用 [Apache License 2.0](LICENSE)。米家 MCP 服务 `capability/packages/mijia/server/mijia.py` 采用 GPL-3.0-or-later，作为独立进程运行。默认头像是 AI 生成的虚构人物，见 NOTICE。其他第三方依赖、模型、SDK 和素材遵循各自的许可证。
+自本次许可变更起，项目有权重新授权的自有内容采用自定义许可 [Apache-2.0-NoClaude-NOTICE（修订 3.0）](LICENSE)。第三方也不得把受覆盖内容交给 Claude 处理；再分发须附带 [NOTICE](NOTICE)。旧版授权、已有外部贡献和单独标注的材料保留原许可。米家 MCP 服务 `capability/packages/mijia/server/mijia.py` 采用 GPL-3.0-or-later，作为独立进程运行。默认头像是 AI 生成的虚构人物，见 NOTICE。其他第三方依赖、模型、SDK 和素材遵循各自的许可证。
 
 ## 详细说明
 

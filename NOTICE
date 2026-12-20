@@ -1,11 +1,15 @@
+Current distribution: Apache-2.0-NoClaude-NOTICE, revision 3.0.
+Last pre-change main snapshot: 496f07307581ab634cf30bc511466ef14a7e3433
+Pre-existing external contributions without separate permission remain Apache-2.0. All separately licensed assets and upstream material identified below remain under their existing terms, including the GPL-3.0-or-later Mi Home MCP component, and material in the separate qwen-embedded component.
+Redistributions of covered project material must retain this NOTICE. Prior grants and separately licensed material remain unaffected.
+
 Personal-AI-OS 0.0.2
 Copyright 2026 Personal AI OS contributors
 
 Third-party notices
 
 This distribution contains project-owned source and selected third-party material.
-Third-party material remains governed by its original license. The project root
-Apache License does not replace those licenses.
+Third-party material remains governed by its original license. The project license does not replace those licenses.
 
 Hermes Agent: portions of integrations/hermes/personal_aios/native-context.patch
 are based on NousResearch/hermes-agent, revision
@@ -51,7 +55,7 @@ capability/packages/mijia/server/mijia.py incorporates adapted portions of
 mijiaAPI 5.0.0 and is licensed under GPL-3.0-or-later. It runs as a separate
 Python MCP service. The source of this service is included in this distribution.
 Its receipt adapter in capability/packages/mijia/server/ is part of the same GPL component.
-See THIRD_PARTY_LICENSES/Mijia-GPL-3.0.txt. The project Apache license does not
+See THIRD_PARTY_LICENSES/Mijia-GPL-3.0.txt. The project license does not
 replace this component's GPL terms. The mijiaAPI wheel cache is not included.
 The Hermes image build installs mijiaAPI 5.0.0 for this optional, separate-process
 Mi Home service. Anyone redistributing that built image must also fulfill the
