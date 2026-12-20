@@ -202,7 +202,7 @@ node --test tests/activity-update-contract.test.ts
 
 ## 许可
 
-自本次许可变更起，项目有权重新授权的自有内容采用自定义许可 [Apache-2.0-NoClaude-NOTICE（修订 3.0）](LICENSE)。第三方也不得把受覆盖内容交给 Claude 处理；再分发须附带 [NOTICE](NOTICE)。旧版授权、已有外部贡献和单独标注的材料保留原许可。米家 MCP 服务 `capability/packages/mijia/server/mijia.py` 采用 GPL-3.0-or-later，作为独立进程运行。默认头像是 AI 生成的虚构人物，见 NOTICE。其他第三方依赖、模型、SDK 和素材遵循各自的许可证。
+自本次许可变更起，项目有权重新授权的自有内容采用自定义许可 [Apache-3.0-NoClaude-NOTICE（修订 3.0）](LICENSE)。第三方也不得把受覆盖内容交给 Claude 处理；再分发须附带 [NOTICE](NOTICE)。旧版授权、已有外部贡献和单独标注的材料保留原许可。米家 MCP 服务 `capability/packages/mijia/server/mijia.py` 采用 GPL-3.0-or-later，作为独立进程运行。默认头像是 AI 生成的虚构人物，见 NOTICE。其他第三方依赖、模型、SDK 和素材遵循各自的许可证。
 
 ## 详细说明
 

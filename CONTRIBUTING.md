@@ -30,7 +30,7 @@ For a first contribution, pick a task from [good first issues](docs/good-first-i
 
 Review covers the whole producer-to-consumer path, who owns what, how failures propagate and whether the safety contract holds. Expect requests to narrow the scope or reuse an existing module. After the author resolves substantive comments, a maintainer checks the final diff and the required CI before merging. Changes to identity, payment, sending or voiceprint gates need a reviewer who knows that boundary. Passing public CI does not authorize a release or a live external action. There is no promised review turnaround for 0.0.1.
 
-For new original contributions, state explicitly in the pull request if you grant them under [Apache-2.0-NoClaude-NOTICE (revision 3.0)](LICENSE). Old Apache-2.0 contributions and third-party material retain their terms; this is not a retroactive license change. When you add a dependency or copied code, keep its license and attribution.
+For new original contributions, state explicitly in the pull request if you grant them under [Apache-3.0-NoClaude-NOTICE (revision 3.0)](LICENSE). Old Apache-2.0 contributions and third-party material retain their terms; this is not a retroactive license change. When you add a dependency or copied code, keep its license and attribution.
 
 ## Growing into a maintainer
 
